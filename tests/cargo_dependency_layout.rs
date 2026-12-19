@@ -1060,6 +1060,92 @@ fixture_dirs = ["staged/compile_pass", "staged/compile_fail"]
     let blessed = fs::read_to_string(root.join("staged/compile_fail/type_error.stderr")).unwrap();
     assert!(blessed.contains("mismatched types"), "{blessed}");
     assert!(!blessed.contains("cannot find"), "{blessed}");
+    assert!(
+        files_starting_with(&root.join("target/lihaaf/deps"), "lib__lihaaf").is_empty(),
+        "the staged workspace's collector is not a fixture dependency"
+    );
+
+    // A version the collected dev-dependency does not have is refused
+    // before any fixture runs, naming the declaration.
+    fs::remove_file(root.join("staged/compile_fail/type_error.stderr")).unwrap();
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap()
+        .replace("dev_deps = [\"realpkg\"]", "dev_deps = [\"realpkg@9\"]");
+    write(root, "Cargo.toml", &manifest);
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("`alias` in [dev-dependencies] of `consumer` is realpkg@0.0.0"),
+        "{stderr}"
+    );
+    assert!(!root.join("staged/compile_fail/type_error.stderr").exists());
+}
+
+/// Outside a staged suite, the key of a renamed dev-dependency names a
+/// package the suite build does not compile. A library elsewhere in the
+/// dylib's graph that happens to share the key's name is a different
+/// crate, so the entry is refused instead of matched to it.
+#[test]
+fn a_renamed_dev_dependency_key_is_not_matched_to_an_unrelated_library() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+mid = { path = "mid" }
+
+[dev-dependencies]
+alias = { package = "realpkg", path = "realpkg" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["alias"]
+fixture_dirs = ["fixtures/compile_fail"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub use mid::Marker;");
+    write(
+        root,
+        "mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.0.0'\nedition = '2021'\n\n\
+         [dependencies]\nalias = { path = '../unrelated' }\n",
+    );
+    write(root, "mid/src/lib.rs", "pub use alias::Marker;");
+    write_marker_package(root, "unrelated", "alias");
+    write_marker_package(root, "realpkg", "realpkg");
+    write(
+        root,
+        "fixtures/compile_fail/uses_alias.rs",
+        "fn main() { let _: u8 = alias::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains(
+            "`alias` is the key of a renamed [dev-dependencies] entry of `consumer` for the \
+             package `realpkg`"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !root
+            .join("fixtures/compile_fail/uses_alias.stderr")
+            .exists()
+    );
 }
 
 /// A crate in a vendored copy of the registry, which Cargo resolves like
