@@ -1431,6 +1431,65 @@ fn moving_a_staged_suites_only_dev_dep_also_drops_build_targets() {
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
 }
 
+/// lihaaf builds under the target directory Cargo uses for the package:
+/// here a workspace member with `build.target-dir` set in
+/// `.cargo/config.toml` and no `CARGO_TARGET_DIR`. It used to build under
+/// `<member>/target`, beside the directory Cargo uses.
+#[test]
+fn builds_land_in_the_target_directory_cargo_reports() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"consumer\"]\n",
+    );
+    write(
+        root,
+        "consumer/Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"fixtures\"]\n",
+    );
+    write(root, "consumer/src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "consumer/fixtures/uses.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    write(
+        root,
+        ".cargo/config.toml",
+        "[build]\ntarget-dir = \"configured-target\"\n",
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["lihaaf", "--manifest-path", "consumer/Cargo.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        root.join("configured-target/lihaaf-build").is_dir(),
+        "{stderr}"
+    );
+    assert!(
+        root.join("configured-target/lihaaf/manifest.json")
+            .is_file()
+    );
+    assert!(!root.join("consumer/target").exists(), "{stderr}");
+}
+
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]

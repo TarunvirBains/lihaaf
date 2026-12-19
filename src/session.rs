@@ -239,7 +239,14 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         });
     }
 
-    let workspace_target = dylib::workspace_target_dir(&manifest_path);
+    // The package's workspace as Cargo sees it: the target directory
+    // lihaaf builds under (Cargo's own: `CARGO_TARGET_DIR`,
+    // `build.target-dir`, or the workspace root's `target/`), and for a
+    // staged suite the root its snapshots normalize against, the tables and
+    // `Cargo.lock` its staged workspace carries over, and where a split
+    // dylib crate lives.
+    let workspace = declarations::workspace_layout(&manifest_path, &toolchain)?;
+    let workspace_target = workspace.target_directory.clone();
 
     // Held for the remainder of `run` to serialize concurrent
     // `cargo lihaaf` sessions that share a `CARGO_TARGET_DIR`. Acquire
@@ -308,7 +315,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         workspace_target: &workspace_target,
         toolchain: &toolchain,
         rustflags: &rustflags,
-        workspace: std::cell::OnceCell::new(),
+        workspace: &workspace,
         multi_suite,
     };
 
@@ -504,25 +511,9 @@ struct SessionContext<'a> {
     workspace_target: &'a Path,
     toolchain: &'a Toolchain,
     rustflags: &'a cargo_probe::SuiteRustflags,
-    /// The configuration package's workspace as Cargo reports it, loaded
-    /// on first use (see [`SessionContext::workspace`]).
-    workspace: std::cell::OnceCell<declarations::WorkspaceLayout>,
+    /// The configuration package's workspace as Cargo reports it.
+    workspace: &'a declarations::WorkspaceLayout,
     multi_suite: bool,
-}
-
-impl SessionContext<'_> {
-    /// The configuration package's workspace as Cargo reports it — one
-    /// `cargo metadata --no-deps` run, made only when a staged suite
-    /// (`build_targets`) needs it: the root its snapshots normalize
-    /// against, the tables and `Cargo.lock` its staged workspace carries
-    /// over, and where a split dylib crate lives.
-    fn workspace(&self) -> Result<&declarations::WorkspaceLayout, Error> {
-        if let Some(layout) = self.workspace.get() {
-            return Ok(layout);
-        }
-        let layout = declarations::workspace_layout(self.manifest_path, self.toolchain)?;
-        Ok(self.workspace.get_or_init(|| layout))
-    }
 }
 
 /// A suite that passed every check that needs no Cargo build.
@@ -581,11 +572,11 @@ fn prepare_suite<'a>(
                 toolchain: context.toolchain,
                 rustflags: context.rustflags,
             },
-            context.workspace()?,
+            context.workspace,
         )?)
     };
     let normalization_root = normalization_root_for_suite(suite, context.crate_root, || {
-        context.workspace().map(|workspace| workspace.root.clone())
+        Ok(context.workspace.root.clone())
     })?;
     Ok(PreparedSuite {
         suite,

@@ -1594,6 +1594,7 @@ mod tests {
         let layout = WorkspaceLayout {
             root: tmp.path().to_path_buf(),
             members: Default::default(),
+            target_directory: tmp.path().join("target"),
         };
         let err = synthesize_workspace(
             "core",
@@ -1730,6 +1731,7 @@ target_only = "1"
         let standalone = WorkspaceLayout {
             root: tmp.path().to_path_buf(),
             members: [("core".to_string(), manifest.clone())].into(),
+            target_directory: tmp.path().join("target"),
         };
         let synthesize = |entries: &[&str]| {
             synthesize_workspace("core", &suite(entries), &manifest, tmp.path(), &standalone)

@@ -424,6 +424,9 @@ struct Metadata {
     /// The root directory of the manifest's workspace, as Cargo resolves
     /// it (`package.workspace`, `[workspace] members` / `exclude`).
     workspace_root: PathBuf,
+    /// The target directory Cargo uses for the workspace
+    /// (`CARGO_TARGET_DIR`, `build.target-dir`, or `<root>/target`).
+    target_directory: PathBuf,
 }
 
 /// Where Cargo puts a manifest's workspace: its root directory and the
@@ -439,6 +442,9 @@ pub(crate) struct WorkspaceLayout {
     /// Every member's `Cargo.toml`, by package name (Cargo rejects two
     /// members with one name).
     pub(crate) members: BTreeMap<String, PathBuf>,
+    /// The target directory Cargo uses for the workspace: `CARGO_TARGET_DIR`,
+    /// `build.target-dir`, or `<root>/target`.
+    pub(crate) target_directory: PathBuf,
 }
 
 /// The [`WorkspaceLayout`] of `manifest`'s workspace, from one
@@ -457,6 +463,7 @@ pub(crate) fn workspace_layout(
     let metadata = run_cargo_metadata(manifest, toolchain)?;
     Ok(WorkspaceLayout {
         root: metadata.workspace_root,
+        target_directory: metadata.target_directory,
         members: metadata
             .packages
             .into_iter()

@@ -2986,22 +2986,6 @@ pub fn mtime_unix_secs(path: &Path) -> Result<i64, Error> {
     Ok(dur.as_secs() as i64)
 }
 
-/// Resolve the workspace target directory from the consumer manifest's
-/// directory + `target/`. Adopters with a custom `CARGO_TARGET_DIR` get
-/// honored — env wins.
-pub fn workspace_target_dir(manifest_path: &Path) -> PathBuf {
-    if let Ok(env_dir) = std::env::var("CARGO_TARGET_DIR")
-        && !env_dir.is_empty()
-    {
-        return PathBuf::from(env_dir);
-    }
-    let crate_dir = manifest_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    crate_dir.join("target")
-}
-
 /// Per-suite cargo target directory under `<workspace_target>/`.
 ///
 /// The default suite uses `<workspace_target>/lihaaf-build` (kept stable

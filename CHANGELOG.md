@@ -129,6 +129,14 @@ existing setup.
   configured rustflags while the variable is set. The staged suite's
   dev-dependency collector now carries a crate doc, so flags such as
   `-D missing-docs` apply to it cleanly.
+- **lihaaf builds in the target directory Cargo uses.** It used
+  `CARGO_TARGET_DIR` or the configuration package's own `target/`, so a
+  workspace member built beside the workspace's target directory and a
+  `build.target-dir` setting was ignored. The target directory now comes
+  from `cargo metadata` (`CARGO_TARGET_DIR`, `build.target-dir`, or the
+  workspace root's `target/`); `target/lihaaf*` directories may move there,
+  and the first run rebuilds. A `cargo metadata` failure now stops any
+  session before it builds (exit 65).
 - **Staged suites use the workspace Cargo reports.** A
   `build_targets = ["tests"]` suite took the first ancestor `Cargo.toml`
   with a `[workspace]` table as its workspace — for the `$WORKSPACE`
