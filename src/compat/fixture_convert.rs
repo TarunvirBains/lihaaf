@@ -4,10 +4,12 @@
 //! the syn-AST discovery pass and copies each fixture (`.rs` file plus
 //! matching `.stderr` snapshot if present) into the converted-fixtures
 //! tree under
-//! `<compat_root>/target/lihaaf-compat-converted/{compile_pass,
-//! compile_fail}/`. The destination directory lives under the
-//! cargo-owned `target/` so the dirty-worktree rule (§3.2.3) never
-//! fires.
+//! `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/{compile_pass,
+//! compile_fail}/` (see [`converted_fixtures_root`]). The destination
+//! directory lives under the cargo-owned `target/` so the dirty-worktree
+//! rule (§3.2.3) never fires, and inside the staged overlay package, the
+//! inner session's crate root, whose discovery accepts fixtures only
+//! inside the crate it runs on.
 //!
 //! ## Why `target/`?
 //!
@@ -27,11 +29,11 @@
 //!
 //! For each `DiscoveredFixture`:
 //!
-//! - `<compat_root>/target/lihaaf-compat-converted/<subdir>/<basename>.rs` —
+//! - `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/<subdir>/<basename>.rs` —
 //!   the fixture's `.rs` source. `<subdir>` is `compile_pass` or
 //!   `compile_fail` depending on the fixture's
 //!   [`crate::compat::discovery::FixtureKind`].
-//! - `<compat_root>/target/lihaaf-compat-converted/<subdir>/<basename>.stderr` —
+//! - `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/<subdir>/<basename>.stderr` —
 //!   only present if the source fixture had a matching `.stderr`
 //!   sibling. Snapshots are needed for `compile_fail` fixtures; the
 //!   conversion still copies a `.stderr` for `compile_pass` if the
@@ -47,7 +49,7 @@
 //! Returns `Error::Io` on the first filesystem failure (mkdir / copy).
 //! Partial state may remain on disk — the cleanup guard's Drop safety
 //! net removes whatever was tracked before the failure, so the
-//! adopter's `target/lihaaf-compat-converted/` tree stays consistent
+//! adopter's converted-fixtures tree stays consistent
 //! with the on-exit envelope.
 
 use std::path::{Path, PathBuf};
@@ -55,6 +57,22 @@ use std::path::{Path, PathBuf};
 use crate::compat::cleanup::CleanupGuard;
 use crate::compat::discovery::{DiscoveredFixture, FixtureKind};
 use crate::error::Error;
+
+/// Where converted fixtures live for the package rooted at `member_root`:
+/// `<member_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`.
+///
+/// The directory sits inside the staged overlay package (the inner
+/// session's crate root), because the inner session's discovery accepts
+/// only fixture directories inside its crate root: fixtures and the
+/// snapshots written beside them must not escape the package lihaaf
+/// runs on. Inside the overlay it lives under `target/`, which the overlay
+/// mirror never reconciles against the upstream tree and no upstream
+/// entry can shadow.
+pub(crate) fn converted_fixtures_root(member_root: &Path) -> PathBuf {
+    crate::compat::overlay::staged_overlay_dir(member_root)
+        .join("target")
+        .join("lihaaf-compat-converted")
+}
 
 /// One converted fixture entry. The pair `(src_path, dest_path)` is
 /// preserved so the §3.3 envelope's `fixture` field can render the
@@ -73,7 +91,7 @@ pub struct ConvertedFixture {
     /// [`DiscoveredFixture::fixture_path`] verbatim).
     pub src_path: PathBuf,
     /// Absolute path to the copied fixture under
-    /// `<compat_root>/target/lihaaf-compat-converted/<subdir>/`.
+    /// `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/<subdir>/`.
     pub dest_path: PathBuf,
     /// `Some(absolute path)` when a matching `.stderr` snapshot was
     /// also copied; `None` otherwise. Compile_fail fixtures typically
@@ -88,7 +106,7 @@ pub struct ConvertedFixture {
 }
 
 /// Convert every fixture in `fixtures` into the lihaaf-compatible
-/// `<compat_root>/target/lihaaf-compat-converted/{compile_pass,
+/// `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/{compile_pass,
 /// compile_fail}/` tree.
 ///
 /// `cleanup` tracks every produced path so the dirty-worktree guard
@@ -96,7 +114,7 @@ pub struct ConvertedFixture {
 /// classification is `Ignored`; the tracking still produces the
 /// `generated_paths` envelope entry the operator may inspect).
 ///
-/// The root directory `<compat_root>/target/lihaaf-compat-converted/`
+/// The root directory `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`
 /// is REMOVED at the start of every call and recreated from scratch.
 /// Without this, a previous run's `<basename>.stderr` could outlive
 /// its source: if the adopter deletes or renames the upstream
@@ -115,7 +133,7 @@ pub fn convert_fixtures(
     fixtures: &[DiscoveredFixture],
     cleanup: &CleanupGuard,
 ) -> Result<Vec<ConvertedFixture>, Error> {
-    let converted_root = compat_root.join("target").join("lihaaf-compat-converted");
+    let converted_root = converted_fixtures_root(compat_root);
     let compile_pass_dir = converted_root.join("compile_pass");
     let compile_fail_dir = converted_root.join("compile_fail");
 
@@ -250,9 +268,7 @@ mod tests {
 
         let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
         assert_eq!(out.len(), 1);
-        let dest = compat_root
-            .join("target")
-            .join("lihaaf-compat-converted")
+        let dest = converted_fixtures_root(compat_root)
             .join("compile_pass")
             .join("good.rs");
         assert!(
@@ -284,9 +300,7 @@ mod tests {
 
         let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
         assert_eq!(out.len(), 1);
-        let dest_rs = compat_root
-            .join("target")
-            .join("lihaaf-compat-converted")
+        let dest_rs = converted_fixtures_root(compat_root)
             .join("compile_fail")
             .join("bad.rs");
         let dest_stderr = dest_rs.with_extension("stderr");
@@ -367,9 +381,7 @@ mod tests {
             call_site: dummy_call_site(src_dir.join("trybuild.rs")),
         }];
         let out1 = convert_fixtures(compat_root, &fixtures, &cleanup1).expect("first convert");
-        let dest_stderr = compat_root
-            .join("target")
-            .join("lihaaf-compat-converted")
+        let dest_stderr = converted_fixtures_root(compat_root)
             .join("compile_fail")
             .join("bad.stderr");
         assert!(

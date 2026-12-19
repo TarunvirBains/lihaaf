@@ -287,6 +287,15 @@ existing setup.
   the session stops with `DYLIB_NOT_FOUND` listing them instead of taking the
   last one. The dylib's `--extern` uses its library name, so a package with a
   `[lib] name` different from the package name works.
+- **Compat mode runs its fixtures again.** Since 0.2.0, which accepts
+  fixture directories only inside the crate a session runs on, every
+  `--compat` inner session stopped with `CONFIG_INVALID` ("zero existing
+  directories"), and compat reports counted no lihaaf verdicts: the
+  converted trybuild fixtures sat beside the staged overlay package
+  (`target/lihaaf-compat-converted/`) rather than inside it. They now live
+  in the overlay's own `target/`, at
+  `target/lihaaf-overlay/target/lihaaf-compat-converted/` from the crate
+  root, which the envelope's `generated_paths` report.
 - **Native libraries from build scripts reach fixtures.** A crate the
   dylib links whose build script links a native library
   (`cargo:rustc-link-search` + `cargo:rustc-link-lib=dylib=`, as `-sys`

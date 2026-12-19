@@ -415,9 +415,11 @@ pub struct SyntheticMetadata {
     /// anyway.
     pub extern_crates: Vec<String>,
     /// `fixture_dirs` — list of directories to walk for fixtures. The
-    /// compat driver populates this with the converted-fixtures path
-    /// under `<compat_root>/target/lihaaf-compat-converted/`. Paths
-    /// are written verbatim into the TOML.
+    /// compat driver populates this with the converted-fixtures paths
+    /// under the staged overlay's own `target/lihaaf-compat-converted/`
+    /// (see [`crate::compat::fixture_convert::converted_fixtures_root`]),
+    /// inside the overlay package so the inner session's discovery
+    /// accepts them. Paths are written verbatim into the TOML.
     pub fixture_dirs: Vec<String>,
     /// `allow_lints` — rustc lints forwarded as `-A <lint>` on every
     /// per-fixture invocation. Defaults to `["unexpected_cfgs"]` in
@@ -514,8 +516,8 @@ pub fn materialize_overlay(upstream_manifest_path: &Path) -> Result<OverlayPlan,
 /// OVERWRITTEN with the synthetic values: compat mode owns the
 /// inner-session config; an existing metadata block in a pilot fork
 /// would have been written under the normal semantics, which may not match
-/// the compat-driver-synthesized `fixture_dirs` path under
-/// `<compat_root>/target/lihaaf-compat-converted/`.
+/// the compat-driver-synthesized `fixture_dirs` paths under the staged
+/// overlay's `target/lihaaf-compat-converted/`.
 ///
 /// **Errors.** Same shape as [`materialize_overlay`].
 pub fn materialize_overlay_with_metadata(
@@ -692,9 +694,8 @@ where
     // emission) and the staged-mirror writer (which needs the same
     // dir to create symlinks into). Sharing the construction with
     // `sibling_path` below keeps the single source-of-truth shape:
-    // `<upstream>/target/lihaaf-overlay/`. Shape A per
-    // `docs/plans/issue-40-47-overlay-vs-registry.md` §4.2.
-    let staged_overlay_dir: PathBuf = upstream_dir.join("target").join("lihaaf-overlay");
+    // `<upstream>/target/lihaaf-overlay/`.
+    let staged_overlay_dir: PathBuf = staged_overlay_dir(&upstream_dir);
 
     if let toml::Value::Table(top) = &mut value {
         // Insert/extend [lib] crate-type. The canonicalization is
@@ -3338,6 +3339,13 @@ fn apply_self_patch_policy(
             ),
         }),
     }
+}
+
+/// The staged overlay directory for the package whose manifest lives in
+/// `upstream_dir`: `<upstream_dir>/target/lihaaf-overlay/`. The overlay
+/// manifest is its `Cargo.toml`, so it is the inner session's crate root.
+pub(crate) fn staged_overlay_dir(upstream_dir: &Path) -> PathBuf {
+    upstream_dir.join("target").join("lihaaf-overlay")
 }
 
 /// Top-level upstream entries that the staged package-root mirror MUST

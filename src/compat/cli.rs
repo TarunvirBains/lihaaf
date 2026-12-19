@@ -28,9 +28,10 @@ use crate::error::Error;
 /// Every downstream consumer in `overlay.rs` and `mod.rs` joins paths against
 /// `compat_root` (e.g. `upstream_dir`, `converted_fixtures_root`).  If
 /// `compat_root` is `"."` those joins produce relative strings like
-/// `./target/lihaaf-compat-converted/`, which cargo resolves against the
-/// staged manifest dir (`<upstream>/target/lihaaf-overlay/`) — not the crate
-/// root — causing the double-`target/` nonexistent-path failure.
+/// `./target/lihaaf-overlay/target/lihaaf-compat-converted/`, which lihaaf
+/// resolves against the staged manifest dir
+/// (`<upstream>/target/lihaaf-overlay/`) — not the crate root — causing a
+/// doubled-prefix nonexistent-path failure.
 ///
 /// The fix: absolutize ONCE here at the CLI boundary so all downstream code
 /// receives an absolute path.  We use `current_dir().join()` rather than
@@ -146,10 +147,11 @@ impl CompatArgs {
         // passes `--compat-root .` (see `compat/templates/pilot-stage2.yml:209`),
         // which is a relative path. Every downstream consumer joins additional
         // sub-paths against compat_root; if compat_root stays as `"."` those
-        // joins produce relative paths like `./target/lihaaf-compat-converted/`
-        // that cargo resolves against the staged manifest dir
+        // joins produce relative paths like
+        // `./target/lihaaf-overlay/target/lihaaf-compat-converted/` that
+        // resolve against the staged manifest dir
         // (`<upstream>/target/lihaaf-overlay/`) — not the crate root — causing
-        // the double-`target/` nonexistent-path failure. Fix once here
+        // a doubled-prefix nonexistent-path failure. Fix once here
         // so all consumers see an absolute path.
         let compat_root = absolutize_required_path(
             cli.compat_root

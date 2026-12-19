@@ -57,7 +57,7 @@ Tracked since `1fced5c`.
 **Symptom:** `std::fs::remove_file` on Windows does NOT clear the
 read-only file attribute before unlinking. Compat-converted artifacts
 that the inner build leaves with the read-only attribute set under
-`<compat_root>/target/lihaaf-compat-converted/` will fail the cleanup
+`<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/` will fail the cleanup
 walker's step 1 with `PermissionDenied`. The cascade fix (commit
 `4e6c5bc`) correctly falls through PermissionDenied to
 step 2 (`RemoveDirectoryW`) for read-only NON-EMPTY directories, but

@@ -4,7 +4,7 @@
 //! adopter's target-crate checkout: the staged overlay
 //! (`target/lihaaf-overlay/Cargo.toml`), the §3.3 envelope, and a
 //! transient directory of converted fixtures under
-//! `target/lihaaf-compat-converted/`. Per
+//! `target/lihaaf-overlay/target/lihaaf-compat-converted/`. Per
 //! `docs/compatibility-plan.md` §3.2.3:
 //!
 //! > Generated overlays, copied fixture trees, and generated Lihaaf

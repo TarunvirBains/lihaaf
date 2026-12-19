@@ -83,6 +83,10 @@ name = "toolchain_resolution"
 path = "tests/compat/toolchain_resolution.rs"
 
 [[test]]
+name = "compat_inner_session"
+path = "tests/compat/inner_session.rs"
+
+[[test]]
 name = "gate_smoke"
 path = "tests/compat/gate_smoke.rs"
 

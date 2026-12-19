@@ -127,50 +127,30 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // the same write.
     //
     // `fixture_dirs` points at the two CHILD directories where the
-    // §3.2.1 conversion writes converted fixtures, NOT the parent
-    // `<target>/lihaaf-compat-converted/`. Reason: lihaaf's discovery
-    // (`src/discovery.rs`) is non-recursive — it lists immediate
-    // `is_file()` children only. If `fixture_dirs` pointed at the
-    // parent, discovery would skip the `.rs` files that sit under
-    // `compile_pass/` / `compile_fail/` and the inner session would see
-    // zero fixtures.
+    // conversion writes converted fixtures, NOT their parent: lihaaf's
+    // discovery (`src/discovery.rs`) is non-recursive and lists immediate
+    // `.rs` children only, so pointing at the parent would find no
+    // fixtures.
     //
-    // **Why ABSOLUTE paths here.**
-    // The overlay now lives at `<compat_root>/target/lihaaf-overlay/Cargo.toml`,
-    // two dirs deeper than the upstream `Cargo.toml`. lihaaf's
-    // [`crate::discovery::collect`] resolves relative `fixture_dirs`
-    // against the manifest's parent dir (the `[lib]` crate's root). A
-    // repo-relative `./target/lihaaf-compat-converted/...` string would
-    // therefore resolve to
-    // `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/...`
-    // — a double-`target/` path that does not exist (fixture-conversion
-    // writes to `<compat_root>/target/lihaaf-compat-converted/...`).
+    // The converted tree lives inside the staged overlay package
+    // (`<member_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`,
+    // see `fixture_convert::converted_fixtures_root`). The overlay manifest
+    // is the inner session's manifest, so the overlay directory is its
+    // crate root, and discovery accepts fixture directories only inside
+    // the crate root: fixtures, and the snapshots written beside them,
+    // must not escape the package a session runs on. A tree directly under
+    // `<member_root>/target/` lies outside that root, and every inner
+    // session stopped with CONFIG_INVALID. Within the overlay the tree
+    // sits under `target/`, which the overlay mirror never reconciles
+    // against the upstream tree and no upstream entry can shadow.
     //
-    // Absolutizing the two paths against `compat_root` here lets the
-    // inner session see the real on-disk locations regardless of where
-    // the overlay manifest is staged. The cross-platform
-    // §3.2.3 byte-determinism requirement (no platform-dependent
-    // absolute paths in the §3.3 envelope) is preserved because these
-    // paths flow into the OVERLAY MANIFEST, not the envelope —
-    // `render_inner_command` shows the overlay manifest path itself but
-    // never the synthesized `fixture_dirs`, and the envelope's
-    // `crate_name` / `commit` / `commands.lihaaf` fields contain no
-    // absolute paths. Carrying the upstream root through the
-    // inner-session struct would be significantly more invasive —
-    // every call site of
-    // `discovery::collect` would need a second path argument, and the
-    // session surface only exposes one root. Approach A keeps the
-    // §3.2.3 invariants with the smallest possible change.
-    // Fixture conversion + discovery anchor on `member_root`
-    // (per §3.1.bis routing table). The overlay is staged at
-    // `<member_root>/target/lihaaf-overlay/`; converted fixtures live
-    // at `<member_root>/target/lihaaf-compat-converted/` so the inner
-    // session's `fixture_dirs` reference points at the correct on-disk
-    // location after the cargo walk-up from the overlay manifest. In
-    // the non-`--package` collapse case (`member_root == workspace_root`),
-    // both points are equivalent — non-`--package` pilots see no
-    // behavioral drift.
-    let converted_fixtures_root = member_root.join("target").join("lihaaf-compat-converted");
+    // The paths are absolute: they flow into the OVERLAY MANIFEST, not the
+    // envelope (`render_inner_command` shows the overlay manifest path but
+    // never the synthesized `fixture_dirs`), so the envelope's
+    // byte-determinism across machines is unaffected. Conversion and
+    // discovery anchor on `member_root`, which equals the workspace root
+    // when no `--package` is given.
+    let converted_fixtures_root = fixture_convert::converted_fixtures_root(&member_root);
     let abs_compile_pass = crate::util::to_forward_slash(
         &converted_fixtures_root
             .join("compile_pass")
