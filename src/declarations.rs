@@ -377,6 +377,48 @@ impl Declarations {
 #[derive(Debug, Deserialize)]
 struct Metadata {
     packages: Vec<MetadataPackage>,
+    /// The root directory of the manifest's workspace, as Cargo resolves
+    /// it (`package.workspace`, `[workspace] members` / `exclude`).
+    workspace_root: PathBuf,
+}
+
+/// Where Cargo puts a manifest's workspace: its root directory and the
+/// manifests of its members, by package name. Cargo's answer — lihaaf
+/// never guesses a workspace from ancestor directories, which would miss
+/// `package.workspace`, `[workspace] exclude`, and a nested package that
+/// is its own workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceLayout {
+    /// The workspace root directory (the package's own directory for a
+    /// package outside any workspace).
+    pub(crate) root: PathBuf,
+    /// Every member's `Cargo.toml`, by package name (Cargo rejects two
+    /// members with one name).
+    pub(crate) members: BTreeMap<String, PathBuf>,
+}
+
+/// The [`WorkspaceLayout`] of `manifest`'s workspace, from one
+/// `cargo metadata --no-deps` run (which reads no dependency sources and
+/// works offline).
+///
+/// # Errors
+///
+/// As [`load`]: [`Outcome::CargoMetadataFailed`] when Cargo cannot load
+/// the workspace (the suite build would fail too), [`Error::JsonParse`]
+/// when its output does not parse.
+pub(crate) fn workspace_layout(
+    manifest: &Path,
+    toolchain: &Toolchain,
+) -> Result<WorkspaceLayout, Error> {
+    let metadata = run_cargo_metadata(manifest, toolchain)?;
+    Ok(WorkspaceLayout {
+        root: metadata.workspace_root,
+        members: metadata
+            .packages
+            .into_iter()
+            .map(|package| (package.name, package.manifest_path))
+            .collect(),
+    })
 }
 
 #[derive(Debug, Deserialize)]

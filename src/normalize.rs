@@ -103,10 +103,10 @@ struct ActiveBlock {
 #[derive(Debug, Clone)]
 pub struct NormalizationContext {
     /// Workspace root placeholder source. Suites without
-    /// `build_targets` pass the `package.metadata.lihaaf` host crate's
-    /// parent to preserve the existing byte shape; staged
-    /// `build_targets` suites pass the nearest ancestor Cargo workspace
-    /// root so sibling-member diagnostics normalize portably. Path
+    /// `build_targets` pass the directory of the package that holds
+    /// `[package.metadata.lihaaf]`; staged `build_targets` suites pass the
+    /// root of the workspace Cargo reports for that package (`cargo
+    /// metadata`), so sibling-member diagnostics normalize portably. Path
     /// prefixes equal to this are rewritten to `$WORKSPACE`.
     pub workspace_root: PathBuf,
     /// rustc sysroot (from `rustc --print sysroot`). Rewritten to

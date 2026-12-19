@@ -297,6 +297,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         workspace_target: &workspace_target,
         toolchain: &toolchain,
         rustflags: &rustflags,
+        workspace: std::cell::OnceCell::new(),
         multi_suite,
     };
 
@@ -490,7 +491,25 @@ struct SessionContext<'a> {
     workspace_target: &'a Path,
     toolchain: &'a Toolchain,
     rustflags: &'a dylib::SuiteRustflags,
+    /// The configuration package's workspace as Cargo reports it, loaded
+    /// on first use (see [`SessionContext::workspace`]).
+    workspace: std::cell::OnceCell<declarations::WorkspaceLayout>,
     multi_suite: bool,
+}
+
+impl SessionContext<'_> {
+    /// The configuration package's workspace as Cargo reports it — one
+    /// `cargo metadata --no-deps` run, made only when a staged suite
+    /// (`build_targets`) needs it: the root its snapshots normalize
+    /// against, the tables and `Cargo.lock` its staged workspace carries
+    /// over, and where a split dylib crate lives.
+    fn workspace(&self) -> Result<&declarations::WorkspaceLayout, Error> {
+        if let Some(layout) = self.workspace.get() {
+            return Ok(layout);
+        }
+        let layout = declarations::workspace_layout(self.manifest_path, self.toolchain)?;
+        Ok(self.workspace.get_or_init(|| layout))
+    }
 }
 
 /// A suite that passed every check that needs no Cargo build.
@@ -529,8 +548,8 @@ struct Stopped {
 /// build. That is the staged suite workspace of a
 /// `build_targets = ["tests"]` suite (every `dev_deps` entry must name a
 /// `[dev-dependencies]` entry; unsupported manifest shapes are rejected)
-/// and the normalization root (which reads ancestor manifests for staged
-/// suites).
+/// and the normalization root (which asks Cargo for the workspace of a
+/// staged suite's package).
 fn prepare_suite<'a>(
     context: &SessionContext<'_>,
     suite: &'a Suite,
@@ -540,17 +559,21 @@ fn prepare_suite<'a>(
         None
     } else {
         let target_dir = dylib::build_dir_for_suite(context.workspace_target, &suite.name);
-        Some(suite_workspace::prepare(&suite_workspace::BuildParams {
-            dylib_crate: &context.config.dylib_crate,
-            suite,
-            metadata_manifest_path: context.manifest_path,
-            target_dir: &target_dir,
-            toolchain: context.toolchain,
-            rustflags: context.rustflags,
-        })?)
+        Some(suite_workspace::prepare(
+            &suite_workspace::BuildParams {
+                dylib_crate: &context.config.dylib_crate,
+                suite,
+                metadata_manifest_path: context.manifest_path,
+                target_dir: &target_dir,
+                toolchain: context.toolchain,
+                rustflags: context.rustflags,
+            },
+            context.workspace()?,
+        )?)
     };
-    let normalization_root =
-        normalization_root_for_suite(suite, context.manifest_path, context.crate_root)?;
+    let normalization_root = normalization_root_for_suite(suite, context.crate_root, || {
+        context.workspace().map(|workspace| workspace.root.clone())
+    })?;
     Ok(PreparedSuite {
         suite,
         fixtures,
@@ -1238,53 +1261,21 @@ fn derive_crate_root(manifest_path: &Path) -> PathBuf {
     }
 }
 
+/// The directory a suite's `$WORKSPACE` placeholder stands for: the
+/// configuration package's directory `crate_root`, except for a staged
+/// suite (`build_targets`), whose staged dylib reports sibling members
+/// by absolute path — it uses the root of the workspace Cargo puts the
+/// package in, `workspace_root()`, called only then.
 fn normalization_root_for_suite(
     suite: &Suite,
-    manifest_path: &Path,
     crate_root: &Path,
+    workspace_root: impl FnOnce() -> Result<PathBuf, Error>,
 ) -> Result<PathBuf, Error> {
     if suite.build_targets.is_empty() {
-        return Ok(crate_root.to_path_buf());
+        Ok(crate_root.to_path_buf())
+    } else {
+        workspace_root()
     }
-
-    staged_suite_normalization_root(manifest_path, crate_root)
-}
-
-fn staged_suite_normalization_root(
-    manifest_path: &Path,
-    crate_root: &Path,
-) -> Result<PathBuf, Error> {
-    for dir in crate_root.ancestors() {
-        let candidate = dir.join("Cargo.toml");
-        if !candidate.is_file() {
-            continue;
-        }
-        let text = std::fs::read_to_string(&candidate).map_err(|e| {
-            Error::io(
-                e,
-                "reading ancestor Cargo.toml for staged-suite normalization root",
-                Some(candidate.clone()),
-            )
-        })?;
-        let value: toml::Value =
-            toml::from_str(&text).map_err(|e: toml::de::Error| Error::TomlParse {
-                path: candidate.clone(),
-                message: format!(
-                    "{e}\nWhy this matters: manifest `{}` belongs to a suite with \
-                     build_targets, so lihaaf needs the ancestor workspace root to normalize \
-                     sibling-member diagnostics.",
-                    manifest_path.display()
-                ),
-            })?;
-        if value
-            .as_table()
-            .is_some_and(|table| table.contains_key("workspace"))
-        {
-            return Ok(dir.to_path_buf());
-        }
-    }
-
-    Ok(crate_root.to_path_buf())
 }
 
 fn toml_value_to_json(v: &toml::Value) -> serde_json::Value {
@@ -1526,50 +1517,60 @@ mod tests {
 
     #[test]
     fn default_suite_normalization_root_stays_at_crate_root_under_workspace() {
-        let tmp = tempfile::tempdir().unwrap();
-        let workspace_root = tmp.path();
-        let member_dir = workspace_root.join("axum-macros");
-        std::fs::create_dir_all(&member_dir).unwrap();
+        let crate_root = PathBuf::from("/w/axum-macros");
+        let root =
+            normalization_root_for_suite(&suite(DEFAULT_SUITE_NAME, 1024), &crate_root, || {
+                panic!("a suite without build_targets never asks Cargo for its workspace")
+            })
+            .unwrap();
+        assert_eq!(root, crate_root);
+    }
+
+    fn staged_suite() -> Suite {
+        let mut staged = suite("from_request", 1024);
+        staged.build_targets = crate::config::BuildTargets::try_from(vec!["tests".into()]).unwrap();
+        staged.dev_deps = vec!["axum".into()];
+        staged
+    }
+
+    /// `$WORKSPACE` for a staged suite is the root of the workspace Cargo
+    /// reports for the configuration package.
+    fn staged_root(manifest: &Path) -> PathBuf {
+        normalization_root_for_suite(&staged_suite(), manifest.parent().unwrap(), || {
+            declarations::workspace_layout(manifest, &Toolchain::for_tests())
+                .map(|workspace| workspace.root)
+        })
+        .unwrap()
+    }
+
+    fn write_package(dir: &Path, name: &str, extra: &str) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
         std::fs::write(
-            workspace_root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"axum-macros\"]\n",
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n{extra}"
+            ),
         )
         .unwrap();
-        let member_manifest = member_dir.join("Cargo.toml");
-        std::fs::write(&member_manifest, "[package]\nname = \"axum-macros\"\n").unwrap();
-        let crate_root = derive_crate_root(&member_manifest);
-
-        let root = normalization_root_for_suite(
-            &suite(DEFAULT_SUITE_NAME, 1024),
-            &member_manifest,
-            &crate_root,
-        )
-        .unwrap();
-
-        assert_eq!(root, member_dir);
     }
 
     #[test]
-    fn staged_suite_normalization_root_uses_ancestor_workspace_root() {
+    fn staged_suite_normalization_root_is_the_cargo_workspace_root() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace_root = tmp.path();
         let member_dir = workspace_root.join("axum-macros");
         let sibling_dir = workspace_root.join("axum").join("src");
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::create_dir_all(&sibling_dir).unwrap();
+        write_package(&member_dir, "axum-macros", "");
+        write_package(&workspace_root.join("axum"), "axum", "");
         std::fs::write(
             workspace_root.join("Cargo.toml"),
             "[workspace]\nmembers = [\"axum-macros\", \"axum\"]\n",
         )
         .unwrap();
         let member_manifest = member_dir.join("Cargo.toml");
-        std::fs::write(&member_manifest, "[package]\nname = \"axum-macros\"\n").unwrap();
-        let crate_root = derive_crate_root(&member_manifest);
-        let mut staged = suite("from_request", 1024);
-        staged.build_targets = crate::config::BuildTargets::try_from(vec!["tests".into()]).unwrap();
-        staged.dev_deps = vec!["axum".into()];
 
-        let root = normalization_root_for_suite(&staged, &member_manifest, &crate_root).unwrap();
+        let root = staged_root(&member_manifest);
         let ctx = NormalizationContext::new(root.clone(), PathBuf::from("/rust"));
         let actual = crate::normalize::normalize(
             &format!(
@@ -1580,12 +1581,68 @@ mod tests {
             &member_dir.join("tests/from_request/fail"),
         );
 
+        // The usual layout: the same root the ancestor workspace has.
         assert_eq!(root, workspace_root);
         assert!(actual.contains("$WORKSPACE/axum/src/method_routing.rs"));
         assert!(
             !actual.contains(workspace_root.to_string_lossy().as_ref()),
             "local absolute workspace path leaked through: {actual}"
         );
+    }
+
+    /// Layouts an ancestor walk gets wrong: a member excluded from the
+    /// workspace above it, a package that is its own workspace inside
+    /// another, a package that names its workspace with
+    /// `package.workspace`, and a checkout reached through a symlink.
+    #[test]
+    fn staged_suite_normalization_root_follows_cargo_not_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::write(
+            outer.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\nexclude = [\"excluded\", \"nested\"]\n",
+        )
+        .unwrap();
+        write_package(&outer.join("member"), "member", "");
+        write_package(&outer.join("excluded"), "excluded", "");
+        write_package(&outer.join("nested"), "nested", "\n[workspace]\n");
+        assert_eq!(staged_root(&outer.join("member/Cargo.toml")), outer);
+        assert_eq!(
+            staged_root(&outer.join("excluded/Cargo.toml")),
+            outer.join("excluded")
+        );
+        assert_eq!(
+            staged_root(&outer.join("nested/Cargo.toml")),
+            outer.join("nested")
+        );
+
+        // `package.workspace` names a workspace that is not an ancestor.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"../pointer\"]\n",
+        )
+        .unwrap();
+        write_package(
+            &tmp.path().join("pointer"),
+            "pointer",
+            "workspace = \"../elsewhere\"\n",
+        );
+        assert_eq!(
+            staged_root(&tmp.path().join("pointer/Cargo.toml")),
+            elsewhere
+        );
+
+        // Reached through a symlink, the root keeps the path the session
+        // was given, which is the form diagnostics carry.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&outer, &link).unwrap();
+            assert_eq!(staged_root(&link.join("member/Cargo.toml")), link);
+        }
     }
 
     /// `resolve_manifest_path` must absolutize a relative

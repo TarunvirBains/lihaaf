@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::Suite;
+use crate::declarations::WorkspaceLayout;
 use crate::dylib::{self, BuildOutput};
 use crate::error::{Error, Outcome};
 
@@ -57,16 +58,28 @@ impl StagedWorkspace {
 ///
 /// # Errors
 ///
+/// `workspace` is the configuration package's workspace as Cargo reports
+/// it ([`crate::declarations::workspace_layout`]): its root manifest
+/// supplies the tables the staged workspace inherits, its `Cargo.lock`
+/// is copied, and a dylib crate other than the configuration package is
+/// found among its members.
+///
+/// # Errors
+///
 /// [`Outcome::ConfigInvalid`] for an unsupported suite or manifest
 /// shape; [`Error::Io`] / [`Error::TomlParse`] when a manifest cannot be
 /// read or the staged workspace cannot be written.
-pub fn prepare(params: &BuildParams<'_>) -> Result<StagedWorkspace, Error> {
+pub fn prepare(
+    params: &BuildParams<'_>,
+    workspace: &WorkspaceLayout,
+) -> Result<StagedWorkspace, Error> {
     validate_entry_guard(params.suite)?;
     let plan = synthesize_workspace(
         params.dylib_crate,
         params.suite,
         params.metadata_manifest_path,
         params.target_dir,
+        workspace,
     )?;
     Ok(StagedWorkspace { plan })
 }
@@ -195,20 +208,22 @@ fn synthesize_workspace(
     suite: &Suite,
     metadata_manifest_path: &Path,
     target_dir: &Path,
+    workspace: &WorkspaceLayout,
 ) -> Result<Synthesis, Error> {
     validate_entry_guard(suite)?;
 
     let metadata = read_manifest(metadata_manifest_path)?;
     let metadata_package = package_name(&metadata)?;
-    let workspace_context = find_workspace_context(&metadata.dir)?;
-    let dylib_manifest = resolve_dylib_manifest(dylib_crate, &metadata, &workspace_context)?;
+    let workspace_context = workspace_context(workspace)?;
+    let dylib_manifest =
+        resolve_dylib_manifest(dylib_crate, &metadata, &workspace_context, workspace)?;
     let workspace_dir = target_dir.join("lihaaf-suite-workspace");
 
     crate::util::remove_path_race_free(&workspace_dir, "suite workspace")?;
     std::fs::create_dir_all(&workspace_dir)
         .map_err(|e| Error::io(e, "creating suite workspace", Some(workspace_dir.clone())))?;
 
-    let copied_lockfile = copy_ancestor_lockfile(&metadata.dir, &workspace_dir)?;
+    let copied_lockfile = copy_workspace_lockfile(workspace, &workspace_dir)?;
 
     let mut root_workspace = build_root_workspace_table(&workspace_context, dylib_crate)?;
     let workspace_dependencies = root_workspace
@@ -1187,36 +1202,43 @@ fn resolve_dylib_manifest(
     dylib_crate: &str,
     metadata: &ManifestDoc,
     workspace_context: &Option<WorkspaceContext>,
+    workspace: &WorkspaceLayout,
 ) -> Result<ManifestDoc, Error> {
     if package_name(metadata)? == dylib_crate {
         return Ok(metadata.clone());
     }
-    let Some(workspace) = workspace_context else {
+    let Some(context) = workspace_context else {
         return Err(config_invalid(format!(
-            "dylib_crate `{dylib_crate}` differs from metadata package `{}` but no ancestor \
-             virtual workspace was found to resolve the split-crate shape.",
-            package_name(metadata)?
+            "dylib_crate `{dylib_crate}` differs from metadata package `{}`, but Cargo places \
+             that package in no workspace (its workspace root is {}), so lihaaf cannot find \
+             the dylib crate for the split-crate shape.",
+            package_name(metadata)?,
+            workspace.root.display()
         )));
     };
-    if workspace.table.contains_key("package") {
+    if context.table.contains_key("package") {
         return Err(config_invalid(format!(
-            "dylib_crate `{dylib_crate}` differs from the metadata package, but ancestor \
-             workspace `{}` also has [package]; package+workspace split-crate roots are not \
-             supported by the staged suite workspace resolver.",
-            workspace.manifest.display()
+            "dylib_crate `{dylib_crate}` differs from the metadata package, but workspace root \
+             `{}` also has [package]; package+workspace split-crate roots are not supported by \
+             the staged suite workspace resolver.",
+            context.manifest.display()
         )));
     }
 
-    let (manifest, _) =
-        crate::compat::overlay::resolve_workspace_member_manifest(&workspace.manifest, dylib_crate)
-            .map_err(|e| {
-                config_invalid(format!(
-                    "could not resolve dylib_crate `{dylib_crate}` from ancestor virtual \
-                     workspace `{}`: {e}",
-                    workspace.manifest.display()
-                ))
-            })?;
-    read_manifest(&manifest)
+    let manifest = workspace.members.get(dylib_crate).ok_or_else(|| {
+        config_invalid(format!(
+            "dylib_crate `{dylib_crate}` is not a member of the workspace at `{}`; its members \
+             are {}.",
+            context.manifest.display(),
+            workspace
+                .members
+                .keys()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    read_manifest(manifest)
 }
 
 fn reject_package_workspace_split_roots(
@@ -1236,42 +1258,41 @@ fn reject_package_workspace_split_roots(
     Ok(())
 }
 
-fn find_workspace_context(start_dir: &Path) -> Result<Option<WorkspaceContext>, Error> {
-    for dir in start_dir.ancestors() {
-        let manifest = dir.join("Cargo.toml");
-        if !manifest.exists() {
-            continue;
-        }
-        let doc = read_manifest(&manifest)?;
-        if doc.table.contains_key("workspace") {
-            return Ok(Some(WorkspaceContext {
-                manifest,
-                dir: dir.to_path_buf(),
-                table: doc.table,
-            }));
-        }
-    }
-    Ok(None)
+/// The root manifest of the workspace Cargo puts the configuration
+/// package in, when that manifest declares `[workspace]` — `None` for a
+/// package outside any workspace (Cargo then reports the package's own
+/// directory as the root).
+fn workspace_context(workspace: &WorkspaceLayout) -> Result<Option<WorkspaceContext>, Error> {
+    let manifest = workspace.root.join("Cargo.toml");
+    let doc = read_manifest(&manifest)?;
+    Ok(doc
+        .table
+        .contains_key("workspace")
+        .then(|| WorkspaceContext {
+            manifest,
+            dir: workspace.root.clone(),
+            table: doc.table,
+        }))
 }
 
-fn copy_ancestor_lockfile(
-    start_dir: &Path,
+/// Copy the workspace's `Cargo.lock` — Cargo keeps it at the workspace
+/// root — into the staged workspace, when there is one.
+fn copy_workspace_lockfile(
+    workspace: &WorkspaceLayout,
     workspace_dir: &Path,
 ) -> Result<Option<PathBuf>, Error> {
-    for dir in start_dir.ancestors() {
-        let lockfile = dir.join("Cargo.lock");
-        if lockfile.exists() {
-            std::fs::copy(&lockfile, workspace_dir.join("Cargo.lock")).map_err(|e| {
-                Error::io(
-                    e,
-                    "copying ancestor Cargo.lock into suite workspace",
-                    Some(lockfile.clone()),
-                )
-            })?;
-            return Ok(Some(lockfile));
-        }
+    let lockfile = workspace.root.join("Cargo.lock");
+    if !lockfile.is_file() {
+        return Ok(None);
     }
-    Ok(None)
+    std::fs::copy(&lockfile, workspace_dir.join("Cargo.lock")).map_err(|e| {
+        Error::io(
+            e,
+            "copying the workspace Cargo.lock into the suite workspace",
+            Some(lockfile.clone()),
+        )
+    })?;
+    Ok(Some(lockfile))
 }
 
 fn read_manifest(path: &Path) -> Result<ManifestDoc, Error> {
@@ -1324,12 +1345,12 @@ fn append_offline_lockfile_note(stderr: &mut String, plan: &Synthesis) {
     stderr.push_str("\n\nlihaaf: staged suite workspace note: Cargo appears to have failed under ambient offline/cache policy. ");
     if let (Some(source), Some(staged)) = (&plan.copied_lockfile, staged_lockfile) {
         stderr.push_str(&format!(
-            "lihaaf copied the ancestor Cargo.lock from `{}` to `{}`; updates stay inside the temporary suite workspace. ",
+            "lihaaf copied the workspace Cargo.lock from `{}` to `{}`; updates stay inside the temporary suite workspace. ",
             source.display(),
             staged.display()
         ));
     } else {
-        stderr.push_str("No ancestor Cargo.lock was copied into the temporary suite workspace. ");
+        stderr.push_str("No workspace Cargo.lock was copied into the temporary suite workspace. ");
     }
     stderr.push_str(
         "Warm Cargo's registry/git cache for the collector dependencies, or remove \
@@ -1381,10 +1402,10 @@ fn absolutize_path(base: &Path, path: &Path) -> PathBuf {
 }
 
 fn relative_path_string(from_dir: &Path, to_dir: &Path) -> String {
-    let Ok(from_rel) = from_dir.strip_prefix(common_workspace_root(from_dir, to_dir)) else {
+    let Ok(from_rel) = from_dir.strip_prefix(common_ancestor(from_dir, to_dir)) else {
         return to_dir.to_string_lossy().into_owned();
     };
-    let Ok(to_rel) = to_dir.strip_prefix(common_workspace_root(from_dir, to_dir)) else {
+    let Ok(to_rel) = to_dir.strip_prefix(common_ancestor(from_dir, to_dir)) else {
         return to_dir.to_string_lossy().into_owned();
     };
     let mut parts = Vec::new();
@@ -1401,7 +1422,10 @@ fn relative_path_string(from_dir: &Path, to_dir: &Path) -> String {
     }
 }
 
-fn common_workspace_root<'a>(a: &'a Path, b: &'a Path) -> &'a Path {
+/// The deepest directory that is an ancestor of both `a` and `b`, by path
+/// components alone — what a relative path between them climbs to. Not a
+/// Cargo workspace root (that comes from Cargo, see [`WorkspaceLayout`]).
+fn common_ancestor<'a>(a: &'a Path, b: &'a Path) -> &'a Path {
     let mut last = Path::new("");
     for ancestor in a.ancestors() {
         if b.starts_with(ancestor) {
@@ -1436,7 +1460,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::synthesize_workspace;
+    use super::{Synthesis, WorkspaceLayout, synthesize_workspace};
     use crate::config::{DEFAULT_COMPILE_FAIL_MARKER, DEFAULT_EDITION, DEFAULT_SUITE_NAME, Suite};
     use crate::error::{Error, Outcome};
     use crate::normalize::Substitution;
@@ -1492,6 +1516,21 @@ mod tests {
             .unwrap_or_else(|| panic!("missing dependency `{dep}` in table `{table_name}`"))
     }
 
+    /// [`synthesize_workspace`] with the workspace layout Cargo reports
+    /// for `manifest`, as the session passes it.
+    fn synthesize(
+        dylib_crate: &str,
+        suite: &Suite,
+        manifest: &Path,
+        target_dir: &Path,
+    ) -> Result<Synthesis, Error> {
+        let workspace = crate::declarations::workspace_layout(
+            manifest,
+            &crate::toolchain::Toolchain::for_tests(),
+        )?;
+        synthesize_workspace(dylib_crate, suite, manifest, target_dir, &workspace)
+    }
+
     fn config_invalid_message(err: Error) -> String {
         match err {
             Error::Session(Outcome::ConfigInvalid { message }) => message,
@@ -1505,11 +1544,18 @@ mod tests {
 
         let mut not_opted = suite(&["helper"]);
         not_opted.build_targets = Default::default();
+        // The guard runs before any manifest is read, so the layout is
+        // never consulted.
+        let layout = WorkspaceLayout {
+            root: tmp.path().to_path_buf(),
+            members: Default::default(),
+        };
         let err = synthesize_workspace(
             "core",
             &not_opted,
             &tmp.path().join("missing/Cargo.toml"),
             tmp.path(),
+            &layout,
         )
         .unwrap_err();
         assert!(config_invalid_message(err).contains("build_targets"));
@@ -1519,6 +1565,7 @@ mod tests {
             &suite(&[]),
             &tmp.path().join("missing/Cargo.toml"),
             tmp.path(),
+            &layout,
         )
         .unwrap_err();
         assert!(config_invalid_message(err).contains("dev_deps"));
@@ -1558,7 +1605,7 @@ edition = "2021"
         );
         write(&local_dep.join("src/lib.rs"), "");
 
-        let out = synthesize_workspace(
+        let out = synthesize(
             "core",
             &suite(&["helper", "serde"]),
             &metadata_manifest,
@@ -1632,9 +1679,18 @@ target_only = "1"
 "#,
         );
         write(&tmp.path().join("src/lib.rs"), "");
+        // Cargo itself rejects an optional dev-dependency, so `cargo
+        // metadata` cannot describe this package; lihaaf's own checks are
+        // exercised with the layout Cargo reports for a standalone package.
+        let standalone = WorkspaceLayout {
+            root: tmp.path().to_path_buf(),
+            members: [("core".to_string(), manifest.clone())].into(),
+        };
+        let synthesize = |entries: &[&str]| {
+            synthesize_workspace("core", &suite(entries), &manifest, tmp.path(), &standalone)
+        };
 
-        let missing =
-            synthesize_workspace("core", &suite(&["missing"]), &manifest, tmp.path()).unwrap_err();
+        let missing = synthesize(&["missing"]).unwrap_err();
         let missing_msg = config_invalid_message(missing);
         assert!(
             missing_msg
@@ -1646,14 +1702,10 @@ target_only = "1"
             "lists the keys: {missing_msg}"
         );
 
-        let target_only =
-            synthesize_workspace("core", &suite(&["target_only"]), &manifest, tmp.path())
-                .unwrap_err();
+        let target_only = synthesize(&["target_only"]).unwrap_err();
         assert!(config_invalid_message(target_only).contains("target-specific"));
 
-        let optional =
-            synthesize_workspace("core", &suite(&["optional_dep"]), &manifest, tmp.path())
-                .unwrap_err();
+        let optional = synthesize(&["optional_dep"]).unwrap_err();
         let optional_msg = config_invalid_message(optional);
         assert!(optional_msg.contains("`optional_dep`"), "{optional_msg}");
         assert!(
@@ -1689,7 +1741,7 @@ alias = { package = "realpkg", version = "1" }
         );
         write(&tmp.path().join("pkg-a/src/lib.rs"), "");
 
-        let out = synthesize_workspace(
+        let out = synthesize(
             "core",
             &suite(&["pkg-a", "pkg_a@0.1", "alias", "realpkg"]),
             &manifest,
@@ -1712,8 +1764,7 @@ alias = { package = "realpkg", version = "1" }
         );
 
         // The library name of a path dev-dependency gets a precise hint.
-        let err =
-            synthesize_workspace("core", &suite(&["liba"]), &manifest, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["liba"]), &manifest, tmp.path()).unwrap_err();
         let message = config_invalid_message(err);
         assert!(
             message.contains(
@@ -1766,7 +1817,7 @@ helper = "1"
         );
         write(&tmp.path().join("src/custom.rs"), "");
 
-        let out = synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path())
+        let out = synthesize("core", &suite(&["helper"]), &manifest, tmp.path())
             .expect("synthesis succeeds");
         let staged = read_toml(&out.staged_dylib_manifest);
         let lib = table(&staged, "lib");
@@ -1824,7 +1875,7 @@ helper = "1"
         );
         write(&tmp.path().join("src/lib.rs"), "");
 
-        let out = synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path())
+        let out = synthesize("core", &suite(&["helper"]), &manifest, tmp.path())
             .expect("synthesis succeeds");
         let staged = read_toml(&out.staged_dylib_manifest);
 
@@ -1852,8 +1903,7 @@ helper = "1"
 "#,
         );
         write(&tmp.path().join("src/lib.rs"), "");
-        let err =
-            synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
         assert!(config_invalid_message(err).contains("build script"));
 
         let implicit = tmp.path().join("implicit/Cargo.toml");
@@ -1871,8 +1921,7 @@ helper = "1"
         );
         write(&tmp.path().join("implicit/src/lib.rs"), "");
         write(&tmp.path().join("implicit/build.rs"), "");
-        let err =
-            synthesize_workspace("core", &suite(&["helper"]), &implicit, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["helper"]), &implicit, tmp.path()).unwrap_err();
         assert!(config_invalid_message(err).contains("build.rs"));
     }
 
@@ -1907,7 +1956,7 @@ core = { path = "../core", features = ["macros"] }
         );
         write(&tmp.path().join("helper/src/lib.rs"), "");
 
-        let out = synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path())
+        let out = synthesize("core", &suite(&["helper"]), &manifest, tmp.path())
             .expect("synthesis succeeds");
         let staged_helper = out
             .staged_path_dep_manifests
@@ -1965,8 +2014,7 @@ core = "1"
         );
         write(&tmp.path().join("helper/src/lib.rs"), "");
 
-        let err =
-            synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
         let msg = config_invalid_message(err);
         assert!(msg.contains("registry") || msg.contains("git"));
         assert!(msg.contains("core"));
@@ -2007,7 +2055,7 @@ helper = "1"
         );
         write(&tmp.path().join("core/src/lib.rs"), "");
 
-        let out = synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path())
+        let out = synthesize("core", &suite(&["helper"]), &manifest, tmp.path())
             .expect("synthesis succeeds");
         let root = read_toml(&out.root_manifest);
         let patch = root
@@ -2036,8 +2084,7 @@ members = ["core"]
 core = { path = "core" }
 "#,
         );
-        let err =
-            synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
         assert!(config_invalid_message(err).contains("patch"));
     }
 
@@ -2072,8 +2119,7 @@ serde = { path = "../serde" }
         );
         write(&tmp.path().join("helper/src/lib.rs"), "");
 
-        let err =
-            synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
         assert!(config_invalid_message(err).contains("member-local [patch"));
 
         write(
@@ -2088,8 +2134,7 @@ edition = "2021"
 "foo:1.0.0" = { path = "../foo" }
 "#,
         );
-        let err =
-            synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
+        let err = synthesize("core", &suite(&["helper"]), &manifest, tmp.path()).unwrap_err();
         assert!(config_invalid_message(err).contains("member-local [replace"));
     }
 
@@ -2135,7 +2180,7 @@ core = { path = "../core" }
         );
         write(&tmp.path().join("helper/src/lib.rs"), "");
 
-        let out = synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path())
+        let out = synthesize("core", &suite(&["helper"]), &manifest, tmp.path())
             .expect("synthesis succeeds");
         let root = read_toml(&out.root_manifest);
         let ws_helper = root
@@ -2215,7 +2260,7 @@ helper = "1"
             "[package]\nname = \"vendor\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
         );
 
-        let out = synthesize_workspace("core", &suite(&["helper"]), &manifest, tmp.path())
+        let out = synthesize("core", &suite(&["helper"]), &manifest, tmp.path())
             .expect("synthesis succeeds");
         let root = read_toml(&out.root_manifest);
         let package = root
@@ -2259,7 +2304,7 @@ helper = "1"
 
         super::append_offline_lockfile_note(&mut stderr, &plan);
 
-        assert!(stderr.contains("copied the ancestor Cargo.lock"));
+        assert!(stderr.contains("copied the workspace Cargo.lock"));
         assert!(stderr.contains(source_lock.to_str().expect("utf8 path")));
         assert!(stderr.contains("Warm Cargo"));
         assert!(stderr.contains("build_targets"));
@@ -2326,7 +2371,7 @@ alias = { package = "pkg-a", path = "pkg-a" }
             ),
         ] {
             let message = config_invalid_message(
-                synthesize_workspace("core", &suite(&[entry]), &manifest, tmp.path()).unwrap_err(),
+                synthesize("core", &suite(&[entry]), &manifest, tmp.path()).unwrap_err(),
             );
             assert!(message.contains(expected), "{entry}: {message}");
             assert!(!message.contains("Note:"), "{entry}: {message}");
@@ -2336,7 +2381,7 @@ alias = { package = "pkg-a", path = "pkg-a" }
         inherited.name = "staged".into();
         inherited.inherited.dev_deps = true;
         let message = config_invalid_message(
-            synthesize_workspace("core", &inherited, &manifest, tmp.path()).unwrap_err(),
+            synthesize("core", &inherited, &manifest, tmp.path()).unwrap_err(),
         );
         assert!(
             message.contains(

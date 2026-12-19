@@ -120,6 +120,20 @@ existing setup.
   the crates the dylib links, not to proc macros, build scripts, or
   fixtures. The once-per-session `RUSTFLAGS` warning now adds that Cargo
   ignores configured rustflags while the variable is set.
+- **Staged suites use the workspace Cargo reports.** A
+  `build_targets = ["tests"]` suite took the first ancestor `Cargo.toml`
+  with a `[workspace]` table as its workspace — for the `$WORKSPACE`
+  root of its snapshots, the root tables and nearest `Cargo.lock` its
+  staged workspace carries over, and the members a split `dylib_crate` is
+  looked up in. It now asks Cargo (`cargo metadata --no-deps`, once per
+  session when a staged suite runs), so `package.workspace`,
+  `[workspace] exclude`, and a package that is its own workspace inside
+  another are honored. Usual layouts keep their snapshot bytes; a package
+  excluded from the workspace above it now normalizes against its own
+  directory (`$WORKSPACE/src/lib.rs` rather than
+  `$WORKSPACE/<package>/src/lib.rs`), and its snapshots need one re-bless.
+  A manifest Cargo cannot load now stops a staged suite with Cargo's own
+  error (`cargo metadata` failed, exit 65) before lihaaf's checks.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
   declarations (`cargo metadata --no-deps`, run when a suite requests crates
   beyond the dylib) can fail; the session now ends with

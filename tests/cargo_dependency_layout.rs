@@ -1143,6 +1143,68 @@ fn main() {
     assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
 }
 
+/// A staged suite's `$WORKSPACE` is the root of the workspace Cargo puts
+/// the package in. Here the package is excluded from the workspace above
+/// it, so Cargo treats it as its own workspace; lihaaf used to take the
+/// first ancestor manifest with a `[workspace]` table instead, and
+/// snapshots recorded the excluded package's paths under the outer
+/// directory (`$WORKSPACE/consumer/src/lib.rs`).
+#[test]
+fn a_staged_suite_normalizes_against_the_workspace_cargo_reports() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = []\nexclude = [\"consumer\"]\n",
+    );
+    write(
+        root,
+        "consumer/Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+helper = { path = "helper" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["helper"]
+build_targets = ["tests"]
+fixture_dirs = ["fixtures/compile_fail"]
+"#,
+    );
+    write(root, "consumer/src/lib.rs", "pub fn takes_u8(_: u8) {}\n");
+    write_marker_package(root, "consumer/helper", "helper");
+    write(
+        root,
+        "consumer/fixtures/compile_fail/mismatch.rs",
+        "fn main() {\n    let _ = helper::Marker;\n    consumer::takes_u8(\"x\");\n}\n",
+    );
+
+    let output = run_lihaaf(
+        root,
+        &["--manifest-path", "consumer/Cargo.toml", "--bless"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let snapshot =
+        fs::read_to_string(root.join("consumer/fixtures/compile_fail/mismatch.stderr")).unwrap();
+    assert!(
+        snapshot.contains("$WORKSPACE/src/lib.rs"),
+        "the excluded package is its own workspace root: {snapshot}"
+    );
+    assert!(!snapshot.contains("$WORKSPACE/consumer/"), "{snapshot}");
+}
+
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]

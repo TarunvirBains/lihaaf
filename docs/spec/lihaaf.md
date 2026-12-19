@@ -830,11 +830,14 @@ suite workspace under the suite target dir:
   preserving one `dylib_crate` identity in the graph;
 - the build is one Cargo resolver graph per suite, never per fixture.
 
-The staged workspace copies the ancestor `Cargo.lock` into the temp
-workspace when one exists, but does not force `--offline`, `--frozen`,
-or `--locked`; ambient Cargo configuration remains the source of truth.
-Member-local `[patch.*]` and `[replace]` tables are rejected. Workspace
-root inheritance carries down `[workspace.dependencies]`,
+The staged workspace starts from the workspace Cargo reports for the
+configuration package (`cargo metadata --no-deps`): its root's
+`Cargo.lock`, when one exists, is copied into the temp workspace, and a
+`dylib_crate` other than the configuration package is found among its
+members. lihaaf does not force `--offline`, `--frozen`, or `--locked`;
+ambient Cargo configuration remains the source of truth. Member-local
+`[patch.*]` and `[replace]` tables are rejected. Workspace root
+inheritance carries down `[workspace.dependencies]`,
 `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`,
 `[workspace.resolver]`, `[replace]`, `[profile.*]`, and root
 `[patch.*]` tables with path fields absolutized. A root patch whose key
@@ -1428,7 +1431,13 @@ The categories the harness normalizes:
   prefix matching the fixture directory (the directory holding the
   fixture `.rs` file) becomes `$DIR/`.
 - **Workspace-root paths** → `$WORKSPACE`. Any path prefix matching
-  the consumer crate's workspace root.
+  the root the suite normalizes against: the directory of the package
+  that holds `[package.metadata.lihaaf]`, or for a staged suite
+  (`build_targets = ["tests"]`) the root of the workspace Cargo reports
+  for that package (`cargo metadata --no-deps`, `workspace_root`) —
+  which honors `package.workspace`, `[workspace] exclude`, and a package
+  that is its own workspace inside another, where the first ancestor
+  manifest with a `[workspace]` table would not.
 - **rustc sysroot paths** → `$RUST`. Any path prefix matching the
   captured sysroot (Section 4.1 stage 2).
 - **Cargo registry paths** → `$CARGO/registry/`. Any path prefix
