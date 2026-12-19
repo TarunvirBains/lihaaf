@@ -1388,9 +1388,8 @@ should subprocess-spawn `cargo lihaaf` rather than depend on
   classification, full rustdoc on every public item.
 - The full v0.1 specification at `docs/spec/lihaaf.md`. The
   underlying mechanism (inventory propagation across the dylib
-  boundary) was validated end-to-end in a research spike before any
-  v0.1 code was written; outcome `GO_NATIVE`. The spec's §13 appendix
-  records the contingency catalog for revalidation cadence.
+  boundary) was validated end-to-end before any v0.1 code was written;
+  the spec's §13 states the prerequisites the design relies on.
 - Self-test corpus under `tests/lihaaf/{compile_pass,compile_fail}/`
   with `[package.metadata.lihaaf]` self-references; CI runs
   `cargo lihaaf` against this corpus end-to-end on every push.

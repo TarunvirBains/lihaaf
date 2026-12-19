@@ -165,7 +165,7 @@ user → cargo lihaaf
    │  1. Read [package.metadata.lihaaf]                   │
    │  2. Capture rustc --version, sysroot, host triple    │
    │  3. Build suite dylib (and collector if opted in)    │
-   │     Parse --message-format=json → dylib path         │
+   │     Parse Cargo's JSON messages → dylib path         │
    │  4. Copy dylib + link libraries → target/lihaaf/deps │
    │     (--use-symlink: symlink instead; see §4.3)       │
    │  5. Refresh target/lihaaf/manifest.json              │
@@ -216,7 +216,8 @@ user → cargo lihaaf
   page cache for the consumer's bytes on every link.
 
 The cost of going dynamic is a build-time `crate-type = "dylib"` flip
-and the spike property described next.
+and the registration property described next; Section 13 lists every
+prerequisite the design relies on.
 
 ### 2.4 The two-consumer dylib model
 
@@ -228,15 +229,10 @@ mechanisms (`inventory::submit!` and similar `dlopen`-friendly patterns)
 must propagate items registered inside the dylib to consumers that link
 the dylib.
 
-`cargo rustc --crate-type=dylib` validates the native path:
-registration propagates across the dylib boundary with no consumer-side
-`Cargo.toml` change required.
-
-Section 13 retains the full contingency catalog for revalidation
-cadence and for adopters whose consumer crates differ from the
-validated canonical adopter. None of the non-`GO_NATIVE` contingencies
-affect the rest of the spec as written; they expand the configuration
-surface or shift one step of the session lifecycle.
+`cargo rustc --crate-type=dylib` builds that dylib without a
+consumer-side `Cargo.toml` change, and registration propagates across
+the dylib boundary. Section 13 states these prerequisites, the linking
+rule that comes with them, and the platforms where they hold.
 
 ### 2.5 Disk footprint: lihaaf vs trybuild
 
@@ -692,9 +688,9 @@ target directory, so a run that would select no fixture stops first.
    recover the dylib path and the library files of every unit in the
    graph. lihaaf then resolves `extern_crates[1..]` and `dev_deps`
    against that record (Section 5.3); an entry that resolves to no
-   library, or to several, is `CONFIG_INVALID`. See Section 4.2 for
-   behavioral requirements; Section 13 records the spike-validated
-   default invocation.
+   library, or to several, is `CONFIG_INVALID`. Section 4.2 gives the
+   invocation and its behavioral requirements; Section 13 explains why
+   a dylib works.
 4. **Dylib copy and fixture dependency directory** — recreate the
    suite's fixture dependency directory `target/lihaaf/deps` (named
    suites: `deps-<suite>`), hard-link into it every library a fixture
@@ -725,8 +721,9 @@ The suite build must satisfy these behavioral requirements:
 - The consumer crate is built in release profile as a Rust dynamic
   library (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows),
   without requiring any edit to the consumer's `Cargo.toml`.
-- Cargo's JSON message stream (`--message-format=json` or equivalent)
-  is captured so that `compiler-artifact` messages are available for
+- Cargo's JSON message stream (`--message-format=json-render-diagnostics`:
+  JSON messages on stdout, compiler diagnostics rendered to stderr) is
+  captured so that `compiler-artifact` messages are available for
   artifact-path recovery.
 - The build is a cross-compilation-shaped build for the host: lihaaf
   passes `--target <host>` (the host triple `rustc -vV` reports) and
@@ -834,8 +831,9 @@ prints a warning naming it.
 
 When `suite.build_targets` is empty, lihaaf uses the default
 `cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib
---target <host>` shape with the suite's feature set and
-`-C prefer-dynamic` (see above).
+--message-format=json-render-diagnostics --target <host>` shape with the
+suite's feature set and `-C prefer-dynamic` (see above); Section 13.1
+shows it in full.
 
 When `suite.build_targets == ["tests"]`, lihaaf synthesizes a temporary
 suite workspace under the suite target dir:
@@ -1126,7 +1124,9 @@ rustc
     --edition <edition>
     --crate-type bin
     --error-format=json
+    -C prefer-dynamic
     -o <per_fixture_workdir>/<fixture_stem>
+    -L native=<sysroot_lib_dir>
     --extern <crate1>=<managed_dylib_path>
     -L dependency=<fixture_dependency_dir>
     [-L <build_script_search_path>]
@@ -1155,6 +1155,10 @@ Where:
   affecting any in-progress fixture.
 - `<per_fixture_workdir>` is a per-fixture subdirectory under a
   per-session temporary directory, created before the rustc spawn.
+- `-C prefer-dynamic` links the fixture against the toolchain's shared
+  standard library, as the dylib is (Section 13.3), and
+  `<sysroot_lib_dir>` is the sysroot's library directory for the host
+  triple `rustc -vV` reported, where that shared library lives.
 - `<fixture_dependency_dir>` is the suite's fixture dependency
   directory (Section 4.3), the only `-L dependency=` search path. rustc
   searches it for the transitive dependencies of the crates passed with
@@ -2770,185 +2774,82 @@ the time budget accepts it.
 
 ---
 
-## 13. Spike contingency appendix
+## 13. Why a dylib: prerequisites
 
-### 13.1 Spike scope and resolution status
+The dylib-per-session design (Section 2.3) relies on two properties of
+the toolchain, one linking rule that follows from them, and the host's
+dynamic loader. This section states each and where it holds.
 
-The spike validated end-to-end whether:
+### 13.1 Cargo builds a dylib without a manifest change
 
-- (a) `cargo rustc --crate-type=dylib` can override the consumer
-  crate's `[lib]` declaration to produce a dylib without requiring
-  any change to the consumer's `Cargo.toml`.
-- (b) `inventory::submit!` registrations defined inside the dylib
-  propagate to consumers that link the dylib at runtime, with no
-  consumer-side workaround.
+`cargo rustc --crate-type=dylib` overrides the `crate-type` of the
+package's `[lib]` for that one build, so an adopter's `Cargo.toml`
+stays as it is. A suite without `build_targets` builds its dylib with
 
-**Spike status: resolved 2026-05-10 with outcome `GO_NATIVE`.**
-
-Both (a) and (b) succeed. `cargo rustc -p <consumer> --lib --release
---crate-type=dylib` works, and inventory submissions propagate across
-the dylib boundary natively. The spec's main body holds verbatim.
-
-This appendix retains the full contingency catalog for two purposes:
-(1) revalidation cadence — if the dylib ABI or inventory behavior
-changes in a future Rust release, the team has a reference for which
-outcome applies; (2) completeness for adopters whose consumer crates
-differ from the validated canonical adopter.
-
-### 13.2 Outcome 1 — `GO_NATIVE`
-
-(a) and (b) both succeed natively.
-
-**No changes.** The spec's main body holds verbatim. Stage 3's cargo
-invocation is `cargo rustc -p <dylib_crate> --lib --release
---crate-type=dylib --message-format=json`. Adopters do not edit their
-`Cargo.toml`'s `[lib]` table.
-
-**This is the confirmed outcome as of 2026-05-10.**
-
-**Linking-mode prerequisites the spike validated.** GO_NATIVE depends
-on two consumer-side build properties beyond (a) and (b). The spike
-artifact validated both for the canonical adopter; lihaaf MUST
-re-validate for each new adopter the same way:
-
-- **`-C prefer-dynamic` for compile-time-link consumers.** When lihaaf
-  invokes the dylib build, it sets `RUSTFLAGS="-C prefer-dynamic"` so
-  the resulting dylib links its own dependencies dynamically rather
-  than statically baking them in. Without this flag the dylib is
-  self-contained (~1.5 MB larger per the spike's measurements) and
-  compile-time-link consumers (lihaaf's own per-fixture rustc
-  invocations) end up with duplicate copies of stdlib-adjacent
-  crates. With this flag the dylib is smaller and consumers must have
-  the same dynamic dependencies available at link time. Lihaaf
-  accepts this — the harness controls both sides of the link.
-- **Platform loader compatibility.** The dylib's `.init_array` (Linux),
-  module initializers (macOS), or DllMain entry points (Windows) must
-  successfully run when the dylib is loaded. The spike validated this
-  on Linux x86_64 via `libloading::Library::new`. macOS and Windows
-  inherit the inventory-crate guarantees but have NOT been validated
-  by the spike directly; an adopter targeting those platforms MUST
-  re-run the spike's runtime smoke test before relying on
-  GO_NATIVE.
-
-A spike outcome that fails ONLY one of these prerequisites — say,
-self-contained dylib works for runtime-load consumers (an interactive shell)
-but `-C prefer-dynamic` produces a dylib that compile-time-link
-consumers (lihaaf) can't use — sits between GO_NATIVE and
-RUNTIME_INCOMPATIBLE. The honest classification is: the dylib is
-valid for SOME consumer styles but not others. Lihaaf's per-fixture
-path requires compile-time-link to work; if `-C prefer-dynamic` fails,
-lihaaf falls back to the self-contained dylib (~1.5 MB tax per
-fixture link, no functional change) and notes the cost in the
-manifest. A shell that loads the dylib with runtime `dlopen` is unaffected
-by this prerequisite.
-
-### 13.3 Outcome 2 — `GO_WITH_MANIFEST`
-
-(a) fails: `cargo rustc --crate-type=dylib` does NOT override
-`[lib]`'s `crate-type`. Adopters must declare `crate-type = ["lib",
-"dylib"]` in the consumer's `Cargo.toml`.
-
-(b) succeeds: with the manifest declaration in place, inventory
-propagates natively.
-
-**Changes required:**
-
-- Section 3 documents an adopter-side requirement: the consumer's
-  `[lib]` table must declare `crate-type = ["lib", "dylib"]`. The
-  `lib` entry preserves the default rlib build for normal `cargo
-  build`; the `dylib` entry is what lihaaf consumes.
-- Section 4.2 simplifies to `cargo build -p <dylib_crate> --lib
-  --release --message-format=json`. lihaaf still parses
-  `compiler-artifact` messages but now selects the `target.kind`
-  containing `"dylib"` (the build produces both an rlib and a dylib).
-- Section 3.4 adds a validation: if the consumer's `[lib]` does NOT
-  include `"dylib"` in `crate-type`, lihaaf hard-errors with a clear
-  "add this to your Cargo.toml" remediation hint.
-
-Adopter-friction cost: one line of Cargo.toml. Acceptable.
-
-### 13.4 Outcome 3 — `GO_WITH_WORKAROUND`
-
-(a) fails OR succeeds (irrelevant — workaround applies regardless).
-
-(b) fails: inventory does not propagate across the dylib boundary
-without help. Items registered inside the dylib are not visible to
-consumers that link the dylib at runtime.
-
-**Scope reduction.** If this outcome applies on revalidation,
-lihaaf ships WITHOUT inventory propagation support — the architectural
-simplification doesn't survive the workaround. Fixtures whose macros
-emit `inventory::submit!` calls won't observe those registrations at
-runtime. This is acceptable because the dominant fixture
-workload is "compile and type-check," not "run and observe registered
-items." Adopters whose fixtures DO need runtime inventory inspection
-fall back to the prior art (trybuild) until a workaround exists.
-
-**Workaround sketch.** Before locking in any
-`lihaaf_inventory_collect_<T>()` workaround, the implementation team
-must evaluate alternate registration mechanisms (`linkme`, `ctor`,
-manual init) to determine whether one provides cleaner propagation
-semantics across the dylib boundary. Only if none does should the
-explicit collector pattern be adopted:
-
-```rust
-// In the consumer crate, behind a `lihaaf` (or similarly-named) flag:
-#[cfg(feature = "lihaaf")]
-pub fn lihaaf_inventory_collect_<T>() -> Vec<&'static T> {
-    inventory::iter::<T>().collect()
-}
+```text
+CARGO_ENCODED_RUSTFLAGS=$'<resolved flags>\x1f-C\x1fprefer-dynamic' \
+CARGO_BUILD_BUILD_DIR=<suite target dir>/build \
+RUSTC=<compiler> cargo rustc -p <dylib_crate> --lib --release \
+    --crate-type=dylib --message-format=json-render-diagnostics \
+    --manifest-path <manifest> --target-dir <suite target dir> \
+    --target <host> [--features <suite features>]
 ```
 
-A required `inventory_collectors: ["fn1", "fn2"]` config key names
-each collector. lihaaf invokes them at fixture-build time via a
-generated thunk and re-emits registrations in a generated stub the
-fixture pulls in.
+which is also the line lihaaf prints when the build fails. Section 4.2
+gives the requirement behind each part: the resolved flags and the
+compiler come from Cargo's own resolution, `--target <host>` and the
+build directory fix where Cargo places every unit, and the JSON
+messages name the artifacts lihaaf copies. A `build_targets = ["tests"]`
+suite builds a synthesized workspace with `cargo build` instead; the
+staged copy of the dylib package declares the `dylib` crate type itself
+(Section 4.2).
 
-The adopter-friction cost is significant; the spec doesn't pretend
-this outcome is a clean degradation. If revalidation returns it, that
-is a clear "scope narrows; amend before implementation" signal.
+### 13.2 Registrations cross the dylib boundary
 
-### 13.5 Outcome 4 — `RUNTIME_INCOMPATIBLE`
+Registration patterns built on linker sections — `inventory::submit!`
+and its kin — register their items when the dylib that defines them is
+loaded, so code that loads the dylib sees every item registered inside
+it, with no consumer-side workaround. lihaaf itself never runs a
+fixture binary (Section 12.1); this is the property a runtime consumer
+of the same dylib relies on (Section 2.4), and the reason one dylib
+form serves both consumers.
 
-(a) succeeds: the dylib builds successfully.
+### 13.3 One standard library: `-C prefer-dynamic`
 
-(b) partially fails: the dylib builds and links, but fails at runtime
-due to TLS initialization races, dynamic loader compatibility issues,
-or global-initialization ordering problems when the fixture binary
-`dlopen`s the dylib. The failure manifests as a runtime crash or a
-hang during dylib loading rather than a compile-time error.
+A crate that links the dylib must link the standard library the way the
+dylib does. A dylib built without `-C prefer-dynamic` carries its own
+copy of `std`, and rustc rejects any crate that links it together with
+another copy ("cannot satisfy dependencies so `std` only shows up
+once"), whatever that crate's own flags. lihaaf therefore builds the
+dylib with `-C prefer-dynamic`, so it links the toolchain's shared
+`libstd-<hash>`, and compiles every fixture with `-C prefer-dynamic`
+against the same library (Section 5.3). A dylib with the standard
+library inside it is not an option for a compile-time consumer such as
+a fixture. The flag joins the compiler flags Cargo resolves for the
+target, so the adopter's own flags still apply (Section 4.2).
 
-This outcome is distinct from `GO_WITH_WORKAROUND`: the mechanism
-(inventory propagation) may actually work in isolation, but the dylib
-cannot be loaded reliably at all. The spike's API smoke step —
-actually loading the dylib and invoking a registered item — is the
-test that distinguishes `RUNTIME_INCOMPATIBLE` from `GO_NATIVE` or
-`GO_WITH_WORKAROUND`.
+### 13.4 Platform status
 
-**Changes required.** The remediation mirrors `NO_GO` in scope: the
-dylib-per-session architecture needs to be evaluated for a fallback
-that does not rely on runtime loading. Alternate approaches include
-`linkme` or `ctor` for registration, or a compile-only harness that
-never executes fixture binaries (acceptable if the workload is purely
-"does this compile" rather than "does this run with correct registered
-items"). The orchestrator should dispatch a focused spike on the
-specific loader failure before choosing a remediation path.
+On Linux x86_64 the dylib builds, loads, and runs its initializers, and
+registrations made inside it are visible to the code that loads it;
+lihaaf's CI and test suite run there.
+macOS and Windows differ in how their loaders run initializers (module
+initializers, `DllMain`), in dynamic-library names, and in search-path
+variables. lihaaf has code paths for them, but neither is validated;
+issue #101 tracks that work. Until then, treat lihaaf on those hosts as
+unverified, as the README says.
 
-### 13.6 Outcome 5 — `NO_GO`
+### 13.5 Alternatives considered
 
-(a) and (b) both fail in ways that cannot be worked around without
-upstream changes to either cargo or the inventory crate.
-
-**Changes required:** lihaaf cannot ship in the form this spec
-describes. The dylib architecture is the load-bearing choice; without
-it, the harness has no advantage over trybuild and the spec's main
-body needs to be substantially redrafted.
-
-The spike is unlikely to return `NO_GO` — both `cargo rustc` and
-`inventory` have load-bearing public APIs that strongly suggest the
-property holds at least in the `GO_WITH_MANIFEST` shape. But the spec
-acknowledges the possibility for honesty, and `NO_GO` is what the
-orchestrator gets if neither (a) nor (b) survives investigation.
+- **Linking the consumer as an rlib into every fixture**, as trybuild
+  does: every fixture re-links the consumer and its dependency graph,
+  which costs time, RAM, and disk on every fixture (Sections 2.3 and
+  2.5).
+- **Asking adopters to declare `crate-type = ["lib", "dylib"]`**: it
+  works, but costs every adopter a manifest edit that `cargo rustc
+  --crate-type=dylib` makes unnecessary.
+- **A dylib with the standard library inside it**: rustc rejects a
+  fixture that links it (Section 13.3).
 
 ---
 
