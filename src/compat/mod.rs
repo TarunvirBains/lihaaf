@@ -243,32 +243,12 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     let inner_cli = build_inner_cli(&args, &overlay_plan.sibling_manifest);
     let inner_result = crate::session::run(inner_cli);
     let lihaaf_dur_ms = u64::try_from(lihaaf_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (lihaaf_pass, lihaaf_fail, lihaaf_exit_code, inner_session_error) = match inner_result {
-        Ok(report) => {
-            let pass = u32::try_from(
-                report
-                    .results
-                    .iter()
-                    .filter(|r| matches!(r.verdict, crate::verdict::Verdict::Ok))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            let fail = u32::try_from(
-                report
-                    .results
-                    .iter()
-                    .filter(|r| !matches!(r.verdict, crate::verdict::Verdict::Ok))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            let exit_code = if fail == 0 { 0 } else { 1 };
-            (pass, fail, exit_code, None)
-        }
-        Err(e) => {
-            let exit_code = inner_error_exit_code(&e);
-            (0u32, 0u32, exit_code, Some(format!("{e}")))
-        }
-    };
+    let InnerSummary {
+        pass: lihaaf_pass,
+        fail: lihaaf_fail,
+        exit_code: lihaaf_exit_code,
+        session_error: inner_session_error,
+    } = summarize_inner_result(&inner_result);
 
     // Active-toolchain capture (§3.4). A failure here must NOT
     // short-circuit the envelope write — §3.3 requires the envelope to
@@ -643,6 +623,62 @@ fn build_mismatch_examples(
         .collect()
 }
 
+/// The inner session as the envelope's `results.lihaaf` reports it.
+#[derive(Debug, PartialEq, Eq)]
+struct InnerSummary {
+    /// Fixtures with an `OK` verdict.
+    pass: u32,
+    /// Fixtures with any other verdict.
+    fail: u32,
+    /// `0` when every verdict passed, `1` when one failed, or the
+    /// session outcome's exit code (see [`inner_error_exit_code`]).
+    exit_code: i32,
+    /// The rendered session error, recorded in the envelope's `errors[]`.
+    session_error: Option<String>,
+}
+
+/// Summarize an inner [`crate::session::run`] result for the envelope.
+///
+/// A session interrupted while fixtures ran ([`Error::Interrupted`])
+/// still counts the verdicts it reached, so the envelope shows how far
+/// the run got; its exit code and error text come from the outcome. Any
+/// other error happened before a fixture ran and reports no verdicts.
+fn summarize_inner_result(result: &Result<crate::session::Report, Error>) -> InnerSummary {
+    let count = |results: &[crate::verdict::FixtureResult]| {
+        let pass = results
+            .iter()
+            .filter(|r| matches!(r.verdict, crate::verdict::Verdict::Ok))
+            .count();
+        (
+            u32::try_from(pass).unwrap_or(u32::MAX),
+            u32::try_from(results.len() - pass).unwrap_or(u32::MAX),
+        )
+    };
+    match result {
+        Ok(report) => {
+            let (pass, fail) = count(&report.results);
+            InnerSummary {
+                pass,
+                fail,
+                exit_code: if fail == 0 { 0 } else { 1 },
+                session_error: None,
+            }
+        }
+        Err(error) => {
+            let (pass, fail) = match error {
+                Error::Interrupted { report, .. } => count(&report.results),
+                _ => (0, 0),
+            };
+            InnerSummary {
+                pass,
+                fail,
+                exit_code: inner_error_exit_code(error),
+                session_error: Some(format!("{error}")),
+            }
+        }
+    }
+}
+
 /// Map an inner [`crate::session::run`] error to the §3.3 envelope's
 /// `results.lihaaf.exit_code` integer.
 ///
@@ -722,6 +758,86 @@ fn assemble_diagnostic_errors(
 mod tests {
     use super::*;
     use crate::cli::Cli;
+
+    fn result_with(verdict: crate::verdict::Verdict) -> crate::verdict::FixtureResult {
+        crate::verdict::FixtureResult {
+            relative_path: "tests/ui/x.rs".into(),
+            verdict,
+            cleanup_failure: None,
+            wall_ms: 0,
+            warning: None,
+        }
+    }
+
+    fn report_with(results: Vec<crate::verdict::FixtureResult>) -> crate::session::Report {
+        crate::session::Report {
+            results,
+            cleanup_residue: false,
+            wall_ms: 0,
+            suites_run: vec!["default".to_string()],
+        }
+    }
+
+    #[test]
+    fn inner_summary_counts_verdicts_of_a_completed_session() {
+        let report = report_with(vec![
+            result_with(crate::verdict::Verdict::Ok),
+            result_with(crate::verdict::Verdict::ExpectedFailButPassed),
+        ]);
+        assert_eq!(
+            summarize_inner_result(&Ok(report)),
+            InnerSummary {
+                pass: 1,
+                fail: 1,
+                exit_code: 1,
+                session_error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn inner_summary_keeps_the_verdicts_of_an_interrupted_session() {
+        let outcome = crate::error::Outcome::CrateLoadFailed {
+            suite: "default".to_string(),
+            fixture: "tests/ui/y.rs".to_string(),
+            cause: crate::error::CrateLoadCause::MissingCrate,
+            diagnostics: "error[E0463]: can't find crate for `consumer`".to_string(),
+        };
+        let error = Error::Interrupted {
+            outcome,
+            report: Box::new(report_with(vec![
+                result_with(crate::verdict::Verdict::Ok),
+                result_with(crate::verdict::Verdict::Ok),
+            ])),
+        };
+        let summary = summarize_inner_result(&Err(error));
+        assert_eq!((summary.pass, summary.fail), (2, 0));
+        assert_eq!(
+            summary.exit_code,
+            i32::from(crate::exit::ExitCode::CrateLoadFailed as u8)
+        );
+        assert!(
+            summary
+                .session_error
+                .as_deref()
+                .is_some_and(|e| e.contains("CRATE_LOAD_FAILED")),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn inner_summary_reports_no_verdicts_for_a_session_that_never_ran_fixtures() {
+        let error = Error::Session(crate::error::Outcome::ConfigInvalid {
+            message: "bad".to_string(),
+        });
+        let summary = summarize_inner_result(&Err(error));
+        assert_eq!((summary.pass, summary.fail), (0, 0));
+        assert_eq!(
+            summary.exit_code,
+            i32::from(crate::exit::ExitCode::ConfigInvalid as u8)
+        );
+        assert!(summary.session_error.is_some());
+    }
 
     /// Build a minimal `CompatArgs` with the inner Cli `compat` flag set
     /// so the contract precondition for `build_inner_cli` is satisfied.

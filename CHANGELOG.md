@@ -49,7 +49,9 @@ existing setup.
   that can no longer report its version when a suite's dispatch starts is now
   `TOOLCHAIN_DRIFT` (exit 67) rather than exit 64. The binary prints the partial aggregate and a
   line naming the interrupted suite, the finished suites, and how many
-  snapshots were blessed; `Error::exit_code` covers every variant.
+  snapshots were blessed; `Error::exit_code` covers every variant. A
+  `--compat` report's `results.lihaaf` pass / fail counts include the verdicts
+  an interrupted session reached (0.2 reported zero for any session error).
 - **Every selected suite is checked and built before any fixture runs.** A
   configuration, build, or resolution error in a later suite used to surface
   after earlier suites had already run — and, with `--bless`, written
