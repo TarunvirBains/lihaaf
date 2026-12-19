@@ -16,6 +16,12 @@ use crate::error::{Error, Outcome};
 /// The package name of the synthetic dev-dependency collector.
 pub(crate) const COLLECTOR_PACKAGE: &str = "__lihaaf_dev_deps_collector";
 
+/// The collector's whole source: a crate doc, and an `allow` for the lint
+/// its unused dependencies would trigger under a caller's
+/// `-D unused-crate-dependencies`.
+const COLLECTOR_LIB: &str = "//! Collects the dev-dependencies a lihaaf suite's fixtures use.\n\
+                             #![allow(unused_crate_dependencies)]\n";
+
 /// Parameters needed to synthesize and build an opted-in suite workspace.
 #[derive(Debug, Clone)]
 pub struct BuildParams<'a> {
@@ -284,11 +290,16 @@ fn synthesize_workspace(
     write_manifest(&staged_dylib_manifest, &dylib_table)?;
     write_manifest(&collector_manifest, &collector_table)?;
     // The collector is compiled for the target with the caller's compiler
-    // flags, so it carries a crate doc: flags such as `-D missing-docs`
-    // must not reject a crate lihaaf wrote.
+    // flags, so a lint the caller denies must not reject a crate lihaaf
+    // wrote: it carries a crate doc (`-D missing-docs`) and allows
+    // `unused_crate_dependencies`, since it only names its dependencies and
+    // never uses them (`-D unused-crate-dependencies`). Nothing else in it
+    // can trigger a lint. A forbid (`-F`) of that lint cannot be overridden
+    // and fails the staged build either way: through the lint, or through
+    // the `allow` (E0453).
     write_file(
         &workspace_dir.join("collector/src/lib.rs"),
-        b"//! Collects the dev-dependencies a lihaaf suite's fixtures use.\n",
+        COLLECTOR_LIB.as_bytes(),
     )?;
 
     Ok(Synthesis {

@@ -127,8 +127,12 @@ existing setup.
   dylib links, not to proc macros, build scripts, or fixtures. The
   once-per-session `RUSTFLAGS` warning now adds that Cargo ignores
   configured rustflags while the variable is set. The staged suite's
-  dev-dependency collector now carries a crate doc, so flags such as
-  `-D missing-docs` apply to it cleanly.
+  dev-dependency collector now carries a crate doc and turns
+  `unused_crate_dependencies` off with a crate attribute (it names its
+  dependencies and never uses them), so flags such as `-D missing-docs`
+  or `-D unused-crate-dependencies` apply to it cleanly. A forbid (`-F`)
+  of that lint cannot be lifted by a crate attribute and fails a staged
+  suite's build; deny it with `-D` instead.
 - **lihaaf builds in the target directory Cargo uses.** It used
   `CARGO_TARGET_DIR` or the configuration package's own `target/`, so a
   workspace member built beside the workspace's target directory and a

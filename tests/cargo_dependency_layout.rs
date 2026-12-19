@@ -1304,6 +1304,62 @@ fn a_staged_compile_error_mentioning_offline_gets_no_offline_note() {
     );
 }
 
+/// The crates lihaaf writes itself — the staged suite's dev-dependency
+/// collector and the flag probe every session builds — compile under the
+/// lints an adopter denies for its own crates. The collector names its
+/// dependencies and never uses them, which `-D unused-crate-dependencies`
+/// rejects on toolchains that report the lint there (Rust 1.95, for one)
+/// unless the collector allows it; `-D missing-docs` needs crate docs.
+#[test]
+fn crates_lihaaf_writes_compile_under_denied_lints() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dev-dependencies]\nhelper = { path = \"helper\" }\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\ndev_deps = [\"helper\"]\n\
+         build_targets = [\"tests\"]\nfixture_dirs = [\"fixtures/compile_pass\"]\n",
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "//! Consumer.\n/// Marker.\npub struct Marker;\n",
+    );
+    write(
+        root,
+        "helper/Cargo.toml",
+        "[package]\nname = \"helper\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        root,
+        "helper/src/lib.rs",
+        "//! Helper.\n/// Marker.\npub struct Marker;\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/uses.rs",
+        "fn main() { let _ = (consumer::Marker, helper::Marker); }",
+    );
+    write(
+        root,
+        ".cargo/config.toml",
+        "[build]\nrustflags = [\"-D\", \"unused-crate-dependencies\", \"-D\", \"warnings\", \
+         \"-D\", \"missing-docs\", \"-D\", \"unsafe-code\"]\n",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 OK"), "{stderr}");
+}
+
 /// An optional dependency declared for another platform, with the feature
 /// that enables it on: the features are not what keeps it out of the build,
 /// so the advice names the platform rather than the feature. Following the

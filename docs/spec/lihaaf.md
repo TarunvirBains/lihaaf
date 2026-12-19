@@ -785,6 +785,15 @@ The suite build must satisfy these behavioral requirements:
   identity (release, host, commit hash — not path) and, when they
   differ, prints one `lihaaf: warning:` line naming both and saying to
   set `RUSTC`.
+- The crates lihaaf writes compile under the lints the adopter's target
+  flags deny. The probe's library and a staged suite's dev-dependency
+  collector each carry a crate doc; the collector, which names its
+  dependencies and never uses them, turns `unused_crate_dependencies`
+  off with a crate attribute; the probe has no dependencies, and its
+  build script is a host build, which target flags do not reach. A
+  forbid (`-F`) cannot be lifted by a crate attribute:
+  `-F unused-crate-dependencies` fails a staged suite's build (E0453 at
+  the collector's attribute). Deny that lint with `-D` instead.
 - lihaaf finds the `compiler-artifact` message for a target-side unit
   whose package name (parsed from Cargo's `package_id`) equals
   `dylib_crate` exactly, whose `target.crate_types` includes `"dylib"`,
