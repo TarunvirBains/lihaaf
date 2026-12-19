@@ -623,12 +623,14 @@ fn build_suite<'a>(
             manifest_path,
             &config.dylib_crate,
             build_out.dylib_manifest_path.as_deref(),
+            toolchain,
         )?;
         if let Some(staged) = &prepared.staged {
             declarations.staged = Some(declarations::load_staged(
                 staged.root_manifest(),
                 &config.dylib_crate,
                 suite_workspace::COLLECTOR_PACKAGE,
+                toolchain,
             )?);
         }
         Some(declarations)
@@ -774,7 +776,7 @@ fn dispatch_suite(
     // across the four-field key (release_line, host, commit_hash,
     // sysroot). The rendered Outcome carries the full key for both sides
     // so a host/commit_hash/sysroot drift names the dimension.
-    let post_capture = match toolchain::capture() {
+    let post_capture = match toolchain::recapture(toolchain) {
         Ok(capture) => capture,
         // A rustc that can no longer report its identity drifted too.
         Err(error) => {

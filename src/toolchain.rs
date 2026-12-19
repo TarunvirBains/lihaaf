@@ -25,6 +25,26 @@
 //! so an LLVM swap implies a commit-hash swap on any stable-channel
 //! rustc; see `matches` for the documented caveat.
 //!
+//! ## One compiler for the build and the fixtures
+//!
+//! Cargo picks its compiler from `RUSTC`, then `build.rustc` (which the
+//! `CARGO_BUILD_RUSTC` variable sets), then `rustc` on `PATH`. lihaaf
+//! compiles fixtures itself, so it reads the same two variables, falls
+//! back to `rustc` on `PATH`, and passes its choice to every Cargo run it
+//! starts as `RUSTC`: the suite build, `cargo metadata`, toolchain capture,
+//! and every fixture use one compiler. That overrides a `build.rustc` set
+//! in a Cargo configuration file (lihaaf cannot see those) — set `RUSTC`
+//! instead. Cargo itself is the `CARGO` variable, which Cargo sets when it
+//! runs `cargo lihaaf`, or `cargo` on `PATH`; so `cargo +1.95.0 lihaaf`
+//! and a Cargo binary run by path both drive the session with that Cargo.
+//!
+//! Cargo still applies `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` (and
+//! their `build.*` settings) to the suite build. lihaaf runs toolchain
+//! capture and fixtures with the compiler itself, never through a
+//! wrapper: a caching wrapper gains nothing on one-off fixture compiles,
+//! and a wrapper that changed the compiler's output would change
+//! snapshots.
+//!
 //! ## Why parse, not just stash the raw output
 //!
 //! The drift check (the policy) compares each of the four key scalars
@@ -37,7 +57,8 @@
 //! same-release-line / different-toolchain gap that a release-only key
 //! left open.
 
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::Error;
@@ -58,26 +79,116 @@ pub struct Toolchain {
     /// Sysroot from `rustc --print sysroot`. Captured separately because
     /// `--version --verbose` does not include it.
     pub sysroot: PathBuf,
+    /// The compiler program this identity was captured from: `RUSTC`,
+    /// else `CARGO_BUILD_RUSTC`, else `rustc` (looked up on `PATH` when
+    /// run). Fixtures, re-captures, and Cargo (as `RUSTC`) all use it; see
+    /// the module docs. Not part of the drift key.
+    pub rustc: OsString,
+    /// The Cargo program for suite builds and `cargo metadata`: `CARGO`,
+    /// else `cargo`. Not part of the drift key.
+    pub cargo: OsString,
 }
 
-/// Capture the active toolchain at the current process's view of `PATH`.
+impl Toolchain {
+    /// A `cargo` command that builds with this toolchain's compiler: Cargo
+    /// receives it as `RUSTC`, so the suite build and the fixtures use one
+    /// compiler.
+    pub(crate) fn cargo_command(&self) -> Command {
+        let mut cmd = Command::new(&self.cargo);
+        cmd.env("RUSTC", &self.rustc);
+        cmd
+    }
+
+    /// `RUSTC=... <cargo>` for copy-pasteable invocation lines.
+    pub(crate) fn cargo_invocation_prefix(&self) -> String {
+        format!(
+            "RUSTC={:?} {}",
+            Path::new(&self.rustc),
+            Path::new(&self.cargo).display()
+        )
+    }
+}
+
+#[cfg(test)]
+impl Toolchain {
+    /// A fixed toolchain for unit tests: a 1.95.0 identity run as `rustc`
+    /// and `cargo` from `PATH`.
+    pub(crate) fn for_tests() -> Self {
+        Self {
+            release_line: "rustc 1.95.0 (59807616e 2026-04-14)".into(),
+            release: "1.95.0".into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
+            sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: OsString::from("rustc"),
+            cargo: OsString::from("cargo"),
+        }
+    }
+}
+
+/// The `rustc` and `cargo` programs a session runs, from the environment
+/// (see the module docs): `(rustc, cargo)`.
+pub(crate) fn programs_from_env() -> (OsString, OsString) {
+    programs_from_values(
+        std::env::var_os("RUSTC").as_deref(),
+        std::env::var_os("CARGO_BUILD_RUSTC").as_deref(),
+        std::env::var_os("CARGO").as_deref(),
+    )
+}
+
+/// [`programs_from_env`] for given variable values. An empty value counts
+/// as unset.
+fn programs_from_values(
+    rustc: Option<&OsStr>,
+    build_rustc: Option<&OsStr>,
+    cargo: Option<&OsStr>,
+) -> (OsString, OsString) {
+    let set = |value: Option<&OsStr>| value.filter(|v| !v.is_empty()).map(OsStr::to_os_string);
+    (
+        set(rustc)
+            .or_else(|| set(build_rustc))
+            .unwrap_or_else(|| OsString::from("rustc")),
+        set(cargo).unwrap_or_else(|| OsString::from("cargo")),
+    )
+}
+
+/// Capture the toolchain the environment selects (see
+/// [`programs_from_env`]).
 ///
 /// Invokes `rustc --version --verbose` and `rustc --print sysroot`. Both
 /// must succeed; either failure is a [`Error::SubprocessSpawn`] or a
 /// `ConfigInvalid` outcome (the user's environment cannot find rustc).
 pub fn capture() -> Result<Toolchain, Error> {
-    let version_out = Command::new("rustc")
+    let (rustc, cargo) = programs_from_env();
+    capture_with(rustc, cargo)
+}
+
+/// Capture `original`'s compiler again, for the drift checks: the same
+/// program, whatever the environment says now.
+///
+/// # Errors
+///
+/// As [`capture`].
+pub fn recapture(original: &Toolchain) -> Result<Toolchain, Error> {
+    capture_with(original.rustc.clone(), original.cargo.clone())
+}
+
+/// Capture the identity of the compiler `rustc`, recording `cargo` as
+/// the session's Cargo.
+fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
+    let program = Path::new(&rustc).display().to_string();
+    let version_out = Command::new(&rustc)
         .args(["--version", "--verbose"])
         .output()
         .map_err(|e| Error::SubprocessSpawn {
-            program: "rustc".into(),
+            program: program.clone(),
             source: e,
         })?;
 
     if !version_out.status.success() {
         return Err(Error::Session(crate::error::Outcome::ConfigInvalid {
             message: format!(
-                "`rustc --version --verbose` exited {} (stderr: {}).\nWhy this matters: lihaaf needs the active toolchain identity to detect drift.",
+                "`{program} --version --verbose` exited {} (stderr: {}).\nWhy this matters: lihaaf needs the active toolchain identity to detect drift.",
                 version_out.status,
                 String::from_utf8_lossy(&version_out.stderr).trim()
             ),
@@ -114,18 +225,18 @@ pub fn capture() -> Result<Toolchain, Error> {
         }));
     }
 
-    let sysroot_out = Command::new("rustc")
+    let sysroot_out = Command::new(&rustc)
         .args(["--print", "sysroot"])
         .output()
         .map_err(|e| Error::SubprocessSpawn {
-            program: "rustc".into(),
+            program: program.clone(),
             source: e,
         })?;
 
     if !sysroot_out.status.success() {
         return Err(Error::Session(crate::error::Outcome::ConfigInvalid {
             message: format!(
-                "`rustc --print sysroot` exited {}.\n  stderr: {}",
+                "`{program} --print sysroot` exited {}.\n  stderr: {}",
                 sysroot_out.status,
                 String::from_utf8_lossy(&sysroot_out.stderr).trim()
             ),
@@ -144,6 +255,8 @@ pub fn capture() -> Result<Toolchain, Error> {
         host,
         commit_hash,
         sysroot,
+        rustc,
+        cargo,
     })
 }
 
@@ -251,13 +364,81 @@ LLVM version: 22.1.2";
     /// test below mutates one field on a clone to isolate the field's
     /// effect on `matches`.
     fn baseline_toolchain() -> Toolchain {
-        Toolchain {
-            release_line: "rustc 1.95.0 (59807616e 2026-04-14)".into(),
-            release: "1.95.0".into(),
-            host: "x86_64-unknown-linux-gnu".into(),
-            commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
-            sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
-        }
+        Toolchain::for_tests()
+    }
+
+    #[test]
+    fn programs_follow_cargo_precedence() {
+        let os = |s: &str| OsString::from(s);
+        let pick = |rustc: Option<&str>, build_rustc: Option<&str>, cargo: Option<&str>| {
+            programs_from_values(
+                rustc.map(OsStr::new),
+                build_rustc.map(OsStr::new),
+                cargo.map(OsStr::new),
+            )
+        };
+        assert_eq!(pick(None, None, None), (os("rustc"), os("cargo")));
+        assert_eq!(
+            pick(Some("/r/rustc"), Some("/b/rustc"), Some("/c/cargo")),
+            (os("/r/rustc"), os("/c/cargo")),
+            "RUSTC wins over build.rustc, as in Cargo"
+        );
+        assert_eq!(
+            pick(None, Some("/b/rustc"), None),
+            (os("/b/rustc"), os("cargo"))
+        );
+        assert_eq!(
+            pick(Some(""), Some(""), Some("")),
+            (os("rustc"), os("cargo")),
+            "empty values count as unset"
+        );
+    }
+
+    #[test]
+    fn cargo_runs_with_the_toolchain_compiler_as_rustc() {
+        let mut toolchain = Toolchain::for_tests();
+        toolchain.rustc = OsString::from("/opt/rust/bin/rustc");
+        toolchain.cargo = OsString::from("/opt/rust/bin/cargo");
+        let cmd = toolchain.cargo_command();
+        assert_eq!(cmd.get_program(), "/opt/rust/bin/cargo");
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "RUSTC" && v == Some(OsStr::new("/opt/rust/bin/rustc"))),
+            "{cmd:?}"
+        );
+        assert_eq!(
+            toolchain.cargo_invocation_prefix(),
+            "RUSTC=\"/opt/rust/bin/rustc\" /opt/rust/bin/cargo"
+        );
+    }
+
+    /// The compiler named by `RUSTC` is the one captured and re-captured,
+    /// not `rustc` on `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn capture_runs_the_named_compiler() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-rustc");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --version) printf 'rustc 9.9.9 (fake 2030-01-01)\\nhost: fake-host\\nrelease: 9.9.9\\n' ;;\n\
+               --print) printf '/fake/sysroot\\n' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let captured =
+            capture_with(fake.clone().into_os_string(), OsString::from("cargo")).unwrap();
+        assert_eq!(captured.release_line, "rustc 9.9.9 (fake 2030-01-01)");
+        assert_eq!(captured.host, "fake-host");
+        assert_eq!(captured.sysroot, PathBuf::from("/fake/sysroot"));
+        assert_eq!(captured.rustc, fake.clone().into_os_string());
+        let again = recapture(&captured).unwrap();
+        assert!(matches(&captured, &again));
     }
 
     /// Shared body for the four comparator-test cases. Builds the baseline,

@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::config::Suite;
 use crate::dylib::{self, BuildOutput};
@@ -84,7 +83,7 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
     // Same explicit host target and pinned build directory as the
     // default build path; see `dylib::BuildLayout`.
     let layout = dylib::BuildLayout::new(params.target_dir, &params.toolchain.host);
-    let mut cmd = Command::new("cargo");
+    let mut cmd = params.toolchain.cargo_command();
     cmd.arg("build")
         .arg("-p")
         .arg(params.dylib_crate)
@@ -112,14 +111,19 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         .map(|f| format!(" --features {}/{}", params.dylib_crate, f))
         .collect::<String>();
     let invocation = format!(
-        "{rustflags} {build_dir_env} cargo build -p {} -p {} --release \
+        "{rustflags} {build_dir_env} {} build -p {} -p {} --release \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
          {target_arg}{}",
-        params.dylib_crate, COLLECTOR_PACKAGE, plan.root_manifest, params.target_dir, feature_args
+        params.toolchain.cargo_invocation_prefix(),
+        params.dylib_crate,
+        COLLECTOR_PACKAGE,
+        plan.root_manifest,
+        params.target_dir,
+        feature_args
     );
 
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
-        program: "cargo".to_string(),
+        program: Path::new(&params.toolchain.cargo).display().to_string(),
         source: e,
     })?;
 

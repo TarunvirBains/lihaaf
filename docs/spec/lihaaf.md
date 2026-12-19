@@ -738,6 +738,18 @@ The suite build must satisfy these behavioral requirements:
   `lihaaf: warning:` line saying so. Builds of the standard library
   (`-Zbuild-std`) are not supported: fixtures always link the
   toolchain's prebuilt standard library.
+- One compiler and one Cargo serve the whole session. lihaaf runs the
+  compiler `RUSTC` names — else `CARGO_BUILD_RUSTC`, else `rustc` on
+  `PATH`, the order Cargo uses — for toolchain capture, the drift
+  checks, and every fixture, and passes it to every Cargo run it starts
+  as `RUSTC`. It runs the Cargo `CARGO` names (Cargo sets it when it
+  runs `cargo lihaaf`), else `cargo` on `PATH`. A `build.rustc` in a
+  Cargo configuration file is therefore overridden for lihaaf's builds;
+  set `RUSTC` instead. Cargo applies `RUSTC_WRAPPER` and
+  `RUSTC_WORKSPACE_WRAPPER` to the suite build as usual, but lihaaf's
+  own compiler runs never go through a wrapper: a caching wrapper gains
+  nothing on one-off fixture compiles, and a wrapper that changed the
+  compiler's output would change snapshots.
 - `-C prefer-dynamic` joins the flags variable Cargo reads:
   `CARGO_ENCODED_RUSTFLAGS` (flags separated by `\x1f`) whenever it is
   set — Cargo then ignores `RUSTFLAGS` — and `RUSTFLAGS` otherwise, in
@@ -993,7 +1005,9 @@ hard-fail and the eventual in-session rebuild.
 
 ### 4.6 Hard-fail on rustc drift
 
-If `rustc --version --verbose` at fixture-dispatch time differs from
+If `rustc --version --verbose` — run with the session's compiler
+(Section 4.2), whatever the environment says by then — at
+fixture-dispatch time differs from
 the version captured during dylib build (Section 4.1 stage 2), lihaaf
 MUST refuse to run any further fixtures and exit with the
 `TOOLCHAIN_DRIFT` failure mode (Section 10). The exit message names

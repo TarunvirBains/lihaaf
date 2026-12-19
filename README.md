@@ -390,6 +390,15 @@ felt easiest to keep stable and debuggable in day-to-day use:
   (proc macros and build scripts are built without them; a session with
   such flags set says so once), and do not support `-Zbuild-std`.
 
+- **One compiler, one Cargo**: lihaaf compiles fixtures with the
+  compiler `RUSTC` names (else `CARGO_BUILD_RUSTC`, else `rustc` on
+  `PATH`) and passes it to its Cargo builds as `RUSTC`, so the dylib and
+  the fixtures always share a compiler; the Cargo it runs is the one
+  `CARGO` names (set when Cargo runs `cargo lihaaf`), else `cargo` on
+  `PATH`. A `build.rustc` in a Cargo configuration file does not apply
+  to lihaaf's builds — set `RUSTC`. `RUSTC_WRAPPER` (say, sccache)
+  applies to the dylib build only; fixtures run the compiler directly.
+
 - **File copy primitive**: `std::fs::copy` for the managed dylib, hard
   links for the other libraries in the fixture dependency directory. It's
   plain and predictable: POSIX semantics on Linux/macOS, `CopyFileW` on

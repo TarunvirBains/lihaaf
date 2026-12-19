@@ -265,7 +265,7 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
     // Invariant 4: captured toolchain key unchanged. Compared with the
     // session-startup `toolchain::matches` comparator across all four
     // key fields (release_line, host, commit_hash, sysroot).
-    match toolchain::capture() {
+    match toolchain::recapture(&snapshot.original_toolchain) {
         Ok(observed) => {
             if !toolchain::matches(&snapshot.original_toolchain, &observed) {
                 return Err(FreshnessFailure::RustcDrift {
@@ -288,6 +288,8 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
                     host: String::new(),
                     commit_hash: String::new(),
                     sysroot: PathBuf::new(),
+                    rustc: snapshot.original_toolchain.rustc.clone(),
+                    cargo: snapshot.original_toolchain.cargo.clone(),
                 }),
             });
         }
@@ -321,6 +323,8 @@ mod tests {
             host: "x86_64-unknown-linux-gnu".into(),
             commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: "rustc".into(),
+            cargo: "cargo".into(),
         }
     }
 
@@ -490,6 +494,8 @@ mod tests {
             host: "x86_64-unknown-linux-gnu".into(),
             commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: "rustc".into(),
+            cargo: "cargo".into(),
         };
         let observed = toolchain::Toolchain {
             release_line: "rustc 1.96.0 (def 2026-07-01)".into(),
@@ -497,6 +503,8 @@ mod tests {
             host: "aarch64-apple-darwin".into(),
             commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: "rustc".into(),
+            cargo: "cargo".into(),
         };
         let f = FreshnessFailure::RustcDrift {
             original: Box::new(original),

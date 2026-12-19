@@ -417,8 +417,10 @@ impl CrateLoadCause {
                  rust-std`."
                 .into(),
             Self::CompilerMismatch => "a library was compiled by a different rustc or is stale. \
-                 Make sure `cargo` and `rustc` resolve to the same toolchain (check `RUSTC`, \
-                 `RUSTUP_TOOLCHAIN`, and `rust-toolchain.toml`), then re-run with `--no-cache`."
+                 lihaaf builds the dylib and compiles fixtures with one compiler (`RUSTC`, else \
+                 `rustc` on `PATH`), so check that a `RUSTC_WRAPPER` does not run another \
+                 compiler and that `cargo` and `rustc` resolve to the same toolchain \
+                 (`RUSTUP_TOOLCHAIN`, `rust-toolchain.toml`), then re-run with `--no-cache`."
                 .into(),
             Self::TargetMismatch => "lihaaf builds for the host target that `rustc -vV` reports; \
                  a library built for another target means Cargo used a different toolchain. \

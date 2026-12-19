@@ -5,10 +5,12 @@
 //!
 //! The broken environment is simulated with a `rustc` wrapper placed
 //! first on `PATH` that fails every fixture compile of the second suite
-//! with an E0463 for the dylib crate. `lihaaf::run` spawns `rustc` from
-//! the process `PATH`, so this test sets the process environment; it is
-//! the only test in this binary, so no other test can observe it. Like
-//! the other end-to-end tests it runs only when
+//! with an E0463 for the dylib crate and runs the real compiler for
+//! everything else. With `RUSTC` unset, `lihaaf::run` runs `rustc` from
+//! the process `PATH` and hands the same program to Cargo, so the wrapper
+//! sees the dylib build and every fixture. This test sets the process
+//! environment; it is the only test in this binary, so no other test can
+//! observe it. Like the other end-to-end tests it runs only when
 //! `LIHAAF_RUN_CARGO_BUILD_TESTS` is set.
 
 #![cfg(unix)]
@@ -104,7 +106,10 @@ fixture_dirs = ["fixtures/second/compile_pass"]
     // variables change.
     unsafe {
         std::env::set_var("PATH", &path);
-        std::env::set_var("RUSTC", &real_rustc);
+        // Neither may name a compiler, or lihaaf would run it instead of
+        // the wrapper on `PATH`.
+        std::env::remove_var("RUSTC");
+        std::env::remove_var("CARGO_BUILD_RUSTC");
         std::env::set_var("CARGO_TARGET_DIR", root.join("target"));
         std::env::set_var("CARGO_NET_OFFLINE", "true");
     }

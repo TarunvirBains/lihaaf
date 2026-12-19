@@ -966,6 +966,103 @@ fn rustflags_reach_the_dylib_and_the_session_warns_once() {
     );
 }
 
+/// Write an executable `sh` script at `root/name` that appends its
+/// arguments to `log` and then runs `program` with them.
+#[cfg(unix)]
+fn write_logging_wrapper(root: &Path, name: &str, log: &Path, program: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = root.join(name);
+    write(
+        root,
+        name,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            program.display()
+        ),
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// `RUSTC` and `CARGO` name the compiler and the Cargo of the whole
+/// session: toolchain capture and every fixture run the `RUSTC` compiler,
+/// and Cargo — the `CARGO` program — builds the dylib with it. Before,
+/// fixtures and toolchain capture ran `rustc` from `PATH` and the build ran
+/// `cargo` from `PATH`, whatever the variables said.
+#[cfg(unix)]
+#[test]
+fn rustc_and_cargo_variables_name_the_programs_of_the_whole_session() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"fixtures/compile_pass\"]\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "fixtures/compile_pass/uses_marker.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(sysroot.status.success());
+    let real_rustc =
+        PathBuf::from(String::from_utf8(sysroot.stdout).unwrap().trim()).join("bin/rustc");
+    let real_cargo =
+        std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from);
+    let rustc_log = root.join("rustc.log");
+    let cargo_log = root.join("cargo.log");
+    let rustc = write_logging_wrapper(root, "bin/logging-rustc", &rustc_log, &real_rustc);
+    let cargo = write_logging_wrapper(root, "bin/logging-cargo", &cargo_log, &real_cargo);
+
+    let output = run_lihaaf(
+        root,
+        &["-j", "1"],
+        &[("RUSTC", rustc.as_os_str()), ("CARGO", cargo.as_os_str())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+
+    let rustc_calls = fs::read_to_string(&rustc_log).unwrap();
+    assert!(
+        rustc_calls.lines().any(|l| l == "--version --verbose"),
+        "toolchain capture: {rustc_calls}"
+    );
+    assert!(
+        rustc_calls
+            .lines()
+            .any(|l| l.contains("--crate-name consumer") && l.contains("--crate-type dylib")),
+        "Cargo's dylib build: {rustc_calls}"
+    );
+    assert!(
+        rustc_calls
+            .lines()
+            .any(|l| l.contains("fixtures/compile_pass/uses_marker.rs")),
+        "the fixture: {rustc_calls}"
+    );
+    let cargo_calls = fs::read_to_string(&cargo_log).unwrap();
+    assert!(
+        cargo_calls
+            .lines()
+            .any(|l| l.starts_with("rustc -p consumer --lib")),
+        "the suite build: {cargo_calls}"
+    );
+}
+
 /// With CARGO_ENCODED_RUSTFLAGS set, Cargo ignores RUSTFLAGS, so lihaaf's
 /// `-C prefer-dynamic` must join the encoded flags — without it the dylib
 /// links the standard library statically and no fixture can use it.
@@ -1964,7 +2061,8 @@ fn a_later_suites_static_error_stops_the_session_before_any_build() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(64), "{stderr}");
     assert!(
-        stderr.contains("suite \"second\".fixture_dirs resolves to zero existing directories"),
+        stderr.contains("suite \"second\".fixture_dirs has entries that do not name a fixture")
+            && stderr.contains("\"fixtures/missing\": does not exist"),
         "{stderr}"
     );
     assert!(!stderr.contains("built consumer dylib"), "{stderr}");
@@ -2065,12 +2163,13 @@ fn real_rustc() -> PathBuf {
 }
 
 /// Install a `rustc` wrapper at `root/fake-bin/rustc` and return the
-/// environment that puts it first on `PATH`.
+/// environment that names it as the session's compiler (`RUSTC`).
 ///
 /// The wrapper runs `fixture_script` (POSIX shell) for every fixture
-/// compile — the only rustc invocations with `--crate-type=bin` — and
-/// hands everything else (toolchain capture, freshness checks) to the
-/// real rustc. Cargo's own build uses the real rustc through `RUSTC`.
+/// compile — the only rustc invocations with `--crate-type=bin` as one
+/// argument — and hands everything else (toolchain capture, freshness
+/// checks, and Cargo's own build, which lihaaf runs with the same
+/// compiler) to the real rustc.
 #[cfg(unix)]
 fn fake_rustc_env(root: &Path, fixture_script: &str) -> Vec<(&'static str, std::ffi::OsString)> {
     use std::os::unix::fs::PermissionsExt;
@@ -2092,10 +2191,7 @@ fn fake_rustc_env(root: &Path, fixture_script: &str) -> Vec<(&'static str, std::
         ),
     );
     fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut path = std::ffi::OsString::from(&bin);
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-    vec![("PATH", path), ("RUSTC", real.into_os_string())]
+    vec![("RUSTC", bin.join("rustc").into_os_string())]
 }
 
 /// `fake_rustc_env` in the borrowed shape `run_lihaaf` takes.

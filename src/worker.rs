@@ -104,6 +104,10 @@ pub struct WorkerContext {
     /// uses `-C prefer-dynamic` (it depends on `libstd.so` from the
     /// toolchain).
     pub sysroot_lib_dir: PathBuf,
+    /// The compiler every fixture runs with: the session toolchain's,
+    /// the same one Cargo built the dylib with (see
+    /// [`crate::toolchain`]).
+    pub rustc: std::ffi::OsString,
     /// Snapshot of the four the policy invariants captured at session
     /// startup. Re-checked before every per-fixture dispatch via
     /// [`crate::freshness::check`]; on drift, [`dispatch_pool`] /
@@ -195,6 +199,7 @@ impl WorkerContext {
             session_temp,
             norm_ctx,
             sysroot_lib_dir: toolchain.sysroot.join("lib"),
+            rustc: toolchain.rustc.clone(),
             freshness_snapshot,
         }
     }
@@ -1475,7 +1480,7 @@ fn spawn_and_monitor(
     _is_retry: bool,
 ) -> MonitorOutcome {
     let bin_path = workdir.join(&fx.stem);
-    let mut cmd = Command::new("rustc");
+    let mut cmd = Command::new(&ctx.rustc);
     cmd.arg("--edition")
         .arg(&ctx.edition)
         .arg("--crate-type=bin")
@@ -1526,7 +1531,10 @@ fn spawn_and_monitor(
         Err(e) => {
             return MonitorOutcome {
                 kind: MonitorKind::ExternalKill {
-                    cause: format!("could not spawn rustc: {e}"),
+                    cause: format!(
+                        "could not spawn rustc ({}): {e}",
+                        Path::new(&ctx.rustc).display()
+                    ),
                 },
             };
         }
@@ -2299,6 +2307,7 @@ plain text line
                 keep_foreign_span_bodies: false,
             },
             sysroot_lib_dir: PathBuf::from("/r/lib"),
+            rustc: "rustc".into(),
             freshness_snapshot: FreshnessSnapshot {
                 managed_dylib_path: PathBuf::from("/p/target/lihaaf/lib.so"),
                 original_mtime_unix_secs: 0,
@@ -2309,6 +2318,8 @@ plain text line
                     host: "x86_64-unknown-linux-gnu".into(),
                     commit_hash: "0000000000000000000000000000000000000000".into(),
                     sysroot: PathBuf::from("/r"),
+                    rustc: "rustc".into(),
+                    cargo: "cargo".into(),
                 },
             },
         }
@@ -2653,6 +2664,8 @@ plain text line
                 host: "x86_64-unknown-linux-gnu".into(),
                 commit_hash: "0".repeat(40),
                 sysroot: PathBuf::from("/r"),
+                rustc: "rustc".into(),
+                cargo: "cargo".into(),
             },
             FreshnessSnapshot {
                 managed_dylib_path: PathBuf::from("/p/target/lihaaf/lib.so"),
@@ -2664,6 +2677,8 @@ plain text line
                     host: "x86_64-unknown-linux-gnu".into(),
                     commit_hash: "0".repeat(40),
                     sysroot: PathBuf::from("/r"),
+                    rustc: "rustc".into(),
+                    cargo: "cargo".into(),
                 },
             },
         )

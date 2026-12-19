@@ -29,11 +29,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Deserialize;
 
 use crate::error::{Error, Outcome};
+use crate::toolchain::Toolchain;
 
 /// The declarations of the packages a suite's resolution consults.
 #[derive(Debug, Clone, Default)]
@@ -455,8 +455,9 @@ pub(crate) fn load(
     metadata_manifest: &Path,
     dylib_crate: &str,
     dylib_manifest: Option<&Path>,
+    toolchain: &Toolchain,
 ) -> Result<Declarations, Error> {
-    let workspace = run_cargo_metadata(metadata_manifest)?;
+    let workspace = run_cargo_metadata(metadata_manifest, toolchain)?;
     let metadata_key = canonical(metadata_manifest);
     let mut metadata = None;
     let mut dylib = None;
@@ -483,7 +484,7 @@ pub(crate) fn load(
         && let Some(manifest) = dylib_manifest
         && canonical(manifest) != metadata_key
     {
-        dylib = run_cargo_metadata(manifest)?
+        dylib = run_cargo_metadata(manifest, toolchain)?
             .packages
             .into_iter()
             .find(|package| package.name == dylib_crate)
@@ -513,10 +514,11 @@ pub(crate) fn load_staged(
     root_manifest: &Path,
     dylib_crate: &str,
     collector_package: &str,
+    toolchain: &Toolchain,
 ) -> Result<StagedDeclarations, Error> {
     let mut dylib = None;
     let mut collector = None;
-    for package in run_cargo_metadata(root_manifest)?.packages {
+    for package in run_cargo_metadata(root_manifest, toolchain)?.packages {
         if package.name == dylib_crate {
             dylib = Some(PackageDeclarations::from(package));
         } else if package.name == collector_package {
@@ -541,8 +543,8 @@ pub(crate) fn load_staged(
     }
 }
 
-fn run_cargo_metadata(manifest: &Path) -> Result<Metadata, Error> {
-    let mut cmd = Command::new("cargo");
+fn run_cargo_metadata(manifest: &Path, toolchain: &Toolchain) -> Result<Metadata, Error> {
+    let mut cmd = toolchain.cargo_command();
     cmd.arg("metadata")
         .arg("--format-version")
         .arg("1")
@@ -550,11 +552,12 @@ fn run_cargo_metadata(manifest: &Path) -> Result<Metadata, Error> {
         .arg("--manifest-path")
         .arg(manifest);
     let invocation = format!(
-        "cargo metadata --format-version 1 --no-deps --manifest-path {:?}",
+        "{} metadata --format-version 1 --no-deps --manifest-path {:?}",
+        toolchain.cargo_invocation_prefix(),
         manifest
     );
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
-        program: "cargo".into(),
+        program: Path::new(&toolchain.cargo).display().to_string(),
         source: e,
     })?;
     if !output.status.success() {
@@ -817,7 +820,13 @@ versioned = { path = "versioned", version = "0.1" }
             );
             write(&format!("{name}/src/lib.rs"), "");
         }
-        let declarations = load(&tmp.path().join("Cargo.toml"), "consumer", None).unwrap();
+        let declarations = load(
+            &tmp.path().join("Cargo.toml"),
+            "consumer",
+            None,
+            &Toolchain::for_tests(),
+        )
+        .unwrap();
         assert!(declarations.metadata.is_none(), "{declarations:?}");
         let consumer = declarations.dylib.expect("the dylib package");
         let find = |package: &str| {
@@ -875,15 +884,25 @@ versioned = { path = "versioned", version = "0.1" }
         for member in ["dylib", "collector", "staged-path-deps/leaf"] {
             write(&format!("{member}/src/lib.rs"), "");
         }
-        let staged =
-            load_staged(&tmp.path().join("Cargo.toml"), "consumer", "collector-pkg").unwrap();
+        let staged = load_staged(
+            &tmp.path().join("Cargo.toml"),
+            "consumer",
+            "collector-pkg",
+            &Toolchain::for_tests(),
+        )
+        .unwrap();
         assert_eq!(staged.dylib.name, "consumer");
         assert_eq!(staged.collector.dependencies[0].key(), "alias");
         assert_eq!(
             staged.dylib.dependencies[0].path.as_deref().map(canonical),
             Some(canonical(&tmp.path().join("staged-path-deps/leaf")))
         );
-        match load_staged(&tmp.path().join("Cargo.toml"), "consumer", "missing") {
+        match load_staged(
+            &tmp.path().join("Cargo.toml"),
+            "consumer",
+            "missing",
+            &Toolchain::for_tests(),
+        ) {
             Err(Error::JsonParse { message, .. }) => {
                 assert!(message.contains("`missing`"), "{message}")
             }
@@ -896,7 +915,7 @@ versioned = { path = "versioned", version = "0.1" }
         let tmp = tempfile::tempdir().unwrap();
         let manifest = tmp.path().join("Cargo.toml");
         std::fs::write(&manifest, "this is not toml [").unwrap();
-        match load(&manifest, "consumer", None) {
+        match load(&manifest, "consumer", None, &Toolchain::for_tests()) {
             Err(Error::Session(outcome @ Outcome::CargoMetadataFailed { .. })) => {
                 assert_eq!(outcome.exit_code(), crate::exit::ExitCode::DylibBuildFailed);
                 let rendered = outcome.to_string();
@@ -906,7 +925,9 @@ versioned = { path = "versioned", version = "0.1" }
                 );
                 assert!(!rendered.contains("dylib build failed"), "{rendered}");
                 assert!(
-                    rendered.contains("invocation: cargo metadata --format-version 1 --no-deps"),
+                    rendered.contains(
+                        "invocation: RUSTC=\"rustc\" cargo metadata --format-version 1 --no-deps"
+                    ),
                     "{rendered}"
                 );
             }

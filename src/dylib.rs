@@ -2494,7 +2494,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     // because it's the only one whose `--crate-type=dylib` overrides
     // `[lib]` without modifying the consumer's Cargo.toml — confirmed
     // by the inventory-on-dylib spike (the policy).
-    let mut cmd = Command::new("cargo");
+    let mut cmd = params.toolchain.cargo_command();
     cmd.arg("rustc")
         .arg("-p")
         .arg(params.crate_name)
@@ -2522,9 +2522,10 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     // shape (program + args + env) is mirrored so the adopter
     // can paste it into a shell verbatim.
     let invocation = format!(
-        "{rustflags} {build_dir_env} cargo rustc -p {} --lib --release --crate-type=dylib \
+        "{rustflags} {build_dir_env} {} rustc -p {} --lib --release --crate-type=dylib \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
          {target_arg}{}",
+        params.toolchain.cargo_invocation_prefix(),
         params.crate_name,
         params.manifest_path,
         params.target_dir,
@@ -2536,7 +2537,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     );
 
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
-        program: "cargo".into(),
+        program: Path::new(&params.toolchain.cargo).display().to_string(),
         source: e,
     })?;
 

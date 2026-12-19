@@ -91,6 +91,20 @@ existing setup.
   `lihaaf: warning:` line. When `CARGO_ENCODED_RUSTFLAGS` is set (Cargo then
   ignores `RUSTFLAGS`), lihaaf appends `-C prefer-dynamic` to it rather than to
   `RUSTFLAGS`; 0.2 lost the flag there, and every fixture failed to link.
+- **One compiler and one Cargo for the whole session.** lihaaf compiled
+  fixtures and captured the toolchain with `rustc` from `PATH` and built
+  with `cargo` from `PATH`, so `RUSTC`, `build.rustc`, or a Cargo run by
+  path could leave the dylib and the fixtures on different compilers. Now
+  the compiler is the one `RUSTC` names, else `CARGO_BUILD_RUSTC`, else
+  `rustc` on `PATH` (Cargo's order); lihaaf uses it for toolchain capture,
+  the drift checks, and every fixture, and passes it to every Cargo run as
+  `RUSTC`. A `build.rustc` set in a Cargo configuration file therefore no
+  longer applies to lihaaf's builds — set `RUSTC` instead. Cargo is the
+  program `CARGO` names (Cargo sets it when it runs `cargo lihaaf`), else
+  `cargo` on `PATH`. `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` still
+  apply to the dylib build only; fixtures never run through a wrapper.
+  Build-failure and `cargo metadata` invocation lines now start with the
+  `RUSTC=...` and Cargo program they ran.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
   declarations (`cargo metadata --no-deps`, run when a suite requests crates
   beyond the dylib) can fail; the session now ends with
