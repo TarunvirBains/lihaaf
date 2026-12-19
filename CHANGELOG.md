@@ -359,8 +359,9 @@ existing setup.
   - cannot load a crate lihaaf supplies — the dylib crate, an `extern_crates` /
     `dev_deps` entry, one of their dependencies, or a standard-library crate
     (E0463, the other crate-locator errors, or a missing `--extern` file),
-  - reports that two different builds of one crate met ("there are multiple
-    different versions of crate ..."), whatever the error code, or
+  - reports that two different builds of a crate it supplies met (a note
+    starting "there are multiple different versions of crate `x`", for an
+    `x` the fixture can load from the build), whatever the error code, or
   - exits with an error status without reporting any error diagnostic (for
     example when it could not read an argument),
 

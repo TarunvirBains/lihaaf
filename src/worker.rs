@@ -70,6 +70,11 @@ pub struct WorkerContext {
     /// these is an environment failure, never a fixture diagnostic — see
     /// [`environment_failure`].
     pub provided_crates: BTreeSet<String>,
+    /// Every crate name a fixture's rustc can load: [`Self::provided_crates`],
+    /// every library in the fixture dependency directory (the entries'
+    /// dependencies), and the standard library's crates. Two builds of one
+    /// of these meeting in a fixture is an environment failure.
+    pub graph_crates: BTreeSet<String>,
     /// The dylib's library name in rustc's spelling: the name its
     /// `--extern` carries and fixtures write.
     pub dylib_extern_name: String,
@@ -156,13 +161,19 @@ impl WorkerContext {
         toolchain: &Toolchain,
         freshness_snapshot: FreshnessSnapshot,
     ) -> Self {
-        let provided_crates = std::iter::once(dylib_extern_name.to_string())
+        let provided_crates: BTreeSet<String> = std::iter::once(dylib_extern_name.to_string())
             .chain(
                 dependencies
                     .externs
                     .iter()
                     .flat_map(|e| [e.name.clone(), e.crate_name.clone()]),
             )
+            .collect();
+        let graph_crates = provided_crates
+            .iter()
+            .cloned()
+            .chain(dependencies.library_crates.iter().cloned())
+            .chain(SYSROOT_CRATES.iter().map(|name| name.to_string()))
             .collect();
         let norm_ctx = norm_ctx
             .with_extra_substitutions(suite.extra_substitutions.clone())
@@ -186,6 +197,7 @@ impl WorkerContext {
             managed_dylib,
             dependencies,
             provided_crates,
+            graph_crates,
             dylib_extern_name: dylib_extern_name.to_string(),
             host_triple: toolchain.host.clone(),
             features: suite.features.clone(),
@@ -898,7 +910,8 @@ fn classify_monitor(fx: &Fixture, ctx: &WorkerContext, kind: MonitorKind) -> Cla
         MonitorKind::Exited { ok, stderr } => {
             if !ok
                 && let Ok(text) = std::str::from_utf8(&stderr)
-                && let Some(mut failure) = environment_failure(text, &ctx.provided_crates)
+                && let Some(mut failure) =
+                    environment_failure(text, &ctx.provided_crates, &ctx.graph_crates)
             {
                 attach_selection(&mut failure.cause, &ctx.dependencies.externs);
                 return Classified::CrateLoadFailed(failure);
@@ -982,11 +995,11 @@ const CRATE_LOADER_ERROR_CODES: &[(&str, CrateLoadCause)] = &[
 /// one of them means the toolchain installation is incomplete.
 const SYSROOT_CRATES: &[&str] = &["alloc", "core", "proc_macro", "std", "test"];
 
-/// The phrase rustc puts in a note when two builds of one crate meet in a
-/// type or trait error ("there are multiple different versions of crate
-/// `x` in the dependency graph"; older releases: "perhaps two different
-/// versions of crate `x` are being used?"). The crate name follows it.
-const DUPLICATE_CRATE_PHRASE: &str = "different versions of crate `";
+/// How rustc's note starts when two builds of one crate meet in a type or
+/// trait error ("there are multiple different versions of crate `x` in the
+/// dependency graph", in every supported release). The crate name follows
+/// it.
+const DUPLICATE_CRATE_PHRASE: &str = "there are multiple different versions of crate `";
 
 /// The parts of one rustc `--error-format=json` diagnostic the
 /// environment check reads.
@@ -1043,6 +1056,7 @@ struct RustcDiagnosticCode {
 fn environment_failure(
     json_stderr: &str,
     provided: &BTreeSet<String>,
+    graph: &BTreeSet<String>,
 ) -> Option<EnvironmentFailure> {
     let mut first_cause = None;
     let mut rendered = String::new();
@@ -1059,7 +1073,7 @@ fn environment_failure(
             continue;
         }
         saw_error = true;
-        let Some(cause) = diagnostic_environment_cause(&diagnostic, provided) else {
+        let Some(cause) = diagnostic_environment_cause(&diagnostic, provided, graph) else {
             continue;
         };
         first_cause.get_or_insert(cause);
@@ -1087,6 +1101,7 @@ fn environment_failure(
 fn diagnostic_environment_cause(
     diagnostic: &RustcDiagnostic,
     provided: &BTreeSet<String>,
+    graph: &BTreeSet<String>,
 ) -> Option<CrateLoadCause> {
     match diagnostic.code.as_ref().map(|code| code.code.as_str()) {
         Some("E0463") => {
@@ -1112,9 +1127,11 @@ fn diagnostic_environment_cause(
             }
         }
     }
-    duplicate_crate_note(&diagnostic.children).map(|crate_name| CrateLoadCause::DuplicateCrate {
-        crate_name,
-        selection: None,
+    duplicate_crate_note(&diagnostic.children, graph).map(|crate_name| {
+        CrateLoadCause::DuplicateCrate {
+            crate_name,
+            selection: None,
+        }
     })
 }
 
@@ -1137,16 +1154,22 @@ fn attach_selection(cause: &mut CrateLoadCause, externs: &[crate::dylib::Resolve
     }
 }
 
-/// The crate named by the first "different versions of crate" note among
-/// `children` (searched depth-first), if any.
-fn duplicate_crate_note(children: &[RustcDiagnostic]) -> Option<String> {
+/// The crate named by the first note among `children` (searched
+/// depth-first) that is rustc's duplicate-crate note — its message starts
+/// with [`DUPLICATE_CRATE_PHRASE`] — and names a crate of `graph`, the
+/// crates lihaaf supplies. A diagnostic that merely contains the phrase (a
+/// fixture's own `compile_error!`, say) or names a crate lihaaf does not
+/// supply stays the fixture's own.
+fn duplicate_crate_note(children: &[RustcDiagnostic], graph: &BTreeSet<String>) -> Option<String> {
     children.iter().find_map(|child| {
         child
             .message
-            .split_once(DUPLICATE_CRATE_PHRASE)
-            .and_then(|(_, rest)| rest.split_once('`'))
-            .map(|(name, _)| name.to_string())
-            .or_else(|| duplicate_crate_note(&child.children))
+            .strip_prefix(DUPLICATE_CRATE_PHRASE)
+            .and_then(|rest| rest.split_once('`'))
+            .map(|(name, _)| name)
+            .filter(|name| graph.contains(*name))
+            .map(str::to_string)
+            .or_else(|| duplicate_crate_note(&child.children, graph))
     })
 }
 
@@ -2300,6 +2323,7 @@ plain text line
             managed_dylib: PathBuf::from("/p/target/lihaaf/lib.so"),
             dependencies: FixtureDependencies::default(),
             provided_crates: BTreeSet::from(["consumer".to_string()]),
+            graph_crates: BTreeSet::from(["consumer".to_string()]),
             dylib_extern_name: "consumer".into(),
             host_triple: "x86_64-unknown-linux-gnu".into(),
             features: vec![],
@@ -2802,7 +2826,7 @@ plain text line
     }
 
     fn cause_of(stderr: &str, supplied: &BTreeSet<String>) -> Option<CrateLoadCause> {
-        environment_failure(stderr, supplied).map(|failure| failure.cause)
+        environment_failure(stderr, supplied, supplied).map(|failure| failure.cause)
     }
 
     #[test]
@@ -2892,13 +2916,15 @@ plain text line
     }
 
     /// rustc's note when two builds of one crate meet, in the shapes
-    /// observed on rustc 1.96 and 1.100 (E0308 and E0277) plus the older
-    /// "perhaps two different versions" wording. lihaaf supplies every
-    /// crate a fixture can see, so such a mismatch always means the
-    /// environment handed out a wrong copy, whatever the error code.
+    /// observed on rustc 1.96 and 1.100 (E0308 and E0277). lihaaf supplies
+    /// every crate a fixture can see — here `leaf` is a dependency of an
+    /// entry, in the dependency directory but not an `--extern` — so such a
+    /// mismatch means the environment handed out a wrong copy, whatever
+    /// the error code.
     #[test]
     fn duplicate_crate_notes_are_environment_failures() {
-        let supplied = provided(&["consumer", "leaf"]);
+        let direct = provided(&["consumer"]);
+        let graph = provided(&["consumer", "leaf"]);
         let note = (
             "note",
             "there are multiple different versions of crate `leaf` in the dependency graph",
@@ -2914,18 +2940,11 @@ plain text line
                 "the trait bound `consumer::Marker: leaf::Trait` is not satisfied",
                 &[("note", "required by a bound in `need`"), note],
             ),
-            rustc_error_with_children(
-                Some("E0308"),
-                "mismatched types",
-                &[(
-                    "note",
-                    "perhaps two different versions of crate `leaf` are being used?",
-                )],
-            ),
         ];
         for line in cases {
             let stderr = [line.as_str(), &aborting()].join("\n");
-            let failure = environment_failure(&stderr, &supplied).expect("environment failure");
+            let failure =
+                environment_failure(&stderr, &direct, &graph).expect("environment failure");
             assert_eq!(
                 failure.cause,
                 CrateLoadCause::DuplicateCrate {
@@ -2934,6 +2953,32 @@ plain text line
                 }
             );
             assert!(failure.diagnostics.starts_with("error[E0"), "{failure:?}");
+        }
+
+        // Not rustc's note: the phrase inside another message (a fixture's
+        // own `compile_error!` output, say), or a crate lihaaf does not
+        // supply. Those stay the fixture's own diagnostics.
+        for children in [
+            [(
+                "note",
+                "the fixture says: there are multiple different versions of crate `leaf` here",
+            )],
+            [(
+                "note",
+                "there are multiple different versions of crate `elsewhere` in the dependency \
+                 graph",
+            )],
+        ] {
+            let stderr = [
+                rustc_error_with_children(Some("E0308"), "mismatched types", &children).as_str(),
+                &aborting(),
+            ]
+            .join("\n");
+            assert_eq!(
+                environment_failure(&stderr, &direct, &graph).map(|f| f.cause),
+                None,
+                "{children:?}"
+            );
         }
     }
 
@@ -2945,7 +2990,8 @@ plain text line
         let supplied = provided(&["consumer"]);
         let plain = "error: Failed to load argument file: IO Error: \
                      /t/lihaaf/args: No such file or directory (os error 2)\n";
-        let failure = environment_failure(plain, &supplied).expect("environment failure");
+        let failure =
+            environment_failure(plain, &supplied, &supplied).expect("environment failure");
         assert_eq!(failure.cause, CrateLoadCause::NoDiagnostic);
         assert_eq!(failure.diagnostics, plain, "the raw stderr is kept");
 
@@ -3015,7 +3061,7 @@ plain text line
             rustc_error(None, "aborting due to 3 previous errors"),
         ]
         .join("\n");
-        let failure = environment_failure(&stderr, &supplied).unwrap();
+        let failure = environment_failure(&stderr, &supplied, &supplied).unwrap();
         assert_eq!(
             failure.cause,
             CrateLoadCause::MissingCrate,
@@ -3321,6 +3367,7 @@ plain text line
                 path: PathBuf::from("/t/lihaaf/deps/libleaf-1.rlib"),
                 selection: None,
             }],
+            library_crates: vec!["leaf".into()],
             native_search_paths: vec!["native=/t/build/x/out".into()],
             native_library_dirs: vec![PathBuf::from("/t/build/x/out")],
         };

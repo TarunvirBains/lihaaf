@@ -1254,8 +1254,12 @@ Where:
     any other crate-locator error (E0460, E0461, E0462, E0464, E0514,
     E0519, E0523, E0786); or a missing `--extern` file;
   - an error carries rustc's note that two different builds of one
-    crate met ("there are multiple different versions of crate `x` in
-    the dependency graph"), whatever its error code. When an entry's
+    crate met — a child message starting "there are multiple different
+    versions of crate `x`" — for an `x` lihaaf supplies (an entry, a
+    library in the fixture dependency directory, the dylib, or a
+    standard-library crate), whatever its error code. The phrase inside
+    another message, or naming a crate lihaaf does not supply, stays the
+    fixture's own diagnostic. When an entry's
     `@<version>` chose the build of `x` fixtures received among several,
     the advice names that entry, the version it chose, and the other
     versions to choose instead; otherwise it suggests a fresh build;

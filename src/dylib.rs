@@ -505,6 +505,11 @@ pub struct FixtureDependencies {
     /// `--extern` with a native dependency needs them. Deduplicated, in
     /// package order.
     pub native_search_paths: Vec<String>,
+    /// The library crate names (rustc spelling) of every library in
+    /// [`Self::dependency_dir`] and of the dylib: every crate a fixture's
+    /// rustc can load from the build, which tells a duplicate of one of
+    /// them apart from a fixture's own diagnostic.
+    pub library_crates: Vec<String>,
     /// The native search directories (both sides) that lie inside the
     /// suite's target and build directories. They join the dynamic
     /// loader's search path of a fixture's rustc, as Cargo adds them for
@@ -809,10 +814,20 @@ impl DependencyArtifacts {
             .collect();
 
         let (native_search_paths, native_library_dirs) = self.native_search();
+        let mut library_crates: Vec<String> = self
+            .libraries
+            .iter()
+            .filter(|library| !library.fixture_files().is_empty())
+            .map(|library| library.crate_name.clone())
+            .chain(self.primary_names.iter().cloned())
+            .collect();
+        library_crates.sort();
+        library_crates.dedup();
         Ok(ResolvedDependencies {
             fixture: FixtureDependencies {
                 dependency_dir: Some(request.dir.to_path_buf()),
                 externs,
+                library_crates,
                 native_search_paths,
                 native_library_dirs,
             },
