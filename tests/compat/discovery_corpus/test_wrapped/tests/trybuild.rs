@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: pattern 3
+// Discovery-corpus fixture (§3.2.1): pattern 3
 // (`#[test]`-wrapped invocation with a local `let` binding). The
 // visitor descends into the `#[test]` body, records the
 // `let t = trybuild::TestCases::new();` binding, and matches the

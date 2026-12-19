@@ -1,4 +1,4 @@
-//! Integration smoke test for the §5 pilot-gate logic (Phase 10).
+//! Integration smoke test for the §5 pilot-gate logic.
 //!
 //! Exercises [`lihaaf::compat_check_gate`] / [`lihaaf::compat_parse_baseline`] /
 //! [`lihaaf::compat_load_baseline`] through the `#[doc(hidden)]`
@@ -16,9 +16,9 @@
 //! Spec references:
 //! - `docs/compatibility-plan.md:239-244` — the four field groups the
 //!   gate reads.
-//! - `docs/superpowers/plans/2026-05-13-compat-mode-implementation-plan.md`
-//!   Phase 10 — locked decisions about baseline.toml location, gate
-//!   placement, and the dry-run shape.
+//! - `compat/baseline.toml` and `.github/workflows/lihaaf-compat-gate.yml`
+//!   — where the baseline lives, where the gate runs, and its dry-run
+//!   shape.
 
 use std::collections::BTreeMap;
 use std::path::Path;

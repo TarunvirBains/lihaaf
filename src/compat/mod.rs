@@ -14,7 +14,7 @@
 //! removes registered transient paths.
 //!
 //! Adopters opt in via `cargo lihaaf --compat --compat-root <DIR>
-//! --compat-report <PATH>`. The Rust API is not part of the v0.1
+//! --compat-report <PATH>`. The Rust API is not part of the
 //! stability contract; treat `pub fn run` as private.
 
 pub(crate) mod baseline;
@@ -153,9 +153,8 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // inner-session struct would be significantly more invasive —
     // every call site of
     // `discovery::collect` would need a second path argument, and the
-    // existing v0.1 surface only exposes one root. Approach A keeps
-    // the §3.2.3 invariants while landing the GA fix in the smallest
-    // possible change.
+    // session surface only exposes one root. Approach A keeps the
+    // §3.2.3 invariants with the smallest possible change.
     // Fixture conversion + discovery anchor on `member_root`
     // (per §3.1.bis routing table). The overlay is staged at
     // `<member_root>/target/lihaaf-overlay/`; converted fixtures live
@@ -363,7 +362,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
 ///
 /// 1. **`--compat-manifest` wins.** When the adopter passes
 ///    `--compat-manifest`, both roots collapse to the manifest's
-///    parent dir. This is the v0.1 escape hatch — bypasses workspace
+///    parent dir. This is the escape hatch — bypasses workspace
 ///    resolution entirely. (`--package` and `--compat-manifest` are
 ///    mutually exclusive per `Cli::validate_mode_consistency`.)
 ///
@@ -375,7 +374,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
 /// 3. **`--package` supplied: dual-root resolver.** The default
 ///    manifest at `<compat_root>/Cargo.toml` MUST be a virtual
 ///    workspace root (declares `[workspace]` without `[package]` per
-///    v0.1.0 scope; see §1 / §11.11). The resolver
+///    the supported shape; see §1 / §11.11). The resolver
 ///    [`overlay::resolve_workspace_member_manifest`] verifies the
 ///    shape and walks `[workspace.members]` to find the member whose
 ///    `[package].name == args.compat_package`. The resolver returns
@@ -481,7 +480,7 @@ fn build_inner_cli(args: &cli::CompatArgs, overlay_manifest: &Path) -> crate::cl
         compat_filter: Vec::new(),
         compat_manifest: None,
         // `--package` is a compat-mode-only outer flag (per #53); the
-        // inner session sees a v0.1 surface and the field is always
+        // inner session sees the normal surface and the field is always
         // `None` here. The compat driver has already used the field to
         // resolve the member manifest; the inner session does not
         // re-consume it.
@@ -902,7 +901,7 @@ mod tests {
              NormalizationContext.compat_short_cargo is true",
         );
         // And the outer compat flag must be cleared on the inner Cli —
-        // the inner session is a regular v0.1 run that happens to have
+        // the inner session is a regular run that happens to have
         // the compat normalizer flag set.
         assert!(
             !inner.compat,

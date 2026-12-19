@@ -1,10 +1,10 @@
-//! Phase 9 of compat mode (§3.4 of `docs/compatibility-plan.md`) —
-//! integration tests for the active-toolchain capture entry point.
+//! Compat mode's active-toolchain capture (§3.4 of
+//! `docs/compatibility-plan.md`) — integration tests for its entry point.
 //!
 //! Each test in this file reaches `lihaaf::compat_capture_active_toolchain`
 //! (and the `_with_program` variant) through the `#[doc(hidden)]`
 //! re-exports declared in `src/lib.rs`. The re-exports exist exclusively
-//! for this test crate (and for the Phase 10 driver wire-up). The
+//! for this test crate (and for the compat driver). The
 //! supported entry to compat mode is `cargo lihaaf --compat`, not the
 //! Rust API.
 //!

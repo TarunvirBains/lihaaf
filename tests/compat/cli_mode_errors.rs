@@ -8,12 +8,12 @@
 //! - For "non-compat run rejects `--compat-*` flags": exit code is 2
 //!   (clap-style usage error) and stderr names the offending flag plus
 //!   the `--compat` prerequisite.
-//! - For "compat run rejects shadowed v0.1 flags" (`--filter`,
+//! - For "compat run rejects shadowed normal-mode flags" (`--filter`,
 //!   `--manifest-path`): exit code is 2 and stderr names the
 //!   `--compat-*` replacement.
 //! - For "compat run requires `--compat-*` flags": exit code is 2 and
 //!   stderr names the missing required flag.
-//! - For `non_compat_run_unchanged`: a fully-formed v0.1 invocation
+//! - For `non_compat_run_unchanged`: a fully-formed normal-mode invocation
 //!   reaches the non-compat session path (does NOT trip the mode-error
 //!   validator). Because the synthetic manifest path is non-existent,
 //!   the run fails at config-loading with the CONFIG_INVALID exit code,
@@ -210,7 +210,7 @@ fn compat_run_accepts_pass_through_flags() {
     // (because the test passes `--compat-root .`), and the parallel
     // fan-out can exhaust constrained hosts. The assertion now operates
     // at the CLI parser layer: a
-    // fully-formed compat invocation including every v0.1
+    // fully-formed compat invocation including every normal-mode
     // pass-through flag must parse cleanly AND survive the
     // mode-consistency validator. That is the behavior the test
     // originally cared about; the full-driver integration belongs in
@@ -387,7 +387,7 @@ fn rust_api_run_refuses_a_compat_command_line() {
 
 #[test]
 fn non_compat_run_unchanged() {
-    // The v0.1 surface — `--filter` plus `--manifest-path` — must
+    // The normal surface — `--filter` plus `--manifest-path` — must
     // parse cleanly when `--compat` is NOT set. The synthetic manifest
     // path does not exist; the run will fail at config-loading with a
     // session-level outcome (exit 64 = CONFIG_INVALID), but the

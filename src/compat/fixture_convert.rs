@@ -65,8 +65,8 @@ use crate::error::Error;
 // in-tree compat driver (which only reads `dest_path`), but the
 // `#[doc(hidden)]` re-export makes the full struct available to
 // integration tests and out-of-tree CI runners. Kept on the struct so
-// downstream envelope-consumers and the v0.2 "join per-fixture
-// verdicts" surface have the data they need without a re-walk.
+// downstream envelope-consumers and any surface that joins per-fixture
+// verdicts have the data they need without a re-walk.
 #[allow(dead_code)]
 pub struct ConvertedFixture {
     /// Absolute path to the original trybuild fixture (the
@@ -80,7 +80,7 @@ pub struct ConvertedFixture {
     /// have one; compile_pass typically do not.
     pub dest_stderr: Option<PathBuf>,
     /// Pass / compile_fail classification, preserved from the discovery
-    /// output so the v0.1 [`crate::discovery`] walker can re-classify
+    /// output so the [`crate::discovery`] walker can re-classify
     /// the copied fixture against its parent directory's name
     /// (`compile_pass/` vs `compile_fail/`) without re-running the syn
     /// visitor.

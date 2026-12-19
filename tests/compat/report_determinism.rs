@@ -4,7 +4,7 @@
 //! `#[doc(hidden)]` re-exports declared in `src/lib.rs`
 //! (`lihaaf::CompatEnvelope`, `lihaaf::compat_write_envelope`, etc.).
 //! The re-exports exist exclusively for this test crate (and for the
-//! `cargo-lihaaf` binary). The v0.1 supported entry to compat mode is
+//! `cargo-lihaaf` binary). The supported entry to compat mode is
 //! `cargo lihaaf --compat`, not the Rust API.
 //!
 //! ## The contract under test
@@ -48,7 +48,7 @@
 //!   migration, or if the mode literal is renamed.
 //! - `additive_field_evolution_compatibility`: bites if a `#[serde(...)]`
 //!   attribute is added that flips `deny_unknown_fields` on, which
-//!   would break v0.2 forward-compatibility.
+//!   would break forward-compatibility with additive fields.
 //! - `gate_fields_present`: bites if a refactor renames or removes a
 //!   field the §5 CI gate reads, silently breaking the pilot gate.
 //! - `field_declaration_order_matches_on_disk_layout`: bites if
@@ -189,9 +189,10 @@ fn envelope_round_trips_through_disk() {
 /// outside the timing fields.
 ///
 /// Synthesizes both envelopes from the same fixture rather than
-/// re-running compat mode end-to-end — the real-cargo run is Phase 10
-/// work. Phase 8's contract is "the serializer is deterministic
-/// modulo `dur_ms`", which this test verifies by construction.
+/// re-running compat mode end-to-end — the real-cargo run is covered
+/// elsewhere. The envelope writer's contract is "the serializer is
+/// deterministic modulo `dur_ms`", which this test verifies by
+/// construction.
 #[test]
 fn two_runs_byte_equal_modulo_dur_ms() {
     let mut first = empty_envelope();
@@ -481,7 +482,7 @@ fn paths_are_repo_relative_forward_slash() {
     }
 }
 
-/// Test 8 — `schema_version` is exactly `1` in v0.1. Pins the value
+/// Test 8 — `schema_version` is exactly `1`. Pins the value
 /// so a refactor that bumps the schema without a documented migration
 /// path is caught.
 #[test]
@@ -497,7 +498,7 @@ fn schema_version_is_one() {
     );
 }
 
-/// Test 9 — `mode` is exactly `"compat"` in v0.1. Reserved literal for
+/// Test 9 — `mode` is exactly `"compat"`. Reserved literal for
 /// the §3.3 schema; a rename would break every downstream consumer.
 #[test]
 fn mode_is_compat() {
@@ -512,11 +513,11 @@ fn mode_is_compat() {
     );
 }
 
-/// Test 10 — additive field evolution: a JSON document with a v0.2-style
-/// unknown field must deserialize back into the v0.1 struct without
+/// Test 10 — additive field evolution: a JSON document with an
+/// unknown field must deserialize back into the current struct without
 /// error. This is the cross-version compatibility invariant the spec
-/// guarantees so v0.1 consumers (CI gate scripts, dashboards) keep
-/// working against v0.2 envelopes that add new fields.
+/// guarantees so consumers (CI gate scripts, dashboards) keep working
+/// against envelopes that add new fields.
 #[test]
 fn additive_field_evolution_compatibility() {
     let mut env = empty_envelope();
@@ -535,12 +536,11 @@ fn additive_field_evolution_compatibility() {
         "injection-anchor sanity check: the replace must change the text"
     );
 
-    // Deserializing the injected JSON via the v0.1 struct must
+    // Deserializing the injected JSON via the current struct must
     // succeed — serde's default policy ignores unknown fields, and
     // the envelope does NOT opt into `deny_unknown_fields`.
-    let parsed: CompatEnvelope = serde_json::from_str(&injected_text).expect(
-        "v0.1 struct must tolerate unknown future-v0.2 fields (no deny_unknown_fields opt-in)",
-    );
+    let parsed: CompatEnvelope = serde_json::from_str(&injected_text)
+        .expect("the struct must tolerate unknown added fields (no deny_unknown_fields opt-in)");
     assert_eq!(
         parsed.schema_version, 1,
         "known fields must still parse around the injected unknown field"
@@ -674,9 +674,8 @@ fn field_declaration_order_matches_on_disk_layout() {
 /// types. The cleanup module produces absolute [`PathBuf`] entries
 /// with a typed classification enum; the §3.3 envelope needs
 /// repo-relative forward-slash strings with a stringly-typed class
-/// field for v0.2-additive evolution. Phase 9 wires the conversion
-/// into `compat::run`; this test pins the conversion contract until
-/// then.
+/// field, so classes can be added without a schema change.
+/// `compat::run` uses the conversion; this test pins its contract.
 ///
 /// The four enum variants are checked explicitly so a renamed variant
 /// would fail compilation here rather than silently producing

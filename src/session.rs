@@ -1248,7 +1248,7 @@ mod tests {
     /// Helper: build a `Cli` with every flag in its non-compat default
     /// posture, then let each test override the specific fields it
     /// cares about. Keeps unit tests insulated from purely-additive
-    /// struct extensions (Phase 1 compat-mode fields, etc.).
+    /// struct extensions (the compat-mode fields, etc.).
     fn default_test_cli() -> Cli {
         Cli {
             bless: false,

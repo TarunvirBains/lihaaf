@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: `use ... as ...` aliases
+// Discovery-corpus fixture (§3.2.1): `use ... as ...` aliases
 // are NOT syntactically recognized (Q6 locked decision). The visitor
 // must surface a `discovery_unrecognized` entry rather than treating
 // `Foo` as `trybuild::TestCases`. Adopters with `use` aliases must

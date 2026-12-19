@@ -36,7 +36,7 @@
 //! Adopters who run lihaaf
 //! without rustup installed (e.g. distro rustc, custom CI images) must
 //! still produce a parseable envelope. The rustc release line is what
-//! the v0.1 freshness machinery already captures (see
+//! the freshness machinery already captures (see
 //! `crate::toolchain::Toolchain::release_line`), so the fallback adds
 //! zero new subprocess shape.
 
@@ -68,7 +68,7 @@ use crate::error::Error;
 /// Returns the propagated [`Error`] from `crate::toolchain::capture`
 /// only when BOTH rustup subprocess and rustc subprocess fail — the
 /// caller's environment has neither toolchain manager available, which
-/// is fatal at the v0.1 freshness layer regardless of compat mode.
+/// is fatal at the freshness layer regardless of compat mode.
 pub fn capture_active_toolchain(compat_root: &Path) -> Result<String, Error> {
     capture_with_program("rustup", compat_root)
 }

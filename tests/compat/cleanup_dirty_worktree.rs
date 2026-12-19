@@ -46,7 +46,7 @@
 //!   rule.
 //! - `keep_output_converts_cleaned_to_kept` would fail if the
 //!   `--keep-output` flag mistakenly cleaned anyway, violating §8.2 of
-//!   the v0.1 spec.
+//!   the spec.
 //! - `drop_runs_cleanup_on_panic` is the safety-net acid test: if Drop
 //!   ever stopped cleaning, a panicked compat run would leak residue.
 
@@ -373,7 +373,7 @@ fn untracked_unignored_path_classified_cleaned_and_removed() {
 /// **`--keep-output` converts `Cleaned` to `Kept` and preserves the
 /// path on disk.**
 ///
-/// Mirrors v0.1 spec §8.2 ("preserve all generated paths for local
+/// Mirrors spec §8.2 ("preserve all generated paths for local
 /// debugging"). The classification still records the residue so the
 /// §3.3 envelope can list it.
 ///
@@ -413,7 +413,7 @@ fn keep_output_converts_cleaned_to_kept() {
 
 /// **Directory trees are recursively cleaned.**
 ///
-/// Phase 6 will produce `target/lihaaf-compat-converted/` as a
+/// Fixture conversion produces `target/lihaaf-compat-converted/` as a
 /// directory of converted fixture trees. Removal via
 /// `std::fs::remove_dir_all` is the contract the cleanup module
 /// promises.
@@ -696,7 +696,7 @@ fn cleanup_continues_after_individual_path_failure() {
 
 /// **Multiple paths in one guard sort deterministically.**
 ///
-/// The §3.3 envelope writer (Phase 8) reads `finalize`'s returned
+/// The §3.3 envelope writer reads `finalize`'s returned
 /// list and renders it into JSON. Two runs from identical input must
 /// produce byte-identical envelopes, which requires the cleanup
 /// result to be sorted by path.

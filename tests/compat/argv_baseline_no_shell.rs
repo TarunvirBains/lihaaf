@@ -9,7 +9,7 @@
 //! All tests reach [`lihaaf::compat_baseline_run`] through the
 //! `#[doc(hidden)]` re-exports in `src/lib.rs`. Those re-exports exist
 //! exclusively for this test crate and the cargo-lihaaf binary; the
-//! v0.1 supported entry to compat mode is `cargo lihaaf --compat`,
+//! supported entry to compat mode is `cargo lihaaf --compat`,
 //! not the Rust API.
 //!
 //! ## Why every test is hermetic
@@ -182,7 +182,7 @@ fn argv_zero_is_program_not_a_shell_command_line() {
 /// `cargo --version` succeeds because the spawned child inherits the
 /// parent process's PATH (so `cargo` resolves) and other environment.
 /// This is the minimum-viable "the child can find its tools"
-/// assertion that Phase 4+ depends on (the real baseline `cargo test`
+/// assertion that the per-fixture baseline depends on (the real baseline `cargo test`
 /// will not work otherwise).
 #[test]
 fn child_inherits_parent_env_by_default() {
@@ -266,23 +266,23 @@ fn non_zero_exit_propagated_to_result() {
         result.exit_code
     );
 
-    // Phase 3 invariant: `pass` and `fail` stay `None`; `unknown_count`
-    // stays `0`. Phase 4 wires the conservative parser that flips
-    // these. If a refactor populates these fields prematurely the
+    // Coarse-baseline invariant: `pass` and `fail` stay `None`;
+    // `unknown_count` stays `0`. Only the per-fixture baseline runs the
+    // conservative parser that fills these. If a refactor populates these fields prematurely the
     // assertion bites.
     assert!(
         result.pass.is_none(),
-        "Phase 3 must not populate `pass`; got Some({:?})",
+        "the coarse baseline must not populate `pass`; got Some({:?})",
         result.pass
     );
     assert!(
         result.fail.is_none(),
-        "Phase 3 must not populate `fail`; got Some({:?})",
+        "the coarse baseline must not populate `fail`; got Some({:?})",
         result.fail
     );
     assert_eq!(
         result.unknown_count, 0,
-        "Phase 3 must keep `unknown_count` at 0 until Phase 4 wires fixture-level parsing"
+        "the coarse baseline must keep `unknown_count` at 0; only the per-fixture baseline parses"
     );
 
     // Sidecar must reflect the same exit code so adopters reading the

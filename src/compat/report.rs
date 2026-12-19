@@ -58,8 +58,8 @@
 //!    `field_declaration_order_matches_on_disk_layout` integration test
 //!    (in `tests/compat/report_determinism.rs`) asserts this empirically
 //!    so the test bites if the behavior ever changes.
-//! 3. **`mismatch_type` / `error_type` are stringly-typed.** Lets v0.2
-//!    add new types without a `schema_version` bump; v0.1 consumers
+//! 3. **`mismatch_type` / `error_type` are stringly-typed.** New types
+//!    can be added without a `schema_version` bump; consumers
 //!    parse known string values and skip unknowns. The corresponding
 //!    Rust enums are intentionally NOT introduced — the spec calls
 //!    out a small finite set today, but the envelope's value space is
@@ -81,7 +81,8 @@
 //!    type carries an absolute [`std::path::PathBuf`] and a non-`Serialize`
 //!    classification enum; the envelope-side type carries a
 //!    repo-relative forward-slash `String` path and a string-valued
-//!    class for additive v0.2 evolution. [`generated_path_from_cleanup`]
+//!    class, so classes can be added without a schema change.
+//!    [`generated_path_from_cleanup`]
 //!    converts between the two — the driver calls this after the
 //!    cleanup guard finalizes, before envelope construction.
 
@@ -106,7 +107,7 @@ pub struct CompatEnvelope {
     /// Integer envelope schema version. Currently `1`. Breaking changes
     /// increment; additive fields do not.
     pub schema_version: u32,
-    /// Always `"compat"` for v0.1. Reserved for future mode-style
+    /// Always `"compat"`. Reserved for other mode-style
     /// variants (e.g. a `"strict"` mode that tightens conservatism).
     pub mode: String,
     /// Crate name from the upstream `[package].name` (read out of the
@@ -202,8 +203,8 @@ pub struct LihaafCounts {
     pub dur_ms: u64,
     /// Rustc identity at the dispatch time, captured per §3.4. The same
     /// value lands in [`CompatEnvelope::toolchain`]; duplicated here so
-    /// future v0.2 work that records mid-session toolchain mutation has
-    /// a per-side field to populate without changing the schema.
+    /// recording a mid-session toolchain change would have a per-side
+    /// field to populate without changing the schema.
     pub toolchain: String,
 }
 
@@ -218,8 +219,8 @@ pub struct MismatchExample {
     /// Stringly-typed mismatch kind. Known values:
     /// `"baseline_only_fail"`, `"lihaaf_only_fail"`, `"verdict_mismatch"`,
     /// `"snapshot_mismatch"` (subtype `"non_span_path_rewrite"` is
-    /// possible), `"infra_error"`. v0.2 may add new values; v0.1
-    /// consumers skip unknowns.
+    /// possible), `"infra_error"`. New values may be added; consumers
+    /// skip unknowns.
     pub mismatch_type: String,
     /// Human-readable detail surfaced to the operator.
     pub notes: String,
@@ -238,8 +239,8 @@ pub struct EnvelopeError {
     /// Stringly-typed error kind. Known values:
     /// `"discovery_unrecognized"`, `"toolchain_drift"`,
     /// `"manifest_overlay_failed"`, `"overlay_serializer_drift"`,
-    /// `"baseline_unknown"`, `"snapshot_mismatch"`. v0.2 may add new
-    /// values; v0.1 consumers skip unknowns. Tiebreak sort key after
+    /// `"baseline_unknown"`, `"snapshot_mismatch"`. New values may be
+    /// added; consumers skip unknowns. Tiebreak sort key after
     /// `(file, line)`.
     pub error_type: String,
     /// Repo-relative forward-slash fixture path, when the error has
@@ -287,7 +288,7 @@ pub struct GeneratedPath {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OverlayMetadata {
     /// `true` when the overlay was materialized this run. Always
-    /// `true` in v0.1 because the driver always generates a sibling
+    /// `true` because the driver always generates a sibling
     /// overlay; reserved for a future `--no-overlay` debug flag.
     pub generated: bool,
     /// Comments scraped from the upstream `Cargo.toml`'s source text.
@@ -312,7 +313,8 @@ pub struct OverlayMetadata {
 /// old absolute fallback.
 ///
 /// The cleanup-side classification enum is stringified to its
-/// lower-case discriminant name for v0.2-additive evolution. See the
+/// lower-case discriminant name, so classes can be added without a
+/// schema change. See the
 /// `class` field documentation on [`GeneratedPath`] for the known
 /// value set.
 pub fn generated_path_from_cleanup(
@@ -441,7 +443,7 @@ pub fn canonicalize(envelope: &mut CompatEnvelope) {
 ///    serialize in declaration order; the `preserve_order` feature on
 ///    `serde_json` keeps `Map<String, Value>` insertion order stable
 ///    (no maps appear in this schema today, but the feature is enabled
-///    for forward-compatibility with additive v0.2 fields).
+///    so fields added later keep a stable order).
 /// 3. Append a trailing `\n` so `cat` output reads cleanly and
 ///    line-oriented diff tools do not flag a missing final newline.
 /// 4. Atomic write through the crate-internal `util::write_file_atomic`

@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: `type` aliases of
+// Discovery-corpus fixture (§3.2.1): `type` aliases of
 // `trybuild::TestCases` are NOT auto-recognized. The visitor emits a
 // `discovery_unrecognized` entry naming the alias so the operator can
 // either register the originating path via `--compat-trybuild-macro`

@@ -26,7 +26,7 @@
 //! Every entry point is reached through `#[doc(hidden)]` re-exports in
 //! `src/lib.rs` (`compat_parse_libtest_output`, `CompatFixtureId`, etc.).
 //! Those re-exports exist exclusively for this test crate and the
-//! `cargo-lihaaf` binary; the v0.1 supported entry to compat mode is
+//! `cargo-lihaaf` binary; the supported entry to compat mode is
 //! `cargo lihaaf --compat`, not the Rust API.
 //!
 //! ## Why every test is hermetic
@@ -277,7 +277,7 @@ fn unrecognized_libtest_line_counts_unknown_even_when_pass() {
 
 /// **Mixed correlation acceptance test.** Multiple recognized
 /// fixtures, mixed verdict shapes, plus some unrecognized lines.
-/// This is the integration shape the v0.1 pilot gate will see.
+/// This is the integration shape the pilot gate sees.
 #[test]
 fn mixed_recognized_and_unrecognized_partitions_correctly() {
     let recognized = vec![
@@ -315,7 +315,7 @@ fn mixed_recognized_and_unrecognized_partitions_correctly() {
 
 /// `mismatch_entries` is sorted by fixture in forward-slash ASCII
 /// byte order. Tests that insert in reverse order produce sorted
-/// output — the Phase 8 envelope writer relies on this so its
+/// output — the §3.3 envelope writer relies on this so its
 /// `mismatch_examples` sort is a no-op.
 #[test]
 fn mismatch_entries_sorted_for_determinism() {

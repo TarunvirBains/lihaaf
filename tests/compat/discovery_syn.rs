@@ -1,5 +1,5 @@
-//! Phase 6 of compat mode — §3.2.1 fixture-invocation discovery
-//! integration tests.
+//! Compat mode's §3.2.1 fixture-invocation discovery — integration
+//! tests.
 //!
 //! Every test in this file calls into [`lihaaf::compat_discover`]
 //! (declared as a `#[doc(hidden)]` re-export in `src/lib.rs`). The
@@ -534,7 +534,7 @@ fn ui() {\n\
 /// types `::trybuild::TestCases::new()` at the call site, the matcher
 /// declines because `leading_colon.is_some()`.
 ///
-/// This test documents the v0.1 limitation rather than working around
+/// This test documents the limitation rather than working around
 /// it; the doc-comment fix removes the "register via flag" advice that
 /// implied a workaround existed.
 #[test]
@@ -555,7 +555,7 @@ fn ui() {\n\
 
     // Registering the absolute form via the flag does NOT make the
     // call site recognizable. The matcher's `leading_colon.is_some()`
-    // check is the v0.1-locked behavior; the doc comment used to
+    // check is the locked behavior; the doc comment used to
     // suggest this flag invocation as an escape hatch, but it does
     // not work.
     let aliases = vec!["::trybuild::TestCases".to_string()];
@@ -832,7 +832,7 @@ fn ui() {\n\
     let out = discover(&crate_root, &[]).expect("discover succeeds");
     assert!(
         out.fixtures.is_empty(),
-        "`**` patterns must not produce fixtures in v0.1; got {:?}",
+        "`**` patterns must not produce fixtures; got {:?}",
         out.fixtures
             .iter()
             .map(|f| f.relative_path.as_str())

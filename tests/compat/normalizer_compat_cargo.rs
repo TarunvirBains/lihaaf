@@ -35,7 +35,7 @@ fn ctx_compat() -> NormalizationContext {
     }
 }
 
-/// Build a v0.1-stable context with `compat_short_cargo = false`.
+/// Build a normal-mode context with `compat_short_cargo = false`.
 /// Identical shape to `ctx_compat` apart from the flag.
 fn ctx_non_compat() -> NormalizationContext {
     NormalizationContext {

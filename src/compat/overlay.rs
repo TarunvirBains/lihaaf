@@ -221,7 +221,7 @@
 //!
 //! **Workspace-member entry via `--package`.** When the
 //! adopter supplies `--package <pkg>` and `--compat-root` is a virtual
-//! workspace root (per the v0.1.0 scope; see compat plan §3.2.3), the
+//! workspace root (the supported shape; see compat plan §3.2.3), the
 //! resolver ([`resolve_workspace_member_manifest`]) maps `<pkg>` to
 //! the member's manifest path. The materializer takes a
 //! [`WorkspaceMemberContext`] parameter and:
@@ -285,7 +285,7 @@ use crate::util;
 pub(crate) struct DualRoot {
     /// Workspace-root directory. The dir passed via `--compat-root`. For
     /// `--package` invocations this MUST be a virtual workspace root
-    /// (per the v0.1.0 §1 scope). For non-`--package` invocations this
+    /// (the §1 scope). For non-`--package` invocations this
     /// equals `member_root`.
     pub(crate) workspace_root: PathBuf,
     /// Workspace-root manifest path. `<workspace_root>/Cargo.toml` (or
@@ -353,7 +353,7 @@ pub struct WorkspaceMemberContext {
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the crate
 /// root can `#[doc(hidden)]` re-export this for the test crate. Not
-/// part of any v0.1 stability contract.
+/// part of any stability contract.
 #[derive(Debug)]
 pub struct OverlayPlan {
     /// Path to the upstream `Cargo.toml` the overlay was derived from.
@@ -403,7 +403,7 @@ pub struct OverlayPlan {
 /// Constructed by the compat driver after it has resolved the crate
 /// name + converted-fixtures directory; passed to
 /// [`materialize_overlay_with_metadata`]. The fields map 1:1 to the
-/// keys the v0.1 [`crate::config::Config`] loader expects.
+/// keys the [`crate::config::Config`] loader expects.
 #[derive(Debug, Clone)]
 pub struct SyntheticMetadata {
     /// `dylib_crate` — the workspace-member crate name. The compat
@@ -411,7 +411,7 @@ pub struct SyntheticMetadata {
     pub dylib_crate: String,
     /// `extern_crates` — list of `--extern` names handed to per-fixture
     /// rustc. The compat driver always sets this to `[dylib_crate]`;
-    /// the v0.1 config loader enforces `extern_crates[0] == dylib_crate`
+    /// the config loader enforces `extern_crates[0] == dylib_crate`
     /// anyway.
     pub extern_crates: Vec<String>,
     /// `fixture_dirs` — list of directories to walk for fixtures. The
@@ -432,11 +432,11 @@ pub struct SyntheticMetadata {
     /// default suppresses that noise preemptively so the toolchain
     /// shift is uneventful.
     ///
-    /// This default does NOT address the v0.1-active default-on lints
+    /// This default does NOT address the active default-on lints
     /// (`unused_imports`, `dead_code`, etc.) that fire under bare
     /// rustc today. Adopters that hit those add the relevant entries
     /// to their own fork's
-    /// `[package.metadata.lihaaf].allow_lints` via the v0.1 TOML path.
+    /// `[package.metadata.lihaaf].allow_lints` via the normal TOML path.
     ///
     /// To override (e.g. add more lints, or empty for diagnostic
     /// debugging), the compat-driver caller passes a custom list when
@@ -471,7 +471,7 @@ pub(crate) fn compat_default_synthetic_metadata(
         fixture_dirs,
         // Forward-only insurance: suppresses `unexpected_cfgs` noise for
         // compat-mode pilots once `--check-cfg` becomes active (either via
-        // lihaaf or a future rustc default). Under v0.1.0 today this is a
+        // lihaaf or a future rustc default). Today this is a
         // no-op — the lint is `--check-cfg`-gated and lihaaf does not pass
         // that flag (verified worker.rs:916-919, 929-972). See
         // `SyntheticMetadata.allow_lints` rustdoc for the full rationale.
@@ -506,14 +506,14 @@ pub fn materialize_overlay(upstream_manifest_path: &Path) -> Result<OverlayPlan,
 /// When `synthetic_metadata` is `Some`, the table is spliced into the
 /// parsed `package.metadata.lihaaf` location BEFORE the canonical
 /// serializer runs, so the on-disk overlay carries the metadata block
-/// the v0.1 [`crate::config::load`] entry needs to drive a compat-mode
+/// the [`crate::config::load`] entry needs to drive a compat-mode
 /// inner session.
 ///
 /// **Conflict policy.** If the upstream `Cargo.toml` already has a
 /// `[package.metadata.lihaaf]` table, the synthetic metadata is
 /// OVERWRITTEN with the synthetic values: compat mode owns the
 /// inner-session config; an existing metadata block in a pilot fork
-/// would have been written under v0.1 semantics that may not match
+/// would have been written under the normal semantics, which may not match
 /// the compat-driver-synthesized `fixture_dirs` path under
 /// `<compat_root>/target/lihaaf-compat-converted/`.
 ///
@@ -1483,7 +1483,7 @@ fn manifest_has_inheritance_reference(
 ///    (`[package]` only), workspace-member (no local `[workspace]`),
 ///    package+workspace (both `[package]` AND `[workspace]`) — REJECT
 ///    with a directed diagnostic per §4.3 step 2 / step 2.5. The
-///    package+workspace shape is out of scope for v0.1.0 (see plan
+///    package+workspace shape is not supported (see plan
 ///    §1 / §11.11).
 /// 3. Read `[workspace.members]` (REJECT if absent / non-array).
 /// 4. Read `[workspace.exclude]` (optional); each entry is parsed by
@@ -1585,7 +1585,7 @@ pub fn resolve_workspace_member_manifest(
         })?;
 
     // Step 2 + 2.5 — verify workspace-root shape (virtual workspace
-    // only per v0.1.0 §1 scope; package+workspace REJECT).
+    // only, per the §1 scope; package+workspace REJECT).
     if !is_workspace_root_manifest(&value) {
         return Err(Error::Cli {
             clap_exit_code: 2,
@@ -2342,14 +2342,14 @@ fn apply_workspace_member_inheritance(
 ///
 /// Creates the `[package]` and `[package.metadata]` parent tables as
 /// needed; replaces any pre-existing `[package.metadata.lihaaf]` entry
-/// in full (the v0.1 config loader treats the table as a single typed
+/// in full (the config loader treats the table as a single typed
 /// bundle, so partial merging would produce undefined behavior when the
 /// adopter's pre-existing table has different `extern_crates` or
 /// `fixture_dirs`).
 ///
 /// The inserted values are typed: `dylib_crate` is a string,
 /// `extern_crates` is an array of strings, `fixture_dirs` is an array of
-/// strings. These match the v0.1 [`crate::config::RawMetadata`] schema.
+/// strings. These match the [`crate::config::RawMetadata`] schema.
 ///
 /// # Errors (workspace-member support non-table rejection)
 ///
@@ -3991,7 +3991,7 @@ pub(crate) fn canonicalize_crate_type(
 /// this slice) is sorted alphabetically when serialized.
 ///
 /// This list is intentionally hardcoded; a configuration option would
-/// expand the v0.1 surface for no adopter benefit.
+/// expand the configuration surface for no adopter benefit.
 pub(crate) fn canonical_key_order() -> &'static [&'static str] {
     &[
         "package",
@@ -8123,10 +8123,10 @@ demo = { path = "." }
         drop(tmp2);
     }
 
-    /// Per §1 v0.1.0 scope: package+workspace root manifests (declaring
+    /// Per the §1 scope: package+workspace root manifests (declaring
     /// both `[package]` AND `[workspace]`) are rejected with a directed
-    /// diagnostic. The v0.2 follow-up issue (per §11.11) will design
-    /// the policy for that shape.
+    /// diagnostic; §11.11 records that the policy for that shape is
+    /// not designed.
     #[test]
     fn resolver_rejects_package_plus_workspace_root_per_v01_scope() {
         let tmp = tempfile::tempdir().expect("tempdir for package+workspace test");

@@ -19,13 +19,13 @@
 //! (dylib build), re-copy, re-validate, then proceed. No 'try anyway'
 //! fallback."
 //!
-//! In practice — and per the dispatch-orchestrator brief — v0.1 hard-
-//! fails with a diagnostic similar in shape to the policy `TOOLCHAIN_DRIFT`
-//! rather than attempting a mid-session rebuild. The mid-session
-//! rebuild is anchored deferral: it requires re-issuing the dylib
-//! build under whatever rustc is currently active, re-copying, and
-//! re-validating every in-flight worker; safer to refuse and let the
-//! adopter re-run the session against the now-current toolchain.
+//! In practice lihaaf hard-fails with a diagnostic similar in shape to
+//! the policy `TOOLCHAIN_DRIFT` rather than attempting a mid-session
+//! rebuild. A mid-session rebuild is not implemented: it requires
+//! re-issuing the dylib build under whatever rustc is currently active,
+//! re-copying, and re-validating every in-flight worker; safer to refuse
+//! and let the adopter re-run the session against the now-current
+//! toolchain.
 //!
 //! ## Why per-dispatch and not per-session
 //!

@@ -130,7 +130,7 @@ impl fmt::Display for RelativePathError {
 
 /// Render an out-of-base path without an absolute prefix.
 ///
-/// v0.1 compat envelopes are Linux-only, but this still routes through
+/// Compat envelopes are produced on Linux, but this still routes through
 /// [`to_forward_slash`] so the fallback is stable if a backslash-bearing
 /// diagnostic path reaches this boundary.
 pub fn non_absolute_outside_base_path(path: &Path) -> String {

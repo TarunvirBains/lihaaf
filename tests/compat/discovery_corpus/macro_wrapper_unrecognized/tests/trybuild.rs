@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: a macro invocation that
+// Discovery-corpus fixture (§3.2.1): a macro invocation that
 // would expand to a `TestCases::new().pass(...)` chain at compile time.
 // The discovery walk operates on the source AST, not on the
 // post-expansion token tree, so the call is NOT recognized — the

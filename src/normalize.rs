@@ -294,8 +294,8 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
     push_path(&mut substitutions, fixture_dir, "$DIR");
     push_path(&mut substitutions, &ctx.workspace_root, "$WORKSPACE");
     push_path(&mut substitutions, &ctx.sysroot, "$RUST");
-    // The `$CARGO/registry` literal substitution is only pushed in v0.1
-    // stable mode. In compat mode (§3.2.2) the registry rewrite runs as
+    // The `$CARGO/registry` literal substitution is only pushed in the
+    // normal (non-compat) mode. In compat mode (§3.2.2) the registry rewrite runs as
     // a structural post-pass — see `rewrite_cargo_short` below — because
     // the trybuild short form `$CARGO/<crate>-<ver>/<rest>` requires
     // hash-shape recognition that does not fit the literal-prefix loop.
@@ -1621,7 +1621,7 @@ error: aborting due to 1 previous error
     #[test]
     fn compose_with_compat_short_cargo() {
         // Exercises normalizer-internal composition. Adopter extras remain
-        // unsupported in compat mode per §5 / §6.6 of the v0.1 spec —
+        // unsupported in compat mode per §5 / §6.6 of the spec —
         // but the composition order is pinned here so the ordering is
         // already correct if compat-mode adopter extras are ever added:
         // short-CARGO post-pass runs first, then adopter extras, then

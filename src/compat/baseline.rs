@@ -1,9 +1,9 @@
-//! Phase 3 + Phase 4 of compat mode (issues #8 + #9) — argv-only
-//! baseline command runner with conservative libtest-output parsing.
+//! Compat mode's baseline (issues #8 + #9): an argv-only runner for the
+//! baseline command, with conservative libtest-output parsing.
 //!
 //! Spawns the baseline `cargo test` invocation that fork CI compares
 //! against. The exact argv vector is supplied by the caller (the
-//! `--compat-cargo-test-argv` flag, parsed in Phase 1 and bundled into
+//! `--compat-cargo-test-argv` flag, parsed with the command line and bundled into
 //! [`crate::compat::cli::CompatArgs::compat_cargo_test_argv`]); this
 //! module never tokenizes a string and never invokes a shell.
 //!
@@ -21,20 +21,20 @@
 //! runtime quoting so the child sees argv entries verbatim.
 //!
 //! See `docs/compatibility-plan.md` §3.1 — "no shell command line" is a
-//! locked v0.1 invariant.
+//! locked invariant.
 //!
-//! ## Phase 3 scope vs. Phase 4 scope
+//! ## Coarse and per-fixture baselines
 //!
-//! - **Phase 3** ([`run_baseline`]): captures the **coarse baseline**
+//! - **Coarse** ([`run_baseline`]): captures the **coarse baseline**
 //!   — argv, exit code, wall-clock, raw stdout / stderr bytes. The
 //!   [`BaselineResult::pass`] and [`BaselineResult::fail`] fields stay
 //!   [`None`]; [`BaselineResult::unknown_count`] stays `0`. Emits the
 //!   sidecar at `schema_version == 1`.
-//! - **Phase 4** ([`run_baseline_with_recognized_fixtures`]): runs the
+//! - **Per-fixture** ([`run_baseline_with_recognized_fixtures`]): runs the
 //!   same capture, then funnels the libtest output through
 //!   [`parse_libtest_output`] against a caller-supplied recognized-
-//!   fixture set (Phase 6 will populate this from a syn AST walk of the
-//!   target crate). Populates `pass` / `fail` / `unknown_count` /
+//!   fixture set (compat discovery populates it from a syn AST walk of
+//!   the target crate). Populates `pass` / `fail` / `unknown_count` /
 //!   `mismatch_entries` per the `docs/compatibility-plan.md` §1
 //!   conservatism rule: fixture-level pass/fail is only reported when
 //!   the libtest test name correlates to an explicitly recognized
@@ -43,7 +43,7 @@
 //!
 //! ### Sidecar JSON shape
 //!
-//! v1 (Phase 3 only):
+//! v1 (coarse baseline):
 //!
 //! ```json
 //! {
@@ -55,7 +55,7 @@
 //! }
 //! ```
 //!
-//! v2 (Phase 4, additive over v1):
+//! v2 (per-fixture baseline, additive over v1):
 //!
 //! ```json
 //! {
@@ -86,7 +86,7 @@
 //! > baseline. Fixture-level baseline status may only be reported when
 //! > it is derived from explicitly recognized trybuild invocations and
 //! > stable path matches; otherwise the fixture baseline is `unknown`
-//! > and the report must say why. The v0.1 §5 pilot gate enforces the
+//! > and the report must say why. The §5 pilot gate enforces the
 //! > §3.3 envelope's mismatch ceiling and per-side exit-code rule; it
 //! > does NOT enforce `unknown_count == 0` (the libtest wrapper line
 //! > alone produces `unknown_count >= 1` on every adopter run).
@@ -119,7 +119,7 @@ use crate::util;
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the crate
 /// root can [`#[doc(hidden)]`] re-export this for the integration test
-/// crate. Not part of any v0.1 stability contract — the supported entry
+/// crate. Not part of any stability contract — the supported entry
 /// to compat mode is `cargo lihaaf --compat`, not the Rust API.
 ///
 /// Fields are documented in `docs/compatibility-plan.md` §3.3 (the
@@ -169,26 +169,27 @@ pub struct BaselineResult {
     /// no quoting, no shell-escape normalization.
     pub argv: Vec<String>,
     /// Per-fixture mismatch records produced by [`parse_libtest_output`]
-    /// in Phase 4. Always sorted by `fixture` (forward-slash ASCII
-    /// byte order). Empty in the Phase 3 entry point ([`run_baseline`])
-    /// and in any Phase 4 call where no recognized fixture correlated
-    /// to a libtest verdict; the §3.3 envelope writer (Phase 8)
-    /// transforms these into the `mismatch_examples` array.
+    /// for the per-fixture baseline. Always sorted by `fixture`
+    /// (forward-slash ASCII byte order). Empty for the coarse baseline
+    /// ([`run_baseline`]) and for any per-fixture run where no
+    /// recognized fixture correlated to a libtest verdict; the §3.3
+    /// envelope writer transforms these into the `mismatch_examples`
+    /// array.
     pub mismatch_entries: Vec<BaselineMismatch>,
 }
 
-/// Sidecar JSON schema version emitted by the Phase 3 entry point
+/// Sidecar JSON schema version emitted by the coarse entry point
 /// [`run_baseline`]. Adopters parsing the v1 sidecar should gate on
 /// this exact integer; the v2 schema is additive over v1 (no field is
 /// renamed or retyped) but the bump is the explicit hook adopters
 /// switch on.
 const SIDECAR_SCHEMA_VERSION_V1: u32 = 1;
 
-/// Sidecar JSON schema version emitted by the Phase 4 entry point
+/// Sidecar JSON schema version emitted by the per-fixture entry point
 /// [`run_baseline_with_recognized_fixtures`]. Layers `pass`, `fail`,
 /// `unknown_count`, and `mismatch_entries` over the v1 shape. Bumping
-/// here keeps the Phase 3 sidecar's v1 stamp untouched and lets the
-/// Phase 8 envelope writer key off the version without inspecting
+/// here keeps the coarse sidecar's v1 stamp untouched and lets the
+/// §3.3 envelope writer key off the version without inspecting
 /// fields.
 const SIDECAR_SCHEMA_VERSION_V2: u32 = 2;
 
@@ -199,14 +200,14 @@ const SIDECAR_SCHEMA_VERSION_V2: u32 = 2;
 /// signal-style termination (rare on that platform).
 const SIGNAL_TERMINATED_EXIT_SENTINEL: i32 = -1;
 
-/// One trybuild fixture that Phase 6 (syn AST discovery) recognized in
+/// One trybuild fixture that compat discovery (a syn AST walk) recognized in
 /// the target crate's test sources. Passed into
 /// [`run_baseline_with_recognized_fixtures`] and
 /// [`parse_libtest_output`] so the parser knows which fixtures are
 /// authorized to contribute to fixture-level pass/fail counts.
 ///
-/// In Phase 4 callers (the conservative-baseline integration tests)
-/// construct this directly. Phase 6 produces a richer
+/// Callers of the per-fixture baseline (the conservative-baseline
+/// integration tests) construct this directly. Discovery produces a richer
 /// `DiscoveredFixture` type with the originating `(call_site,
 /// fixture_path)` pair; this type carries only the repo-relative
 /// fixture path because that is the single field
@@ -227,9 +228,9 @@ pub struct FixtureId {
 }
 
 /// The §3.3 envelope's `MismatchExample` raw input for one recognized
-/// fixture. The Phase 8 envelope writer sorts these by `fixture` and
+/// fixture. The §3.3 envelope writer sorts these by `fixture` and
 /// transforms them into the final `mismatch_examples` array; this
-/// module produces them unsorted (Phase 4) and exposes them on
+/// module produces them unsorted and exposes them on
 /// [`BaselineResult::mismatch_entries`] for that downstream step.
 ///
 /// One `BaselineMismatch` is emitted per recognized fixture for which
@@ -279,15 +280,15 @@ impl BaselineVerdict {
     }
 }
 
-/// Output of [`parse_libtest_output`]. Mirrors the four Phase 4 fields
+/// Output of [`parse_libtest_output`]. Mirrors the four per-fixture fields
 /// of [`BaselineResult`] (`pass`, `fail`, `unknown_count`,
 /// `mismatch_entries`) but is a standalone return type so the parser
 /// is unit-testable without spawning a child process.
 ///
 /// Determinism: `mismatch_entries` is sorted by `fixture` (forward-
-/// slash ASCII byte order) before being returned. Phase 8's envelope
+/// slash ASCII byte order) before being returned. The §3.3 envelope
 /// writer asserts the same ordering on its own output; producing it
-/// sorted here means the Phase 8 sort is a no-op against this input,
+/// sorted here means the envelope's sort is a no-op against this input,
 /// and downstream consumers reading the sidecar JSON see a stable
 /// layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +317,7 @@ pub struct ParsedBaseline {
     /// 4. Verdict lines with malformed shape after ANSI stripping
     ///    (truncated, unexpected token order, etc.).
     pub unknown_count: u32,
-    /// Per-fixture entries the §3.3 envelope writer (Phase 8) will
+    /// Per-fixture entries the §3.3 envelope writer will
     /// turn into `mismatch_examples`. Sorted by `fixture` (forward-
     /// slash ASCII byte order). Populated only for recognized
     /// fixtures the parser correlated to a libtest verdict.
@@ -403,7 +404,7 @@ fn canonical_test_name(s: &str) -> String {
 ///   `cargo test` run. ANSI escape sequences are stripped before
 ///   parsing so color-on and color-off output produce identical
 ///   results.
-/// - `recognized_fixtures`: the Phase 6 discovery output, identifying
+/// - `recognized_fixtures`: compat discovery's output, identifying
 ///   which trybuild fixtures the parser is authorized to assign
 ///   fixture-level verdicts to. An empty slice triggers the maximally
 ///   conservative path: every verdict line becomes
@@ -431,7 +432,7 @@ fn canonical_test_name(s: &str) -> String {
 /// ### Fixture-to-test-name correlation
 ///
 /// Libtest reports the **test function name** (e.g. `tests::trybuild`),
-/// not the individual fixture path. Phase 6's discovery output maps
+/// not the individual fixture path. Compat discovery's output maps
 /// `(call_site, fixture_path)` pairs; the parser here uses an
 /// **exact match** against the canonical form of `repo_relative_path`.
 /// Both sides are run through `canonical_test_name` before
@@ -602,7 +603,7 @@ pub fn parse_libtest_output(stdout: &str, recognized_fixtures: &[FixtureId]) -> 
 }
 
 /// Capture from one argv-only child process spawn. Shared by the
-/// Phase 3 and Phase 4 entry points; the only behavioral divergence
+/// coarse and per-fixture entry points; the only behavioral divergence
 /// between them is the post-capture parse + sidecar shape.
 struct SpawnCapture {
     exit_code: i32,
@@ -666,7 +667,7 @@ fn spawn_and_capture(argv: &[String], cwd: &Path) -> Result<SpawnCapture, Error>
     // round-trip cleanly). Lossy decode tolerates a binary fixture
     // that emits non-UTF-8 noise — those bytes are lost in the
     // sidecar but the rest of the capture stays readable. The
-    // alternative (base64) would add a dependency the v0.1 surface
+    // alternative (base64) would add a dependency the compat surface
     // does not need.
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -768,7 +769,7 @@ pub fn run_baseline_with_recognized_fixtures(
         stderr,
     } = spawn_and_capture(argv, cwd)?;
 
-    // Phase 4: parse libtest output conservatively.
+    // Parse libtest output conservatively.
     let parsed = parse_libtest_output(&stdout, recognized_fixtures);
 
     write_sidecar_v2(sidecar_path, argv, exit_code, &stdout, &stderr, &parsed)?;
@@ -825,7 +826,7 @@ fn build_v1_envelope(
 }
 
 /// Serialize the v1 sidecar JSON and write it atomically. Used by
-/// the Phase 3 entry point [`run_baseline`]; the Phase 4 entry point
+/// the coarse entry point [`run_baseline`]; the per-fixture entry point
 /// calls [`write_sidecar_v2`] instead.
 ///
 /// Split out from [`run_baseline`] for testability — the inline unit
@@ -854,7 +855,7 @@ fn write_sidecar(
 }
 
 /// Serialize the v2 sidecar JSON and write it atomically. Used by
-/// the Phase 4 entry point [`run_baseline_with_recognized_fixtures`].
+/// the per-fixture entry point [`run_baseline_with_recognized_fixtures`].
 /// Layers `pass`, `fail`, `unknown_count`, and `mismatch_entries`
 /// over the v1 shape; the canonical key order is
 /// `schema_version`, `argv`, `exit_code`, `stdout`, `stderr`,
@@ -1177,7 +1178,7 @@ mod tests {
 
     /// v2 sidecar emits JSON `null` for `pass` and `fail` when the
     /// parser ran with an empty recognized set. This is the
-    /// machine-readable signal Phase 8's envelope writer keys off
+    /// machine-readable signal the §3.3 envelope writer keys off
     /// to decide whether to emit fixture-level counts.
     #[test]
     fn sidecar_v2_pass_fail_null_when_recognition_empty() {

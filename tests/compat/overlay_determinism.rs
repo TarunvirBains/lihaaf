@@ -280,7 +280,7 @@ version = "0.1.0"
 fn workspace_root_manifest_is_rejected_with_directed_diagnostic() {
     // `[workspace]` without `[package]` is a workspace root — cargo
     // cannot build it as a library and the lihaaf stage-3 dylib pass
-    // would fail with an opaque error. Phase 2 overlay rejects this
+    // would fail with an opaque error. The overlay rejects this
     // upfront with a directed diagnostic.
     //
     // augments the diagnostic to recommend `--package
@@ -461,7 +461,7 @@ fn byte_identical_across_two_lihaaf_binaries_on_corpus() {
     // for every fixture. Divergence on a `toml` patch bump trips this
     // test in CI; the person handling the bump regenerates the
     // corpus and re-asserts the `overlay_serializer_drift` envelope
-    // contract (Phase 8 surfaces this).
+    // contract (the envelope surfaces this).
     //
     // **Path-absolutization caveat.** After the staged-overlay redesign, the
     // staged overlay carries absolute paths in its `[lib] path` and

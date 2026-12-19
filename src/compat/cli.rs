@@ -9,7 +9,7 @@
 //! CLI-layer diagnostic instead of crashing deep inside the baseline
 //! driver.
 //!
-//! Pass-through v0.1 flags (`--bless`, `--no-cache`, `--list`,
+//! Pass-through normal-mode flags (`--bless`, `--no-cache`, `--list`,
 //! `--quiet`, `--verbose`, `--use-symlink`, `--keep-output`, `--jobs`)
 //! travel inside [`CompatArgs::inner_cli`]; the compat driver re-uses
 //! that `Cli` when invoking the inner `lihaaf` session.
@@ -83,7 +83,7 @@ fn absolutize_required_path(base: PathBuf) -> Result<PathBuf, Error> {
 /// `compat_manifest` / `compat_commit` flow into envelope fields,
 /// `compat_filter` translates into `--filter` on the inner Cli,
 /// `compat_trybuild_macro` extends the §3.2.1 discovery alias set, and
-/// `inner_cli` provides the pass-through v0.1 flags.
+/// `inner_cli` provides the pass-through normal-mode flags.
 #[derive(Debug, Clone)]
 pub struct CompatArgs {
     /// Target crate checkout root. Always set (validated by

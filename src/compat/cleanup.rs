@@ -89,7 +89,7 @@ use crate::error::Error;
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the
 /// crate root can `#[doc(hidden)]` re-export this for the test
-/// crate. Not part of any v0.1 stability contract.
+/// crate. Not part of any stability contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneratedPathClass {
     /// Path is tracked by the target crate's git index. Compat does
@@ -115,7 +115,7 @@ pub enum GeneratedPathClass {
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the
 /// crate root can `#[doc(hidden)]` re-export this for the test
-/// crate. Not part of any v0.1 stability contract.
+/// crate. Not part of any stability contract.
 #[derive(Debug, Clone)]
 pub struct GeneratedPath {
     /// Absolute path the driver produced.
@@ -132,7 +132,7 @@ pub struct GeneratedPath {
 /// `target_root` is recorded per-entry rather than once per guard
 /// because future multi-root scenarios may add multiple roots (e.g. an overlay
 /// generated under one crate and a sidecar generated under another).
-/// In v0.1 every entry shares the same root, but the per-entry shape
+/// Today every entry shares the same root, but the per-entry shape
 /// keeps the structure additive.
 #[derive(Debug, Clone)]
 struct PendingPath {
@@ -186,7 +186,7 @@ struct CleanupTracker {
 /// secondary panic.
 /// `pub` (with the parent module pinned at `pub(crate)`) so the
 /// crate root can `#[doc(hidden)]` re-export this for the test
-/// crate. Not part of any v0.1 stability contract.
+/// crate. Not part of any stability contract.
 #[derive(Debug)]
 pub struct CleanupGuard {
     /// Tracker state. Behind a `Mutex` so `track` can be called from
@@ -407,7 +407,7 @@ impl Drop for CleanupGuard {
     /// rather than double-panicking — the original panic is the more
     /// informative signal. Per the plan §5 risk note, this path uses
     /// `try_lock` rather than `lock` so a contended mutex (e.g. a
-    /// parallel fixture-conversion worker in Phase 6+) cannot cause
+    /// parallel fixture-conversion worker) cannot cause
     /// Drop to block or to panic on a poisoned lock.
     fn drop(&mut self) {
         // If `finalize` already ran, the atomic flag short-circuits
@@ -693,7 +693,7 @@ mod tests {
 
     /// `remove_path_best_effort` deletes a directory tree
     /// recursively. This matches the `target/lihaaf-compat-converted/`
-    /// shape Phase 6 will produce.
+    /// shape fixture conversion produces.
     #[test]
     fn remove_directory_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -1,9 +1,9 @@
-//! Phase 6 of compat mode — fixture-invocation discovery via syn AST.
+//! Compat mode's fixture-invocation discovery, via a syn AST walk.
 //!
 //! Implements `docs/compatibility-plan.md` §3.2.1: static AST analysis of
 //! every `tests/*.rs` file in the adopter's checkout, surfacing one of
 //! three recognized invocation patterns or, when the shape is outside
-//! the v0.1 recognized set, a typed `discovery_unrecognized` entry that
+//! the recognized set, a typed `discovery_unrecognized` entry that
 //! the §3.3 envelope will carry verbatim.
 //!
 //! ## Recognized patterns (spec §3.2.1)
@@ -28,7 +28,7 @@
 //!
 //! ## Custom-macro escape hatch
 //!
-//! `--compat-trybuild-macro <PATH>` (Phase 1 flag, plumbed through
+//! `--compat-trybuild-macro <PATH>` (a command-line flag, plumbed through
 //! [`crate::compat::cli::CompatArgs::compat_trybuild_macro`]) accepts a
 //! fully-qualified path that the visitor treats as an alias for
 //! `trybuild::TestCases::new()`. Multiple flags are OR'd. The constraint
@@ -98,7 +98,7 @@
 //!   a `--compat-trybuild-macro ::trybuild::TestCases` registration
 //!   would not match a leading-`::` call site. Adopters writing the
 //!   absolute form must rewrite the call site to the canonical form
-//!   (or open a v0.2 spec discussion).
+//!   (or open a spec discussion).
 //! - `crate::TestCases::new()` (re-exported locally) is NOT recognized;
 //!   register via `--compat-trybuild-macro`.
 //!
@@ -113,7 +113,7 @@
 //! (with operator visibility through the `discovery_unrecognized`
 //! emission) is the safe failure mode.
 //!
-//! ## Known limitations (v0.1)
+//! ## Known limitations
 //!
 //! ### Block-scoped shadowing inside a `#[test]` body
 //!
@@ -160,21 +160,20 @@
 //! `for` / `match` / `if let` / closure parameter. The canonical
 //! shapes (top-level `let t = TestCases::new(); t.compile_fail(...)`
 //! and direct-chain `TestCases::new().compile_fail(...)`) are what
-//! trybuild-style adopters use in practice and are what v0.1 covers.
+//! trybuild-style adopters use in practice and are what discovery covers.
 //!
-//! ### Why this isn't fixed in v0.1
+//! ### Why this isn't fixed
 //!
 //! The proper fix is a per-function scope-stack data structure
 //! (`Vec<BTreeSet<String>>` with push/pop on every `Block`,
 //! `ExprBlock`, `ExprClosure`, `ExprMatch` arm, `ExprForLoop`,
-//! `ExprIfLet`, etc.). That is a substantial Phase 6 architectural
+//! `ExprIfLet`, etc.). That is a substantial architectural
 //! expansion — non-trivial both to implement and to test
 //! exhaustively across every binder variant — and the trybuild-style
-//! call patterns the v0.1 spec scopes against do not exercise these
-//! shapes. The flat set is a deliberately conservative v0.1 contract;
-//! the limitation is documented here and revisited in a v0.2 spec
-//! discussion if real-world adopter code surfaces the false-negative
-//! case.
+//! call patterns the spec scopes against do not exercise these
+//! shapes. The flat set is a deliberately conservative contract; the
+//! limitation is documented here, to be revisited if real-world
+//! adopter code surfaces the false-negative case.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -240,7 +239,7 @@ pub struct CallSite {
     pub enclosing_test_fn: Option<String>,
 }
 
-/// One AST node that did not match the v0.1 recognized set. `pub` for
+/// One AST node that did not match the recognized set. `pub` for
 /// the same reason as [`FixtureKind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryUnrecognized {
@@ -434,7 +433,7 @@ fn relative_repo_path(crate_root: &Path, absolute: &Path) -> String {
 }
 
 /// Outcome of the tests-directory listing helper. `DoesNotExist` is
-/// significant in its own right — Phase 6 treats "no `tests/`" as a
+/// significant in its own right — discovery treats "no `tests/`" as a
 /// well-defined empty discovery, not an error.
 enum ListError {
     DoesNotExist,
@@ -647,7 +646,7 @@ impl<'a> DiscoveryVisitor<'a> {
             return false;
         }
         // Canonical form. Leading `::` is rejected — `path_matches_segments`
-        // enforces `leading_colon.is_none()` to mirror the v0.1 spec.
+        // enforces `leading_colon.is_none()` to mirror the spec.
         if path_matches_segments(&p.path, &["trybuild", "TestCases", "new"]) {
             return true;
         }
@@ -1063,8 +1062,8 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
             return;
         }
 
-        // `type Foo = trybuild::TestCases;` — a type alias is a v0.1
-        // scope-out: type resolution is non-syntactic and the visitor
+        // `type Foo = trybuild::TestCases;` — a type alias is out of
+        // scope: type resolution is non-syntactic and the visitor
         // operates on the source AST. If the adopter writes a type
         // alias whose RHS ends in `TestCases`, surface a
         // `discovery_unrecognized` entry so the operator knows the
@@ -1273,7 +1272,7 @@ fn is_test_attribute(attrs: &[syn::Attribute]) -> bool {
 /// expected in user code — `cfg` is a built-in attribute, not a
 /// re-exported item — and would not trigger here, but if a downstream
 /// adopter writes one the under-discovery cost is the same as the
-/// unguarded body walk (the existing v0.1 behavior).
+/// unguarded body walk.
 ///
 /// Returned reference points into `attrs` so the caller can render the
 /// attribute's textual form into the `discovery_unrecognized` detail.
@@ -1360,7 +1359,7 @@ struct UseTreeSink<'a> {
 /// descends so `use trybuild::TestCases;` produces `prefix =
 /// ["trybuild"]` at the `UseTree::Name { ident: "TestCases" }` leaf.
 /// `_leading_colon` is reserved for future absolute-path variants
-/// (`use ::trybuild::TestCases;`); v0.1 records either shape
+/// (`use ::trybuild::TestCases;`); discovery records either shape
 /// indiscriminately because the spec's signal is the trailing
 /// `TestCases` segment.
 fn collect_use_for_testcases(
@@ -1480,7 +1479,7 @@ fn resolve_literal_path(crate_root: &Path, test_file: &Path, literal: &str) -> P
     test_dir.join(literal_path)
 }
 
-/// Returns `true` when `s` contains any v0.1 glob metacharacter.
+/// Returns `true` when `s` contains any supported glob metacharacter.
 fn has_glob_chars(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
 }

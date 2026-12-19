@@ -423,7 +423,7 @@ impl Cli {
     }
 
     /// Reject inconsistent mode combinations between `--compat` and the
-    /// v0.1 surface.
+    /// normal (non-compat) surface.
     ///
     /// Called by [`parse_from`] after clap parsing succeeds AND by
     /// [`crate::session::run`] at the top of its dispatch — both entry
@@ -526,9 +526,9 @@ impl Cli {
 
 /// Build the `Error::Cli` for a compat-mode shadowed-flag rejection.
 ///
-/// `bare_flag` is the v0.1 flag that the user passed; `compat_flag` is
+/// `bare_flag` is the normal-mode flag that the user passed; `compat_flag` is
 /// the compat-mode replacement; `rationale` is the short phrase that
-/// explains *why* the v0.1 flag is rejected. The rendered diagnostic
+/// explains *why* the normal-mode flag is rejected. The rendered diagnostic
 /// names all three so the user can fix the invocation without reading
 /// the spec.
 fn cli_mode_error(bare_flag: &str, compat_flag: &str, rationale: &str) -> Error {
@@ -596,7 +596,7 @@ mod tests {
 
     /// Every compat field defaults to its empty / `None` / `false`
     /// posture when no `--compat*` flag is on the command line. The
-    /// v0.1 surface stays in the "compat is off" branch of the
+    /// normal surface stays in the "compat is off" branch of the
     /// validator, so adopters who never opt in see no behavioral
     /// drift.
     #[test]
