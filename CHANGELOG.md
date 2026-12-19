@@ -108,7 +108,9 @@ existing setup.
   `cargo` on `PATH`. `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` still
   apply to the dylib build only; fixtures never run through a wrapper.
   Build-failure and `cargo metadata` invocation lines now start with the
-  `RUSTC=...` and Cargo program they ran.
+  `RUSTC=...` and Cargo program they ran, and a suite build's line gives
+  its flags as `CARGO_ENCODED_RUSTFLAGS=$'...'` (ANSI-C quoting, with
+  `\x1f` separators), so it can be pasted into bash, zsh, or ksh as is.
 - **Configured rustflags reach the dylib build.** lihaaf set `RUSTFLAGS`
   for its builds to add `-C prefer-dynamic`, and Cargo ignores every
   configured `build.rustflags` / `target.<triple>.rustflags` while that

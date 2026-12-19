@@ -367,13 +367,35 @@ impl SuiteRustflags {
         }
     }
 
-    /// Set the flags on `cmd` (a suite build) and return the `NAME="value"`
-    /// fragment for the copy-pasteable invocation line.
+    /// Set the flags on `cmd` (a suite build) and return the
+    /// `CARGO_ENCODED_RUSTFLAGS=$'...'` fragment for the copy-pasteable
+    /// invocation line (see [`ansi_c_quoted`]).
     pub(crate) fn apply(&self, cmd: &mut Command) -> String {
         cmd.env("CARGO_ENCODED_RUSTFLAGS", &self.encoded);
         cmd.env_remove("RUSTFLAGS");
-        format!("CARGO_ENCODED_RUSTFLAGS={:?}", self.encoded)
+        format!("CARGO_ENCODED_RUSTFLAGS={}", ansi_c_quoted(&self.encoded))
     }
+}
+
+/// `value` as a shell ANSI-C quoted string (`$'...'`, understood by bash,
+/// zsh, and ksh), so an invocation line that sets
+/// `CARGO_ENCODED_RUSTFLAGS` can be pasted as is: its `\x1f` separators —
+/// and any other control character — become `\xHH` escapes, a backslash
+/// becomes `\\`, and a single quote becomes `\'`. Everything else stays
+/// as written.
+fn ansi_c_quoted(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 3);
+    quoted.push_str("$'");
+    for c in value.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            c if c.is_ascii_control() => quoted.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The warning a session prints when the compiler Cargo resolves on its
@@ -493,12 +515,43 @@ mod tests {
         );
         assert_eq!(
             fragment,
-            "CARGO_ENCODED_RUSTFLAGS=\"--cfg\\u{1f}x\\u{1f}-C\\u{1f}prefer-dynamic\""
+            "CARGO_ENCODED_RUSTFLAGS=$'--cfg\\x1fx\\x1f-C\\x1fprefer-dynamic'"
         );
         assert_eq!(
             SuiteRustflags::new("").encoded,
             "-C\x1fprefer-dynamic".to_string()
         );
+    }
+
+    /// The invocation line's flags fragment quotes every byte a shell would
+    /// otherwise misread, and pasting it sets exactly the flags the build
+    /// got.
+    #[test]
+    fn the_rustflags_fragment_is_ansi_c_quoted() {
+        assert_eq!(
+            ansi_c_quoted("--cfg\x1fab\x1f-L\x1fC:\\dir\x1f--cfg\x1fit's\x1fé\ttab"),
+            "$'--cfg\\x1fab\\x1f-L\\x1fC:\\\\dir\\x1f--cfg\\x1fit\\'s\\x1fé\\x09tab'"
+        );
+        assert_eq!(ansi_c_quoted(""), "$''");
+    }
+
+    /// Pasting the fragment into bash sets `CARGO_ENCODED_RUSTFLAGS` to the
+    /// value the build got, byte for byte.
+    #[cfg(unix)]
+    #[test]
+    fn the_rustflags_fragment_pastes_into_bash() {
+        let flags = SuiteRustflags::new("--cfg\x1fab\x1f-L\x1fC:\\dir\x1f--cfg\x1fit's\x1fé\ttab");
+        let fragment = flags.apply(&mut Command::new("cargo"));
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "{fragment}; printf '%s' \"$CARGO_ENCODED_RUSTFLAGS\""
+            ))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .expect("bash runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), flags.encoded);
     }
 
     /// The probe reports the flags Cargo resolves from every configuration
