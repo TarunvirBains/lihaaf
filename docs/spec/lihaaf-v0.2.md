@@ -805,17 +805,28 @@ primitive.
 **The fixture dependency directory.** Besides the managed dylib, the
 directory holds a hard link to every other library a fixture's rustc may
 load: every unit the dylib links (compiled for the target), every proc
-macro, and every Rust `dylib` a proc macro needs when rustc loads it.
-Where the filesystem cannot hard-link, the file is copied instead and
-the session warns once. Nothing of Cargo's own builds of the dylib crate
-is linked in. The directory is the fixtures' only dependency search path
-(Section 5.3), so every library rustc can find — including the dylib
-crate, when another library depends on it and rustc loads it as that
-library's dependency — is lihaaf's. Hard links also pin the bytes: a
-later Cargo build that replaces a file in its own directories cannot
-change what the session links. Two different libraries that would need
-the same file name in the directory stop the session with
-`CONFIG_INVALID`.
+macro, and every Rust `dylib` without an rlib that a proc macro needs
+when rustc loads it. A build-time unit that has an rlib is left out: a
+proc macro or build script links such a dependency statically (lihaaf's
+host units never get `-C prefer-dynamic`), so no fixture loads it, and
+its dynamic library — when it also has the `dylib` crate type — would
+take the file name of the target-side build fixtures need. Where the
+filesystem cannot hard-link (another device, no hard-link support, the
+link-count limit), the file is copied instead and the session warns
+once; any other link failure stops the session. Nothing of Cargo's own
+builds of the dylib crate is linked in — neither the dylib build itself
+nor a build of the dylib package for a proc macro that depends on it —
+and neither is the staged workspace's dev-dependency collector. The
+directory is the fixtures' only dependency search path (Section 5.3), so
+every library rustc can find — including the dylib crate, when another
+library depends on it and rustc loads it as that library's dependency —
+is lihaaf's. Hard links also pin the bytes: a later Cargo build that
+replaces a file in its own directories cannot change what the session
+links. A file name is never overwritten: two different libraries (or a
+library and the managed dylib) that would need the same file name in
+the directory stop the session with `CONFIG_INVALID`, naming both
+packages and the fix — an `rlib` crate type when one package is built
+twice, distinct library names otherwise.
 
 **Cost.** For a typical release dylib, the copy cost is on the order
 of a few hundred milliseconds on a laptop with a warm page cache, and

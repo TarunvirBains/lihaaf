@@ -394,6 +394,250 @@ fn dylib_extension() -> &'static str {
     }
 }
 
+/// The host triple of the active toolchain, as `rustc -vV` reports it.
+fn host_triple() -> String {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("rustc -vV reports the host")
+        .to_string()
+}
+
+/// `(name, path)` of every `--extern` flag in the rustc invocations a
+/// `--verbose` run printed, in order.
+fn externs(stderr: &str) -> Vec<(String, PathBuf)> {
+    const FLAG: &str = "\"--extern\" \"";
+    let mut found = Vec::new();
+    for line in stderr.lines().filter(|line| line.contains("\"rustc\"")) {
+        let mut rest = line;
+        while let Some(at) = rest.find(FLAG) {
+            rest = &rest[at + FLAG.len()..];
+            let end = rest.find('"').expect("a quoted --extern value");
+            let (name, path) = rest[..end].split_once('=').expect("name=path");
+            found.push((name.to_string(), PathBuf::from(path)));
+            rest = &rest[end..];
+        }
+    }
+    found
+}
+
+/// The file names in `dir` that start with `prefix`.
+fn files_starting_with(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A proc macro collected as a dev-dependency that itself depends on the
+/// dylib crate: Cargo builds the dylib crate a second time, for the host,
+/// to link into the proc macro. That build never reaches the fixture
+/// dependency directory — the proc macro links it statically, and its
+/// dynamic library would take the managed copy's file name — so the only
+/// `libconsumer` there is the managed copy.
+#[test]
+fn a_proc_macro_dev_dependency_on_the_dylib_crate_loads_only_the_managed_copy() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+helper-macros = { path = "helper-macros" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["helper-macros"]
+build_targets = ["tests"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub struct Marker;\npub const N: u32 = 3;\n",
+    );
+    write(
+        root,
+        "helper-macros/Cargo.toml",
+        r#"[package]
+name = "helper-macros"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+consumer = { path = ".." }
+"#,
+    );
+    write(
+        root,
+        "helper-macros/src/lib.rs",
+        "use proc_macro::TokenStream;\n\
+         #[proc_macro]\n\
+         pub fn make(_input: TokenStream) -> TokenStream {\n\
+             format!(\"{}u32\", consumer::N).parse().unwrap()\n\
+         }\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/uses_macro.rs",
+        "fn main() { let _n: u32 = helper_macros::make!(); let _ = consumer::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &["--verbose", "-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+
+    let dependency_dir = root.join("target/lihaaf/deps");
+    let ext = dylib_extension();
+    let externs = externs(&stderr);
+    assert_eq!(externs.len(), 2, "{stderr}");
+    assert_eq!(
+        externs[0],
+        (
+            "consumer".to_string(),
+            dependency_dir.join(format!("libconsumer.{ext}"))
+        )
+    );
+    assert_eq!(externs[1].0, "helper_macros");
+    assert_eq!(externs[1].1.parent(), Some(dependency_dir.as_path()));
+    assert!(
+        externs[1]
+            .1
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("libhelper_macros-"),
+        "{externs:?}"
+    );
+    assert_eq!(
+        files_starting_with(&dependency_dir, "libconsumer"),
+        [format!("libconsumer.{ext}")],
+        "only the managed copy of the dylib crate is in the directory"
+    );
+}
+
+/// A path dependency with both `rlib` and `dylib` crate types, used by
+/// the dylib and by the dylib's proc macro, is built once per side and
+/// each build has a `libcommon` dynamic library of the same name. The
+/// proc macro links its build statically, so the directory holds the
+/// target side's — the one the dylib links — and the fixture runs.
+#[test]
+fn a_dylib_crate_type_dependency_of_the_dylib_and_its_proc_macro_resolves() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "common" }
+consumer-macros = { path = "macros" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub use consumer_macros::make;\npub use common::Shared;\n",
+    );
+    write(
+        root,
+        "common/Cargo.toml",
+        "[package]\nname = 'common'\nversion = '0.0.0'\nedition = '2021'\n\n\
+         [lib]\ncrate-type = ['rlib', 'dylib']\n",
+    );
+    write(
+        root,
+        "common/src/lib.rs",
+        "pub struct Shared;\npub const N: u32 = 3;\n",
+    );
+    write(
+        root,
+        "macros/Cargo.toml",
+        r#"[package]
+name = "consumer-macros"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+common = { path = "../common" }
+"#,
+    );
+    write(
+        root,
+        "macros/src/lib.rs",
+        "use proc_macro::TokenStream;\n\
+         #[proc_macro]\n\
+         pub fn make(_input: TokenStream) -> TokenStream {\n\
+             format!(\"{}u32\", common::N).parse().unwrap()\n\
+         }\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/uses_macro.rs",
+        "fn main() { let _n: u32 = consumer::make!(); let _ = consumer::Shared; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+
+    let ext = dylib_extension();
+    let dependency_dir = root.join("target/lihaaf/deps");
+    let placed = dependency_dir.join(format!("libcommon.{ext}"));
+    let target_side = root
+        .join("target/lihaaf-build")
+        .join(host_triple())
+        .join(format!("release/libcommon.{ext}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&placed).unwrap().ino(),
+            fs::metadata(&target_side).unwrap().ino(),
+            "the placed libcommon is the target-side build"
+        );
+    }
+    assert_eq!(fs::read(&placed).unwrap(), fs::read(&target_side).unwrap());
+}
+
 /// A dependency renamed in `Cargo.toml` (`alias = { package = "realpkg" }`)
 /// is listed by its key and reaches fixtures under it, as Cargo would
 /// pass it.

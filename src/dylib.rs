@@ -223,6 +223,9 @@ struct LibraryArtifact {
     /// The file `--extern` points at: the unit's `.rlib` when it has
     /// one, otherwise its proc-macro or Rust dylib file.
     path: PathBuf,
+    /// True when [`Self::path`] is an `.rlib` (the unit has a `lib` /
+    /// `rlib` crate type).
+    has_rlib: bool,
     /// The unit's Rust dynamic library (proc macro or `dylib` crate
     /// type), when it has one. A unit with both `rlib` and `dylib` crate
     /// types has both files.
@@ -239,12 +242,20 @@ impl LibraryArtifact {
     }
 
     /// The files of this unit a fixture's rustc may load, through an
-    /// `--extern` or as a dependency of another library: everything of a
-    /// target-side unit, and the dynamic library of a host-side unit —
-    /// a proc macro, which rustc opens itself, or a Rust `dylib` a proc
-    /// macro needs when the dynamic loader opens it. A host-side rlib is
-    /// only ever linked into a proc macro or build script, never into a
-    /// fixture.
+    /// `--extern` or as a dependency of another library:
+    ///
+    /// - every file of a target-side unit;
+    /// - the dynamic library of a proc macro, which rustc opens itself;
+    /// - the dynamic library of a host-side unit that has no rlib, which
+    ///   the dynamic loader opens when rustc loads a proc macro linked
+    ///   against it.
+    ///
+    /// Nothing else of a host-side unit: a proc macro or build script
+    /// links a dependency that has an rlib statically (lihaaf's host
+    /// units are never built with `-C prefer-dynamic`, because Cargo does
+    /// not apply `RUSTFLAGS` to them under `--target`), so a fixture never
+    /// loads its files — and its dynamic library, when it also has one,
+    /// would take the file name of the target-side build fixtures need.
     fn fixture_files(&self) -> Vec<&Path> {
         match self.side {
             Side::Target => {
@@ -256,7 +267,10 @@ impl LibraryArtifact {
                 }
                 files
             }
-            Side::Host => self.dynamic.iter().map(PathBuf::as_path).collect(),
+            Side::Host if self.is_proc_macro || !self.has_rlib => {
+                self.dynamic.iter().map(PathBuf::as_path).collect()
+            }
+            Side::Host => Vec::new(),
         }
     }
 
@@ -265,6 +279,11 @@ impl LibraryArtifact {
         self.package_id
             .as_deref()
             .and_then(package_name_and_version)
+    }
+
+    /// The package's name, when the package id parses.
+    fn package_name(&self) -> Option<&str> {
+        self.package().map(|(name, _)| name)
     }
 }
 
@@ -475,6 +494,7 @@ impl DependencyArtifacts {
                 LibraryFile::ProcMacro | LibraryFile::RustDylib => dynamic = Some(path),
             }
         }
+        let has_rlib = rlib.is_some();
         if let (Some(path), Some(side)) = (rlib.or_else(|| dynamic.clone()), side) {
             self.libraries.push(LibraryArtifact {
                 crate_name,
@@ -482,9 +502,18 @@ impl DependencyArtifacts {
                 side,
                 is_proc_macro,
                 path,
+                has_rlib,
                 dynamic,
             });
         }
+    }
+
+    /// Drop every library of the package named `package_name`. The staged
+    /// suite build uses it for its synthetic dev-dependency collector,
+    /// whose library no fixture uses.
+    pub(crate) fn exclude_package(&mut self, package_name: &str) {
+        self.libraries
+            .retain(|library| library.package_name() != Some(package_name));
     }
 
     /// Resolve the request's `extern_crates[1..]` and `dev_deps` against
@@ -494,10 +523,12 @@ impl DependencyArtifacts {
     /// The directory receives a hard link (or, where the filesystem cannot
     /// link, a copy) of every library a fixture's rustc may load — every
     /// unit compiled for the target, every proc macro, and every Rust
-    /// `dylib` a proc macro needs at load time — and nothing of Cargo's
-    /// own builds of the dylib crate. The caller adds the managed dylib
-    /// copy under [`FixtureDependencyRequest::managed_file_name`], which is
-    /// reserved here. The directory is then the only dependency search
+    /// `dylib` without an rlib that a proc macro needs at load time (see
+    /// [`LibraryArtifact::fixture_files`]) — and nothing of Cargo's own
+    /// builds of the dylib crate. A name in the directory is never
+    /// overwritten. The caller adds the managed dylib copy under
+    /// [`FixtureDependencyRequest::managed_file_name`], which is reserved
+    /// here. The directory is then the only dependency search
     /// path: every library a fixture loads, directly or as a dependency of
     /// another library, is one of lihaaf's copies, and the only build of
     /// the dylib crate rustc can find is the managed one. Hard links also
@@ -546,10 +577,12 @@ impl DependencyArtifacts {
     ///   with crate-resolution or type errors that `--bless` could record
     ///   as snapshots.
     /// - [`Outcome::ConfigInvalid`] when two entries pass different
-    ///   libraries under one name, or two libraries of the graph share a
-    ///   file name so one directory cannot hold both.
-    /// - [`Error::Io`] when the directory cannot be recreated or a library
-    ///   can be neither linked nor copied into it.
+    ///   libraries under one name, or two libraries of the graph (or one
+    ///   library and the managed dylib) need one file name, so one
+    ///   directory cannot hold both; the message names both packages.
+    /// - [`Error::Io`] when the directory cannot be recreated, a library
+    ///   cannot be hard-linked for a reason a copy would not fix, or the
+    ///   copy itself fails.
     pub fn fixture_dependencies(
         &self,
         request: &FixtureDependencyRequest<'_>,
@@ -623,6 +656,7 @@ impl DependencyArtifacts {
         let linked = self.materialize(
             request.dir,
             request.managed_file_name,
+            request.dylib_crate,
             &mut warnings,
             &suite.name,
         )?;
@@ -1130,6 +1164,7 @@ impl DependencyArtifacts {
         &self,
         dir: &Path,
         primary_file_name: &std::ffi::OsStr,
+        dylib_crate: &str,
         warnings: &mut Vec<String>,
         suite_name: &str,
     ) -> Result<Vec<Option<PathBuf>>, Error> {
@@ -1142,39 +1177,67 @@ impl DependencyArtifacts {
             )
         })?;
 
-        // File name in `dir` → the file it came from, so two different
-        // libraries can never silently share a name.
-        let mut placed: std::collections::BTreeMap<std::ffi::OsString, PathBuf> =
+        // File name in `dir` → the file it came from and the library that
+        // placed it, so two different libraries can never silently share
+        // a name.
+        let mut placed: std::collections::BTreeMap<std::ffi::OsString, (PathBuf, usize)> =
             std::collections::BTreeMap::new();
         let mut copied = 0usize;
         let mut first_link_error: Option<std::io::Error> = None;
         let mut linked = Vec::with_capacity(self.libraries.len());
-        for library in &self.libraries {
+        for (index, library) in self.libraries.iter().enumerate() {
             let mut extern_path = None;
             for file in library.fixture_files() {
                 let Some(name) = file.file_name() else {
                     continue;
                 };
+                let clash = |holder| {
+                    FileNameClash {
+                        dir,
+                        name,
+                        library,
+                        holder,
+                        dylib_crate,
+                    }
+                    .into_error()
+                };
                 let destination = dir.join(name);
                 if name == primary_file_name {
-                    return Err(file_name_clash(dir, name, file, "the managed dylib"));
+                    return Err(clash(Holder::ManagedDylib));
                 }
                 match placed.get(name) {
-                    Some(source) if source == file => {}
-                    Some(source) => {
-                        return Err(file_name_clash(
-                            dir,
-                            name,
-                            file,
-                            &source.display().to_string(),
-                        ));
+                    Some((source, _)) if source == file => {}
+                    Some((_, other)) => {
+                        return Err(clash(Holder::Library(&self.libraries[*other])));
                     }
                     None => {
-                        if let Some(link_error) = link_or_copy(file, &destination)? {
-                            copied += 1;
-                            first_link_error.get_or_insert(link_error);
+                        match link_or_copy(file, &destination, |from, to| {
+                            std::fs::hard_link(from, to)
+                        }) {
+                            Ok(Placement::Linked) => {}
+                            Ok(Placement::Copied { link_error }) => {
+                                copied += 1;
+                                first_link_error.get_or_insert(link_error);
+                            }
+                            // The directory was just recreated, so the name
+                            // is taken by a file placed under a name that the
+                            // filesystem considers equal (a case-insensitive
+                            // filesystem) — never overwrite it.
+                            Err(PlaceError::Taken) => {
+                                let holder = placed
+                                    .iter()
+                                    .find(|(other, _)| {
+                                        other.to_string_lossy().to_lowercase()
+                                            == name.to_string_lossy().to_lowercase()
+                                    })
+                                    .map_or(Holder::Unknown, |(_, (_, other))| {
+                                        Holder::Library(&self.libraries[*other])
+                                    });
+                                return Err(clash(holder));
+                            }
+                            Err(PlaceError::Io(error)) => return Err(error),
                         }
-                        placed.insert(name.to_os_string(), file.to_path_buf());
+                        placed.insert(name.to_os_string(), (file.to_path_buf(), index));
                     }
                 }
                 if file == library.path {
@@ -1276,41 +1339,199 @@ fn config_invalid(message: String) -> Error {
     Error::Session(Outcome::ConfigInvalid { message })
 }
 
-/// Two different files would need the same name in the fixture
+/// What already holds a file name a library needs in the fixture
 /// dependency directory.
-fn file_name_clash(dir: &Path, name: &std::ffi::OsStr, file: &Path, other: &str) -> Error {
-    config_invalid(format!(
-        "two libraries of the build graph need the name {} in {}: {} and {other}.\n\
-         Why this matters: fixtures find every library through that one directory; one of \
-         the two would be hidden, and rustc would load the wrong crate.\n\
-         Fix: give the two packages' libraries distinct names.",
-        name.to_string_lossy(),
-        dir.display(),
-        file.display(),
-    ))
+enum Holder<'a> {
+    /// The managed copy of the dylib, whose name is reserved.
+    ManagedDylib,
+    /// Another library of the build graph.
+    Library(&'a LibraryArtifact),
+    /// A file lihaaf cannot attribute (the filesystem reported the name
+    /// as taken).
+    Unknown,
 }
 
-/// Hard-link `source` at `destination`, or copy it when the filesystem
-/// cannot link (another device, no hard-link support). Returns the link
-/// error when it fell back to copying.
-fn link_or_copy(source: &Path, destination: &Path) -> Result<Option<std::io::Error>, Error> {
-    match std::fs::hard_link(source, destination) {
-        Ok(()) => Ok(None),
-        Err(link_error) => {
-            std::fs::copy(source, destination).map_err(|e| {
-                Error::io(
-                    e,
+/// A library that needs a file name something else in the fixture
+/// dependency directory already uses.
+struct FileNameClash<'a> {
+    dir: &'a Path,
+    name: &'a std::ffi::OsStr,
+    library: &'a LibraryArtifact,
+    holder: Holder<'a>,
+    dylib_crate: &'a str,
+}
+
+impl FileNameClash<'_> {
+    /// The `CONFIG_INVALID` error naming both claimants and a fix that
+    /// fits them: one package built twice needs an `rlib` crate type,
+    /// two packages need distinct library names.
+    fn into_error(self) -> Error {
+        let Self {
+            dir,
+            name,
+            library,
+            holder,
+            dylib_crate,
+        } = self;
+        let name = name.to_string_lossy();
+        let needs = format!(
+            "{} needs the file name {name} in the fixture dependency directory {}",
+            describe_library(library),
+            dir.display()
+        );
+        let (claim, fix) = match holder {
+            Holder::ManagedDylib => (
+                format!("{needs}, which the managed copy of the `{dylib_crate}` dylib uses."),
+                format!(
+                    "Fix: give the library a name different from `{dylib_crate}`'s (`[lib] name` \
+                     in its Cargo.toml)."
+                ),
+            ),
+            Holder::Library(other)
+                if other.package_id.is_some() && other.package_id == library.package_id =>
+            {
+                (
                     format!(
-                        "copying {} into the fixture dependency directory (hard link failed: \
-                         {link_error})",
-                        source.display()
+                        "{needs}, and so does another build of the same package, {}. Cargo \
+                         compiled the package once for `{dylib_crate}` and once, as a Rust \
+                         dynamic library without an rlib, for a proc macro or build script.",
+                        describe_library(other)
                     ),
-                    Some(destination.to_path_buf()),
+                    "Fix: add `rlib` to the package's crate types (`crate-type = [\"rlib\", \
+                     \"dylib\"]`), so proc macros and build scripts link it statically and only \
+                     the build fixtures load needs the name."
+                        .to_string(),
                 )
-            })?;
-            Ok(Some(link_error))
-        }
+            }
+            Holder::Library(other) => (
+                format!(
+                    "{needs}, and so does {}, a different package.",
+                    describe_library(other)
+                ),
+                "Fix: give the two packages' libraries distinct names (`[lib] name`), or keep \
+                 only one of them in the suite's build."
+                    .to_string(),
+            ),
+            Holder::Unknown => (
+                format!(
+                    "{needs}, and the filesystem reports that name as taken (it may treat names \
+                     that differ only in case as one name)."
+                ),
+                "Fix: give the libraries names that differ in more than letter case.".to_string(),
+            ),
+        };
+        config_invalid(format!(
+            "{claim}\n\
+             Why this matters: fixtures find every library through that one directory; one of \
+             the two would be hidden, and rustc would load the wrong crate.\n\
+             {fix}"
+        ))
     }
+}
+
+/// How [`link_or_copy`] placed a file.
+#[derive(Debug)]
+enum Placement {
+    /// A hard link to the source.
+    Linked,
+    /// A copy, because the filesystem cannot hard-link the source there.
+    Copied {
+        /// Why linking failed.
+        link_error: std::io::Error,
+    },
+}
+
+/// Why [`link_or_copy`] did not place a file.
+#[derive(Debug)]
+enum PlaceError {
+    /// The destination name is taken. The file there is never replaced.
+    Taken,
+    /// Linking failed for a reason a copy cannot fix, or the copy failed.
+    Io(Error),
+}
+
+/// Hard-link `source` at `destination` with `hard_link`, or copy it when
+/// the filesystem cannot link there (another device, no hard-link
+/// support, the link-count limit — see [`link_unsupported`]).
+///
+/// A taken destination is [`PlaceError::Taken`], never overwritten: two
+/// libraries claiming one name is a clash the caller reports. Any other
+/// link failure is an error too, since a copy would fail the same way or
+/// hide the problem.
+fn link_or_copy(
+    source: &Path,
+    destination: &Path,
+    hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Placement, PlaceError> {
+    let link_error = match hard_link(source, destination) {
+        Ok(()) => return Ok(Placement::Linked),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(PlaceError::Taken);
+        }
+        Err(error) if link_unsupported(&error) => error,
+        Err(error) => {
+            return Err(PlaceError::Io(Error::io(
+                error,
+                format!(
+                    "hard-linking {} into the fixture dependency directory",
+                    source.display()
+                ),
+                Some(destination.to_path_buf()),
+            )));
+        }
+    };
+    // `create_new` keeps the never-overwrite rule for the copy too; the
+    // permissions follow the source, as `std::fs::copy` would.
+    let copied = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .and_then(|mut target| {
+            let mut from = std::fs::File::open(source)?;
+            std::io::copy(&mut from, &mut target)?;
+            target.set_permissions(from.metadata()?.permissions())
+        });
+    match copied {
+        Ok(_) => Ok(Placement::Copied { link_error }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(PlaceError::Taken),
+        Err(error) => Err(PlaceError::Io(Error::io(
+            error,
+            format!(
+                "copying {} into the fixture dependency directory (hard link failed: \
+                 {link_error})",
+                source.display()
+            ),
+            Some(destination.to_path_buf()),
+        ))),
+    }
+}
+
+/// True when a hard-link failure means the filesystem cannot link
+/// `source` at the destination at all — the files are on different
+/// devices, the filesystem has no hard links, or the source reached the
+/// link-count limit — so a copy is the right fallback.
+fn link_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        // `EPERM` is how Linux reports a filesystem without hard-link
+        // support; a missing permission is `EACCES`, which a copy would
+        // hit too.
+        return [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EMLINK,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+        ]
+        .contains(&code);
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::CrossesDevices
+            | std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::TooManyLinks
+    )
 }
 
 /// Accept a Cargo-reported library file only when it is a regular file
@@ -1602,6 +1823,15 @@ pub fn parse_build_output(
     };
     let dylib_lib_name = primary.target.name.replace('-', "_");
     dependencies.primary_names = vec![dylib_lib_name.clone(), crate_name.replace('-', "_")];
+    // Fixtures load the dylib crate only as the managed copy. Other builds
+    // of its package — a host-side build for a proc macro that depends on
+    // it, in a `build_targets = ["tests"]` suite — are never placed or
+    // passed: they would compete with the managed copy for its name.
+    if let Some(primary_id) = primary.package_id.as_deref() {
+        dependencies
+            .libraries
+            .retain(|library| library.package_id.as_deref() != Some(primary_id));
+    }
     Ok(BuildOutput {
         cargo_dylib_path,
         dylib_lib_name,
@@ -2415,6 +2645,7 @@ mod tests {
             side: Side::Target,
             is_proc_macro: false,
             path: PathBuf::from(format!("/x/{id}")),
+            has_rlib: true,
             dynamic: None,
         };
         let (a, b, c, d) = (
@@ -2438,6 +2669,7 @@ mod tests {
             side: Side::Target,
             is_proc_macro: false,
             path: PathBuf::from(format!("/x/{id}")),
+            has_rlib: true,
             dynamic: None,
         };
         let a = library("r#x@1.2.3");
@@ -2988,8 +3220,9 @@ mod tests {
     }
 
     /// A small graph for the dependency-directory tests: a target-side
-    /// rlib, a host-side rlib, a proc macro, and a host-side Rust dylib
-    /// the proc macro loads.
+    /// rlib, a host-side rlib, a proc macro, a host-side Rust dylib the
+    /// proc macro loads, and a package with both `rlib` and `dylib` crate
+    /// types built for both sides (each side's dylib uses one file name).
     fn mixed_graph(tmp: &Path) -> (DependencyArtifacts, PathBuf, BuildLayout) {
         let layout = BuildLayout::new(&tmp.join("lihaaf-build"), TRIPLE);
         let ext = dylib_extensions()[0];
@@ -2999,6 +3232,14 @@ mod tests {
         let host_leaf = touch(host.join("libleaf-2.rlib"));
         let macros = touch(host.join(format!("libmacros-3.{ext}")));
         let helper = touch(host.join(format!("libhelper-4.{ext}")));
+        let common = |dir: &Path, hash: &str| {
+            vec![
+                touch(dir.join(format!("libcommon-{hash}.rlib"))),
+                touch(dir.join("../uplifted").join(format!("libcommon.{ext}"))),
+            ]
+        };
+        let target_common = common(&target, "5");
+        let host_common = common(&host, "6");
         let primary = touch(
             layout
                 .target_dir
@@ -3013,6 +3254,18 @@ mod tests {
                 "helper",
                 &["dylib"],
                 &[helper],
+            ),
+            artifact_line(
+                "path+file:///w/common#0.1.0",
+                "common",
+                &["rlib", "dylib"],
+                &host_common,
+            ),
+            artifact_line(
+                "path+file:///w/common#0.1.0",
+                "common",
+                &["rlib", "dylib"],
+                &target_common,
             ),
             artifact_line(
                 "path+file:///w/macros#0.1.0",
@@ -3056,8 +3309,22 @@ mod tests {
                 std::ffi::OsString::from("libleaf-1.rlib"),
                 std::ffi::OsString::from(format!("libmacros-3.{ext}")),
                 std::ffi::OsString::from(format!("libhelper-4.{ext}")),
+                std::ffi::OsString::from("libcommon-5.rlib"),
+                std::ffi::OsString::from(format!("libcommon.{ext}")),
             ]),
-            "the host-side rlib and the stale file are absent"
+            "host-side units with an rlib and the stale file are absent"
+        );
+        // The one `libcommon` dynamic library is the target side's: proc
+        // macros link the host side's rlib statically.
+        assert_eq!(
+            std::fs::read(dir.join(format!("libcommon.{ext}"))).unwrap(),
+            std::fs::read(
+                tmp.path()
+                    .join("lihaaf-build/build")
+                    .join(TRIPLE)
+                    .join(format!("release/uplifted/libcommon.{ext}"))
+            )
+            .unwrap()
         );
         for resolved_extern in &resolved.fixture.externs {
             assert!(
@@ -3107,8 +3374,13 @@ mod tests {
             )
             .unwrap_err(),
         );
+        assert!(message.contains("leaf@0.1.0"), "{message}");
         assert!(message.contains("libleaf-1.rlib"), "{message}");
-        assert!(message.contains("the managed dylib"), "{message}");
+        assert!(
+            message.contains("the managed copy of the `consumer` dylib"),
+            "{message}"
+        );
+        assert!(message.contains("`[lib] name`"), "{message}");
     }
 
     #[test]
@@ -3148,30 +3420,236 @@ mod tests {
             .unwrap_err(),
         );
         assert!(message.contains("libsame.rlib"), "{message}");
+        assert!(message.contains("same@0.1.0"), "{message}");
+        assert!(message.contains("same@0.2.0"), "{message}");
+        assert!(message.contains("a different package"), "{message}");
+        assert!(message.contains("distinct names"), "{message}");
     }
 
-    /// When a hard link cannot be made, the file is copied and the link
-    /// error is reported for the warning. (Linking onto a taken name is a
-    /// portable way to make `hard_link` fail.)
+    /// One package built for both sides as a Rust dylib without an rlib:
+    /// the host build is needed at load time by a proc macro and the
+    /// target build by fixtures, under one file name. The message names
+    /// both builds and the crate-type fix, not a rename.
     #[test]
-    fn link_or_copy_copies_when_linking_fails() {
+    fn one_package_built_twice_under_one_file_name_asks_for_an_rlib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let target = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libshared.{ext}")),
+        );
+        let host = touch(layout.target_dir.join(format!("release/libshared.{ext}")));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let stream = [
+            artifact_line("path+file:///w/shared#0.1.0", "shared", &["dylib"], &[host]),
+            artifact_line(
+                "path+file:///w/shared#0.1.0",
+                "shared",
+                &["dylib"],
+                &[target],
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary],
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        let message = config_invalid_message(
+            deps.resolve(
+                "consumer",
+                &suite(&["consumer"], &[]),
+                &tmp.path().join("deps"),
+                managed_name(),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("another build of the same package"),
+            "{message}"
+        );
+        assert!(
+            message.contains("crate-type = [\"rlib\", \"dylib\"]"),
+            "{message}"
+        );
+        assert!(!message.contains("distinct names"), "{message}");
+    }
+
+    /// Builds of the dylib's own package other than the primary — a
+    /// host-side build for a proc macro that depends on the dylib crate —
+    /// are neither placed nor resolvable: fixtures load only the managed
+    /// copy, whose file name such a build would otherwise take.
+    #[test]
+    fn other_builds_of_the_dylib_package_never_reach_fixtures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let host_dir = layout.build_dir().join("release/deps");
+        let host_consumer = [
+            touch(host_dir.join("libconsumer-1.rlib")),
+            touch(layout.target_dir.join(format!("release/libconsumer.{ext}"))),
+        ];
+        let helper = touch(host_dir.join(format!("libhelper_macros-2.{ext}")));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let consumer_id = "path+file:///w/consumer#0.1.0";
+        let stream = [
+            artifact_line(consumer_id, "consumer", &["rlib", "dylib"], &host_consumer),
+            artifact_line(
+                "path+file:///w/helper-macros#0.1.0",
+                "helper_macros",
+                &["proc-macro"],
+                &[helper],
+            ),
+            artifact_line(
+                consumer_id,
+                "consumer",
+                &["rlib", "dylib"],
+                std::slice::from_ref(&primary),
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        let names: Vec<_> = deps
+            .libraries
+            .iter()
+            .map(|l| l.crate_name.as_str())
+            .collect();
+        assert_eq!(names, ["helper_macros"]);
+        let dir = tmp.path().join("deps");
+        // The managed copy's real name: the clash a placed host build
+        // would cause.
+        let managed = std::ffi::OsString::from(format!("libconsumer.{ext}"));
+        deps.resolve(
+            "consumer",
+            &suite(&["consumer"], &["helper-macros"]),
+            &dir,
+            &managed,
+        )
+        .unwrap();
+        assert_eq!(
+            dir_entries(&dir),
+            BTreeSet::from([std::ffi::OsString::from(format!(
+                "libhelper_macros-2.{ext}"
+            ))])
+        );
+    }
+
+    #[test]
+    fn excluded_packages_are_dropped_from_the_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut deps, _, _) = mixed_graph(tmp.path());
+        deps.exclude_package("common");
+        assert!(
+            deps.libraries
+                .iter()
+                .all(|library| library.package_name() != Some("common")),
+            "{:?}",
+            deps.libraries
+        );
+        assert!(
+            deps.libraries
+                .iter()
+                .any(|library| library.package_name() == Some("leaf"))
+        );
+    }
+
+    fn os_error(code: i32) -> std::io::Error {
+        std::io::Error::from_raw_os_error(code)
+    }
+
+    /// Hard links are the normal case; a taken name is never overwritten.
+    #[test]
+    fn link_or_copy_links_and_never_overwrites_a_taken_name() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("src/liba.rlib");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, b"new bytes").unwrap();
-        let destination = touch(tmp.path().join("dst/liba.rlib"));
-        let link_error = link_or_copy(&source, &destination)
-            .unwrap()
-            .expect("linking onto a taken name fails");
-        assert_eq!(link_error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&destination).unwrap(), b"new bytes");
 
         let fresh = tmp.path().join("dst/libb.rlib");
-        assert!(
-            link_or_copy(&source, &fresh).unwrap().is_none(),
-            "a fresh name on the same filesystem links"
-        );
+        std::fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+        assert!(matches!(
+            link_or_copy(&source, &fresh, |from, to| std::fs::hard_link(from, to)),
+            Ok(Placement::Linked)
+        ));
         assert_eq!(std::fs::read(&fresh).unwrap(), b"new bytes");
+
+        let taken = tmp.path().join("dst/liba.rlib");
+        std::fs::write(&taken, b"old bytes").unwrap();
+        assert!(matches!(
+            link_or_copy(&source, &taken, |from, to| std::fs::hard_link(from, to)),
+            Err(PlaceError::Taken)
+        ));
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old bytes");
+    }
+
+    /// A filesystem that cannot hard-link (simulated: another device)
+    /// gets a copy with the source's permissions, and the link error is
+    /// kept for the warning.
+    #[cfg(unix)]
+    #[test]
+    fn link_or_copy_copies_when_the_filesystem_cannot_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("liba.so");
+        std::fs::write(&source, b"library bytes").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (code, kind) in [
+            (libc::EXDEV, std::io::ErrorKind::CrossesDevices),
+            (libc::EPERM, std::io::ErrorKind::PermissionDenied),
+            (libc::EMLINK, std::io::ErrorKind::TooManyLinks),
+        ] {
+            let destination = tmp.path().join(format!("copy-{code}.so"));
+            match link_or_copy(&source, &destination, |_, _| Err(os_error(code))) {
+                Ok(Placement::Copied { link_error }) => assert_eq!(link_error.kind(), kind),
+                other => panic!("{code}: expected a copy, got {other:?}"),
+            }
+            assert_eq!(std::fs::read(&destination).unwrap(), b"library bytes");
+            assert_eq!(
+                std::fs::metadata(&destination)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+    }
+
+    /// A link failure a copy cannot fix (here: missing permission) is an
+    /// error, and nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn link_or_copy_reports_other_link_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = touch(tmp.path().join("liba.rlib"));
+        let destination = tmp.path().join("dst.rlib");
+        match link_or_copy(&source, &destination, |_, _| Err(os_error(libc::EACCES))) {
+            Err(PlaceError::Io(Error::Io { context, .. })) => {
+                assert!(context.contains("hard-linking"), "{context}")
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert!(!destination.exists());
     }
 
     fn declared(package: &str, rename: Option<&str>, kind: DependencyKind) -> DeclaredDependency {

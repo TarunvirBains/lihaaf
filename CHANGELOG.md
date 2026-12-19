@@ -201,7 +201,12 @@ existing setup.
 - **Fixture dependency directory.** Each suite gets one lihaaf-owned
   directory, `target/lihaaf/deps` (named suites: `target/lihaaf/deps-<suite>`),
   holding the managed dylib copy and a hard link to every library a fixture
-  may load (a copy where the filesystem cannot hard-link, with a warning). It
+  may load: the libraries the dylib links, proc macros, and the Rust dylibs
+  without an rlib that proc macros load (a copy where the filesystem cannot
+  hard-link, with a warning). Build-time copies of crates that have an rlib,
+  other builds of the dylib crate, and the staged dev-dependency collector are
+  left out, and a file name is never overwritten: two libraries needing one
+  name are `CONFIG_INVALID`, naming both packages. It
   is the only `-L dependency=` path and the first `LD_LIBRARY_PATH` entry of a
   fixture's rustc, so no Cargo directory is searched: a library that depends on
   the dylib crate now resolves to the managed copy instead of Cargo's own build

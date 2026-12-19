@@ -128,12 +128,16 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         }));
     }
 
-    dylib::parse_build_output(
+    let mut built = dylib::parse_build_output(
         &String::from_utf8_lossy(&output.stdout),
         params.dylib_crate,
         invocation,
         &layout,
-    )
+    )?;
+    // The collector exists only to make Cargo build the dev-dependencies;
+    // its own (empty) library is nothing a fixture loads.
+    built.dependencies.exclude_package(COLLECTOR_PACKAGE);
+    Ok(built)
 }
 
 #[derive(Debug)]
