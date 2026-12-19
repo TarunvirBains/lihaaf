@@ -2123,7 +2123,11 @@ plain text line
     #[test]
     fn a_panicking_run_becomes_worker_crashed_in_both_dispatch_paths() {
         let tmp = tempfile::tempdir().unwrap();
-        let ctx = dispatch_ctx(tmp.path());
+        let mut ctx = dispatch_ctx(tmp.path());
+        // `--bless` is on, so a snapshot for the crashed fixture would mean
+        // the dispatcher blessed on its behalf. The injected runner never
+        // writes one itself.
+        ctx.bless = true;
         let stems = ["a", "b", "c_boom", "d", "e", "f", "g", "h"];
         let fixtures = named_fixtures(tmp.path(), &stems);
         for parallelism in [1, 3] {
