@@ -400,6 +400,10 @@ existing setup.
   suite's only `dev_deps` entry also says to drop `build_targets`; advice
   for a host-only crate offers the staged route; and a named suite that
   inherits `dev_deps` is told to add the crate to a list of its own.
+- **`--compat`'s default baseline runs the session's Cargo.** Without
+  `--compat-cargo-test-argv`, the baseline ran `cargo test` from `PATH`;
+  it now runs the Cargo the rest of the session uses (`CARGO`, which Cargo
+  sets when it runs `cargo lihaaf`, else `cargo` on `PATH`) with `test`.
 - **`--compat` names the normalization keys it ignores.** Compat mode runs
   lihaaf with synthetic metadata, so an upstream manifest's
   `extra_substitutions`, `strip_lines`, `strip_line_prefixes`, and

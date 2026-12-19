@@ -174,8 +174,9 @@ struct Args {
     compat: bool,
 
     /// Optional in compat mode. JSON array passed verbatim as argv to
-    /// the baseline `cargo test` invocation (no shell). Defaults to
-    /// `["cargo","test"]` when not specified.
+    /// the baseline `cargo test` invocation (no shell). Defaults to the
+    /// Cargo lihaaf runs (`CARGO`, else `cargo`) with `test` when not
+    /// specified.
     #[arg(long, value_name = "JSON")]
     compat_cargo_test_argv: Option<String>,
 

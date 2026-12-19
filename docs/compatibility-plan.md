@@ -79,7 +79,7 @@ Required options when `--compat` is set:
 
 Optional options when `--compat` is set:
 
-- `--compat-cargo-test-argv <json-array>` — baseline command (default: `cargo test`)
+- `--compat-cargo-test-argv <json-array>` — baseline command (default: `cargo test`, run with the Cargo that runs lihaaf — `CARGO`, else `cargo` on `PATH`)
 
   The argv value is a JSON array of command arguments, for example `["cargo", "test", "--test", "ui"]`. Compat mode must not execute this value through a shell. This keeps fork CI reproducible and avoids shell quoting or injection differences across platforms.
 - `--compat-manifest <path>` — override the target crate's `Cargo.toml` (see §3.2.3)

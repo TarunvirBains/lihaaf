@@ -92,9 +92,10 @@ pub struct CompatArgs {
     pub(crate) compat_root: PathBuf,
     /// Output path for the §3.3 envelope. Always set.
     pub(crate) compat_report: PathBuf,
-    /// Parsed argv for the baseline `cargo test` invocation. Default
-    /// `["cargo", "test"]` (applied when `--compat-cargo-test-argv` is
-    /// not passed).
+    /// Parsed argv for the baseline `cargo test` invocation. Default (when
+    /// `--compat-cargo-test-argv` is not passed): the Cargo lihaaf runs —
+    /// `CARGO`, else `cargo` on `PATH` — with `test` (see
+    /// [`default_cargo_test_argv`]).
     pub(crate) compat_cargo_test_argv: Vec<String>,
     /// Sibling-manifest path override (`--compat-manifest`). When
     /// `None`, the compat driver derives the path from `--compat-root`
@@ -163,11 +164,10 @@ impl CompatArgs {
                 .clone()
                 .expect("validate_mode_consistency ensures compat_report is set"),
         )?;
-        let compat_cargo_test_argv = parse_argv_json(
-            cli.compat_cargo_test_argv
-                .as_deref()
-                .unwrap_or(DEFAULT_CARGO_TEST_ARGV_JSON),
-        )?;
+        let compat_cargo_test_argv = match cli.compat_cargo_test_argv.as_deref() {
+            Some(json) => parse_argv_json(json)?,
+            None => default_cargo_test_argv(crate::toolchain::programs_from_env().1),
+        };
         // --compat-manifest is optional; absolutize it too so callers in
         // overlay.rs never receive a relative manifest path.
         let compat_manifest = absolutize_optional_path(cli.compat_manifest.clone())?;
@@ -192,11 +192,18 @@ impl CompatArgs {
     }
 }
 
-/// Default value for `--compat-cargo-test-argv` when the flag is not
-/// passed. The string is parsed through [`parse_argv_json`] so the
-/// default path and the user-supplied path share one validator and one
-/// failure mode.
-const DEFAULT_CARGO_TEST_ARGV_JSON: &str = r#"["cargo","test"]"#;
+/// The baseline argv when `--compat-cargo-test-argv` is not passed:
+/// `cargo` — the Cargo program the rest of the session runs (`CARGO`, set
+/// when Cargo runs `cargo lihaaf`, else `cargo` on `PATH`) — and `test`, so
+/// the baseline and lihaaf's own builds use one Cargo. A `cargo` path that
+/// is not UTF-8 cannot travel in the argv, which is a list of strings; the
+/// baseline then runs `cargo` from `PATH`, as it does when `CARGO` is unset.
+fn default_cargo_test_argv(cargo: std::ffi::OsString) -> Vec<String> {
+    vec![
+        cargo.into_string().unwrap_or_else(|_| "cargo".to_string()),
+        "test".to_string(),
+    ]
+}
 
 /// Parse `--compat-cargo-test-argv`'s JSON value into a `Vec<String>`.
 ///
@@ -362,9 +369,12 @@ mod tests {
     }
 
     #[test]
-    fn default_argv_parses_to_cargo_test() {
-        let argv = parse_argv_json(DEFAULT_CARGO_TEST_ARGV_JSON).expect("default must parse");
-        assert_eq!(argv, vec!["cargo".to_string(), "test".to_string()]);
+    fn default_argv_runs_the_sessions_cargo() {
+        assert_eq!(
+            default_cargo_test_argv("/toolchain/bin/cargo".into()),
+            ["/toolchain/bin/cargo", "test"]
+        );
+        assert_eq!(default_cargo_test_argv("cargo".into()), ["cargo", "test"]);
     }
 
     #[test]
