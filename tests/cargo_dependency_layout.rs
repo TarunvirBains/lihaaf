@@ -230,18 +230,48 @@ fn dev_dep_resolves_to_the_dylibs_copy_under_a_wildcard_package_profile() {
     );
 }
 
-/// Two semver-incompatible versions of one package in the dylib's graph:
-/// a bare entry is CONFIG_INVALID naming both versions (lihaaf does not
-/// guess), and `name@version` picks one.
+/// `leaf` 0.1.0 in `leaf1/` (with `pub struct One;`) and `leaf` 0.2.0 in
+/// `leaf2/` (with `pub struct Two;`): one package name, two packages.
+fn write_two_leaf_versions(root: &Path) {
+    write(
+        root,
+        "leaf1/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(root, "leaf1/src/lib.rs", "pub struct One;");
+    write(
+        root,
+        "leaf2/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '0.2.0'\nedition = '2021'\n",
+    );
+    write(root, "leaf2/src/lib.rs", "pub struct Two;");
+}
+
+/// True when the library file at `path` was compiled from the package in
+/// the directory named `package_dir`: rustc records the source file paths
+/// in a library's metadata.
+fn built_from(path: &Path, package_dir: &str) -> bool {
+    let bytes = fs::read(path).unwrap();
+    let needle = format!("{package_dir}/src/lib.rs");
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// Two renamed dependencies of one package name (`leaf_one`, `leaf_two`)
+/// are two declarations, each resolved from its own directory: the key
+/// reaches fixtures as itself, a version contradicting the key's build is
+/// CONFIG_INVALID before anything is blessed, and the bare package name
+/// asks for a key.
 #[test]
-fn several_versions_of_a_dev_dep_need_a_version_selector() {
+fn renamed_dependencies_of_one_package_resolve_by_their_keys() {
     if !cargo_build_tests_enabled() {
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let manifest = |dev_dep: &str| {
+    let manifest = |dev_dep: &str, fixtures: &str| {
         format!(
             r#"[package]
 name = "consumer"
@@ -256,30 +286,188 @@ leaf_two = {{ package = "leaf", path = "leaf2" }}
 dylib_crate = "consumer"
 extern_crates = ["consumer"]
 dev_deps = ["{dev_dep}"]
-fixture_dirs = ["fixtures/compile_pass"]
+fixture_dirs = ["{fixtures}"]
 "#
         )
     };
     write(root, "src/lib.rs", "pub use leaf_two::Two;\n");
+    write_two_leaf_versions(root);
     write(
         root,
-        "leaf1/Cargo.toml",
-        "[package]\nname = 'leaf'\nversion = '0.1.0'\nedition = '2021'\n",
+        "fixtures/compile_pass/uses_two.rs",
+        "fn main() { let _: consumer::Two = leaf_two::Two; }",
     );
-    write(root, "leaf1/src/lib.rs", "pub struct One;");
     write(
         root,
-        "leaf2/Cargo.toml",
-        "[package]\nname = 'leaf'\nversion = '0.2.0'\nedition = '2021'\n",
+        "fixtures/compile_fail/wrong_type.rs",
+        "fn main() { let _: u8 = leaf_two::Two; }",
     );
-    write(root, "leaf2/src/lib.rs", "pub struct Two;");
+
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("leaf_two", "fixtures/compile_pass"),
+    );
+    let output = run_lihaaf(root, &["--verbose", "-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    let externs = externs(&stderr);
+    assert_eq!(externs.len(), 2, "{stderr}");
+    let (name, path) = &externs[1];
+    assert_eq!(name, "leaf_two");
+    assert_eq!(
+        path.parent(),
+        Some(root.join("target/lihaaf/deps").as_path())
+    );
+    assert!(built_from(path, "leaf2"), "{}", path.display());
+    assert!(!built_from(path, "leaf1"), "{}", path.display());
+
+    // A version the key's build does not have names the declaration and
+    // the key that has it; nothing runs, nothing is blessed.
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("leaf_two@0.1", "fixtures/compile_fail"),
+    );
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    for expected in [
+        "dev_deps entry \"leaf_two@0.1\" does not resolve: it names version 0.1",
+        "`leaf_two` in [dependencies] of `consumer` is leaf@0.2.0",
+        "list \"leaf_one\"",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(
+        !root
+            .join("fixtures/compile_fail/wrong_type.stderr")
+            .exists()
+    );
+
+    // The bare package name names both declarations.
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("leaf", "fixtures/compile_fail"),
+    );
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("list the key fixtures import: \"leaf_one\" or \"leaf_two\""),
+        "{stderr}"
+    );
+    assert!(
+        !root
+            .join("fixtures/compile_fail/wrong_type.stderr")
+            .exists()
+    );
+}
+
+/// The dylib declares `leaf` 0.2 directly while one of its dependencies
+/// links `leaf` 0.1: the declared key is not ambiguous, and a version
+/// that contradicts the declaration is CONFIG_INVALID — before, it handed
+/// fixtures the other `leaf` under the dylib's name for it.
+#[test]
+fn a_declared_dependency_resolves_past_a_transitive_version() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |dev_dep: &str, fixtures: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = {{ path = "leaf2" }}
+mid = {{ path = "mid" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["{dev_dep}"]
+fixture_dirs = ["{fixtures}"]
+"#
+        )
+    };
+    write(
+        root,
+        "src/lib.rs",
+        "pub use leaf::Two;\npub use mid::One;\n",
+    );
+    write_two_leaf_versions(root);
+    write(
+        root,
+        "mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.1.0'\nedition = '2021'\n\n\
+         [dependencies]\nleaf = { path = '../leaf1' }\n",
+    );
+    write(root, "mid/src/lib.rs", "pub use leaf::One;");
+    write(
+        root,
+        "fixtures/compile_pass/uses_two.rs",
+        "fn main() { let _: consumer::Two = leaf::Two; }",
+    );
+    write(
+        root,
+        "fixtures/compile_fail/mix.rs",
+        "fn main() { let _: consumer::Two = leaf::One; }",
+    );
+
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("leaf", "fixtures/compile_pass"),
+    );
+    let output = run_lihaaf(root, &["--verbose", "-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    let externs = externs(&stderr);
+    assert_eq!(externs[1].0, "leaf");
+    assert!(built_from(&externs[1].1, "leaf2"), "{externs:?}");
+
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("leaf@0.1", "fixtures/compile_fail"),
+    );
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("`leaf` in [dependencies] of `consumer` is leaf@0.2.0"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("BLESSED"), "{stderr}");
+    assert!(!root.join("fixtures/compile_fail/mix.stderr").exists());
+}
+
+/// Two versions of a crate the dylib does not declare (each linked by one
+/// of its dependencies): a bare entry is CONFIG_INVALID naming both
+/// versions, and `name@version` picks one.
+#[test]
+fn two_versions_of_an_undeclared_crate_need_a_version_selector() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_two_versions_through_two_dependencies(root, "leaf", "fixtures/compile_pass");
     write(
         root,
         "fixtures/compile_pass/uses_two.rs",
         "fn main() { let _: consumer::Two = leaf::Two; }",
     );
 
-    write(root, "Cargo.toml", &manifest("leaf"));
     let output = run_lihaaf(root, &[], &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(64), "{stderr}");
@@ -290,11 +478,316 @@ fixture_dirs = ["fixtures/compile_pass"]
         "the fix names selectors: {stderr}"
     );
 
-    write(root, "Cargo.toml", &manifest("leaf@0.2"));
+    write_two_versions_through_two_dependencies(root, "leaf@0.2", "fixtures/compile_pass");
     let output = run_lihaaf(root, &[], &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// A dylib `consumer` that links `leaf` 0.1 through `mid1` and `leaf` 0.2
+/// through `mid2` (re-exporting `leaf::Two` as `consumer::Two`), with
+/// `dev_deps = [dev_dep]`.
+fn write_two_versions_through_two_dependencies(root: &Path, dev_dep: &str, fixtures: &str) {
+    write(
+        root,
+        "Cargo.toml",
+        &format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+mid1 = {{ path = "mid1" }}
+mid2 = {{ path = "mid2" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["{dev_dep}"]
+fixture_dirs = ["{fixtures}"]
+"#
+        ),
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub use mid1::One;\npub use mid2::Two;\n",
+    );
+    write_two_leaf_versions(root);
+    for (mid, leaf, item) in [("mid1", "leaf1", "One"), ("mid2", "leaf2", "Two")] {
+        write(
+            root,
+            &format!("{mid}/Cargo.toml"),
+            &format!(
+                "[package]\nname = '{mid}'\nversion = '0.1.0'\nedition = '2021'\n\n\
+                 [dependencies]\nleaf = {{ path = '../{leaf}' }}\n"
+            ),
+        );
+        write(
+            root,
+            &format!("{mid}/src/lib.rs"),
+            &format!("pub use leaf::{item};"),
+        );
+    }
+}
+
+/// A renamed dev-dependency collected by a staged suite and listed by its
+/// package name reaches fixtures under its key, as Cargo passes it to
+/// the package's own tests — before, it arrived as `--extern realpkg=`,
+/// and a compile_fail fixture blessed "cannot find crate `alias`".
+#[test]
+fn a_staged_renamed_dev_dependency_listed_by_package_reaches_fixtures_under_its_key() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+alias = { package = "realpkg", path = "realpkg" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["realpkg"]
+build_targets = ["tests"]
+fixture_dirs = ["staged/compile_pass", "staged/compile_fail"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write_marker_package(root, "realpkg", "realpkg");
+    write(root, "realpkg/src/lib.rs", "pub struct R;");
+    write(
+        root,
+        "staged/compile_pass/uses_alias.rs",
+        "fn main() { let _ = (consumer::Marker, alias::R); }",
+    );
+    write(
+        root,
+        "staged/compile_fail/type_error.rs",
+        "fn main() { let _: u8 = alias::R; }",
+    );
+
+    let output = run_lihaaf(root, &["--verbose", "-j", "1", "--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+    let externs = externs(&stderr);
+    assert!(
+        externs
+            .iter()
+            .all(|(name, _)| name == "consumer" || name == "alias"),
+        "{externs:?}"
+    );
+    assert!(externs.iter().any(|(name, path)| {
+        name == "alias"
+            && path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("librealpkg")
+    }));
+    let blessed = fs::read_to_string(root.join("staged/compile_fail/type_error.stderr")).unwrap();
+    assert!(blessed.contains("mismatched types"), "{blessed}");
+    assert!(!blessed.contains("cannot find"), "{blessed}");
+}
+
+/// A crate in a vendored copy of the registry, which Cargo resolves like
+/// crates.io without network access: `vendor/<name>-<version>/`.
+fn write_vendored_crate(root: &Path, name: &str, version: &str, source: &str) {
+    let dir = format!("vendor/{name}-{version}");
+    write(
+        root,
+        &format!("{dir}/Cargo.toml"),
+        &format!("[package]\nname = '{name}'\nversion = '{version}'\nedition = '2021'\n"),
+    );
+    write(root, &format!("{dir}/src/lib.rs"), source);
+    write(
+        root,
+        &format!("{dir}/.cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    );
+}
+
+/// Make `root`'s Cargo resolve crates.io dependencies from `root/vendor`.
+fn use_vendored_registry(root: &Path) {
+    write(
+        root,
+        ".cargo/config.toml",
+        &format!(
+            "[source.crates-io]\nreplace-with = 'vendored'\n\n\
+             [source.vendored]\ndirectory = '{}'\n",
+            root.join("vendor").display()
+        ),
+    );
+}
+
+/// A registry crate the dylib and its dev-dependencies declare at major
+/// version 2, while an optional dependency the staged suite's features
+/// enable links major version 1: in both the plain and the staged suite,
+/// the declared key resolves to version 2 without a selector.
+#[test]
+fn a_declared_registry_dependency_is_not_ambiguous_in_a_staged_suite() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_vendored_crate(root, "flagset", "1.0.0", "pub struct One;");
+    write_vendored_crate(root, "flagset", "2.0.0", "pub struct Two;");
+    use_vendored_registry(root);
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-mid = ["dep:mid"]
+
+[dependencies]
+flagset = "2"
+mid = { path = "mid", optional = true }
+
+[dev-dependencies]
+flagset = "2"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["flagset"]
+fixture_dirs = ["fixtures/default"]
+
+[[package.metadata.lihaaf.suite]]
+name = "staged"
+build_targets = ["tests"]
+features = ["with-mid"]
+fixture_dirs = ["fixtures/staged"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub use flagset::Two;\n");
+    write(
+        root,
+        "mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.1.0'\nedition = '2021'\n\n\
+         [dependencies]\nflagset = '1'\n",
+    );
+    write(root, "mid/src/lib.rs", "pub use flagset::One;");
+    for suite in ["default", "staged"] {
+        write(
+            root,
+            &format!("fixtures/{suite}/uses_two.rs"),
+            "fn main() { let _: consumer::Two = flagset::Two; }",
+        );
+    }
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+}
+
+/// lihaaf reads dependency declarations with `cargo metadata --no-deps`,
+/// which needs no dependency sources. A full metadata run fails offline
+/// when a dev-dependency's source was never downloaded — here a
+/// registry dev-dependency whose package is listed in a local registry's
+/// index but whose `.crate` file is absent — even though the builds,
+/// which never compile it, succeed.
+#[test]
+fn declarations_are_read_without_dependency_sources() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "registry/index/de/vo/devonly",
+        concat!(
+            r#"{"name":"devonly","vers":"1.0.0","deps":[],"#,
+            r#""cksum":"0000000000000000000000000000000000000000000000000000000000000000","#,
+            r#""features":{},"yanked":false}"#,
+            "\n"
+        ),
+    );
+    write(
+        root,
+        ".cargo/config.toml",
+        &format!(
+            "[source.crates-io]\nreplace-with = 'local'\n\n\
+             [source.local]\nlocal-registry = '{}'\n",
+            root.join("registry").display()
+        ),
+    );
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = { path = "leaf" }
+
+[dev-dependencies]
+devonly = "1"
+helper = { path = "helper" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["leaf"]
+fixture_dirs = ["fixtures/default"]
+
+[[package.metadata.lihaaf.suite]]
+name = "staged"
+build_targets = ["tests"]
+dev_deps = ["helper"]
+fixture_dirs = ["fixtures/staged"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub use leaf::Marker;");
+    write_marker_package(root, "leaf", "leaf");
+    write_marker_package(root, "helper", "helper");
+    write(
+        root,
+        "fixtures/default/uses_leaf.rs",
+        "fn main() { let _: consumer::Marker = leaf::Marker; }",
+    );
+    write(
+        root,
+        "fixtures/staged/uses_helper.rs",
+        "fn main() { let _ = (consumer::Marker, helper::Marker); }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+
+    // The premise: a full `cargo metadata` cannot run here.
+    let full = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1"])
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    assert!(!full.status.success());
 }
 
 /// A staged dev-dependency that depends on the dylib crate makes rustc

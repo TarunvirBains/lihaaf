@@ -323,13 +323,14 @@ features = ["testing"]
 edition = "2021"
 
 # DEFAULT: []. Extra crates beyond extern_crates that fixtures import
-# directly (e.g., serde, serde_json), named by library name, package
-# name, or the dependency key in Cargo.toml (a renamed dependency's
-# key). Resolved against the dependency graph Cargo reports for the
-# suite build (Section 5.3) and forwarded as `--extern` flags. An entry
-# the graph does not contain, or that matches several versions, is
-# CONFIG_INVALID; `name@version` (for example "rand_core@0.6") picks
-# one of several versions.
+# directly (e.g., serde, serde_json): a dependency the suite build
+# compiles, named by its key in Cargo.toml (or a renamed dependency's
+# package name), or any other crate of the build graph, named by
+# library or package name. Resolved against the dependency graph Cargo
+# reports for the suite build (Section 5.3) and forwarded as `--extern`
+# flags. An entry the graph does not contain, or an undeclared crate
+# that matches several versions, is CONFIG_INVALID; `name@version` (for
+# example "rand_core@0.6") picks one of several versions.
 dev_deps = ["serde", "serde_json"]
 
 # DEFAULT: []. The only supported value is ["tests"]. Opts the suite into a
@@ -750,10 +751,12 @@ suite workspace under the suite target dir:
   `[dev-dependencies]` entry by its key or, for a renamed entry, by its
   package name; the collector copies that entry's spec (renames
   included), and fixtures import the crate under the name Cargo would
-  give it — the key of a renamed entry, the library name otherwise (so
-  `pkg-a` with `[lib] name = "liba"` is listed as `pkg-a` and imported
-  as `liba`). An entry naming no `[dev-dependencies]` entry is
-  `CONFIG_INVALID` before Cargo runs;
+  give it — the key of a renamed entry (however the entry spells it),
+  the library name otherwise (so `pkg-a` with `[lib] name = "liba"` is
+  listed as `pkg-a` and imported as `liba`). An entry naming no
+  `[dev-dependencies]` entry is `CONFIG_INVALID` before Cargo runs, and
+  an `@<version>` that the collected build does not have is
+  `CONFIG_INVALID` after it;
 - path dependencies and selected `{ workspace = true }` dependencies
   that target the dylib crate are rewritten to the staged dylib member,
   preserving one `dylib_crate` identity in the graph;
@@ -1071,26 +1074,50 @@ Where:
   copy is therefore the only candidate — the copy the dylib links, so
   values crossing into the dylib keep their types. The name is tried,
   in order, as:
-  1. the key of a dependency the suite build compiles (a
-     `[dependencies]` entry of the dylib package, or for a
-     `build_targets = ["tests"]` suite a top-level `[dev-dependencies]`
-     entry of the package holding the configuration), read with
-     `cargo metadata --no-deps`. Fixtures receive that package's library
-     under the key, as Cargo passes it to the declaring crate: a
-     renamed dependency (`alias = { package = "realpkg" }`) becomes
-     `--extern alias=<librealpkg>`. A declared key whose package Cargo
-     did not build is an error naming why — an optional dependency the
-     suite's features leave off, or a dependency declared for another
-     platform — rather than a match on some other library of that name;
-  2. a library name (`md5`);
-  3. a package name (`md-5`), passed under the library's name.
+  1. a dependency the suite build compiles — a `[dependencies]` entry
+     of the dylib package, or for a `build_targets = ["tests"]` suite a
+     collected `[dev-dependencies]` entry — named by its key or, for a
+     renamed dependency, by its package name. The declarations come from
+     `cargo metadata --no-deps` (never the full resolve graph, which
+     needs the sources of every dependency, dev-dependencies included,
+     and so fails offline for a build that never compiles them); for a
+     staged suite they are read from the staged workspace, whose path
+     dependencies point at what Cargo built. A staged suite's `dev_deps`
+     entry looks at the collected entries first, every other entry at
+     the dylib's. The candidates are the declaration's own build: its
+     package, from its directory (a path dependency) or its source (a
+     registry or git dependency — or, when `[patch]` built it from
+     another source and nothing came from the declared one, any
+     source), at a version its requirement accepts under Cargo's rules
+     (`*` accepts pre-releases too). A declared dependency is therefore
+     never confused with another version of the same crate elsewhere
+     in the graph, and needs no version. Fixtures receive it under the
+     name Cargo passes it to the declaring crate: a renamed dependency
+     (`alias = { package = "realpkg" }`) becomes
+     `--extern alias=<librealpkg>` whether the entry says `alias` or
+     `realpkg`; any other under its library name. An `@<version>` must
+     agree with the declaration's build — one that does not is
+     `CONFIG_INVALID` naming the declaration (and the declaration that
+     has that version, when there is one); only a requirement loose
+     enough to accept several builds needs one. A declaration whose
+     package Cargo did not build is an error naming why — an optional
+     dependency the suite's features leave off, or a dependency
+     declared for another platform — rather than a match on some other
+     library of that name, and so is the key of a renamed dependency
+     the suite build does not compile (a `[dev-dependencies]` or
+     `[build-dependencies]` entry, or a dependency of a configuration
+     package other than the dylib's): a library called like that key
+     is a different crate;
+  2. otherwise a library name (`md5`);
+  3. otherwise a package name (`md-5`), passed under the library's
+     name.
 
-  The version, when given, keeps only matching packages. Exactly one
-  library must remain: none, several (for example two
-  semver-incompatible versions — the message lists them in version
-  order and suggests `name@version` entries), or a version no library
-  has, are all `CONFIG_INVALID`, and so are two entries passing
-  different libraries under one name. Passing nothing, or a guess,
+  For a crate the suite build does not declare, the version, when
+  given, keeps only matching packages. Exactly one library must remain:
+  none, several (for example two semver-incompatible versions — the
+  message lists them in version order and suggests `name@version`
+  entries), or a version no library has, are all `CONFIG_INVALID`, and
+  so are two entries passing different libraries under one name. Passing nothing, or a guess,
   would leave fixtures failing on crate-resolution or type errors that
   `--bless` could record. An entry that matches nothing is explained
   from the declarations: a crate built only for the host, a

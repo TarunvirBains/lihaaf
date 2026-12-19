@@ -13,7 +13,8 @@ use crate::config::Suite;
 use crate::dylib::{self, BuildOutput};
 use crate::error::{Error, Outcome};
 
-const COLLECTOR_PACKAGE: &str = "__lihaaf_dev_deps_collector";
+/// The package name of the synthetic dev-dependency collector.
+pub(crate) const COLLECTOR_PACKAGE: &str = "__lihaaf_dev_deps_collector";
 
 /// Parameters needed to synthesize and build an opted-in suite workspace.
 #[derive(Debug, Clone)]
@@ -35,6 +36,15 @@ pub struct BuildParams<'a> {
 #[derive(Debug)]
 pub struct StagedWorkspace {
     plan: Synthesis,
+}
+
+impl StagedWorkspace {
+    /// The staged workspace's root `Cargo.toml`, whose members — the
+    /// staged dylib package and the dev-dependency collector
+    /// ([`COLLECTOR_PACKAGE`]) — declare the dependencies Cargo builds.
+    pub fn root_manifest(&self) -> &Path {
+        &self.plan.root_manifest
+    }
 }
 
 /// Validate an opted-in suite and synthesize its staged workspace: every

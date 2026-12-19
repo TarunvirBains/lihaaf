@@ -411,6 +411,8 @@ felt easiest to keep stable and debuggable in day-to-day use:
 - `toml` 1 — `[package.metadata.lihaaf]` parsing.
 - `serde` + `serde_json` — manifest write/read.
 - `sha2` — dylib SHA-256 for stale-state checks.
+- `semver` 1 — matches the version requirements of declared dependencies
+  against the versions Cargo built, with Cargo's own rules.
 - `tempfile` — per-session temporary directory.
 - `libc` 0.2 (Unix only) — `kill(2)` for worker termination,
   `sysconf(_SC_PAGESIZE)` for RSS unit conversion, and

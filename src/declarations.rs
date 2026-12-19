@@ -1,14 +1,19 @@
 //! Dependency declarations read with `cargo metadata`.
 //!
 //! The build graph (see [`crate::dylib::DependencyArtifacts`]) says which
-//! libraries Cargo built; it does not say under which name a package
-//! refers to its dependencies, nor why an expected dependency is absent.
-//! The declarations in the `Cargo.toml` of the dylib package and of the
-//! package holding `[package.metadata.lihaaf]` answer both:
+//! libraries Cargo built; it does not say which of them a package
+//! declares, under which name it refers to them, nor why an expected
+//! dependency is absent. The declarations in the `Cargo.toml` of the
+//! dylib package and of the package holding `[package.metadata.lihaaf]`
+//! answer all three:
 //!
+//! - a declaration names exactly one built library: its package, from its
+//!   source (the directory of a path dependency, the registry or git
+//!   repository otherwise), at a version its requirement accepts — so a
+//!   declared dependency is never confused with another version of the
+//!   same crate elsewhere in the graph;
 //! - a dependency key that renames a package (`alias = { package =
-//!   "realpkg" }`) is the name fixtures use for it, so an `extern_crates`
-//!   / `dev_deps` entry may spell it that way;
+//!   "realpkg" }`) is the name fixtures use for it;
 //! - an entry that resolves to nothing can be traced to an optional
 //!   dependency the suite's features do not enable, a dependency declared
 //!   only for another platform, a `[dev-dependencies]` or
@@ -17,7 +22,10 @@
 //!
 //! `cargo metadata --no-deps` reports exactly these declarations with
 //! workspace inheritance (`{ workspace = true }`) already resolved, needs
-//! no dependency resolution, and never touches the network.
+//! no dependency resolution, and never touches the network. lihaaf never
+//! asks Cargo for the full resolve graph: that requires the sources of
+//! every dependency, dev-dependencies included, which an offline build
+//! that never compiles them does not have.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +43,60 @@ pub(crate) struct Declarations {
     /// The package whose `Cargo.toml` holds `[package.metadata.lihaaf]`,
     /// when it is not the dylib package.
     pub(crate) metadata: Option<PackageDeclarations>,
+    /// For a `build_targets = ["tests"]` suite, the staged workspace's
+    /// declarations — the ones Cargo actually built (see
+    /// [`load_staged`]).
+    pub(crate) staged: Option<StagedDeclarations>,
+}
+
+/// The two packages of a staged suite workspace whose declarations name
+/// the libraries the suite build compiled. Their path dependencies point
+/// at the staged copies Cargo built, not at the original directories.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedDeclarations {
+    /// The staged dylib package (same name and `[dependencies]` as the
+    /// original, path dependencies rewritten).
+    pub(crate) dylib: PackageDeclarations,
+    /// The dev-dependency collector, whose `[dependencies]` are the
+    /// `[dev-dependencies]` entries the suite's `dev_deps` names, under
+    /// their original keys.
+    pub(crate) collector: PackageDeclarations,
+}
+
+/// Which declarations of a suite build a [`LinkedDeclaration`] belongs
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkGroup {
+    /// A `[dependencies]` entry of the dylib package.
+    Dylib,
+    /// A `[dev-dependencies]` entry a `build_targets = ["tests"]` suite
+    /// collects.
+    Collected,
+}
+
+/// A declaration whose package the suite build compiles, with what the
+/// messages about it need.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkedDeclaration<'a> {
+    /// The declaration, with the source path Cargo built it from.
+    pub(crate) dep: &'a DeclaredDependency,
+    /// The package whose `Cargo.toml` declares it (the original one for a
+    /// staged suite), for messages and its feature table.
+    pub(crate) declarer: &'a PackageDeclarations,
+    /// Which part of the build it belongs to.
+    pub(crate) group: LinkGroup,
+}
+
+impl LinkedDeclaration<'_> {
+    /// Where it is declared, as written in the declarer's `Cargo.toml`.
+    /// A collected entry is in `[dev-dependencies]`, even though the
+    /// staged collector lists it under `[dependencies]`.
+    pub(crate) fn table(&self) -> String {
+        match self.group {
+            LinkGroup::Dylib => self.dep.table(),
+            LinkGroup::Collected => DependencyKind::Dev.table().to_string(),
+        }
+    }
 }
 
 /// One package's dependency declarations and feature table.
@@ -86,6 +148,14 @@ pub(crate) struct DeclaredDependency {
     pub(crate) target: Option<String>,
     /// `optional = true`.
     pub(crate) optional: bool,
+    /// The version requirement (`*` when it names none).
+    pub(crate) req: Requirement,
+    /// The source a registry or git dependency names, in Cargo's spelling
+    /// (`registry+https://github.com/rust-lang/crates.io-index`); `None`
+    /// for a path dependency.
+    pub(crate) source: Option<String>,
+    /// The directory of a path dependency, absolute.
+    pub(crate) path: Option<PathBuf>,
 }
 
 impl DeclaredDependency {
@@ -98,6 +168,12 @@ impl DeclaredDependency {
     /// True when `crate_name` (rustc spelling) is this dependency's key.
     pub(crate) fn has_key(&self, crate_name: &str) -> bool {
         self.key().replace('-', "_") == crate_name
+    }
+
+    /// True when this is a renamed dependency of the package `crate_name`
+    /// (rustc spelling).
+    pub(crate) fn renames_package(&self, crate_name: &str) -> bool {
+        self.rename.is_some() && self.package.replace('-', "_") == crate_name
     }
 
     /// True when `crate_name` (rustc spelling) is this dependency's key or
@@ -118,6 +194,64 @@ impl DeclaredDependency {
                     .trim_end_matches(']')
             ),
             None => self.kind.table().to_string(),
+        }
+    }
+
+    /// How it names its package, for messages: `` `key` (package `p`, path
+    /// /x/p, version `*`) ``.
+    pub(crate) fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.rename.is_some() {
+            parts.push(format!("package `{}`", self.package));
+        }
+        match (&self.path, &self.source) {
+            (Some(path), _) => parts.push(format!("path {}", path.display())),
+            (None, Some(source)) => parts.push(format!("source {source}")),
+            (None, None) => {}
+        }
+        parts.push(format!("version `{}`", self.req));
+        format!("`{}` ({})", self.key(), parts.join(", "))
+    }
+}
+
+/// A dependency's version requirement, matched the way Cargo matches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Requirement {
+    /// `*`: Cargo accepts any version, pre-releases included (a path or
+    /// git dependency without a `version`).
+    Any,
+    /// Any other requirement, with semver's rules (a pre-release matches
+    /// only a comparator that names the same `MAJOR.MINOR.PATCH`).
+    Req(semver::VersionReq),
+}
+
+impl Requirement {
+    /// Parse Cargo's spelling of a requirement. Cargo writes requirements
+    /// with the grammar `semver` parses; one that does not parse anyway
+    /// cannot narrow anything and is treated as [`Requirement::Any`] —
+    /// the source and path still identify the dependency.
+    pub(crate) fn parse(text: &str) -> Self {
+        match text.trim() {
+            "*" | "" => Self::Any,
+            text => semver::VersionReq::parse(text).map_or(Self::Any, Self::Req),
+        }
+    }
+
+    /// True when `version` (as in a Cargo package id) satisfies the
+    /// requirement. A version that does not parse satisfies only `*`.
+    pub(crate) fn matches(&self, version: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Req(req) => semver::Version::parse(version).is_ok_and(|v| req.matches(&v)),
+        }
+    }
+}
+
+impl std::fmt::Display for Requirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any => f.write_str("*"),
+            Self::Req(req) => write!(f, "{req}"),
         }
     }
 }
@@ -164,35 +298,62 @@ impl Declarations {
         self.dylib.iter().chain(self.metadata.iter())
     }
 
-    /// Declarations whose packages the suite build compiles for fixtures:
-    /// the dylib package's `[dependencies]` (every platform), and for a
-    /// `build_targets = ["tests"]` suite also the top-level
-    /// `[dev-dependencies]` of the package holding the configuration,
-    /// which the collector package builds. The declaring package comes
-    /// along for messages.
-    pub(crate) fn linked(
-        &self,
-        staged: bool,
-    ) -> impl Iterator<Item = (&PackageDeclarations, &DeclaredDependency)> {
-        let dylib = self.dylib.iter().flat_map(|package| {
-            package
-                .dependencies
+    /// The package whose `Cargo.toml` holds `[package.metadata.lihaaf]`,
+    /// when `cargo metadata` could see it: the dylib package unless the
+    /// configuration lives elsewhere.
+    pub(crate) fn configuration_package(&self) -> Option<&PackageDeclarations> {
+        self.metadata.as_ref().or(self.dylib.as_ref())
+    }
+
+    /// The declarations whose packages the suite build compiles for
+    /// fixtures: the dylib package's `[dependencies]` (every platform),
+    /// and for a staged suite also the `[dev-dependencies]` entries its
+    /// collector builds — both read from the staged workspace, so their
+    /// path dependencies point at what Cargo built.
+    pub(crate) fn linked(&self) -> Vec<LinkedDeclaration<'_>> {
+        match &self.staged {
+            None => self
+                .dylib
                 .iter()
-                .filter(|dep| dep.kind == DependencyKind::Normal)
-                .map(move |dep| (package, dep))
-        });
-        let collected = staged
-            .then(|| self.metadata.as_ref().or(self.dylib.as_ref()))
-            .flatten()
-            .into_iter()
-            .flat_map(|package| {
-                package
+                .flat_map(|package| {
+                    package
+                        .dependencies
+                        .iter()
+                        .filter(|dep| dep.kind == DependencyKind::Normal)
+                        .map(move |dep| LinkedDeclaration {
+                            dep,
+                            declarer: package,
+                            group: LinkGroup::Dylib,
+                        })
+                })
+                .collect(),
+            Some(staged) => {
+                let dylib_declarer = self.dylib.as_ref().unwrap_or(&staged.dylib);
+                let collected_declarer = self.configuration_package().unwrap_or(&staged.collector);
+                staged
+                    .dylib
                     .dependencies
                     .iter()
-                    .filter(|dep| dep.kind == DependencyKind::Dev && dep.target.is_none())
-                    .map(move |dep| (package, dep))
-            });
-        dylib.chain(collected)
+                    .filter(|dep| dep.kind == DependencyKind::Normal)
+                    .map(|dep| LinkedDeclaration {
+                        dep,
+                        declarer: dylib_declarer,
+                        group: LinkGroup::Dylib,
+                    })
+                    .chain(
+                        staged
+                            .collector
+                            .dependencies
+                            .iter()
+                            .map(|dep| LinkedDeclaration {
+                                dep,
+                                declarer: collected_declarer,
+                                group: LinkGroup::Collected,
+                            }),
+                    )
+                    .collect()
+            }
+        }
     }
 
     /// Every declaration of the consulted packages that names
@@ -240,6 +401,12 @@ struct MetadataDependency {
     target: Option<String>,
     #[serde(default)]
     optional: bool,
+    #[serde(default)]
+    req: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    path: Option<PathBuf>,
 }
 
 impl From<MetadataPackage> for PackageDeclarations {
@@ -260,6 +427,9 @@ impl From<MetadataPackage> for PackageDeclarations {
                     },
                     target: dep.target,
                     optional: dep.optional,
+                    req: Requirement::parse(dep.req.as_deref().unwrap_or("*")),
+                    source: dep.source,
+                    path: dep.path,
                 })
                 .collect(),
         }
@@ -306,6 +476,7 @@ pub(crate) fn load(
         return Ok(Declarations {
             dylib: metadata,
             metadata: None,
+            staged: None,
         });
     }
     if dylib.is_none()
@@ -318,7 +489,56 @@ pub(crate) fn load(
             .find(|package| package.name == dylib_crate)
             .map(PackageDeclarations::from);
     }
-    Ok(Declarations { dylib, metadata })
+    Ok(Declarations {
+        dylib,
+        metadata,
+        staged: None,
+    })
+}
+
+/// Load the declarations a staged suite workspace hands Cargo: its dylib
+/// package `dylib_crate` and its dev-dependency collector
+/// `collector_package`, from one `cargo metadata --no-deps` run over
+/// `root_manifest`.
+///
+/// The staging rewrites path dependencies to staged copies, so only these
+/// declarations name the directories Cargo built the libraries from; the
+/// original manifests' declarations still serve the messages.
+///
+/// # Errors
+///
+/// The errors of [`load`], and [`Error::JsonParse`] when the metadata
+/// lacks either package.
+pub(crate) fn load_staged(
+    root_manifest: &Path,
+    dylib_crate: &str,
+    collector_package: &str,
+) -> Result<StagedDeclarations, Error> {
+    let mut dylib = None;
+    let mut collector = None;
+    for package in run_cargo_metadata(root_manifest)?.packages {
+        if package.name == dylib_crate {
+            dylib = Some(PackageDeclarations::from(package));
+        } else if package.name == collector_package {
+            collector = Some(PackageDeclarations::from(package));
+        }
+    }
+    match (dylib, collector) {
+        (Some(dylib), Some(collector)) => Ok(StagedDeclarations { dylib, collector }),
+        (dylib, _) => Err(Error::JsonParse {
+            context: format!(
+                "cargo metadata --format-version 1 --no-deps --manifest-path {root_manifest:?}"
+            ),
+            message: format!(
+                "the staged suite workspace lists no package named `{}`",
+                if dylib.is_none() {
+                    dylib_crate
+                } else {
+                    collector_package
+                }
+            ),
+        }),
+    }
 }
 
 fn run_cargo_metadata(manifest: &Path) -> Result<Metadata, Error> {
@@ -351,7 +571,7 @@ fn run_cargo_metadata(manifest: &Path) -> Result<Metadata, Error> {
 
 /// `path` canonicalized when possible, for comparing manifest paths that
 /// may differ only in symlinks or `..` components.
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -366,7 +586,64 @@ mod tests {
             kind,
             target: None,
             optional: false,
+            req: Requirement::Any,
+            source: None,
+            path: None,
         }
+    }
+
+    fn package(name: &str, dependencies: Vec<DeclaredDependency>) -> PackageDeclarations {
+        PackageDeclarations {
+            name: name.into(),
+            features: BTreeMap::new(),
+            dependencies,
+        }
+    }
+
+    #[test]
+    fn requirements_match_like_cargo() {
+        // `*` (a path or git dependency without `version`) accepts any
+        // version, pre-releases included — `VersionReq::STAR` would not.
+        assert!(Requirement::parse("*").matches("0.1.0-alpha.1"));
+        assert!(Requirement::parse("*").matches("7.0.0"));
+        let caret = Requirement::parse("^0.2");
+        assert!(caret.matches("0.2.5"));
+        assert!(!caret.matches("0.3.0"));
+        assert!(!caret.matches("0.1.9"));
+        let pre = Requirement::parse("^1.0.0-beta.3");
+        assert!(pre.matches("1.0.0-beta.5"));
+        assert!(pre.matches("1.2.0"));
+        assert!(!pre.matches("1.1.0-beta.1"));
+        let range = Requirement::parse(">=1, <2");
+        assert!(range.matches("1.9.9"));
+        assert!(!range.matches("2.0.0"));
+        assert!(
+            !caret.matches("not-a-version"),
+            "an unparseable version only satisfies `*`"
+        );
+        assert_eq!(Requirement::parse("not a requirement"), Requirement::Any);
+        assert_eq!(caret.to_string(), "^0.2");
+        assert_eq!(Requirement::Any.to_string(), "*");
+    }
+
+    #[test]
+    fn descriptions_name_the_rename_source_and_requirement() {
+        let mut renamed = dep("realpkg", Some("alias"), DependencyKind::Normal);
+        renamed.path = Some(PathBuf::from("/w/realpkg"));
+        assert_eq!(
+            renamed.describe(),
+            "`alias` (package `realpkg`, path /w/realpkg, version `*`)"
+        );
+        let mut registry = dep("serde", None, DependencyKind::Normal);
+        registry.source = Some("registry+https://github.com/rust-lang/crates.io-index".into());
+        registry.req = Requirement::parse("^1");
+        assert_eq!(
+            registry.describe(),
+            "`serde` (source registry+https://github.com/rust-lang/crates.io-index, version `^1`)"
+        );
+        assert!(renamed.renames_package("realpkg"));
+        assert!(!renamed.renames_package("alias"));
+        assert!(!registry.renames_package("serde"));
     }
 
     #[test]
@@ -408,34 +685,83 @@ mod tests {
 
     #[test]
     fn linked_declarations_depend_on_the_build_path() {
-        let declarations = Declarations {
-            dylib: Some(PackageDeclarations {
-                name: "consumer".into(),
-                features: BTreeMap::new(),
-                dependencies: vec![
+        let mut declarations = Declarations {
+            dylib: Some(package(
+                "consumer",
+                vec![
                     dep("leaf", None, DependencyKind::Normal),
                     dep("helper-for-dylib-tests", None, DependencyKind::Dev),
                     dep("cc", None, DependencyKind::Build),
                 ],
-            }),
-            metadata: Some(PackageDeclarations {
-                name: "consumer-tests".into(),
-                features: BTreeMap::new(),
-                dependencies: vec![dep("pkg-a", None, DependencyKind::Dev), {
+            )),
+            metadata: Some(package(
+                "consumer-tests",
+                vec![dep("pkg-a", None, DependencyKind::Dev), {
                     let mut target_only = dep("winonly", None, DependencyKind::Dev);
                     target_only.target = Some("cfg(windows)".into());
                     target_only
                 }],
-            }),
+            )),
+            staged: None,
         };
-        let keys = |staged| {
+        let linked = |declarations: &Declarations| {
             declarations
-                .linked(staged)
-                .map(|(_, dep)| dep.package.clone())
+                .linked()
+                .iter()
+                .map(|d| {
+                    (
+                        d.dep.package.clone(),
+                        d.declarer.name.clone(),
+                        d.table(),
+                        d.group,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(keys(false), ["leaf"]);
-        assert_eq!(keys(true), ["leaf", "pkg-a"]);
+        assert_eq!(
+            linked(&declarations),
+            [(
+                "leaf".to_string(),
+                "consumer".to_string(),
+                "[dependencies]".to_string(),
+                LinkGroup::Dylib
+            )]
+        );
+
+        // A staged suite links what the staged workspace declares — the
+        // staged dylib's `[dependencies]` and the collector's entries — but
+        // names the original packages and tables.
+        let mut staged_leaf = dep("leaf", None, DependencyKind::Normal);
+        staged_leaf.path = Some(PathBuf::from("/t/staged-path-deps/leaf"));
+        declarations.staged = Some(StagedDeclarations {
+            dylib: package("consumer", vec![staged_leaf]),
+            collector: package(
+                "__lihaaf_dev_deps_collector",
+                vec![dep("pkg-a", None, DependencyKind::Normal)],
+            ),
+        });
+        assert_eq!(
+            linked(&declarations),
+            [
+                (
+                    "leaf".to_string(),
+                    "consumer".to_string(),
+                    "[dependencies]".to_string(),
+                    LinkGroup::Dylib
+                ),
+                (
+                    "pkg-a".to_string(),
+                    "consumer-tests".to_string(),
+                    "[dev-dependencies]".to_string(),
+                    LinkGroup::Collected
+                ),
+            ]
+        );
+        assert_eq!(
+            declarations.linked()[0].dep.path.as_deref(),
+            Some(Path::new("/t/staged-path-deps/leaf")),
+            "the staged path is the one Cargo built"
+        );
         let mentions: Vec<_> = declarations
             .mentioning("cc")
             .into_iter()
@@ -472,10 +798,11 @@ winonly = { path = "winonly" }
 
 [dev-dependencies]
 helper = { path = "helper" }
+versioned = { path = "versioned", version = "0.1" }
 "#,
         );
         write("src/lib.rs", "");
-        for name in ["realpkg", "extra", "winonly", "helper"] {
+        for name in ["realpkg", "extra", "winonly", "helper", "versioned"] {
             write(
                 &format!("{name}/Cargo.toml"),
                 &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -498,6 +825,62 @@ helper = { path = "helper" }
         assert_eq!(find("winonly").target.as_deref(), Some("cfg(windows)"));
         assert_eq!(find("helper").kind, DependencyKind::Dev);
         assert_eq!(consumer.features_enabling("extra"), ["with-extra"]);
+        // A path dependency carries its directory and no source; the
+        // requirement is `*` without a `version`.
+        assert_eq!(
+            find("realpkg").path.map(|path| canonical(&path)),
+            Some(canonical(&tmp.path().join("realpkg")))
+        );
+        assert_eq!(find("realpkg").source, None);
+        assert_eq!(find("realpkg").req, Requirement::Any);
+        assert_eq!(find("versioned").req, Requirement::parse("^0.1"));
+    }
+
+    /// Runs the real `cargo metadata` against a workspace shaped like a
+    /// staged suite workspace.
+    #[test]
+    fn load_staged_reads_the_dylib_and_collector_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"dylib\", \"collector\", \"staged-path-deps/leaf\"]\n",
+        );
+        write(
+            "dylib/Cargo.toml",
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nleaf = { path = \"../staged-path-deps/leaf\" }\n",
+        );
+        write(
+            "collector/Cargo.toml",
+            "[package]\nname = \"collector-pkg\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nalias = { package = \"leaf\", path = \"../staged-path-deps/leaf\" }\n",
+        );
+        write(
+            "staged-path-deps/leaf/Cargo.toml",
+            "[package]\nname = \"leaf\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        );
+        for member in ["dylib", "collector", "staged-path-deps/leaf"] {
+            write(&format!("{member}/src/lib.rs"), "");
+        }
+        let staged =
+            load_staged(&tmp.path().join("Cargo.toml"), "consumer", "collector-pkg").unwrap();
+        assert_eq!(staged.dylib.name, "consumer");
+        assert_eq!(staged.collector.dependencies[0].key(), "alias");
+        assert_eq!(
+            staged.dylib.dependencies[0].path.as_deref().map(canonical),
+            Some(canonical(&tmp.path().join("staged-path-deps/leaf")))
+        );
+        match load_staged(&tmp.path().join("Cargo.toml"), "consumer", "missing") {
+            Err(Error::JsonParse { message, .. }) => {
+                assert!(message.contains("`missing`"), "{message}")
+            }
+            other => panic!("expected JsonParse, got {other:?}"),
+        }
     }
 
     #[test]

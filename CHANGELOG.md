@@ -87,11 +87,24 @@ existing setup.
   dependency only the top-level features enable is now `CONFIG_INVALID` naming
   the inheritance. Give such a suite its own list (`dev_deps = []` when it needs
   none) or enable the feature in its `features`.
+- **Declared dependencies resolve to the build their declaration names.** An
+  entry naming a dependency the suite build compiles — by its key, or a renamed
+  dependency by its package name — gets exactly the library that declaration
+  names (its path, its source, a version its requirement accepts), however many
+  other versions of the crate the graph holds. A renamed dependency reaches
+  fixtures under its key even when the entry spells its package name (0.2
+  passed it under the spelling). An `@<version>` that contradicts the
+  declaration is `CONFIG_INVALID` naming the declaration — and the declaration
+  that has that version, when there is one — instead of handing fixtures
+  another crate under the declared name. The key of a renamed
+  `[dev-dependencies]` / `[build-dependencies]` entry the suite build does not
+  compile is `CONFIG_INVALID` too, rather than matched against a library that
+  happens to share the key's name.
 - **Ambiguous `extern_crates` / `dev_deps` entries are rejected.** An entry
-  that matches several libraries — typically two semver-incompatible versions
-  of one crate — is `CONFIG_INVALID`, listing the versions. Name one with
-  `name@version` (for example `"rand_core@0.6"`). 0.2 picked one of the
-  copies by file timestamp.
+  for a crate the suite build does not declare that matches several
+  libraries — typically two semver-incompatible versions — is
+  `CONFIG_INVALID`, listing the versions. Name one with `name@version` (for
+  example `"rand_core@0.6"`). 0.2 picked one of the copies by file timestamp.
 - **Crates built only for proc macros or build scripts are not fixture
   dependencies.** An entry naming a crate that Cargo compiled only as a
   build-time dependency (for example `syn` when only a proc macro uses it) is
@@ -164,19 +177,25 @@ existing setup.
 ### Added
 
 - **Package names and dependency keys in `extern_crates` and `dev_deps`.** An
-  entry may name a crate by library name (`md5`), package name (`md-5`), or the
-  key it is declared under in `Cargo.toml`. A renamed dependency
-  (`alias = { package = "realpkg" }`) is listed as `alias` and reaches fixtures
-  as `--extern alias=...`, the name Cargo gives it. In a
+  entry may name a crate by the key it is declared under in `Cargo.toml`, by
+  library name (`md5`), or by package name (`md-5`). A renamed dependency
+  (`alias = { package = "realpkg" }`) is listed as `alias` or `realpkg` and
+  reaches fixtures as `--extern alias=...`, the name Cargo gives it. In a
   `build_targets = ["tests"]` suite, entries name `[dev-dependencies]` entries
   by key or, for a renamed entry, by package name, and renamed entries are now
   collected (they used to be rejected); a package whose library is named
   differently (`pkg-a` with `[lib] name = "liba"`) is listed as `pkg-a` and
-  imported as `liba`.
+  imported as `liba`. The declarations come from `cargo metadata --no-deps`,
+  which works offline even when the sources of dependencies the build never
+  compiles were never downloaded; a staged suite's are read from its staged
+  workspace. New dependency: `semver`, to match declared version requirements
+  with Cargo's rules.
 - **Version selectors in `extern_crates` and `dev_deps`.** `"name@version"`,
   with a partial version (`MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
   `MAJOR.MINOR.PATCH-PRE`) matched like a Cargo package id spec, picks one of
-  several versions of a crate in the suite's build graph.
+  several versions of an undeclared crate in the suite's build graph. For a
+  declared dependency it must agree with the declaration; it is needed only
+  when the declaration's requirement accepts several builds.
 - **`CRATE_LOAD_FAILED` (exit code 68).** lihaaf supplies every crate a fixture
   can see, so some rustc failures describe the fixture environment rather than
   the code under test. When a fixture's rustc
@@ -194,7 +213,10 @@ existing setup.
   run. The message names the cause (missing crate, missing standard library,
   compiler or target mismatch, unusable library, duplicate crate, or no
   diagnostic) with matching advice; Rust callers get it as
-  `Outcome::CrateLoadFailed { cause: CrateLoadCause, .. }`.
+  `Outcome::CrateLoadFailed { cause: CrateLoadCause, .. }`. A crate an entry
+  supplies counts under the name its `--extern` carries and its library name,
+  not under the entry's spelling: an E0463 for a renamed dependency's package
+  name, say, is the fixture's own diagnostic.
 
 ### Changed
 

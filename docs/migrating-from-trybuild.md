@@ -577,11 +577,15 @@ invocation. If a fixture fails with `error[E0432]: unresolved import` for a crat
 that is in `[dev-dependencies]` but not in `extern_crates` or `dev_deps`, add it
 to `dev_deps`.
 
-An entry may name the crate by its library name (`md5`), its package name
-(`md-5`), or the key it is declared under in `Cargo.toml` — for a renamed
-dependency such as `alias = { package = "realpkg" }`, list `alias`, and fixtures
-import it as `alias`, just as trybuild would have compiled them. When the build
-graph holds several versions of a crate, add the version: `"rand_core@0.6"`.
+For a crate the dylib declares (or, with `build_targets = ["tests"]`, a
+`[dev-dependencies]` entry), list the key it is declared under in `Cargo.toml`:
+lihaaf hands fixtures exactly the build that declaration names, whatever other
+versions of the crate the graph holds, so no version is needed. A renamed
+dependency such as `alias = { package = "realpkg" }` may be listed as `alias` or
+`realpkg`; either way fixtures import it as `alias`, just as trybuild would have
+compiled them. Any other crate of the build graph is named by its library name
+(`md5`) or package name (`md-5`); when the graph holds several versions of it,
+add the version: `"rand_core@0.6"`.
 
 When the crate is also a dependency of the dylib crate, `dev_deps` is enough. If
 it is not, the run ends with a `CONFIG_INVALID` error that names the entry and

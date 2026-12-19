@@ -68,7 +68,10 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::config::{CrateSpec, Suite};
-use crate::declarations::{Declarations, DeclaredDependency, DependencyKind, PackageDeclarations};
+use crate::declarations::{
+    Declarations, DeclaredDependency, DependencyKind, LinkGroup, LinkedDeclaration,
+    PackageDeclarations,
+};
 use crate::error::{Error, Outcome};
 use crate::toolchain::Toolchain;
 
@@ -214,6 +217,9 @@ struct LibraryArtifact {
     crate_name: String,
     /// Cargo package id, when Cargo reported one.
     package_id: Option<String>,
+    /// The `Cargo.toml` of the unit's package, as Cargo reported it. Its
+    /// directory is what a path dependency declares.
+    manifest_path: Option<PathBuf>,
     /// Whether the unit was compiled for the target or for the host.
     side: Side,
     /// True for a proc-macro crate. Proc macros only exist on the host
@@ -285,6 +291,26 @@ impl LibraryArtifact {
     fn package_name(&self) -> Option<&str> {
         self.package().map(|(name, _)| name)
     }
+
+    /// The package's version, when the package id parses.
+    fn version(&self) -> Option<&str> {
+        self.package().map(|(_, version)| version)
+    }
+
+    /// The package's source in Cargo's spelling
+    /// (`registry+https://github.com/rust-lang/crates.io-index`,
+    /// `path+file:///...`), when the package id parses.
+    fn source(&self) -> Option<&str> {
+        self.package_id
+            .as_deref()
+            .and_then(parse_package_id)
+            .map(|id| id.source)
+    }
+
+    /// The directory of the package's `Cargo.toml`.
+    fn source_dir(&self) -> Option<&Path> {
+        self.manifest_path.as_deref().and_then(Path::parent)
+    }
 }
 
 /// A library file Cargo reported that lihaaf did not record, kept so
@@ -334,8 +360,9 @@ pub struct FixtureDependencyRequest<'a> {
     /// The suite whose `extern_crates` / `dev_deps` are resolved.
     pub suite: &'a Suite,
     /// Dependency declarations of the dylib package and of the package
-    /// holding the configuration; `None` when the suite requests no
-    /// crate beyond the dylib.
+    /// holding the configuration (and, for a staged suite, of the staged
+    /// workspace); `None` when the suite requests no crate beyond the
+    /// dylib.
     pub declarations: Option<&'a Declarations>,
     /// The host triple, for messages about platform-specific
     /// dependencies.
@@ -371,11 +398,20 @@ struct Entry<'a> {
 }
 
 /// How entries may spell a crate; appended to every resolution error.
-const SPELLING_HINT: &str = "Entries name a crate the way fixtures import it: by library name \
-     (`md5`), by package name (`md-5`), or by the key it is declared under in Cargo.toml \
-     (`alias` for `alias = { package = \"realpkg\" }`), optionally followed by `@<version>`. \
-     In a build_targets = [\"tests\"] suite, dev_deps entries use the [dev-dependencies] key \
-     or package name.";
+const SPELLING_HINT: &str = "An entry names a dependency the suite build compiles by its key in \
+     Cargo.toml (`md-5`; `alias` for `alias = { package = \"realpkg\" }`) or, when renamed, by \
+     its package name (`realpkg`): fixtures receive exactly the build that declaration names, \
+     under the key of a renamed dependency and under the library name otherwise (`md5`), and an \
+     `@<version>` must agree with the declaration. Any other crate is matched in the graph Cargo \
+     built, by library name (`md5`) and then package name (`md-5`), where `@<version>` picks one \
+     of several versions. In a build_targets = [\"tests\"] suite, dev_deps entries name \
+     [dev-dependencies] entries by key or, when renamed, by package name.";
+
+/// True for a `build_targets = ["tests"]` suite, whose build also
+/// compiles the `[dev-dependencies]` its `dev_deps` names.
+fn is_staged(suite: &Suite) -> bool {
+    !suite.build_targets.is_empty()
+}
 
 /// `` `a`, `b` `` (empty for no items).
 fn quoted_list(items: &[String]) -> String {
@@ -499,6 +535,7 @@ impl DependencyArtifacts {
             self.libraries.push(LibraryArtifact {
                 crate_name,
                 package_id: artifact.package_id,
+                manifest_path: artifact.manifest_path,
                 side,
                 is_proc_macro,
                 path,
@@ -545,18 +582,28 @@ impl DependencyArtifacts {
     /// build-time dependency of a proc macro or build script that the
     /// dylib does not link). The name is tried as:
     ///
-    /// 1. the key of a dependency the suite build compiles — a
-    ///    `[dependencies]` entry of the dylib package, or for a
-    ///    `build_targets = ["tests"]` suite a top-level
-    ///    `[dev-dependencies]` entry of the package holding the
-    ///    configuration. The candidates are that dependency's package;
-    ///    fixtures receive it under the key, so a renamed dependency
-    ///    (`alias = { package = "realpkg" }`) is passed as
-    ///    `--extern alias=<librealpkg>`, as Cargo would. A declared key
-    ///    whose package Cargo did not build is an error naming the reason
-    ///    (an optional dependency the suite's features leave off, a
-    ///    dependency declared for another platform);
-    /// 2. otherwise a library name (`md5`);
+    /// 1. a declaration the suite build compiles (see
+    ///    [`Declarations::linked`]) — a `[dependencies]` entry of the dylib
+    ///    package, or for a `build_targets = ["tests"]` suite a collected
+    ///    `[dev-dependencies]` entry — named by its key or, for a renamed
+    ///    dependency, by its package name. A staged suite's `dev_deps`
+    ///    entry tries the collected entries first; every other entry the
+    ///    dylib's. The candidates are the declaration's own build: its
+    ///    package, from its path (a path dependency) or its source (with
+    ///    the requirement alone deciding when `[patch]` built it from
+    ///    another source), at a version its requirement accepts — so a
+    ///    declared dependency is never confused with another version of
+    ///    the crate elsewhere in the graph. Fixtures receive it under the
+    ///    key of a renamed dependency (`alias = { package = "realpkg" }` is
+    ///    passed as `--extern alias=<librealpkg>`, whether the entry says
+    ///    `alias` or `realpkg`) and under the library name otherwise, as
+    ///    Cargo passes it to the declaring crate. `@<version>` must agree
+    ///    with that build. A declaration Cargo built nothing for is an
+    ///    error naming the reason (an optional dependency the suite's
+    ///    features leave off, a dependency declared for another platform);
+    /// 2. otherwise — unless it is the key of a renamed dependency the
+    ///    build does not compile, which names a different package than
+    ///    any library called that — a library name (`md5`);
     /// 3. otherwise a package name (`md-5`), passed under the library's
     ///    name.
     ///
@@ -693,38 +740,38 @@ impl DependencyArtifacts {
         {
             return Ok(None);
         }
-        let staged = !request.suite.build_targets.is_empty();
 
-        // 1. The key of a dependency the suite build compiles.
+        // 1. A dependency the suite build compiles, named by its key or —
+        //    for a renamed dependency — by its package name.
         if let Some(declarations) = request.declarations {
-            let keyed: Vec<(&PackageDeclarations, &DeclaredDependency)> = declarations
-                .linked(staged)
-                .filter(|(_, dep)| dep.has_key(&crate_name))
-                .collect();
-            if !keyed.is_empty() {
-                let packages: BTreeSet<&str> =
-                    keyed.iter().map(|(_, dep)| dep.package.as_str()).collect();
-                let renamed = keyed.iter().any(|(_, dep)| dep.rename.is_some());
-                return match self.select(entry.spec, |library| {
-                    library
-                        .package()
-                        .is_some_and(|(package, _)| packages.contains(package))
-                }) {
-                    Ok(index) => {
-                        // Cargo passes a renamed dependency under its key
-                        // and any other under its library name.
-                        let name = if renamed {
-                            crate_name
-                        } else {
-                            self.libraries[index].crate_name.clone()
-                        };
-                        Ok(Some((name, index)))
-                    }
-                    Err(SelectionError::Missing { host_only }) if host_only.is_empty() => {
-                        Err(self.unbuilt_declaration_error(request, entry, &keyed))
-                    }
-                    Err(error) => Err(self.selection_error(request, entry, error)),
+            let linked = declarations.linked();
+            // A staged suite's `dev_deps` entry names a collected
+            // `[dev-dependencies]` entry (checked before the build); every
+            // other entry names a dependency of the dylib first.
+            let groups = if entry.key == EntryKey::DevDeps && is_staged(request.suite) {
+                [LinkGroup::Collected, LinkGroup::Dylib]
+            } else {
+                [LinkGroup::Dylib, LinkGroup::Collected]
+            };
+            for group in groups {
+                let in_group = || linked.iter().filter(move |d| d.group == group);
+                let by_key: Vec<&LinkedDeclaration<'_>> =
+                    in_group().filter(|d| d.dep.has_key(&crate_name)).collect();
+                let named = if by_key.is_empty() {
+                    in_group()
+                        .filter(|d| d.dep.renames_package(&crate_name))
+                        .collect()
+                } else {
+                    by_key
                 };
+                if !named.is_empty() {
+                    return self.resolve_declared(request, entry, &named).map(Some);
+                }
+            }
+            // A renamed key the build does not compile names a package
+            // other than the one any library called `crate_name` is.
+            if let Some(error) = self.unlinked_renamed_key_error(request, entry, declarations) {
+                return Err(error);
             }
         }
 
@@ -754,6 +801,341 @@ impl DependencyArtifacts {
             }
             Err(error) => Err(self.selection_error(request, entry, error)),
         }
+    }
+
+    /// The libraries fixtures can use that `dep` declares: built from its
+    /// package, narrowed to its path (a path dependency is that
+    /// directory), else to its source, then to versions its requirement
+    /// accepts.
+    ///
+    /// When no library of the package comes from the declared source, a
+    /// `[patch]` or `[replace]` table built it from another one, and the
+    /// requirement alone narrows — Cargo only applies a patch whose
+    /// version the requirement accepts.
+    fn narrow(&self, dep: &DeclaredDependency) -> Vec<usize> {
+        let of_package: Vec<usize> = self
+            .libraries
+            .iter()
+            .enumerate()
+            .filter(|(_, library)| {
+                library.usable_by_fixtures() && library.package_name() == Some(dep.package.as_str())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let placed: Vec<usize> = match (&dep.path, &dep.source) {
+            (Some(path), _) => {
+                let declared = crate::declarations::canonical(path);
+                of_package
+                    .into_iter()
+                    .filter(|&index| {
+                        self.libraries[index]
+                            .source_dir()
+                            .is_some_and(|dir| crate::declarations::canonical(dir) == declared)
+                    })
+                    .collect()
+            }
+            (None, Some(source)) => {
+                let same_source: Vec<usize> = of_package
+                    .iter()
+                    .copied()
+                    .filter(|&index| self.libraries[index].source() == Some(source.as_str()))
+                    .collect();
+                if same_source.is_empty() {
+                    of_package
+                } else {
+                    same_source
+                }
+            }
+            (None, None) => of_package,
+        };
+        placed
+            .into_iter()
+            .filter(|&index| {
+                self.libraries[index]
+                    .version()
+                    .is_some_and(|version| dep.req.matches(version))
+            })
+            .collect()
+    }
+
+    /// Resolve an entry that names the declarations `named` (all of one
+    /// group, by key or by renamed package): their narrowed libraries,
+    /// filtered by the entry's `@<version>`, must be one library passed
+    /// under one name — the key of a renamed dependency, the library name
+    /// otherwise, as Cargo passes it to the declaring crate.
+    fn resolve_declared(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        named: &[&LinkedDeclaration<'_>],
+    ) -> Result<(String, usize), Error> {
+        let built: Vec<(&LinkedDeclaration<'_>, Vec<usize>)> = named
+            .iter()
+            .map(|declaration| (*declaration, self.narrow(declaration.dep)))
+            .filter(|(_, libraries)| !libraries.is_empty())
+            .collect();
+        if built.is_empty() {
+            return Err(self.unbuilt_declaration_error(request, entry, named));
+        }
+        let selected: Vec<(&LinkedDeclaration<'_>, Vec<usize>)> = match &entry.spec.version {
+            None => built.clone(),
+            Some(selector) => built
+                .iter()
+                .filter_map(|(declaration, libraries)| {
+                    let kept: Vec<usize> = libraries
+                        .iter()
+                        .copied()
+                        .filter(|&index| {
+                            self.libraries[index]
+                                .version()
+                                .is_some_and(|version| selector.matches(version))
+                        })
+                        .collect();
+                    (!kept.is_empty()).then_some((*declaration, kept))
+                })
+                .collect(),
+        };
+        if selected.is_empty() {
+            return Err(self.contradicted_version_error(request, entry, &built));
+        }
+
+        // One unit reported twice (same file) is one library.
+        let mut libraries: Vec<usize> = Vec::new();
+        for &index in selected.iter().flat_map(|(_, libraries)| libraries) {
+            if !libraries
+                .iter()
+                .any(|&kept| self.libraries[kept].path == self.libraries[index].path)
+            {
+                libraries.push(index);
+            }
+        }
+        let names: BTreeSet<String> = selected
+            .iter()
+            .flat_map(|(declaration, libraries)| {
+                libraries
+                    .iter()
+                    .map(|&index| self.extern_name(declaration.dep, index))
+            })
+            .collect();
+        match (libraries.as_slice(), names.len()) {
+            ([index], 1) => {
+                let name = names.into_iter().next().unwrap_or_default();
+                Ok((name, *index))
+            }
+            _ if selected.len() == 1 => {
+                Err(self.declared_ambiguity_error(request, entry, selected[0].0, &libraries))
+            }
+            _ => Err(self.several_declarations_error(request, entry, &selected)),
+        }
+    }
+
+    /// The name Cargo passes the library at `index` under to the crate
+    /// declaring `dep`: the key of a renamed dependency, the library name
+    /// otherwise.
+    fn extern_name(&self, dep: &DeclaredDependency, index: usize) -> String {
+        match &dep.rename {
+            Some(key) => key.replace('-', "_"),
+            None => self.libraries[index].crate_name.clone(),
+        }
+    }
+
+    /// `` `key` in [table] of `declarer` `` for messages.
+    fn declaration_label(declaration: &LinkedDeclaration<'_>) -> String {
+        format!(
+            "`{}` in {} of `{}`",
+            declaration.dep.key(),
+            declaration.table(),
+            declaration.declarer.name
+        )
+    }
+
+    /// The libraries at `indexes`, described and joined with `; `.
+    fn describe_all(&self, indexes: &[usize]) -> String {
+        in_version_order(
+            indexes
+                .iter()
+                .map(|&index| &self.libraries[index])
+                .collect(),
+        )
+        .iter()
+        .map(|library| describe_library(library))
+        .collect::<Vec<_>>()
+        .join("; ")
+    }
+
+    /// The `CONFIG_INVALID` error for an entry whose `@<version>` no build
+    /// of the declarations it names has.
+    fn contradicted_version_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        built: &[(&LinkedDeclaration<'_>, Vec<usize>)],
+    ) -> Error {
+        let version = entry
+            .spec
+            .version
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let declared = built
+            .iter()
+            .map(|(declaration, libraries)| {
+                format!(
+                    "{} is {}",
+                    Self::declaration_label(declaration),
+                    self.describe_all(libraries)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let cause = format!(
+            "it names version {version}, but {declared}. The declaration decides which build of \
+             `{crate_name}` fixtures receive under this name — the one Cargo gives the declaring \
+             crate — and a version it does not hold would hand fixtures a different crate.",
+            crate_name = built
+                .first()
+                .and_then(|(_, libraries)| libraries.first())
+                .map_or_else(
+                    || entry.spec.crate_name(),
+                    |&index| self.libraries[index].crate_name.clone()
+                ),
+        );
+        let mut fix = format!(
+            "Fix: drop the version (\"{}\"); the declaration already picks the build.",
+            entry.spec.name
+        );
+        // Another declaration of the same package that has the version.
+        if let (Some(declarations), Some(selector)) = (request.declarations, &entry.spec.version) {
+            let packages: BTreeSet<&str> = built
+                .iter()
+                .map(|(declaration, _)| declaration.dep.package.as_str())
+                .collect();
+            for other in declarations.linked() {
+                if !packages.contains(other.dep.package.as_str())
+                    || built
+                        .iter()
+                        .any(|(declaration, _)| std::ptr::eq(declaration.dep, other.dep))
+                {
+                    continue;
+                }
+                let matching: Vec<usize> = self
+                    .narrow(other.dep)
+                    .into_iter()
+                    .filter(|&index| {
+                        self.libraries[index]
+                            .version()
+                            .is_some_and(|version| selector.matches(version))
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    let _ = write!(
+                        fix,
+                        " For {}, list \"{}\": {} is that build.",
+                        self.describe_all(&matching),
+                        other.dep.key(),
+                        Self::declaration_label(&other),
+                    );
+                }
+            }
+        }
+        self.entry_error(request, entry, &cause, &fix)
+    }
+
+    /// The `CONFIG_INVALID` error for one declaration whose requirement
+    /// accepts several builds in the graph (`>=0.6` with 0.6 and 0.10
+    /// both built): only a version can say which one Cargo chose for it.
+    fn declared_ambiguity_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        declaration: &LinkedDeclaration<'_>,
+        libraries: &[usize],
+    ) -> Error {
+        let candidates: Vec<&LibraryArtifact> = libraries
+            .iter()
+            .map(|&index| &self.libraries[index])
+            .collect();
+        let candidates = in_version_order(candidates);
+        let cause = format!(
+            "{label} requires `{req}`, and the suite build holds {count} builds that satisfy it: \
+             {listed}.",
+            label = Self::declaration_label(declaration),
+            req = declaration.dep.req,
+            count = candidates.len(),
+            listed = self.describe_all(libraries),
+        );
+        let fix = format!(
+            "Fix: name the version Cargo resolved `{key}` to, for example {examples}.",
+            key = declaration.dep.key(),
+            examples = version_examples(&entry.spec.name, &candidates),
+        );
+        self.entry_error(request, entry, &cause, &fix)
+    }
+
+    /// The `CONFIG_INVALID` error for an entry that names several
+    /// declarations resolving to different libraries (one package name
+    /// renamed under two keys, say).
+    fn several_declarations_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        selected: &[(&LinkedDeclaration<'_>, Vec<usize>)],
+    ) -> Error {
+        let listed = selected
+            .iter()
+            .map(|(declaration, libraries)| {
+                format!(
+                    "{} ({})",
+                    Self::declaration_label(declaration),
+                    self.describe_all(libraries)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let keys: Vec<String> = selected
+            .iter()
+            .map(|(declaration, _)| format!("\"{}\"", declaration.dep.key()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let cause = format!(
+            "it names {count} dependencies the suite build compiles, each a different build: \
+             {listed}.",
+            count = selected.len(),
+        );
+        let fix = format!("Fix: list the key fixtures import: {}.", keys.join(" or "));
+        self.entry_error(request, entry, &cause, &fix)
+    }
+
+    /// When the entry equals the key of a renamed dependency the suite
+    /// build does not compile — a `[dev-dependencies]` or
+    /// `[build-dependencies]` entry, or a dependency of a configuration
+    /// package other than the dylib's — the `CONFIG_INVALID` error saying
+    /// so. A library named like that key elsewhere in the graph is a
+    /// different crate than the one the key names, so it must not be
+    /// matched instead.
+    fn unlinked_renamed_key_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        declarations: &Declarations,
+    ) -> Option<Error> {
+        let crate_name = entry.spec.crate_name();
+        let (package, dep) = declarations
+            .packages()
+            .flat_map(|package| package.dependencies.iter().map(move |dep| (package, dep)))
+            .find(|(_, dep)| dep.rename.is_some() && dep.has_key(&crate_name))?;
+        let (cause, fix) = self.unlinked_cause(request, entry, package, dep);
+        let cause = format!(
+            "`{key}` is the key of a renamed {table} entry of `{declarer}` for the package \
+             `{renamed}`; {cause} A library called `{key}` elsewhere in the graph would be a \
+             different crate from the one this key names.",
+            key = dep.key(),
+            table = dep.table(),
+            declarer = package.name,
+            renamed = dep.package,
+        );
+        Some(self.entry_error(request, entry, &cause, &fix))
     }
 
     /// The single library `spec` selects among those `matches` accepts.
@@ -801,19 +1183,24 @@ impl DependencyArtifacts {
         }
     }
 
-    /// The `CONFIG_INVALID` error for an entry that is the key of a
-    /// dependency the suite build compiles, but whose package Cargo did
-    /// not build.
+    /// The `CONFIG_INVALID` error for an entry naming declarations the
+    /// suite build compiles (see [`Declarations::linked`]) none of which
+    /// Cargo built a library for: an optional dependency the suite's
+    /// features leave off, a dependency declared for another platform, or
+    /// a package without a library target.
     fn unbuilt_declaration_error(
         &self,
         request: &FixtureDependencyRequest<'_>,
         entry: &Entry<'_>,
-        keyed: &[(&PackageDeclarations, &DeclaredDependency)],
+        named: &[&LinkedDeclaration<'_>],
     ) -> Error {
         let suite = request.suite;
-        let optional = keyed.iter().find(|(_, dep)| dep.optional);
-        let platform = keyed.iter().find(|(_, dep)| dep.target.is_some());
-        let (cause, fix) = if let Some((package, dep)) = optional {
+        let optional = named.iter().find(|declaration| declaration.dep.optional);
+        let platform = named
+            .iter()
+            .find(|declaration| declaration.dep.target.is_some());
+        let (cause, fix) = if let Some(declaration) = optional {
+            let (package, dep) = (declaration.declarer, declaration.dep);
             let features = package.features_enabling(dep.key());
             let features = if features.is_empty() {
                 "no feature".to_string()
@@ -831,7 +1218,7 @@ impl DependencyArtifacts {
                      [{suite_features}], and `{package}` enables `{key}` through {features}.",
                     key = dep.key(),
                     package = package.name,
-                    table = dep.table(),
+                    table = declaration.table(),
                     suite_name = suite.name,
                     suite_features = quoted_list(&suite.features),
                 ),
@@ -842,14 +1229,14 @@ impl DependencyArtifacts {
                     suite_name = suite.name,
                 ),
             )
-        } else if let Some((package, dep)) = platform {
+        } else if let Some(declaration) = platform {
             (
                 format!(
                     "`{key}` is declared in {table} of `{package}`, and Cargo did not build it \
                      for this host ({host}).",
-                    key = dep.key(),
-                    table = dep.table(),
-                    package = package.name,
+                    key = declaration.dep.key(),
+                    table = declaration.table(),
+                    package = declaration.declarer.name,
                     host = request.host_triple,
                 ),
                 "Fix: remove the entry, or run the suite on a host the dependency is declared \
@@ -857,14 +1244,13 @@ impl DependencyArtifacts {
                     .to_string(),
             )
         } else {
-            let (package, dep) = keyed[0];
+            let declaration = named[0];
             (
                 format!(
-                    "`{key}` is declared in {table} of `{package}`, but Cargo built no library \
-                     for it in this suite's build.",
-                    key = dep.key(),
-                    table = dep.table(),
-                    package = package.name,
+                    "{label} is {described}, but Cargo built no library for it in this suite's \
+                     build.",
+                    label = Self::declaration_label(declaration),
+                    described = declaration.dep.describe(),
                 ),
                 "Fix: check that the dependency has a library target, or remove the entry."
                     .to_string(),
@@ -959,7 +1345,6 @@ impl DependencyArtifacts {
         let suite = request.suite;
         let name = &entry.spec.name;
         let crate_name = entry.spec.crate_name();
-        let staged = !suite.build_targets.is_empty();
         let configuration_package = request
             .declarations
             .and_then(|declarations| declarations.metadata.as_ref())
@@ -1007,66 +1392,15 @@ impl DependencyArtifacts {
             );
         }
         if let Some((package, dep)) = mentions.first() {
-            let declared = format!(
-                "`{name}` is declared in {table} of `{package}`",
-                table = dep.table(),
-                package = package.name,
+            let (reason, fix) = self.unlinked_cause(request, entry, package, dep);
+            return (
+                format!(
+                    "`{name}` is declared in {table} of `{package}`. {reason}",
+                    table = dep.table(),
+                    package = package.name,
+                ),
+                fix,
             );
-            return match dep.kind {
-                DependencyKind::Build => (
-                    format!(
-                        "{declared}: build-script dependencies are compiled for the host and \
-                         never linked by `{dylib_crate}`."
-                    ),
-                    format!(
-                        "Fix: make `{name}` a [dependencies] entry of `{dylib_crate}` if fixtures \
-                         use it, or remove the entry."
-                    ),
-                ),
-                DependencyKind::Dev
-                    if staged
-                        || (package.name == dylib_crate
-                            && configuration_package != dylib_crate) =>
-                {
-                    (
-                        format!(
-                            "{declared}; lihaaf builds only the [dev-dependencies] of \
-                         `{configuration_package}` listed in dev_deps (with build_targets = \
-                         [\"tests\"]), never those of `{dylib_crate}`."
-                        ),
-                        format!("Fix: {collect_hint}, or remove the entry."),
-                    )
-                }
-                DependencyKind::Dev => (
-                    format!(
-                        "{declared}; the suite build compiles `{dylib_crate}`'s library and its \
-                         [dependencies] only."
-                    ),
-                    if entry.key == EntryKey::ExternCrates {
-                        format!(
-                            "Fix: extern_crates entries are never collected from \
-                             dev-dependencies: {collect_hint}; or remove the entry."
-                        )
-                    } else {
-                        format!(
-                            "Fix: set build_targets = [\"tests\"] on suite \"{suite_name}\" so \
-                             lihaaf builds the [dev-dependencies] listed in dev_deps, or remove \
-                             the entry.",
-                            suite_name = suite.name
-                        )
-                    },
-                ),
-                DependencyKind::Normal => (
-                    format!(
-                        "{declared}, which the suite build does not compile: it builds \
-                         `{dylib_crate}` and its dependencies."
-                    ),
-                    format!(
-                        "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect_hint}; or \
-                         remove the entry."
-                    ),
-                ),
-            };
         }
         let packages = if configuration_package == dylib_crate {
             format!("`{dylib_crate}`")
@@ -1083,6 +1417,85 @@ impl DependencyArtifacts {
                  the entry."
             ),
         )
+    }
+
+    /// Why the suite build does not compile `dep`, a declaration of
+    /// `package` that is not one of [`Declarations::linked`], and the
+    /// fix: `(reason, fix)`, both full sentences.
+    fn unlinked_cause(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        package: &PackageDeclarations,
+        dep: &DeclaredDependency,
+    ) -> (String, String) {
+        let dylib_crate = request.dylib_crate;
+        let suite = request.suite;
+        let name = &entry.spec.name;
+        let staged = is_staged(suite);
+        let configuration_package = request
+            .declarations
+            .and_then(Declarations::configuration_package)
+            .map_or(dylib_crate, |package| package.name.as_str());
+        let collect_hint = format!(
+            "for a crate only fixtures use, declare it in [dev-dependencies] of \
+             `{configuration_package}`, list it in dev_deps, and set build_targets = \
+             [\"tests\"] on suite \"{suite_name}\"",
+            suite_name = suite.name
+        );
+        match dep.kind {
+            DependencyKind::Build => (
+                format!(
+                    "Build-script dependencies are compiled for the host and never linked by \
+                     `{dylib_crate}`."
+                ),
+                format!(
+                    "Fix: make `{name}` a [dependencies] entry of `{dylib_crate}` if fixtures use \
+                     it, or remove the entry."
+                ),
+            ),
+            DependencyKind::Dev
+                if staged
+                    || (package.name == dylib_crate && configuration_package != dylib_crate) =>
+            {
+                (
+                    format!(
+                        "lihaaf builds only the [dev-dependencies] of `{configuration_package}` \
+                         listed in dev_deps (with build_targets = [\"tests\"]), never those of \
+                         `{dylib_crate}`."
+                    ),
+                    format!("Fix: {collect_hint}, or remove the entry."),
+                )
+            }
+            DependencyKind::Dev => (
+                format!(
+                    "The suite build compiles `{dylib_crate}`'s library and its [dependencies] \
+                     only."
+                ),
+                if entry.key == EntryKey::ExternCrates {
+                    format!(
+                        "Fix: extern_crates entries are never collected from dev-dependencies: \
+                         {collect_hint}; or remove the entry."
+                    )
+                } else {
+                    format!(
+                        "Fix: set build_targets = [\"tests\"] on suite \"{suite_name}\" so lihaaf \
+                         builds the [dev-dependencies] listed in dev_deps, or remove the entry.",
+                        suite_name = suite.name
+                    )
+                },
+            ),
+            DependencyKind::Normal => (
+                format!(
+                    "The suite build does not compile it: it builds `{dylib_crate}` and its \
+                     dependencies."
+                ),
+                format!(
+                    "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect_hint}; or remove \
+                     the entry."
+                ),
+            ),
+        }
     }
 
     /// Assemble an entry's `CONFIG_INVALID` message: the cause, why it
@@ -1561,23 +1974,60 @@ fn describe_library(library: &LibraryArtifact) -> String {
     }
 }
 
-/// Split a Cargo package id into package name and version.
+/// The parts of a Cargo package id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackageIdParts<'a> {
+    /// The package name.
+    name: &'a str,
+    /// The package version.
+    version: &'a str,
+    /// The source, in the spelling `cargo metadata` uses for a
+    /// dependency's `source` (`registry+https://...`, `git+https://...`,
+    /// `path+file:///...`), without a git revision.
+    source: &'a str,
+}
+
+/// Split a Cargo package id into its name, version, and source.
 ///
 /// Handles the package-id-spec form Cargo emits since 1.77
 /// (`<source>#<name>@<version>`, or `<source>#<version>` when the name
 /// equals the source's last path segment) and the earlier
-/// `<name> <version> (<source>)` form.
-fn package_name_and_version(package_id: &str) -> Option<(&str, &str)> {
-    if let Some((source, fragment)) = package_id.rsplit_once('#') {
-        if let Some((name, version)) = fragment.rsplit_once('@') {
-            return Some((name, version));
-        }
-        let path = source.split('?').next().unwrap_or(source);
-        let name = path.trim_end_matches('/').rsplit('/').next()?;
-        return (!name.is_empty()).then_some((name, fragment));
+/// `<name> <version> (<source>)` form, whose git sources carry the
+/// revision after `#`.
+fn parse_package_id(package_id: &str) -> Option<PackageIdParts<'_>> {
+    if let Some(rest) = package_id.strip_suffix(')')
+        && let Some((head, source)) = rest.split_once(" (")
+    {
+        let mut parts = head.split(' ');
+        let (Some(name), Some(version), None) = (parts.next(), parts.next(), parts.next()) else {
+            return None;
+        };
+        let source = source.split_once('#').map_or(source, |(source, _)| source);
+        return Some(PackageIdParts {
+            name,
+            version,
+            source,
+        });
     }
-    let mut parts = package_id.split_whitespace();
-    Some((parts.next()?, parts.next()?))
+    let (source, fragment) = package_id.rsplit_once('#')?;
+    let (name, version) = match fragment.rsplit_once('@') {
+        Some((name, version)) => (name, version),
+        None => {
+            let path = source.split('?').next().unwrap_or(source);
+            (path.trim_end_matches('/').rsplit('/').next()?, fragment)
+        }
+    };
+    (!name.is_empty() && !version.is_empty()).then_some(PackageIdParts {
+        name,
+        version,
+        source,
+    })
+}
+
+/// Split a Cargo package id into package name and version (see
+/// [`parse_package_id`]).
+fn package_name_and_version(package_id: &str) -> Option<(&str, &str)> {
+    parse_package_id(package_id).map(|id| (id.name, id.version))
 }
 
 /// A suite's fixture dependency directory:
@@ -2642,6 +3092,7 @@ mod tests {
         let library = |id: &str| LibraryArtifact {
             crate_name: "x".into(),
             package_id: Some(id.into()),
+            manifest_path: None,
             side: Side::Target,
             is_proc_macro: false,
             path: PathBuf::from(format!("/x/{id}")),
@@ -2666,6 +3117,7 @@ mod tests {
         let library = |id: &str| LibraryArtifact {
             crate_name: "x".into(),
             package_id: Some(id.into()),
+            manifest_path: None,
             side: Side::Target,
             is_proc_macro: false,
             path: PathBuf::from(format!("/x/{id}")),
@@ -2953,10 +3405,43 @@ mod tests {
                 "serde 1.0.228 (registry+https://github.com/rust-lang/crates.io-index)",
                 Some(("serde", "1.0.228")),
             ),
+            (
+                "name 2.0.0 (git+https://github.com/o/repo?branch=main#0123abcd)",
+                Some(("name", "2.0.0")),
+            ),
             ("", None),
         ];
         for (id, expected) in cases {
             assert_eq!(package_name_and_version(id), expected, "{id}");
+        }
+    }
+
+    /// The source of a package id is what `cargo metadata` reports as a
+    /// dependency's `source`, in both id forms; an old-form git id's
+    /// revision is not part of it.
+    #[test]
+    fn package_id_sources_match_metadata_sources() {
+        let cases = [
+            (
+                "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.228",
+                "registry+https://github.com/rust-lang/crates.io-index",
+            ),
+            (
+                "git+https://github.com/o/repo?branch=main#name@2.0.0",
+                "git+https://github.com/o/repo?branch=main",
+            ),
+            (
+                "name 2.0.0 (git+https://github.com/o/repo?branch=main#0123abcd)",
+                "git+https://github.com/o/repo?branch=main",
+            ),
+            ("path+file:///work/leaf#0.1.0", "path+file:///work/leaf"),
+        ];
+        for (id, source) in cases {
+            assert_eq!(
+                parse_package_id(id).map(|id| id.source),
+                Some(source),
+                "{id}"
+            );
         }
     }
 
@@ -3659,6 +4144,9 @@ mod tests {
             kind,
             target: None,
             optional: false,
+            req: crate::declarations::Requirement::Any,
+            source: None,
+            path: None,
         }
     }
 
@@ -3675,6 +4163,7 @@ mod tests {
                 dependencies,
             }),
             metadata: None,
+            staged: None,
         }
     }
 
@@ -3731,7 +4220,8 @@ mod tests {
     }
 
     /// A renamed dependency is passed under its key, as Cargo passes it to
-    /// the crate that declares it; its package and library names work too.
+    /// the crate that declares it, whether the entry names the key or the
+    /// package.
     #[test]
     fn renamed_dependency_keys_resolve_under_the_key() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3742,10 +4232,12 @@ mod tests {
             DependencyKind::Normal,
         )]);
         let dir = tmp.path().join("fixture-deps");
+        // The package name of a renamed dependency names the same
+        // declaration, so fixtures receive it under the key too.
         for (entry, name) in [
             ("alias", "alias"),
             ("alias@0.1", "alias"),
-            ("realpkg", "realpkg"),
+            ("realpkg", "alias"),
         ] {
             let resolved =
                 resolve_with(&deps, &suite(&["consumer"], &[entry]), &declarations, &dir).unwrap();
@@ -3885,7 +4377,7 @@ mod tests {
             resolve_with(&deps, &suite(&["consumer"], &["cc"]), &declarations, &dir).unwrap_err(),
         );
         assert!(
-            build.contains("build-script dependencies are compiled for the host"),
+            build.contains("Build-script dependencies are compiled for the host"),
             "{build}"
         );
     }
@@ -3908,6 +4400,7 @@ mod tests {
                 features: std::collections::BTreeMap::new(),
                 dependencies: vec![declared("syn", None, DependencyKind::Normal)],
             }),
+            staged: None,
         };
         let message = config_invalid_message(
             resolve_with(
@@ -3926,5 +4419,461 @@ mod tests {
             message.contains("[dev-dependencies] of `consumer-macros`"),
             "the fix points at the configuration's package: {message}"
         );
+    }
+
+    /// One unit of a [`synthetic_graph`].
+    struct UnitSpec<'a> {
+        /// Package id, as Cargo reports it.
+        id: &'a str,
+        /// Library name.
+        name: &'a str,
+        /// The directory of the package's `Cargo.toml`.
+        dir: &'a str,
+    }
+
+    /// The target-side libraries `units` (one rlib each, named after its
+    /// index) and the dylib `consumer`, parsed like a suite build's
+    /// messages.
+    fn synthetic_graph(tmp: &Path, units: &[UnitSpec<'_>]) -> DependencyArtifacts {
+        let layout = BuildLayout::new(&tmp.join("lihaaf-build"), TRIPLE);
+        let deps_dir = layout.build_dir().join(TRIPLE).join("release/deps");
+        let mut stream: Vec<String> = units
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| {
+                let file = touch(deps_dir.join(format!("lib{}-{index}.rlib", unit.name)));
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": unit.id,
+                    "manifest_path": format!("{}/Cargo.toml", unit.dir),
+                    "target": {"kind": ["lib"], "crate_types": ["lib"], "name": unit.name},
+                    "filenames": [file],
+                })
+                .to_string()
+            })
+            .collect();
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{}", dylib_extensions()[0])),
+        );
+        stream.push(artifact_line(
+            "path+file:///w/consumer#0.1.0",
+            "consumer",
+            &["dylib"],
+            &[primary],
+        ));
+        parse_build_output(&stream.join("\n"), "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies
+    }
+
+    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    fn registry_dep(package: &str, req: &str) -> DeclaredDependency {
+        let mut dep = declared(package, None, DependencyKind::Normal);
+        dep.source = Some(CRATES_IO.into());
+        dep.req = crate::declarations::Requirement::parse(req);
+        dep
+    }
+
+    fn path_dep(package: &str, rename: Option<&str>, dir: &str) -> DeclaredDependency {
+        let mut dep = declared(package, rename, DependencyKind::Normal);
+        dep.path = Some(PathBuf::from(dir));
+        dep
+    }
+
+    /// The file name an extern resolved to.
+    fn extern_file(resolved: &ResolvedDependencies, index: usize) -> String {
+        resolved.fixture.externs[index]
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn rand_core_graph(tmp: &Path) -> DependencyArtifacts {
+        synthetic_graph(
+            tmp,
+            &[
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#rand_core@0.6.4"),
+                    name: "rand_core",
+                    dir: "/r/rand_core-0.6.4",
+                },
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#rand_core@0.10.1"),
+                    name: "rand_core",
+                    dir: "/r/rand_core-0.10.1",
+                },
+            ],
+        )
+    }
+
+    /// A registry dependency is the build its requirement accepts: the
+    /// other version in the graph is not a candidate, so no selector is
+    /// needed, and one that contradicts the declaration is rejected.
+    #[test]
+    fn a_declared_registry_dependency_resolves_to_the_version_its_requirement_accepts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = rand_core_graph(tmp.path());
+        let declarations = consumer_declarations(vec![registry_dep("rand_core", "^0.6")]);
+        let dir = tmp.path().join("fixture-deps");
+        for entry in ["rand_core", "rand-core", "rand_core@0.6", "rand_core@0.6.4"] {
+            let resolved =
+                resolve_with(&deps, &suite(&["consumer"], &[entry]), &declarations, &dir).unwrap();
+            assert_eq!(resolved.fixture.externs[0].name, "rand_core", "{entry}");
+            assert_eq!(extern_file(&resolved, 0), "librand_core-0.rlib", "{entry}");
+        }
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["rand_core@0.10"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("it names version 0.10"), "{message}");
+        assert!(
+            message.contains("`rand_core` in [dependencies] of `consumer` is rand_core@0.6.4"),
+            "{message}"
+        );
+        assert!(message.contains("drop the version"), "{message}");
+    }
+
+    /// The declared source decides between builds of one package and
+    /// version from different sources.
+    #[test]
+    fn a_declared_source_picks_between_registry_and_git_builds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = "git+https://example.com/leaf?branch=main";
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#leaf@0.1.0"),
+                    name: "leaf",
+                    dir: "/r/leaf-0.1.0",
+                },
+                UnitSpec {
+                    id: &format!("{git}#leaf@0.1.0"),
+                    name: "leaf",
+                    dir: "/g/leaf",
+                },
+            ],
+        );
+        let mut from_git = declared("leaf", None, DependencyKind::Normal);
+        from_git.source = Some(git.into());
+        let declarations = consumer_declarations(vec![from_git]);
+        let resolved = resolve_with(
+            &deps,
+            &suite(&["consumer"], &["leaf"]),
+            &declarations,
+            &tmp.path().join("fixture-deps"),
+        )
+        .unwrap();
+        assert_eq!(extern_file(&resolved, 0), "libleaf-1.rlib");
+    }
+
+    /// `[patch]` builds a registry dependency from another source; with
+    /// nothing from the declared source, the requirement alone narrows —
+    /// and a requirement the patched build does not meet leaves the
+    /// declaration unbuilt.
+    #[test]
+    fn a_patched_dependency_resolves_by_its_requirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[UnitSpec {
+                id: "path+file:///w/patched/leaf#leaf@0.1.2",
+                name: "leaf",
+                dir: "/w/patched/leaf",
+            }],
+        );
+        let dir = tmp.path().join("fixture-deps");
+        let declarations = consumer_declarations(vec![registry_dep("leaf", "^0.1")]);
+        let resolved =
+            resolve_with(&deps, &suite(&["consumer"], &["leaf"]), &declarations, &dir).unwrap();
+        assert_eq!(extern_file(&resolved, 0), "libleaf-0.rlib");
+
+        let declarations = consumer_declarations(vec![registry_dep("leaf", "^0.2")]);
+        let message = config_invalid_message(
+            resolve_with(&deps, &suite(&["consumer"], &["leaf"]), &declarations, &dir).unwrap_err(),
+        );
+        assert!(
+            message.contains("Cargo built no library for it"),
+            "{message}"
+        );
+    }
+
+    /// Two path dependencies of one package name, renamed apart: each key
+    /// is its own directory's build, a version that contradicts the key's
+    /// build is rejected (pointing at the key that has it), and the bare
+    /// package name names both.
+    #[test]
+    fn renamed_path_dependencies_resolve_by_their_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[
+                UnitSpec {
+                    id: "path+file:///w/leaf1#leaf@0.1.0",
+                    name: "leaf",
+                    dir: "/w/leaf1",
+                },
+                UnitSpec {
+                    id: "path+file:///w/leaf2#leaf@0.2.0",
+                    name: "leaf",
+                    dir: "/w/leaf2",
+                },
+            ],
+        );
+        let declarations = consumer_declarations(vec![
+            path_dep("leaf", Some("leaf_one"), "/w/leaf1"),
+            path_dep("leaf", Some("leaf_two"), "/w/leaf2"),
+        ]);
+        let dir = tmp.path().join("fixture-deps");
+        for (entry, name, file) in [
+            ("leaf_two", "leaf_two", "libleaf-1.rlib"),
+            ("leaf-one", "leaf_one", "libleaf-0.rlib"),
+            ("leaf@0.2", "leaf_two", "libleaf-1.rlib"),
+        ] {
+            let resolved =
+                resolve_with(&deps, &suite(&["consumer"], &[entry]), &declarations, &dir).unwrap();
+            assert_eq!(resolved.fixture.externs[0].name, name, "{entry}");
+            assert_eq!(resolved.fixture.externs[0].crate_name, "leaf", "{entry}");
+            assert_eq!(extern_file(&resolved, 0), file, "{entry}");
+        }
+
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["leaf_two@0.1"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("it names version 0.1"), "{message}");
+        assert!(
+            message.contains("`leaf_two` in [dependencies] of `consumer` is leaf@0.2.0"),
+            "{message}"
+        );
+        assert!(message.contains("list \"leaf_one\""), "{message}");
+
+        let message = config_invalid_message(
+            resolve_with(&deps, &suite(&["consumer"], &["leaf"]), &declarations, &dir).unwrap_err(),
+        );
+        assert!(message.contains("it names 2 dependencies"), "{message}");
+        assert!(
+            message.contains("list the key fixtures import: \"leaf_one\" or \"leaf_two\""),
+            "{message}"
+        );
+    }
+
+    /// A directly declared dependency is not ambiguous with another
+    /// version of the crate that only a dependency of the dylib links.
+    #[test]
+    fn a_declared_dependency_is_not_ambiguous_with_a_transitive_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[
+                UnitSpec {
+                    id: "path+file:///w/leaf1#leaf@0.1.0",
+                    name: "leaf",
+                    dir: "/w/leaf1",
+                },
+                UnitSpec {
+                    id: "path+file:///w/leaf2#leaf@0.2.0",
+                    name: "leaf",
+                    dir: "/w/leaf2",
+                },
+            ],
+        );
+        let declarations = consumer_declarations(vec![path_dep("leaf", None, "/w/leaf2")]);
+        let dir = tmp.path().join("fixture-deps");
+        let resolved =
+            resolve_with(&deps, &suite(&["consumer"], &["leaf"]), &declarations, &dir).unwrap();
+        assert_eq!(resolved.fixture.externs[0].name, "leaf");
+        assert_eq!(extern_file(&resolved, 0), "libleaf-1.rlib");
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["leaf@0.1"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("`leaf` in [dependencies] of `consumer` is leaf@0.2.0"),
+            "{message}"
+        );
+        assert!(
+            message.contains("would hand fixtures a different crate"),
+            "{message}"
+        );
+    }
+
+    /// A requirement that accepts several builds in the graph needs a
+    /// version naming the one Cargo chose.
+    #[test]
+    fn a_loose_requirement_that_accepts_several_builds_needs_a_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = rand_core_graph(tmp.path());
+        let declarations = consumer_declarations(vec![registry_dep("rand_core", ">=0.6")]);
+        let dir = tmp.path().join("fixture-deps");
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["rand_core"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("requires `>=0.6`"), "{message}");
+        assert!(
+            message.contains("\"rand_core@0.6\" or \"rand_core@0.10\""),
+            "{message}"
+        );
+        let resolved = resolve_with(
+            &deps,
+            &suite(&["consumer"], &["rand_core@0.10"]),
+            &declarations,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(extern_file(&resolved, 0), "librand_core-1.rlib");
+    }
+
+    /// Declarations of a staged suite: the staged dylib declares nothing
+    /// relevant; the collector builds the renamed dev-dependency
+    /// `alias = { package = "realpkg" }`.
+    fn staged_realpkg_declarations(collected_dir: &str) -> Declarations {
+        let mut declarations = consumer_declarations(vec![declared(
+            "realpkg",
+            Some("alias"),
+            DependencyKind::Dev,
+        )]);
+        declarations.staged = Some(crate::declarations::StagedDeclarations {
+            dylib: PackageDeclarations {
+                name: "consumer".into(),
+                ..Default::default()
+            },
+            collector: PackageDeclarations {
+                name: "__lihaaf_dev_deps_collector".into(),
+                features: Default::default(),
+                dependencies: vec![path_dep("realpkg", Some("alias"), collected_dir)],
+            },
+        });
+        declarations
+    }
+
+    /// In a staged suite, a `dev_deps` entry naming a renamed
+    /// dev-dependency by its package reaches fixtures under the key, and
+    /// a version is checked against the collected build.
+    #[test]
+    fn staged_dev_deps_entries_resolve_through_the_collected_declarations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[UnitSpec {
+                id: "path+file:///t/staged-path-deps/realpkg#realpkg@0.1.0",
+                name: "realpkg",
+                dir: "/t/staged-path-deps/realpkg",
+            }],
+        );
+        let declarations = staged_realpkg_declarations("/t/staged-path-deps/realpkg");
+        let mut staged = suite(&["consumer"], &["realpkg"]);
+        staged.build_targets = vec!["tests".to_string()].try_into().unwrap();
+        let dir = tmp.path().join("fixture-deps");
+        let resolved = resolve_with(&deps, &staged, &declarations, &dir).unwrap();
+        assert_eq!(
+            resolved.fixture.externs,
+            vec![ResolvedExtern {
+                name: "alias".into(),
+                crate_name: "realpkg".into(),
+                path: dir.join("librealpkg-0.rlib"),
+            }]
+        );
+
+        staged.dev_deps = vec!["alias@9".into()];
+        let message =
+            config_invalid_message(resolve_with(&deps, &staged, &declarations, &dir).unwrap_err());
+        assert!(message.contains("it names version 9"), "{message}");
+        assert!(
+            message.contains("`alias` in [dev-dependencies] of `consumer` is realpkg@0.1.0"),
+            "{message}"
+        );
+    }
+
+    /// Outside a staged suite, the key of a renamed dev-dependency names
+    /// a package the suite build does not compile; a library elsewhere in
+    /// the graph that happens to be called like the key is a different
+    /// crate and must not be matched.
+    #[test]
+    fn a_renamed_dev_dependency_key_is_not_matched_by_library_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[UnitSpec {
+                id: &format!("{CRATES_IO}#alias@1.0.0"),
+                name: "alias",
+                dir: "/r/alias-1.0.0",
+            }],
+        );
+        let declarations = consumer_declarations(vec![declared(
+            "realpkg",
+            Some("alias"),
+            DependencyKind::Dev,
+        )]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["alias"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "`alias` is the key of a renamed [dev-dependencies] entry of `consumer` for the \
+                 package `realpkg`"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("different crate"), "{message}");
+        assert!(message.contains("build_targets"), "{message}");
+    }
+
+    /// An unrenamed dev-dependency key is a crate name like any other: it
+    /// resolves to the library of that name the dylib's graph holds.
+    #[test]
+    fn an_unrenamed_dev_dependency_key_resolves_through_the_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[UnitSpec {
+                id: &format!("{CRATES_IO}#serde@1.0.228"),
+                name: "serde",
+                dir: "/r/serde-1.0.228",
+            }],
+        );
+        let declarations =
+            consumer_declarations(vec![declared("serde", None, DependencyKind::Dev)]);
+        let resolved = resolve_with(
+            &deps,
+            &suite(&["consumer"], &["serde"]),
+            &declarations,
+            &tmp.path().join("fixture-deps"),
+        )
+        .unwrap();
+        assert_eq!(resolved.fixture.externs[0].name, "serde");
     }
 }

@@ -532,14 +532,24 @@ fn build_suite<'a>(
     let dependency_dir = dylib::fixture_dependency_dir(workspace_target, &suite.name);
     let managed_path = dylib::managed_dylib_path(&dependency_dir, &build_out.cargo_dylib_path);
     // Dependency declarations are only needed to resolve entries beyond
-    // the dylib crate itself (renamed dependencies, precise errors).
+    // the dylib crate itself. A staged suite's are read from the staged
+    // workspace too: its path dependencies point at the copies Cargo
+    // built, while the original manifests name the tables messages cite.
     let requests_crates = suite.extern_crates.len() > 1 || !suite.dev_deps.is_empty();
     let declarations = if requests_crates {
-        Some(declarations::load(
+        let mut declarations = declarations::load(
             manifest_path,
             &config.dylib_crate,
             build_out.dylib_manifest_path.as_deref(),
-        )?)
+        )?;
+        if let Some(staged) = &prepared.staged {
+            declarations.staged = Some(declarations::load_staged(
+                staged.root_manifest(),
+                &config.dylib_crate,
+                suite_workspace::COLLECTOR_PACKAGE,
+            )?);
+        }
+        Some(declarations)
     } else {
         None
     };

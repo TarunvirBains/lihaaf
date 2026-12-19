@@ -111,6 +111,13 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # re-hashes on every fixture dispatch.
 sha2 = "0.11"
 
+# Version requirements of declared dependencies (`^0.2`, `>=1, <2`), as
+# `cargo metadata` reports them, matched against the versions Cargo
+# built. `semver` is the crate Cargo itself parses and matches
+# requirements with, so lihaaf narrows a declaration to the build Cargo
+# chose for it with Cargo's own rules instead of a hand-rolled copy.
+semver = "1"
+
 # Per-session temp directory. Stable, dep-tree light, handles
 # cross-platform temp roots correctly. The alternative is hand-rolling
 # `std::env::temp_dir() + random suffix + cleanup` and silently getting

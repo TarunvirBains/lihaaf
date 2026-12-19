@@ -60,10 +60,14 @@ pub struct WorkerContext {
     /// it: the fixture dependency directory (the only dependency search
     /// path) and the resolved `--extern` entries.
     pub dependencies: FixtureDependencies,
-    /// Crate names (rustc spelling) lihaaf supplies to every fixture:
-    /// the dylib crate plus `extern_crates` and `dev_deps`. rustc failing
-    /// to load one of these is an environment failure, never a fixture
-    /// diagnostic — see [`environment_failure`].
+    /// Crate names (rustc spelling) lihaaf supplies to every fixture: the
+    /// dylib's library name, and for every resolved `extern_crates` /
+    /// `dev_deps` entry the name its `--extern` carries and the library's
+    /// own crate name (they differ for a renamed dependency). The entries'
+    /// spellings are not included: a package name or version selector is
+    /// not a name a fixture can import. rustc failing to load one of
+    /// these is an environment failure, never a fixture diagnostic — see
+    /// [`environment_failure`].
     pub provided_crates: BTreeSet<String>,
     /// The dylib's library name in rustc's spelling: the name its
     /// `--extern` carries and fixtures write.
@@ -120,8 +124,8 @@ impl WorkerContext {
     /// `strip_lines`, `strip_line_prefixes`) is per-suite and read
     /// from `suite`. `extern_crates` and `dev_deps` arrive already
     /// resolved in `dependencies` (see
-    /// [`crate::dylib::DependencyArtifacts::fixture_dependencies`]); the
-    /// suite's raw lists only seed [`Self::provided_crates`].
+    /// [`crate::dylib::DependencyArtifacts::fixture_dependencies`]), which
+    /// also determine [`Self::provided_crates`].
     ///
     /// The three adopter-defined normalizer override fields
     /// (`extra_substitutions`, `strip_lines`, `strip_line_prefixes`)
@@ -147,15 +151,6 @@ impl WorkerContext {
         toolchain: &Toolchain,
         freshness_snapshot: FreshnessSnapshot,
     ) -> Self {
-        let requested = suite
-            .extern_crates
-            .iter()
-            .chain(suite.dev_deps.iter())
-            .map(|entry| {
-                crate::config::CrateSpec::parse(entry)
-                    .map(|spec| spec.crate_name())
-                    .unwrap_or_else(|_| entry.replace('-', "_"))
-            });
         let provided_crates = std::iter::once(dylib_extern_name.to_string())
             .chain(
                 dependencies
@@ -163,7 +158,6 @@ impl WorkerContext {
                     .iter()
                     .flat_map(|e| [e.name.clone(), e.crate_name.clone()]),
             )
-            .chain(requested)
             .collect();
         let norm_ctx = norm_ctx
             .with_extra_substitutions(suite.extra_substitutions.clone())
@@ -2178,11 +2172,21 @@ plain text line
     /// Build a WorkerContext via the REAL WorkerContext::new from a Suite, so the
     /// keep_foreign_span_bodies forwarding code under test actually runs.
     fn worker_ctx_for_suite(suite: &Suite) -> WorkerContext {
+        worker_ctx_with(suite, FixtureDependencies::default(), "consumer")
+    }
+
+    /// [`worker_ctx_for_suite`] with resolved dependencies and the dylib's
+    /// library name.
+    fn worker_ctx_with(
+        suite: &Suite,
+        dependencies: FixtureDependencies,
+        dylib_extern_name: &str,
+    ) -> WorkerContext {
         WorkerContext::new(
             PathBuf::from("/p"),
             PathBuf::from("/p/target/lihaaf/lib.so"),
-            FixtureDependencies::default(),
-            "consumer",
+            dependencies,
+            dylib_extern_name,
             suite,
             false,
             false,
@@ -2871,15 +2875,50 @@ plain text line
         );
     }
 
+    /// The supplied names are what each resolved `--extern` carries and
+    /// the library's own crate name — never the entries' spellings: a
+    /// package name (`realpkg` for the renamed `alias`), a dash spelling,
+    /// or a version selector names nothing a fixture can import, so an
+    /// E0463 for it is the fixture's own diagnostic.
     #[test]
-    fn provided_crates_cover_dylib_extern_crates_and_dev_deps() {
+    fn provided_crates_are_the_resolved_extern_names() {
         let mut suite = plumbing_suite(false);
         suite.extern_crates = vec!["consumer".into(), "consumer-macros".into()];
-        suite.dev_deps = vec!["serde_json".into()];
-        let ctx = worker_ctx_for_suite(&suite);
+        suite.dev_deps = vec!["realpkg".into(), "serde_json@1".into()];
+        let dependencies = FixtureDependencies {
+            dependency_dir: Some(PathBuf::from("/p/target/lihaaf/deps")),
+            externs: vec![
+                crate::dylib::ResolvedExtern {
+                    name: "consumer_macros".into(),
+                    crate_name: "consumer_macros".into(),
+                    path: PathBuf::from("/d/libconsumer_macros-1.so"),
+                },
+                crate::dylib::ResolvedExtern {
+                    name: "alias".into(),
+                    crate_name: "realpkg".into(),
+                    path: PathBuf::from("/d/librealpkg-2.rlib"),
+                },
+                crate::dylib::ResolvedExtern {
+                    name: "serde_json".into(),
+                    crate_name: "serde_json".into(),
+                    path: PathBuf::from("/d/libserde_json-3.rlib"),
+                },
+            ],
+        };
+        let ctx = worker_ctx_with(&suite, dependencies, "consumer_lib");
         assert_eq!(
             ctx.provided_crates,
-            provided(&["consumer", "consumer_macros", "serde_json"])
+            provided(&[
+                "alias",
+                "consumer_lib",
+                "consumer_macros",
+                "realpkg",
+                "serde_json"
+            ])
+        );
+        assert!(
+            !ctx.provided_crates.contains("consumer"),
+            "the dylib is supplied under its library name only"
         );
     }
 }
