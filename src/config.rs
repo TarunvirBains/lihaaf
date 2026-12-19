@@ -183,7 +183,7 @@ pub struct Suite {
 
     /// Optional suite-level build targets that ask lihaaf to prebuild
     /// additional fixture support artifacts before per-fixture rustc
-    /// runs. Empty by default. v0.1.0 accepts only `"tests"`.
+    /// runs. Empty by default. The only supported target is `"tests"`.
     ///
     /// **Per-suite REPLACE semantics.** A named suite that omits
     /// `build_targets` gets `[]`, even if the default suite opts in.
@@ -368,7 +368,7 @@ impl From<StripPattern> for String {
     }
 }
 
-/// Validated `build_targets` list. v0.1.0 accepts only `"tests"` and
+/// Validated `build_targets` list. The only supported target is `"tests"`; it
 /// rejects duplicate targets on every serde construction path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<String>", into = "Vec<String>")]
@@ -390,7 +390,7 @@ impl BuildTargets {
 impl TryFrom<Vec<String>> for BuildTargets {
     type Error = String;
 
-    /// Validate `build_targets` against the v0.1.0 allow-list.
+    /// Validate `build_targets` against the supported targets.
     ///
     /// # Errors
     ///
@@ -403,7 +403,7 @@ impl TryFrom<Vec<String>> for BuildTargets {
             if target != "tests" {
                 return Err(format!(
                     "build_targets entry \"{target}\" is not supported. \
-                     v0.1.0 accepts only \"tests\"."
+                     The only supported build target is \"tests\"."
                 ));
             }
             if !seen.insert(target.as_str()) {

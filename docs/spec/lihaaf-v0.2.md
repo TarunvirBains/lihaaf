@@ -332,7 +332,7 @@ edition = "2021"
 # one of several versions.
 dev_deps = ["serde", "serde_json"]
 
-# DEFAULT: []. v0.1.0 accepts only ["tests"]. Opts the suite into a
+# DEFAULT: []. The only supported value is ["tests"]. Opts the suite into a
 # staged suite workspace that prebuilds explicit dev_deps in the same
 # Cargo resolver graph as the dylib package. Named suites that omit
 # this key get [], even if the default suite opts in.
@@ -767,7 +767,7 @@ root inheritance carries down `[workspace.dependencies]`,
 `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`,
 `[workspace.resolver]`, `[replace]`, `[profile.*]`, and root
 `[patch.*]` tables with path fields absolutized. A root patch whose key
-or package names `dylib_crate` is rejected for v0.1.0 rather than
+or package names `dylib_crate` is rejected rather than
 rewritten through compat-mode self-patch policy.
 
 Release profile is non-negotiable for v0.1. Debug-mode dylibs are

@@ -8138,7 +8138,7 @@ demo = { path = "." }
         )
         .expect("write package+workspace manifest");
         let err = resolve_workspace_member_manifest(&manifest, "the-member")
-            .expect_err("package+workspace root must be rejected per v0.1.0 scope");
+            .expect_err("package+workspace root must be rejected");
         match err {
             Error::Cli { message, .. } => assert!(
                 message.contains("workspace root") && message.contains("without `[package]`"),

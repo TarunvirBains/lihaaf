@@ -17,7 +17,7 @@
 //!    character classes the discovery pass expands it via stdlib
 //!    `std::fs` traversal — no `glob` crate dependency. The result is
 //!    sorted deterministically by ASCII byte order before being added
-//!    to the output. `**` is NOT supported in v0.1 and produces a
+//!    to the output. `**` is NOT supported and produces a
 //!    `discovery_unrecognized` entry.
 //! 3. **`#[test]`-wrapped invocations.** `#[test] fn name() { let t =
 //!    trybuild::TestCases::new(); t.compile_fail(<lit>); }`. The
@@ -89,10 +89,10 @@
 //!   `--compat-trybuild-macro`. The alias must be the literal path
 //!   string passed on the flag; segment-by-segment equality is required.
 //! - The leading `::` form (`::trybuild::TestCases::new()`) is NOT
-//!   recognized in v0.1. The spec's canonical form omits the leading
+//!   recognized. The spec's canonical form omits the leading
 //!   separator and accepting it would broaden the match surface without
 //!   improving determinism. There is no `--compat-trybuild-macro`
-//!   workaround for this in v0.1: alias-flag values are parsed by
+//!   workaround for this: alias-flag values are parsed by
 //!   splitting on `::` and dropping empty segments, and the matcher
 //!   itself rejects every path whose `leading_colon` is set — so even
 //!   a `--compat-trybuild-macro ::trybuild::TestCases` registration
@@ -250,7 +250,7 @@ pub struct DiscoveryUnrecognized {
     pub line: usize,
     /// Short human-readable description of why the node was
     /// unrecognized (e.g. `non-literal argument to .pass()`,
-    /// `parse_failed`, `glob ** not supported in v0.1`).
+    /// `parse_failed`, `glob ** not supported`).
     pub detail: String,
 }
 
@@ -753,7 +753,7 @@ impl<'a> DiscoveryVisitor<'a> {
                     line: call_site.line,
                     detail: format!(
                         "non-literal or multi-argument call to .{method_str}() — \
-                         only `<TestCases>.{method_str}(\"<path>\")` is recognized in v0.1"
+                         only `<TestCases>.{method_str}(\"<path>\")` is recognized"
                     ),
                 });
             }
@@ -1041,7 +1041,7 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
             file: self.current_file.to_path_buf(),
             line,
             detail: format!(
-                "macro invocation `{path_str}!` at module level is not a recognized v0.1 \
+                "macro invocation `{path_str}!` at module level is not a recognized \
                  trybuild shape (discovery operates on the source AST, not on \
                  post-expansion tokens)"
             ),
@@ -1433,10 +1433,10 @@ fn resolve_literal_to_fixtures(
     test_file: &Path,
     literal: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    // `**` is not supported in v0.1 — surface as unrecognized.
+    // `**` is not supported — surface as unrecognized.
     if literal.contains("**") {
         return Err(format!(
-            "glob `{literal}` uses `**` which is not supported in v0.1"
+            "glob `{literal}` uses `**`, which compat discovery does not support"
         ));
     }
 
@@ -1614,7 +1614,7 @@ fn walk_glob_segments(
 ///   - `*` — any (possibly empty) sequence of non-`/` bytes.
 ///   - `?` — exactly one non-`/` byte.
 ///   - `[abc]` — any single byte from the character class. Ranges
-///     are NOT supported in v0.1; `[a-z]` matches the three literal
+///     are NOT supported; `[a-z]` matches the three literal
 ///     bytes `a`, `-`, `z`. Escapes are NOT supported.
 ///
 /// The matcher is a backtracking walk — the patterns we accept are

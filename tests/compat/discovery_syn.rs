@@ -14,7 +14,7 @@
 //!    fixture pointing at the literal path.
 //! 2. **Pattern 2 (glob).** `*` / `?` / `[abc]` expansion via stdlib
 //!    `std::fs` traversal; sorted deterministically. The `**`
-//!    metacharacter is NOT supported in v0.1 and must surface as a
+//!    metacharacter is NOT supported and must surface as a
 //!    `discovery_unrecognized` entry.
 //! 3. **Pattern 3 (`#[test]`-wrapped).** The visitor descends into
 //!    `#[test]` function bodies, tracks `let t = TestCases::new();`
@@ -562,7 +562,7 @@ fn ui() {\n\
     let out = discover(&crate_root, &aliases).expect("discover succeeds");
     assert!(
         out.fixtures.is_empty(),
-        "leading-`::` call sites are NOT recognized in v0.1, even with --compat-trybuild-macro; got {:?}",
+        "leading-`::` call sites are NOT recognized, even with --compat-trybuild-macro; got {:?}",
         out.fixtures
             .iter()
             .map(|f| f.relative_path.as_str())
@@ -811,7 +811,7 @@ fn b() {\n\
     assert_eq!(b.kind, CompatFixtureKind::CompileFail);
 }
 
-/// **`**` glob is NOT supported in v0.1.** A pattern containing `**`
+/// **`**` glob is NOT supported.** A pattern containing `**`
 /// produces a `discovery_unrecognized` entry; the rest of the file's
 /// discovery continues.
 #[test]
