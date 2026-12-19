@@ -1219,10 +1219,9 @@ const BANNER_ANTI_PREFIXES: &[&str] = &[
 /// Covers the rustc-emitted banner trailers (#1–3) and the non-rustc
 /// tool-version banner shape (`info:`, `linker version:`). The
 /// shorter `"linker: "` prefix was removed because it admitted
-/// strings below the 20-byte length floor; see plan §3.3.2 (C.1).
+/// strings below the 20-byte length floor (rule C.1).
 ///
-/// This list is closed; a future release may add an adopter-extensible
-/// prefix list.
+/// This list is closed.
 const BANNER_PREFIXES: &[&str] = &[
     "For more information about this error",
     "error: aborting due to ",
@@ -1240,7 +1239,7 @@ const BANNER_PREFIXES: &[&str] = &[
 /// deprecation banners, and build-system migration banners. The
 /// uppercase-first-byte requirement carves the (C.2) alternative out
 /// from rustc's lowercase-first-byte convention (`error`, `warning`,
-/// `note`, `help`). See plan §3.3.2 (C.2) for the design rationale.
+/// `note`, `help`).
 const STRUCTURAL_BANNER_MARKERS: &[&str] = &[
     "deprecated",
     "deprecation",
@@ -1250,9 +1249,7 @@ const STRUCTURAL_BANNER_MARKERS: &[&str] = &[
     "end-of-life",
 ];
 
-/// True iff `s` is banner-shaped per `docs/spec/lihaaf.md` §6.6
-/// (planner design from `docs/spec/extra-substitutions-plan-2026-05-19.md`
-/// §3.3.2):
+/// True iff `s` is banner-shaped per `docs/spec/lihaaf.md` §6.6:
 ///
 /// **(A) Shared preconditions — ALL must hold.**
 /// 1. `s.len() >= 20` (bytes).
@@ -2558,11 +2555,9 @@ mod tests {
 
     // ====================================================================
     // `extra_substitutions`, `strip_lines`, `strip_line_prefixes` tests
-    //
-    // Per plan §7.2 / §7.3 (`docs/spec/extra-substitutions-plan-2026-05-19.md`).
     // ====================================================================
 
-    // ---- §7.2 Config parse + per-suite REPLACE semantics ----
+    // ---- Config parse + per-suite REPLACE semantics ----
 
     #[test]
     fn build_targets_default_and_named_omission_parse_as_empty() {
@@ -2820,9 +2815,9 @@ mod tests {
         assert!(cfg.suites[1].strip_line_prefixes.is_empty());
     }
 
-    // ---- §7.3.1 `is_path_like` predicate-level tests ----
+    // ---- `is_path_like` predicate-level tests ----
     //
-    // Acceptance classes 1-9 + rejection classes A-K from plan §7.3.1.
+    // Acceptance classes 1-9 and rejection classes A-K.
 
     #[test]
     fn is_path_like_accepts_absolute_unix_path() {
@@ -3031,7 +3026,7 @@ mod tests {
         assert!(!is_path_like("$DIR\n"));
     }
 
-    // ---- §7.3.2 `is_banner_shape` predicate-level tests ----
+    // ---- `is_banner_shape` predicate-level tests ----
 
     #[test]
     fn is_banner_shape_accepts_explain_footer() {
@@ -3222,7 +3217,7 @@ mod tests {
         );
     }
 
-    // ---- §7.3.3 Field-level wiring tests ----
+    // ---- Field-level wiring tests ----
     //
     // The strip-key validator is the disjunction
     // `is_path_like || is_banner_shape`. These tests exercise that
@@ -3607,12 +3602,12 @@ mod tests {
         );
     }
 
-    // ---- §7.3.4 Composition + interaction tests ----
+    // ---- Composition + interaction tests ----
 
     #[test]
     fn extra_substitutions_collision_with_builtin_placeholder() {
         // Adopter `{ from = "$DIR", to = "$NOT_DIR" }`. Pins
-        // composition order + non-reservation (OQ-3): built-in `$DIR`
+        // composition order and that `$DIR` is not reserved: built-in `$DIR`
         // fires first, then the adopter rule rewrites the resulting
         // `$DIR` literal to `$NOT_DIR`.
         let cfg = parse_str(
@@ -3633,7 +3628,7 @@ mod tests {
     #[test]
     fn extra_substitutions_per_suite_override_interaction() {
         // Default suite 2 entries, named suite 1 different entry;
-        // fixtures see only the 1 (REPLACE, OQ-1).
+        // fixtures see only the 1 (per-suite REPLACE semantics).
         let cfg = parse_str(
             r#"
             [package.metadata.lihaaf]

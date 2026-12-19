@@ -379,6 +379,12 @@ existing setup.
   `-L dependency=` argument, where 0.2 showed Cargo's `deps` directory.
   `--no-cache` removes these directories too; its `--help` text and its
   progress line now name everything it removes.
+- **Dated design notes left the repository and the package.** Three
+  internal notes under `docs/spec/` (`*-2026-05-19.md`) described how
+  features were planned, not how lihaaf behaves; the specification and
+  this changelog cover that behavior. The README's duplicated "Blessing
+  snapshots" section is gone, and the migration guide's install step pins
+  `X.Y.Z` instead of an old release.
 - **The specification is `docs/spec/lihaaf.md`.** It was
   `docs/spec/lihaaf-v0.2.md`. Configuration diagnostics, `--help`, and the
   docs cite the new path. The specification now describes behavior without
@@ -536,8 +542,8 @@ PR #68) with disjoint path-shape and banner-shape allowlists.
 - **Serde `Deserialize` validation closure**: `Substitution` deserializes
   via `#[serde(try_from = "RawSubstitution")]`; strip keys deserialize
   via `StripPattern` newtype with `#[serde(try_from = "String")]`.
-  Closes the public-API bypass route surfaced by Codex final review
-  (the CLI TOML path was already safe via `validate_extra_substitutions`).
+  Closes the route that let the public API skip validation (the CLI TOML
+  path was already safe via `validate_extra_substitutions`).
   Validation order across both paths now matches: `from` presence →
   `to` presence → `from` shape → newline-in-`to`.
 
@@ -730,8 +736,8 @@ by PR #37.
   workspace-root preservation contract (R2).
 - `tests/compat/overlay_determinism.rs`: new
   `cargo_accepts_workspace_inheritance_reference_in_overlay`
-  (LIHAAF_RUN_CARGO_BUILD_TESTS=1 gate) — constructs the exact
-  Codex R1-BLOCK repro (`[workspace.dependencies] foo = { path = "..." }`
+  (LIHAAF_RUN_CARGO_BUILD_TESTS=1 gate) — constructs the failing shape
+  (`[workspace.dependencies] foo = { path = "..." }`
   + `[dependencies] foo = { workspace = true }`) and asserts cargo
   rustc succeeds end-to-end.
 - `tests/compat/overlay_determinism.rs`: new
@@ -892,7 +898,7 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   `absolutizes_patch_path_entries` (FIX class C) pins that
   `[patch.crates-io.X].path` entries are absolutized; regression for
   the cxx pilot `cxx = { path = "." }` / `cxx-build = { path =
-  "gen/build" }` pattern that the Round-2 strict-swe Opus BLOCK found.
+  "gen/build" }` pattern.
 - `tests/compat/overlay_determinism.rs`:
   `staged_overlay_absolutizes_workspace_key_classes` (FIX class B) pins
   `[package].workspace`, `[workspace].default-members`, and
@@ -1045,8 +1051,8 @@ mode is a NEW surface, not a modification of existing ones.
 
 ## [0.1.0-beta.3] — 2026-05-14
 
-Follow-up simplification pass closing the three deferred Codex SIBLING
-findings from the v0.1.0-beta.2 adversarial review. No adopter-visible
+Simplification pass over three spots the v0.1.0-beta.2 changes left more
+complex than needed. No adopter-visible
 behavior change — diagnostic text, public API surface, exit codes,
 snapshot byte format, and `[package.metadata.lihaaf]` schema are
 unchanged from v0.1.0-beta.2.
@@ -1126,7 +1132,7 @@ CLI surface, exit codes, verdict catalog, snapshot byte format, and
   CI as a step. `SECURITY.md` documents the pattern set, placeholder
   convention, bypass mechanism, and reporting contact.
 - macOS and Windows RSS sampling for `MEMORY_EXHAUSTED` attribution
-  (KR-5, FIX_BEFORE_BETA Spec C, issue #6). `sample_rss_kib` now uses
+  (KR-5, issue #6). `sample_rss_kib` now uses
   `libc::proc_pidinfo(PROC_PIDTASKINFO)` on macOS and
   `OpenProcess` + `GetProcessMemoryInfo` on Windows, matching the
   existing Linux `/proc/<pid>/statm` semantics. The §5.4
@@ -1170,7 +1176,7 @@ CLI surface, exit codes, verdict catalog, snapshot byte format, and
   integration corpus that exercises each lihaaf verdict class
   (`OK`, `SNAPSHOT_DIFF` with `LARGE_SNAPSHOT` warning,
   `SNAPSHOT_MISSING`, `TIMEOUT`, `MEMORY_EXHAUSTED`) end-to-end against
-  a real proc-macro crate (FIX_BEFORE_BETA Spec D). The corpus uses a
+  a real proc-macro crate. The corpus uses a
   two-crate `serde + serde_derive` layout — a regular library
   (`integration_corpus`, which lihaaf builds as the `dylib_crate`)
   plus a sibling proc-macro crate (`integration_corpus_macros`,

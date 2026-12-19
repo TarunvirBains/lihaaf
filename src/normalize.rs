@@ -1665,7 +1665,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn strip_patterns_apply_after_trim_trailing_whitespace() {
-        // Per plan §4: line-drop runs AFTER per-line trim-trailing-
+        // Line-drop runs AFTER per-line trim-trailing-
         // whitespace. The input line has trailing whitespace; after the
         // trim, the trimmed body matches the strip rule, so the line
         // drops. If the trim hadn't run first, the pattern wouldn't match.
@@ -1699,7 +1699,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitutions_run_before_type_id_collapse() {
-        // Per plan §4: extras run BEFORE TypeId. An adopter rule that
+        // Extras run BEFORE TypeId. An adopter rule that
         // introduces a `#<digits>` sequence must collapse to `$TYPEID`
         // on the same line. Without the ordering guarantee, the
         // introduced sequence would slip past TypeId normalization.

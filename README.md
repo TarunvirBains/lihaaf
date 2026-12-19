@@ -142,6 +142,7 @@ laptop).
 | `--use-symlink` | Skip the lihaaf-managed dylib copy; symlink instead. Saves disk + time, but unsafe under concurrent cargo activity. |
 | `--keep-output` | Preserve per-fixture work directories after verdict capture. Local-development debugging only — never set in CI. |
 | `--package <NAME>` / `-p <NAME>` | Compat-mode workspace-member selector. Required when `--compat-root` points at a workspace root that declares `[workspace]` without `[package]`. Single package per invocation. |
+
 ## Filtering fixtures
 
 You can use the `--filter` flag to select a subset of fixtures to run by path substring. The filter matches case-sensitively against the relative path of the fixtures. A filter that matches none of the selected suites' fixtures stops the run with `CONFIG_INVALID` (exit 64) instead of passing with nothing tested.
@@ -172,6 +173,7 @@ Setting the `--use-symlink` flag replaces this copy operation with a symbolic li
 
 > [!WARNING]
 > If Cargo modifies the dylib in `target/` while the test loop is actively running, the symbolic link will resolve to a half-compiled or missing library, causing link errors or undefined behavior in parallel worker threads. Do not use `--use-symlink` in environments with active file watchers or concurrent build processes.
+
 ## Preserving output for debugging (`--keep-output`)
 
 By default, `lihaaf` removes all temporary compilation work directories and generated staging files as soon as a fixture is evaluated. This prevents cluttering the disk.
@@ -185,20 +187,6 @@ If you pass `--keep-output`, `lihaaf` disables this automatic cleanup:
 
 > [!CAUTION]
 > `--keep-output` is designed as a local-development escape hatch only. **Never enable `--keep-output` in CI systems or automated scripts**, as it prevents cleanup and will leak temporary files and build artifacts, eventually exhausting disk space.
-
-## Blessing snapshots
-
-When you intentionally change a procedural macro's error output—or when a new `rustc` toolchain version alters how compiler diagnostics are formatted—your snapshot tests will fail because your saved `.stderr` files no longer match.
-
-To overwrite your existing snapshots with the current compiler output:
-
-```bash
-cargo lihaaf --bless
-```
-
-**Why "bless"?** The term traces back to the Rust compiler's own UI testing. When rustc developers change error formatting across thousands of test fixtures, they don't edit them by hand. They pass `--bless` to the compiler's build system (`./x test --bless`), which instructs the test harness to trust the new compiler output and overwrite the old snapshots. Snapshot-testing libraries in the ecosystem—like trybuild and insta—adopted this design philosophy. lihaaf explicitly exposes `--bless` to keep workflows idiomatic for Rust developers. When you pass the flag, you are acting as the authority—consecrating the current compiler output as the new golden master.
-
-**Hygiene check**: Always run `git diff` after blessing. Ensure the changed text aligns with your macro edits, rather than masking an unintended compiler regression or panic.
 
 ## Blessing snapshots
 

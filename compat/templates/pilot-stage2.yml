@@ -20,7 +20,7 @@ name: lihaaf compat stage-2 (pilot)
 # orchestrator at `.github/workflows/refresh-pilots.yml` invokes this
 # workflow over each enrolled fork via cross-repo `workflow_call`.
 #
-# Execution-context note (BLOCK-1 fix):
+# Execution-context note:
 # Per GitHub Actions docs, a CALLED reusable workflow runs as part of
 # the CALLER's workflow run, NOT the called repo's. `github.repository`
 # evaluates to `TarunvirBains/lihaaf` (the orchestrator) — NOT the fork.

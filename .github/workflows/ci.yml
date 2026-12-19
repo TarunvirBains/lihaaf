@@ -88,7 +88,7 @@ jobs:
         run: cargo run --release --bin cargo-lihaaf -- lihaaf
 
       - name: Self-test corpus (integration_corpus)
-        # FIX_BEFORE_BETA Spec D: a real-adopter-shaped integration
+        # A real-adopter-shaped integration
         # corpus that exercises lihaaf's negative-path verdict classes
         # in CI. The corpus lives under `tests/integration_corpus/`
         # (excluded from lihaaf's own package via `[package].exclude`

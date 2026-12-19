@@ -267,7 +267,7 @@ same whether you're on GitHub Actions or another CI system.
 
 ```diff
 +      - name: Install cargo-lihaaf
-+        run: cargo install lihaaf --version 0.1.1 --locked
++        run: cargo install lihaaf --version X.Y.Z --locked
 
        - name: Compile-fixture suite
 -        run: cargo test --test compiletest
