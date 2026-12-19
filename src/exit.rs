@@ -47,7 +47,8 @@ pub enum ExitCode {
     CleanupResidue = 8,
     /// `[package.metadata.lihaaf]` missing or invalid.
     ConfigInvalid = 64,
-    /// The dylib build returned non-zero.
+    /// The dylib build returned non-zero, or `cargo metadata` failed while
+    /// lihaaf read the suite's dependency declarations.
     DylibBuildFailed = 65,
     /// cargo succeeded but no `compiler-artifact` named the dylib.
     DylibNotFound = 66,

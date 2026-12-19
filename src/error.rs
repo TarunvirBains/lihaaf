@@ -205,6 +205,19 @@ pub enum Outcome {
         stderr: String,
     },
 
+    /// `cargo metadata --no-deps`, which lihaaf runs after a suite build
+    /// to read the dependency declarations it resolves `extern_crates` /
+    /// `dev_deps` entries against, failed. Shares `DYLIB_BUILD_FAILED`
+    /// with [`Outcome::DylibBuildFailed`]: Cargo could not describe the
+    /// build, and no fixture ran.
+    #[non_exhaustive]
+    CargoMetadataFailed {
+        /// The `cargo metadata` invocation as a single line, for repro.
+        invocation: String,
+        /// Captured stderr verbatim.
+        stderr: String,
+    },
+
     /// cargo succeeded but no `compiler-artifact` message named the
     /// dylib package matching `dylib_crate`.
     #[non_exhaustive]
@@ -456,7 +469,9 @@ impl Outcome {
     pub fn exit_code(&self) -> crate::exit::ExitCode {
         match self {
             Self::ConfigInvalid { .. } => crate::exit::ExitCode::ConfigInvalid,
-            Self::DylibBuildFailed { .. } => crate::exit::ExitCode::DylibBuildFailed,
+            Self::DylibBuildFailed { .. } | Self::CargoMetadataFailed { .. } => {
+                crate::exit::ExitCode::DylibBuildFailed
+            }
             Self::DylibNotFound { .. } | Self::DylibAmbiguous { .. } => {
                 crate::exit::ExitCode::DylibNotFound
             }
@@ -480,6 +495,14 @@ impl fmt::Display for Outcome {
                 write!(
                     f,
                     "lihaaf: dylib build failed.\n  invocation: {invocation}\n  cargo stderr:\n{stderr}"
+                )
+            }
+            Self::CargoMetadataFailed { invocation, stderr } => {
+                write!(
+                    f,
+                    "lihaaf: `cargo metadata` failed, so lihaaf cannot read the dependency \
+                     declarations it resolves extern_crates / dev_deps entries against.\n  \
+                     invocation: {invocation}\n  cargo stderr:\n{stderr}"
                 )
             }
             Self::DylibNotFound {

@@ -446,10 +446,11 @@ impl From<MetadataPackage> for PackageDeclarations {
 ///
 /// # Errors
 ///
-/// [`Outcome::DylibBuildFailed`] carrying the `cargo metadata`
-/// invocation when it fails, and [`Error::JsonParse`] when its output
-/// does not parse. Both mean Cargo cannot describe a workspace it just
-/// built, so resolving entries without the declarations would guess.
+/// [`Outcome::CargoMetadataFailed`] carrying the `cargo metadata`
+/// invocation and its stderr when it fails, and [`Error::JsonParse`] when
+/// its output does not parse. Both mean Cargo cannot describe a workspace
+/// it just built, so resolving entries without the declarations would
+/// guess.
 pub(crate) fn load(
     metadata_manifest: &Path,
     dylib_crate: &str,
@@ -557,7 +558,7 @@ fn run_cargo_metadata(manifest: &Path) -> Result<Metadata, Error> {
         source: e,
     })?;
     if !output.status.success() {
-        return Err(Error::Session(Outcome::DylibBuildFailed {
+        return Err(Error::Session(Outcome::CargoMetadataFailed {
             invocation,
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }));
@@ -896,10 +897,20 @@ versioned = { path = "versioned", version = "0.1" }
         let manifest = tmp.path().join("Cargo.toml");
         std::fs::write(&manifest, "this is not toml [").unwrap();
         match load(&manifest, "consumer", None) {
-            Err(Error::Session(Outcome::DylibBuildFailed { invocation, .. })) => {
-                assert!(invocation.contains("cargo metadata"), "{invocation}")
+            Err(Error::Session(outcome @ Outcome::CargoMetadataFailed { .. })) => {
+                assert_eq!(outcome.exit_code(), crate::exit::ExitCode::DylibBuildFailed);
+                let rendered = outcome.to_string();
+                assert!(
+                    rendered.starts_with("lihaaf: `cargo metadata` failed"),
+                    "{rendered}"
+                );
+                assert!(!rendered.contains("dylib build failed"), "{rendered}");
+                assert!(
+                    rendered.contains("invocation: cargo metadata --format-version 1 --no-deps"),
+                    "{rendered}"
+                );
             }
-            other => panic!("expected DylibBuildFailed, got {other:?}"),
+            other => panic!("expected CargoMetadataFailed, got {other:?}"),
         }
     }
 }

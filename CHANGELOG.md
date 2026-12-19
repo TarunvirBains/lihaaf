@@ -21,8 +21,12 @@ existing setup.
   the 0.3 series, so a `match` on one of them needs a wildcard arm. `ExitCode`
   values still convert with `code as u8`. New in this release:
   `Error::Interrupted`, `Outcome::CrateLoadFailed`, `Outcome::DylibAmbiguous`,
-  `ExitCode::CrateLoadFailed`, the `CrateLoadCause` enum, and the
-  `VersionSelection` struct it carries.
+  `Outcome::CargoMetadataFailed`, `ExitCode::CrateLoadFailed`, the
+  `CrateLoadCause` enum, and the `VersionSelection` struct it carries.
+- **`lihaaf::run` refuses compat command lines.** A `Cli` with `compat` set
+  returns `Error::Cli` (usage code 2) from `run` instead of running a normal
+  session that ignores every `--compat*` flag; compat mode runs through
+  `cargo lihaaf --compat`. The binary already routed it there.
 - **Enum variants with fields are `#[non_exhaustive]`.** The struct-like
   variants of `Error` (`Interrupted`, `Io`, `TomlParse`, `JsonParse`,
   `SubprocessSpawn`, `Cli`, `CompatPatchOverrideConflict`,
@@ -86,6 +90,11 @@ existing setup.
   `lihaaf: warning:` line. When `CARGO_ENCODED_RUSTFLAGS` is set (Cargo then
   ignores `RUSTFLAGS`), lihaaf appends `-C prefer-dynamic` to it rather than to
   `RUSTFLAGS`; 0.2 lost the flag there, and every fixture failed to link.
+- **`cargo metadata` failures are reported as such.** Reading the dependency
+  declarations (`cargo metadata --no-deps`, run when a suite requests crates
+  beyond the dylib) can fail; the session now ends with
+  `Outcome::CargoMetadataFailed`, whose message names `cargo metadata`, its
+  invocation, and its stderr. It shares exit code 65 (`DYLIB_BUILD_FAILED`).
 - **Unresolvable `extern_crates` / `dev_deps` entries are `CONFIG_INVALID`.**
   0.2 skipped an entry with no library in the suite's build graph, leaving
   fixtures to fail on an unresolved crate whose errors `--bless` could record.

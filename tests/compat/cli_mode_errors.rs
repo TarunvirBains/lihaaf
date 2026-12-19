@@ -347,6 +347,42 @@ fn rust_api_run_enforces_mode_consistency() {
     }
 }
 
+/// A compat command line is a different workflow, which the binary
+/// routes to the compat driver before `run`. `lihaaf::run` refuses one
+/// with a usage error instead of running a normal session that silently
+/// ignores every `--compat*` flag — and touches nothing on disk first.
+#[test]
+fn rust_api_run_refuses_a_compat_command_line() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("crate");
+    let report = tmp.path().join("report.json");
+    let cli = lihaaf::cli::parse_from(vec![
+        "cargo-lihaaf".to_string(),
+        "--compat".to_string(),
+        "--compat-root".to_string(),
+        root.display().to_string(),
+        "--compat-report".to_string(),
+        report.display().to_string(),
+    ])
+    .expect("a complete compat command line parses");
+    let err = lihaaf::run(cli).expect_err("run must refuse compat mode");
+    match err {
+        lihaaf::Error::Cli {
+            clap_exit_code,
+            message,
+            ..
+        } => {
+            assert_eq!(clap_exit_code, 2);
+            assert!(
+                message.contains("compat mode runs through `cargo lihaaf --compat`"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Error::Cli, got {other:?}"),
+    }
+    assert!(!root.exists() && !report.exists());
+}
+
 // --- Regression bite: non-compat surface stays byte-identical. ---
 
 #[test]

@@ -2234,7 +2234,7 @@ The outcome's exit code applies either way.
 | Outcome | Meaning |
 |---|---|
 | `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid (Section 3.4). |
-| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero. lihaaf prints the cargo invocation and the captured stderr verbatim. |
+| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or the `cargo metadata --no-deps` run that reads the suite's dependency declarations (Section 5.3) failed. lihaaf prints which of the two failed, the cargo invocation, and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib. |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build (Section 4.6). |
 | `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |

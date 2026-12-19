@@ -142,6 +142,9 @@ impl Report {
 ///   carries the outcome and a [`Report`] of every verdict reached
 ///   before the failure (including snapshots already blessed); the
 ///   session prints that partial summary before returning.
+/// - [`Error::Cli`] (clap's usage code, 2) when `cli` combines flags
+///   inconsistently, or selects compat mode, which runs through
+///   `cargo lihaaf --compat` rather than this function.
 /// - Other [`Error`] variants for I/O and subprocess failures.
 pub fn run(cli: Cli) -> Result<Report, Error> {
     // Mode-consistency validation. This is also enforced in
@@ -153,6 +156,20 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // the gap on both entry points. Idempotent: a second invocation
     // (after `parse_from` already validated) returns `Ok(())`.
     cli.validate_mode_consistency()?;
+    // Compat mode is a different workflow (a trybuild comparison with its
+    // own report) that the binary routes before reaching `run`; running
+    // a compat command line as a normal session would silently ignore
+    // every `--compat*` flag.
+    if cli.compat {
+        return Err(Error::Cli {
+            clap_exit_code: 2,
+            message: "error: `lihaaf::run` runs a normal session, but this command line selects \
+                      compat mode (`compat` is set); compat mode runs through `cargo lihaaf \
+                      --compat`. Clear `compat` and the `compat_*` fields to run a normal \
+                      session."
+                .to_string(),
+        });
+    }
 
     // Stage 1 — configuration load.
     let manifest_path = resolve_manifest_path(&cli)?;
