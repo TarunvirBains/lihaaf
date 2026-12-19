@@ -72,6 +72,17 @@ pub struct BuildParams<'a> {
     pub toolchain: &'a Toolchain,
 }
 
+// Cargo may report the artifact inside deps/, next to deps/, or in a
+// flat output directory. Never append a second deps/ to a reported path.
+fn dependency_dir(parent: &Path) -> PathBuf {
+    let deps = parent.join("deps");
+    if !parent.ends_with("deps") && deps.is_dir() {
+        deps
+    } else {
+        parent.to_path_buf()
+    }
+}
+
 /// Build the consumer crate as a release-mode dylib.
 ///
 /// Returns the path of the cargo-emitted artifact in the dedicated
@@ -157,34 +168,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         })
     })?;
 
-    // Cargo emits the dylib at `<target>/release/lib<crate>.so` AND
-    // hard-links a copy into `<target>/release/deps/lib<crate>.so`.
-    // Fixtures need the deps dir on `-L dependency=` so transitive
-    // crates resolve; the path points at deps/ rather than the release/ root.
-    //
-    // Rust 1.100.0+ cargo with -C prefer-dynamic may not create release/deps/:
-    // the dependency rlibs stay in the main release/ directory when all Rust
-    // stdlib symbols are linked dynamically. Fall back to the dylib's parent
-    // directory when release/deps/ is absent so the -L dependency= path still
-    // resolves against the directory that actually contains the artifacts.
-    let deps_dir = {
-        let parent = dylib_path
-            .parent()
-            .unwrap_or_else(|| params.target_dir.as_ref());
-        if parent.file_name().map_or(false, |f| f == "deps") {
-            // filenames[0] already points inside deps/ — use as-is.
-            parent.to_path_buf()
-        } else {
-            let d = parent.join("deps");
-            if d.is_dir() {
-                d
-            } else {
-                // release/deps/ was not created (Rust 1.100.0+ prefer-dynamic).
-                // Use the dylib's parent directory as the dependency search path.
-                parent.to_path_buf()
-            }
-        }
-    };
+    let deps_dir = dependency_dir(dylib_path.parent().unwrap_or(params.target_dir));
 
     // Toolchain shape is captured separately for drift checks;
     // recorded on the output for rendering.
@@ -472,6 +456,19 @@ pub fn validate_params(_params: &BuildParams<'_>, _suite: &Suite) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_flat_and_nested_dependency_directories() {
+        let target = tempfile::tempdir().unwrap();
+        let release = target.path().join("release");
+        std::fs::create_dir(&release).unwrap();
+        assert_eq!(dependency_dir(&release), release);
+
+        let deps = release.join("deps");
+        std::fs::create_dir_all(deps.join("deps")).unwrap();
+        assert_eq!(dependency_dir(&release), deps);
+        assert_eq!(dependency_dir(&deps), deps);
+    }
 
     #[test]
     fn parse_dylib_path_picks_dylib_crate_type_and_extension() {
