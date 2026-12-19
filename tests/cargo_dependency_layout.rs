@@ -1304,6 +1304,133 @@ fn a_staged_compile_error_mentioning_offline_gets_no_offline_note() {
     );
 }
 
+/// An optional dependency declared for another platform, with the feature
+/// that enables it on: the features are not what keeps it out of the build,
+/// so the advice names the platform rather than the feature. Following the
+/// advice (removing the entry) validates.
+#[test]
+fn an_enabled_optional_dependency_for_another_platform_gets_platform_advice() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |dev_deps: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-extra = ["dep:extra"]
+
+[target.'cfg(any())'.dependencies]
+extra = {{ path = "extra", optional = true }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = [{dev_deps}]
+features = ["with-extra"]
+fixture_dirs = ["fixtures"]
+"#
+        )
+    };
+    write(root, "Cargo.toml", &manifest("\"extra\""));
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "extra/Cargo.toml",
+        "[package]\nname = 'extra'\nversion = '0.0.0'\nedition = '2021'\n",
+    );
+    write(root, "extra/src/lib.rs", "pub struct Extra;");
+    write(
+        root,
+        "fixtures/plain.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("Cargo did not build it for this host")
+            && stderr.contains("Fix: remove the entry, or run the suite on a host"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("add the feature that enables"),
+        "the feature is already on: {stderr}"
+    );
+
+    write(root, "Cargo.toml", &manifest(""));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// A staged suite whose only `dev_deps` entry is a dependency of the
+/// dylib: the advice moves it to `extern_crates` and, since that empties
+/// `dev_deps`, also drops `build_targets`. Following both validates.
+#[test]
+fn moving_a_staged_suites_only_dev_dep_also_drops_build_targets() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |lists: &str| {
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nleaf = {{ path = \"leaf\" }}\n\n\
+             [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n{lists}\n\
+             fixture_dirs = [\"fixtures\"]\n"
+        )
+    };
+    write(
+        root,
+        "Cargo.toml",
+        &manifest(
+            "extern_crates = [\"consumer\"]\ndev_deps = [\"leaf\"]\nbuild_targets = [\"tests\"]",
+        ),
+    );
+    write(root, "src/lib.rs", "pub use leaf::L;");
+    write(
+        root,
+        "leaf/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(root, "leaf/src/lib.rs", "pub struct L;");
+    write(
+        root,
+        "fixtures/uses.rs",
+        "fn main() { let _: consumer::L = leaf::L; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("move it from dev_deps to extern_crates")
+            && stderr.contains("also drop build_targets from the suite"),
+        "{stderr}"
+    );
+
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("extern_crates = [\"consumer\", \"leaf\"]"),
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]

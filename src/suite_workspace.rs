@@ -317,7 +317,9 @@ fn validate_entry_guard(suite: &Suite) -> Result<(), Error> {
     if suite.dev_deps.is_empty() {
         return Err(config_invalid(format!(
             "suite \"{}\" sets build_targets = [\"tests\"] but has no final dev_deps. \
-             There is no fixture dependency graph to collect.",
+             There is no fixture dependency graph to collect.\n\
+             Fix: list the [dev-dependencies] its fixtures use in dev_deps, or remove \
+             build_targets from the suite.",
             suite.name
         )));
     }
@@ -672,9 +674,10 @@ fn missing_dev_dependency(
             "suite \"{suite_name}\": dev_deps entry \"{entry}\" exists only in target-specific \
              dev-dependencies of `{manifest}`; staged suite workspaces build only top-level \
              [dev-dependencies].\n{why}\n\
-             Fix: declare it in the top-level [dev-dependencies] table, or remove the entry.{note}",
+             Fix: declare it in the top-level [dev-dependencies] table, or remove the entry.{note}{only}",
             suite_name = suite.name,
             manifest = metadata.path.display(),
+            only = dylib::only_dev_dep_note(suite, entry),
         ));
     }
     let dylib_crate = &ctx.dylib_crate;
@@ -709,9 +712,10 @@ fn missing_dev_dependency(
     };
     config_invalid(format!(
         "suite \"{suite_name}\": dev_deps entry \"{entry}\" names no top-level \
-         [dev-dependencies] entry of `{manifest}`.\n{why}\n{fix}{note}",
+         [dev-dependencies] entry of `{manifest}`.\n{why}\n{fix}{note}{only}",
         suite_name = suite.name,
         manifest = metadata.path.display(),
+        only = dylib::only_dev_dep_note(suite, entry),
     ))
 }
 
@@ -2447,7 +2451,19 @@ alias = { package = "pkg-a", path = "pkg-a" }
                 synthesize("core", &suite(&[entry]), &manifest, tmp.path()).unwrap_err(),
             );
             assert!(message.contains(expected), "{entry}: {message}");
-            assert!(!message.contains("Note:"), "{entry}: {message}");
+            assert!(
+                !message.contains("inherits the top-level"),
+                "{entry}: {message}"
+            );
+            // The suite's only dev_deps entry: moving or removing it also
+            // means dropping build_targets.
+            assert!(
+                message.contains(&format!(
+                    "\"{entry}\" is suite \"default\"'s only dev_deps entry; when you move or \
+                     remove it, also drop build_targets from the suite"
+                )),
+                "{entry}: {message}"
+            );
         }
 
         let mut inherited = suite(&["leaf"]);

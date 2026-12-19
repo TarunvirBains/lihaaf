@@ -291,6 +291,50 @@ impl PackageDeclarations {
     }
 }
 
+impl PackageDeclarations {
+    /// Whether building this package with `features` — and `default`,
+    /// which lihaaf's builds keep — turns on the optional dependency
+    /// `key`, following the package's feature table as Cargo does: a
+    /// feature enables the features it lists, `dep:<key>` and
+    /// `<key>/<feature>` enable the dependency (`<key>?/<feature>` does
+    /// not), and so does the implicit feature named `<key>` unless some
+    /// feature uses the `dep:` syntax for it.
+    pub(crate) fn features_reach(&self, features: &[String], key: &str) -> bool {
+        let explicit = format!("dep:{key}");
+        let implicit = !self
+            .features
+            .values()
+            .flatten()
+            .any(|item| item == &explicit);
+        let mut pending: Vec<&str> = features
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once("default"))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(feature) = pending.pop() {
+            if !seen.insert(feature) {
+                continue;
+            }
+            if implicit && feature == key {
+                return true;
+            }
+            for item in self.features.get(feature).into_iter().flatten() {
+                if item == &explicit {
+                    return true;
+                }
+                match item.split_once('/') {
+                    Some((dependency, _)) if dependency == key => return true,
+                    Some(_) => {}
+                    None if !item.starts_with("dep:") => pending.push(item),
+                    None => {}
+                }
+            }
+        }
+        false
+    }
+}
+
 impl Declarations {
     /// The declarations of each consulted package, without duplicates.
     pub(crate) fn packages(&self) -> impl Iterator<Item = &PackageDeclarations> {
@@ -708,6 +752,44 @@ mod tests {
         assert_eq!(d.table(), "[dev-dependencies]");
         d.target = Some("cfg(windows)".into());
         assert_eq!(d.table(), "[target.'cfg(windows)'.dev-dependencies]");
+    }
+
+    #[test]
+    fn features_reach_follows_the_feature_table_like_cargo() {
+        let package = PackageDeclarations {
+            name: "consumer".into(),
+            features: BTreeMap::from([
+                ("with-extra".to_string(), vec!["dep:extra".to_string()]),
+                ("full".to_string(), vec!["with-extra".to_string()]),
+                ("weak".to_string(), vec!["extra?/std".to_string()]),
+                ("strong".to_string(), vec!["other/std".to_string()]),
+                ("default".to_string(), vec![]),
+            ]),
+            dependencies: Vec::new(),
+        };
+        let reach = |features: &[&str], key: &str| {
+            package.features_reach(
+                &features.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                key,
+            )
+        };
+        assert!(reach(&["with-extra"], "extra"));
+        assert!(reach(&["full"], "extra"), "through another feature");
+        assert!(
+            !reach(&["weak"], "extra"),
+            "a weak feature does not enable it"
+        );
+        assert!(!reach(&[], "extra"));
+        assert!(reach(&["strong"], "other"), "`other/std` enables `other`");
+        // `dep:extra` exists, so `extra` is no implicit feature; `other`
+        // has none, so its implicit feature enables it.
+        assert!(!reach(&["extra"], "extra"));
+        assert!(reach(&["other"], "other"));
+        let mut defaulted = package.clone();
+        defaulted
+            .features
+            .insert("default".into(), vec!["full".into()]);
+        assert!(defaulted.features_reach(&[], "extra"), "`default` is on");
     }
 
     #[test]

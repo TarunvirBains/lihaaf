@@ -212,6 +212,10 @@ pub struct DependencyArtifacts {
     /// Native library search paths build scripts reported
     /// (`cargo:rustc-link-search`), in Cargo's message order.
     native_paths: Vec<NativeSearchPath>,
+    /// Packages whose library Cargo built only as crate types a fixture
+    /// cannot link (`cdylib`, `staticlib`), with those crate types — so a
+    /// resolution error can say why an entry naming one found no library.
+    unlinkable: Vec<(String, Vec<String>)>,
 }
 
 /// One `linked_paths` entry of a `build-script-executed` message: a
@@ -448,6 +452,27 @@ fn is_staged(suite: &Suite) -> bool {
     !suite.build_targets.is_empty()
 }
 
+/// When `entry` is the only `dev_deps` entry of a
+/// `build_targets = ["tests"]` suite, the note that moving or removing it
+/// also means dropping `build_targets`: a staged suite needs at least one
+/// `dev_deps` entry, so advice that leaves the list empty validates only
+/// with that step. Empty otherwise. Every message whose advice can move or
+/// remove a `dev_deps` entry appends it.
+pub(crate) fn only_dev_dep_note(suite: &Suite, entry: &str) -> String {
+    let mut entries: Vec<&str> = suite.dev_deps.iter().map(String::as_str).collect();
+    entries.sort_unstable();
+    entries.dedup();
+    if !is_staged(suite) || entries != [entry] {
+        return String::new();
+    }
+    format!(
+        "\nNote: \"{entry}\" is suite \"{suite_name}\"'s only dev_deps entry; when you move or \
+         remove it, also drop build_targets from the suite (a build_targets = [\"tests\"] suite \
+         needs at least one dev_deps entry).",
+        suite_name = suite.name,
+    )
+}
+
 /// `` `a`, `b` `` (empty for no items).
 fn quoted_list(items: &[String]) -> String {
     items
@@ -532,6 +557,15 @@ impl DependencyArtifacts {
         let (is_rlib, is_proc_macro, is_rust_dylib) =
             (has("lib") || has("rlib"), has("proc-macro"), has("dylib"));
         if !(is_rlib || is_proc_macro || is_rust_dylib) {
+            if (has("cdylib") || has("staticlib"))
+                && let Some(package) = artifact
+                    .package_id
+                    .as_deref()
+                    .and_then(package_name_and_version)
+                    .map(|(name, _)| name.to_string())
+            {
+                self.unlinkable.push((package, crate_types.clone()));
+            }
             return;
         }
 
@@ -736,12 +770,16 @@ impl DependencyArtifacts {
                          Why this matters: a fixture sees one crate per name; passing two \
                          libraries as `--extern {name}` would make rustc pick one \
                          arbitrarily.\n\
-                         Fix: keep one entry for `{name}`.",
+                         Fix: keep one entry for `{name}`.{note}",
                         suite_name = suite.name,
                         key = key.name(),
                         text = entry.text,
                         chosen = describe_library(&self.libraries[chosen]),
                         existing = describe_library(&self.libraries[*existing]),
+                        note = match key {
+                            EntryKey::DevDeps => only_dev_dep_note(suite, entry.text),
+                            EntryKey::ExternCrates => String::new(),
+                        },
                     )));
                 }
                 None => {
@@ -1330,7 +1368,24 @@ impl DependencyArtifacts {
         named: &[&LinkedDeclaration<'_>],
     ) -> Error {
         let suite = request.suite;
-        let optional = named.iter().find(|declaration| declaration.dep.optional);
+        // The suite's features reach only the dylib package; another
+        // declarer (the staged collector) gets none but `default`.
+        let features_reach = |declaration: &&&LinkedDeclaration<'_>| {
+            let features: &[String] = if declaration.declarer.name == request.dylib_crate {
+                &suite.features
+            } else {
+                &[]
+            };
+            declaration
+                .declarer
+                .features_reach(features, declaration.dep.key())
+        };
+        // An optional dependency is the cause only when no enabled feature
+        // turns it on; one the features do turn on that Cargo still did
+        // not build is declared for another platform.
+        let optional = named
+            .iter()
+            .find(|declaration| declaration.dep.optional && !features_reach(declaration));
         let platform = named
             .iter()
             .find(|declaration| declaration.dep.target.is_some());
@@ -1357,12 +1412,21 @@ impl DependencyArtifacts {
                     suite_name = suite.name,
                     suite_features = quoted_list(&suite.features),
                 ),
-                format!(
-                    "Fix: add the feature that enables `{key}` to suite \"{suite_name}\"'s \
-                     `features`, or remove the entry.",
-                    key = dep.key(),
-                    suite_name = suite.name,
-                ),
+                match dep.target.as_deref() {
+                    None => format!(
+                        "Fix: add the feature that enables `{key}` to suite \"{suite_name}\"'s \
+                         `features`, or remove the entry.",
+                        key = dep.key(),
+                        suite_name = suite.name,
+                    ),
+                    Some(platform) => format!(
+                        "Fix: add the feature that enables `{key}` to suite \"{suite_name}\"'s \
+                         `features` and run the suite on a host matching `{platform}`, which \
+                         `{key}` is declared for, or remove the entry.",
+                        key = dep.key(),
+                        suite_name = suite.name,
+                    ),
+                },
             )
         } else if let Some(declaration) = platform {
             (
@@ -1380,16 +1444,37 @@ impl DependencyArtifacts {
             )
         } else {
             let declaration = named[0];
-            (
-                format!(
-                    "{label} is {described}, but Cargo built no library for it in this suite's \
-                     build.",
-                    label = Self::declaration_label(declaration),
-                    described = declaration.dep.describe(),
+            match self
+                .unlinkable
+                .iter()
+                .find(|(package, _)| *package == declaration.dep.package)
+            {
+                Some((_, crate_types)) => (
+                    format!(
+                        "{label} is {described}, and Cargo built its library only as \
+                         {crate_types}, which a fixture cannot link: only `lib` / `rlib`, \
+                         `dylib`, and `proc-macro` crate types produce Rust libraries.",
+                        label = Self::declaration_label(declaration),
+                        described = declaration.dep.describe(),
+                        crate_types = quoted_list(crate_types),
+                    ),
+                    format!(
+                        "Fix: add \"rlib\" to the [lib] crate-type of `{package}`, or remove the \
+                         entry.",
+                        package = declaration.dep.package,
+                    ),
                 ),
-                "Fix: check that the dependency has a library target, or remove the entry."
-                    .to_string(),
-            )
+                None => (
+                    format!(
+                        "{label} is {described}, but Cargo built no library for it in this \
+                         suite's build.",
+                        label = Self::declaration_label(declaration),
+                        described = declaration.dep.describe(),
+                    ),
+                    "Fix: check that the dependency has a library target, or remove the entry."
+                        .to_string(),
+                ),
+            }
         };
         self.entry_error(request, entry, &cause, &fix)
     }
@@ -1416,7 +1501,11 @@ impl DependencyArtifacts {
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
-                format!("Fix: make `{name}` a dependency of `{dylib_crate}`, or remove the entry."),
+                format!(
+                    "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect}; or remove the \
+                     entry.",
+                    collect = self.collect_hint(request, entry),
+                ),
             ),
             SelectionError::Missing { .. } => self.missing_cause(request, entry),
             SelectionError::Ambiguous(libraries) => {
@@ -1647,10 +1736,17 @@ impl DependencyArtifacts {
             .declarations
             .and_then(Declarations::configuration_package)
             .map_or(request.dylib_crate, |package| package.name.as_str());
+        // A suite that inherits dev_deps has no list of its own to add to:
+        // adding to the top-level list would change every suite inheriting it.
+        let list_it = if suite.inherited.dev_deps {
+            "add it to the suite's own dev_deps together with the inherited entries it needs"
+        } else {
+            "list it in dev_deps"
+        };
         let mut hint = format!(
             "for a crate only fixtures use, declare it in [dev-dependencies] of \
-             `{configuration_package}`, list it in dev_deps, and set build_targets = \
-             [\"tests\"] on suite \"{suite_name}\"",
+             `{configuration_package}`, {list_it}, and set build_targets = [\"tests\"] on \
+             suite \"{suite_name}\"",
             suite_name = suite.name
         );
         if let Some(clause) = self.move_to_extern_crates(request, entry) {
@@ -1837,10 +1933,14 @@ impl DependencyArtifacts {
              fixture as an `--extern` flag. Without exactly one library to point at, fixtures \
              that use `{crate_name}` would fail with crate-resolution or type errors instead of \
              exercising `{dylib_crate}`, and `--bless` would record those errors as snapshots.\n\
-             {fix}",
+             {fix}{note}",
             suite_name = suite.name,
             text = entry.text,
             dylib_crate = request.dylib_crate,
+            note = match entry.key {
+                EntryKey::DevDeps => only_dev_dep_note(suite, entry.text),
+                EntryKey::ExternCrates => String::new(),
+            },
         );
         // `write!` into a `String` cannot fail (`fmt::Write for String` is
         // infallible), so the `fmt::Result`s below are discarded.
@@ -3329,6 +3429,31 @@ mod tests {
         assert!(message.contains("only for the host"), "{message}");
         assert!(message.contains("syn@2.0.100"), "{message}");
         assert!(message.contains("`consumer` does not link it"), "{message}");
+        // The staged route is offered too.
+        assert!(
+            message.contains("list it in dev_deps, and set build_targets = [\"tests\"]"),
+            "{message}"
+        );
+
+        // A named suite that inherits dev_deps has no list of its own.
+        let mut inheriting = suite(&["consumer"], &["syn"]);
+        inheriting.name = "named".into();
+        inheriting.inherited.dev_deps = true;
+        let message = config_invalid_message(
+            deps.resolve(
+                "consumer",
+                &inheriting,
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "add it to the suite's own dev_deps together with the inherited entries it needs"
+            ),
+            "{message}"
+        );
     }
 
     #[test]
@@ -4851,6 +4976,92 @@ mod tests {
         );
         assert!(message.contains("dev_deps = []"), "{message}");
         assert!(message.contains("Features are not inherited"), "{message}");
+    }
+
+    /// The cause and fix follow what actually keeps a declared dependency
+    /// out of the build: features that do enable it are not the cause, an
+    /// optional platform-specific dependency needs both the feature and the
+    /// platform, and a `cdylib` / `staticlib`-only library is named as such.
+    #[test]
+    fn unbuilt_declarations_get_the_advice_that_fits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolve = |deps: &DependencyArtifacts, suite: &Suite, dep: DeclaredDependency| {
+            config_invalid_message(
+                resolve_with(
+                    deps,
+                    suite,
+                    &consumer_declarations(vec![dep]),
+                    &tmp.path().join("fixture-deps"),
+                )
+                .unwrap_err(),
+            )
+        };
+        let deps = realpkg_graph(tmp.path());
+        let mut extra = declared("extra", None, DependencyKind::Normal);
+        extra.optional = true;
+        extra.target = Some("cfg(windows)".into());
+
+        // `with-extra` enables it: the platform is the cause.
+        let mut enabled = suite(&["consumer"], &["extra"]);
+        enabled.features = vec!["with-extra".into()];
+        let message = resolve(&deps, &enabled, extra.clone());
+        assert!(
+            message.contains("declared in [target.'cfg(windows)'.dependencies] of `consumer`")
+                && !message.contains("add the feature"),
+            "{message}"
+        );
+
+        // No feature enables it, and it is for another platform too.
+        let message = resolve(&deps, &suite(&["consumer"], &["extra"]), extra);
+        assert!(
+            message.contains("`extra` is an optional dependency of `consumer`")
+                && message.contains("run the suite on a host matching `cfg(windows)`"),
+            "{message}"
+        );
+
+        // Built only as a cdylib.
+        let layout = BuildLayout::new(&tmp.path().join("cdylib-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let cdylib = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libcdylib_only.{ext}")),
+        );
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let stream = [
+            artifact_line(
+                "path+file:///w/cdylib-only#0.1.0",
+                "cdylib_only",
+                &["cdylib"],
+                &[cdylib],
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary],
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        let message = resolve(
+            &deps,
+            &suite(&["consumer"], &["cdylib-only"]),
+            declared("cdylib-only", None, DependencyKind::Normal),
+        );
+        assert!(
+            message.contains("Cargo built its library only as `cdylib`")
+                && message.contains("Fix: add \"rlib\" to the [lib] crate-type of `cdylib-only`"),
+            "{message}"
+        );
     }
 
     #[test]

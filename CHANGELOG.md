@@ -380,6 +380,17 @@ existing setup.
 
 ### Changed
 
+- **Configuration errors end with a fix that validates when followed.**
+  Errors for `extern_crates`, named-suite `fixture_dirs`, a
+  `build_targets` suite without `dev_deps`, and fixture directories now
+  carry a `Fix:` line. Dependency advice follows what keeps a crate out of
+  the build: an optional dependency the suite's features do turn on is
+  explained as declared for another platform, one that needs a feature and
+  a platform names both, and a library built only as `cdylib` /
+  `staticlib` is named as such. Advice that moves or removes a staged
+  suite's only `dev_deps` entry also says to drop `build_targets`; advice
+  for a host-only crate offers the staged route; and a named suite that
+  inherits `dev_deps` is told to add the crate to a list of its own.
 - **`--compat` names the normalization keys it ignores.** Compat mode runs
   lihaaf with synthetic metadata, so an upstream manifest's
   `extra_substitutions`, `strip_lines`, `strip_line_prefixes`, and

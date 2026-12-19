@@ -409,8 +409,9 @@ impl CrateLoadCause {
     fn advice(&self) -> String {
         match self {
             Self::MissingCrate => "a library lihaaf supplies is missing — another process may \
-                 have removed a build artifact. Re-run with `--no-cache` to rebuild the suite \
-                 from scratch."
+                 have removed a build artifact, or lihaaf could not use one Cargo built (an \
+                 earlier `ignoring Cargo artifact` warning names it and why). Re-run with \
+                 `--no-cache` to rebuild the suite from scratch."
                 .into(),
             Self::MissingStandardLibrary => "the active toolchain has no standard library for \
                  the host target. Reinstall the toolchain, or run `rustup component add \
@@ -418,7 +419,7 @@ impl CrateLoadCause {
                 .into(),
             Self::CompilerMismatch => "a library was compiled by a different rustc or is stale. \
                  lihaaf builds the dylib and compiles fixtures with one compiler (`RUSTC`, else \
-                 `rustc` on `PATH`), so check that a `RUSTC_WRAPPER` does not run another \
+                 `CARGO_BUILD_RUSTC`, else `rustc` on `PATH`), so check that a `RUSTC_WRAPPER` does not run another \
                  compiler and that `cargo` and `rustc` resolve to the same toolchain \
                  (`RUSTUP_TOOLCHAIN`, `rust-toolchain.toml`), then re-run with `--no-cache`."
                 .into(),

@@ -203,7 +203,7 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                 "suite \"{}\" has no fixtures: its fixture directories ({}) hold no `.rs` \
                  files.\nWhy this matters: a suite that runs nothing would pass and hide the \
                  mistake.\nFix: add fixtures, point `fixture_dirs` at the directories that hold \
-                 them, or remove the suite.",
+                 them, or (for a named suite) remove the suite.",
                 suite.name,
                 existing_dirs
                     .iter()
@@ -294,9 +294,9 @@ fn resolve_fixture_dirs(
                 "suite \"{}\".fixture_dirs has entries that do not name a fixture directory \
                  inside the crate root {}:\n{}\nWhy this matters: lihaaf runs only the fixtures \
                  it finds; a mistyped or misplaced directory would drop its fixtures from the \
-                 run without notice.\nFix: correct or remove each entry. Only the default \
-                 directories ({}), used when the default suite sets no `fixture_dirs`, may be \
-                 absent.",
+                 run without notice.\nFix: correct each entry, or remove it when the suite \
+                 lists other directories. Only the default directories ({}), used when the \
+                 default suite sets no `fixture_dirs`, may be absent.",
                 suite.name,
                 crate_root.display(),
                 bullet_list(&problems),
@@ -309,7 +309,9 @@ fn resolve_fixture_dirs(
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
                 "suite \"{}\".fixture_dirs resolves to zero existing directories under {}.\nWhy \
-                 this matters: nothing to test.\n  Configured: {:?}",
+                 this matters: nothing to test.\n  Configured: {:?}\nFix: create one of these \
+                 directories and put the suite's fixtures in it, or set `fixture_dirs` to the \
+                 directories that hold them.",
                 suite.name,
                 crate_root.display(),
                 suite.fixture_dirs
@@ -613,6 +615,53 @@ mod tests {
         let fixtures = collect(&s, tmp.path()).unwrap();
         let stems: Vec<_> = fixtures.iter().map(|f| f.stem.clone()).collect();
         assert_eq!(stems, ["kept"], "other files are not fixtures");
+    }
+
+    /// Each discovery error's fix validates when followed.
+    #[test]
+    fn discovery_fixes_validate_when_followed() {
+        let tmp = tempdir().unwrap();
+        // No default directory exists: create one with a fixture.
+        let mut defaulted = suite(
+            "default",
+            crate::config::DEFAULT_FIXTURE_DIRS.to_vec(),
+            "compile_fail",
+        );
+        defaulted.inherited.default_fixture_dirs = true;
+        let message = config_invalid_message(collect(&defaulted, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("Fix: create one of these directories"),
+            "{message}"
+        );
+        let cf = tmp.path().join("tests/lihaaf/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("a.rs"), "").unwrap();
+        assert_eq!(collect(&defaulted, tmp.path()).unwrap().len(), 1);
+
+        // A mistyped entry beside a correct one: remove it.
+        let mut typo = suite(
+            "default",
+            vec!["tests/lihaaf/compile_fail", "tests/lihaaf/compile_fial"],
+            "compile_fail",
+        );
+        let message = config_invalid_message(collect(&typo, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("Fix: correct each entry, or remove it when the suite lists other"),
+            "{message}"
+        );
+        typo.fixture_dirs.pop();
+        assert_eq!(collect(&typo, tmp.path()).unwrap().len(), 1);
+
+        // A named suite with an empty directory: add a fixture.
+        fs::create_dir_all(tmp.path().join("tests/empty")).unwrap();
+        let empty = suite("named", vec!["tests/empty"], "compile_fail");
+        let message = config_invalid_message(collect(&empty, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("or (for a named suite) remove the suite"),
+            "{message}"
+        );
+        fs::write(tmp.path().join("tests/empty/b.rs"), "").unwrap();
+        assert_eq!(collect(&empty, tmp.path()).unwrap().len(), 1);
     }
 
     #[cfg(unix)]

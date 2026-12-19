@@ -688,17 +688,20 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
     let extern_crates = raw.extern_crates.clone().unwrap_or_default();
     if extern_crates.is_empty() {
         return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "extern_crates",
-                "a non-empty array of crate names; the first must equal `dylib_crate`",
-                "every fixture compiles with one --extern <name>=<path> per entry",
+            message: format!(
+                "{}\nFix: start the list with \"{dylib_crate}\".",
+                format_invalid_key(
+                    "extern_crates",
+                    "a non-empty array of crate names; the first must equal `dylib_crate`",
+                    "every fixture compiles with one --extern <name>=<path> per entry",
+                )
             ),
         }));
     }
     if extern_crates[0] != dylib_crate {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.",
+                "extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.\nFix: start the list with \"{dylib_crate}\".",
                 extern_crates[0], dylib_crate
             ),
         }));
@@ -838,14 +841,14 @@ fn finalize_named_suite(
     if extern_crates.is_empty() {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".extern_crates is empty.\nWhy this matters: every fixture needs at least one --extern flag (the dylib_crate)."
+                "suite \"{name}\".extern_crates is empty.\nWhy this matters: every fixture needs at least one --extern flag (the dylib_crate).\nFix: start the list with \"{dylib_crate}\"."
             ),
         }));
     }
     if extern_crates[0] != dylib_crate {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.",
+                "suite \"{name}\".extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.\nFix: start the list with \"{dylib_crate}\".",
                 extern_crates[0], dylib_crate
             ),
         }));
@@ -859,14 +862,14 @@ fn finalize_named_suite(
     let raw_dirs = raw.fixture_dirs.ok_or_else(|| {
         Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".fixture_dirs is required.\nWhy this matters: a named suite must declare its own fixture directories so its snapshot files don't collide with another suite's."
+                "suite \"{name}\".fixture_dirs is required.\nWhy this matters: a named suite must declare its own fixture directories so its snapshot files don't collide with another suite's.\nFix: list the suite's fixture directories, or remove the suite."
             ),
         })
     })?;
     if raw_dirs.is_empty() {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".fixture_dirs is an empty array.\nWhy this matters: a named suite that runs zero fixtures contributes no signal."
+                "suite \"{name}\".fixture_dirs is an empty array.\nWhy this matters: a named suite that runs zero fixtures contributes no signal.\nFix: list the suite's fixture directories, or remove the suite."
             ),
         }));
     }
@@ -1013,7 +1016,9 @@ fn validate_build_targets_for_suites_for_serde(suites: &[Suite]) -> Result<(), S
             return Err(format!(
                 "suite \"{}\" sets build_targets = {:?} but has no final dev_deps.\n\
                      Why this matters: build_targets = [\"tests\"] asks lihaaf to collect \
-                     fixture-only dependency artifacts, but there is no dependency graph to collect.",
+                     fixture-only dependency artifacts, but there is no dependency graph to collect.\n\
+                     Fix: list the [dev-dependencies] its fixtures use in dev_deps, or remove \
+                     build_targets from the suite.",
                 suite.name,
                 suite.build_targets.as_slice()
             ));
@@ -2138,6 +2143,69 @@ mod tests {
         "#,
             &["ASCII alphanumeric"],
         );
+    }
+
+    /// Each configuration error with a fix: the message carries the `Fix:`
+    /// line, and the configuration with that fix applied parses.
+    #[test]
+    fn configuration_fixes_validate_when_followed() {
+        let table =
+            |body: &str| format!("[package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n{body}");
+        let cases = [
+            // (broken, fix line, the same configuration fixed)
+            (
+                "extern_crates = []\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\"]\n",
+            ),
+            (
+                "extern_crates = [\"other\"]\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\", \"other\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = []\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = [\"consumer\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = [\"other\"]\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = [\"consumer\", \"other\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n",
+                "Fix: list the suite's fixture directories, or remove the suite.",
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = []\n",
+                "Fix: list the suite's fixture directories, or remove the suite.",
+                "extern_crates = [\"consumer\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\nbuild_targets = [\"tests\"]\n",
+                "Fix: list the [dev-dependencies] its fixtures use in dev_deps, or remove \
+                 build_targets from the suite.",
+                "extern_crates = [\"consumer\"]\nbuild_targets = [\"tests\"]\ndev_deps = [\"helper\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\nbuild_targets = [\"tests\"]\n",
+                "or remove build_targets from the suite",
+                "extern_crates = [\"consumer\"]\n",
+            ),
+        ];
+        for (broken, fix, fixed) in cases {
+            let message = unwrap_invalid(parse_str(&table(broken)).unwrap_err());
+            assert!(message.contains(fix), "{broken}\n{message}");
+            parse_str(&table(fixed)).unwrap_or_else(|e| panic!("{fixed}: {e}"));
+        }
     }
 
     #[test]
