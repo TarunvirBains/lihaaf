@@ -1096,6 +1096,7 @@ rustc
     -o <per_fixture_workdir>/<fixture_stem>
     --extern <crate1>=<managed_dylib_path>
     -L dependency=<fixture_dependency_dir>
+    [-L <build_script_search_path>]
     --extern <crate2>=<rlib_or_dylib_path>
     [--cfg feature="<feat1>"]
     [--cfg feature="<feat2>"]
@@ -1130,6 +1131,16 @@ Where:
   dependency graph is. On `build_targets = ["tests"]`, the staged suite
   workspace build also compiles the collector package into the same
   graph, so explicit `dev_deps` have libraries before fixture dispatch.
+- Each `<build_script_search_path>` is a `cargo:rustc-link-search`
+  value (`[KIND=]PATH`, verbatim) that the build script of a crate the
+  dylib links reported in its `build-script-executed` message: Cargo
+  passes these to every crate that links such a crate, and a fixture
+  links the dylib and its `--extern` crates, whose native libraries (a
+  `-sys` crate's `dylib=` library, say) the linker must find. Paths
+  from build scripts of host-side packages (proc-macro and build-script
+  dependencies) are not passed. They are deduplicated and ordered by
+  package, each build script's own order kept, so the command line is
+  deterministic.
 - Each `--extern` after the first resolves one entry of
   `extern_crates[1..] ++ dev_deps` (duplicates and the dylib crate
   skipped) against the recorded graph, deterministically and never by
@@ -1211,8 +1222,12 @@ Where:
   cargo-managed original.
 - The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the fixture
   dependency directory (the managed dylib and every Rust `dylib`
-  dependency) and the sysroot's library directory for the host triple
-  `rustc -vV` reported.
+  dependency), then the build-script search directories that lie inside
+  the suite's target and build directories — on either side, as Cargo
+  adds them for its own rustc runs: the linker reads the managed dylib's
+  dependencies on those native libraries, and rustc loads proc macros
+  that need them — then the sysroot's library directory for the host
+  triple `rustc -vV` reported.
 - **Environment failures are not fixture diagnostics.** lihaaf supplies
   every crate a fixture can see. When a failed rustc run shows that
   this environment is unusable, the fixture's output describes the

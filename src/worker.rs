@@ -1375,8 +1375,10 @@ enum MonitorKind {
 /// * **`LD_LIBRARY_PATH`** — the dylib is linked with `-C
 ///   prefer-dynamic`, so the loader needs the fixture dependency
 ///   directory (the managed dylib and every Rust `dylib` dependency,
-///   including those a proc macro needs when rustc loads it) and the
-///   sysroot's `rustlib/<host>/lib` (for `libstd-<hash>.so`).
+///   including those a proc macro needs when rustc loads it), the native
+///   library directories build scripts produced inside the build (which
+///   the managed dylib or a proc macro may depend on), and the sysroot's
+///   `rustlib/<host>/lib` (for `libstd-<hash>.so`).
 ///   Pre-existing `LD_LIBRARY_PATH` entries are preserved at the back so
 ///   the parent process's env is not lost.
 ///
@@ -1419,6 +1421,12 @@ fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
         .dependency_dir
         .clone()
         .or_else(|| ctx.managed_dylib.parent().map(Path::to_path_buf));
+    // Native libraries build scripts produced inside the build: the
+    // linker reads the managed dylib's dependencies on them, and rustc
+    // loads proc macros that need them. After the dependency directory.
+    for (index, dir) in ctx.dependencies.native_library_dirs.iter().enumerate() {
+        ld_paths.insert(index, dir.clone());
+    }
     if let Some(dir) = dependency_dir {
         ld_paths.insert(0, dir);
     }
@@ -1454,8 +1462,10 @@ fn apply_allow_lints(cmd: &mut Command, lints: &[String]) {
 
 /// Append the suite build's dependency graph to a fixture's rustc
 /// command: the fixture dependency directory as the only
-/// `-L dependency=<dir>` search path, then one `--extern <name>=<path>`
-/// per resolved `extern_crates[1..]` / `dev_deps` entry.
+/// `-L dependency=<dir>` search path, the native search paths the build
+/// scripts of the crates the dylib links reported, then one
+/// `--extern <name>=<path>` per resolved `extern_crates[1..]` /
+/// `dev_deps` entry.
 ///
 /// Arguments are built as `OsString`s so non-UTF-8 paths reach rustc
 /// unchanged.
@@ -1464,6 +1474,11 @@ fn apply_dependency_args(cmd: &mut Command, deps: &FixtureDependencies) {
         let mut arg = OsString::from("dependency=");
         arg.push(dir);
         cmd.arg("-L").arg(arg);
+    }
+    // Native libraries the linked crates' build scripts asked for, as
+    // Cargo passes them to a crate that links those crates.
+    for spec in &deps.native_search_paths {
+        cmd.arg("-L").arg(spec);
     }
     for resolved in &deps.externs {
         let mut arg = OsString::from(&resolved.name);
@@ -3292,9 +3307,11 @@ plain text line
     }
 
     /// The fixture dependency directory is the only dependency search
-    /// path a fixture's rustc receives; no Cargo directory is searched.
+    /// path a fixture's rustc receives — no Cargo directory is searched
+    /// for crates — followed by the native search paths build scripts
+    /// reported and the resolved externs.
     #[test]
-    fn dependency_args_use_only_the_dependency_directory_and_resolved_externs() {
+    fn dependency_args_are_the_dependency_directory_native_paths_and_externs() {
         let deps = FixtureDependencies {
             dependency_dir: Some(PathBuf::from("/t/lihaaf/deps")),
             externs: vec![crate::dylib::ResolvedExtern {
@@ -3303,6 +3320,8 @@ plain text line
                 path: PathBuf::from("/t/lihaaf/deps/libleaf-1.rlib"),
                 selection: None,
             }],
+            native_search_paths: vec!["native=/t/build/x/out".into()],
+            native_library_dirs: vec![PathBuf::from("/t/build/x/out")],
         };
         let mut cmd = Command::new("rustc");
         apply_dependency_args(&mut cmd, &deps);
@@ -3315,6 +3334,8 @@ plain text line
             [
                 "-L",
                 "dependency=/t/lihaaf/deps",
+                "-L",
+                "native=/t/build/x/out",
                 "--extern",
                 "leaf=/t/lihaaf/deps/libleaf-1.rlib",
             ]
@@ -3383,6 +3404,7 @@ plain text line
                     selection: None,
                 },
             ],
+            ..FixtureDependencies::default()
         };
         let ctx = worker_ctx_with(&suite, dependencies, "consumer_lib");
         assert_eq!(

@@ -258,6 +258,16 @@ existing setup.
   the session stops with `DYLIB_NOT_FOUND` listing them instead of taking the
   last one. The dylib's `--extern` uses its library name, so a package with a
   `[lib] name` different from the package name works.
+- **Native libraries from build scripts reach fixtures.** A crate the
+  dylib links whose build script links a native library
+  (`cargo:rustc-link-search` + `cargo:rustc-link-lib=dylib=`, as `-sys`
+  crates do) made compile-pass fixtures fail to link: the library was not
+  on any search path. Fixture rustc invocations now receive each such
+  search path as `-L` — every `cargo:rustc-link-search` of the build
+  scripts of the crates the dylib links, as Cargo passes them to crates
+  that link those crates — and the search directories inside the build
+  join the fixture rustc's `LD_LIBRARY_PATH`, which also lets proc macros
+  load native libraries their build scripts produced.
 - **Fixture paths are relative to the crate root behind a symlink.** When
   the path to the crate went through a symlink, fixtures were reported
   (and matched by `--filter`) as `outside-base/<absolute path>`; their

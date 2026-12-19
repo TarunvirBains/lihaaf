@@ -209,6 +209,36 @@ pub struct DependencyArtifacts {
     /// The primary dylib's package name and library name, for skipping
     /// entries that name the dylib crate itself.
     primary_names: Vec<String>,
+    /// Native library search paths build scripts reported
+    /// (`cargo:rustc-link-search`), in Cargo's message order.
+    native_paths: Vec<NativeSearchPath>,
+}
+
+/// One `linked_paths` entry of a `build-script-executed` message: a
+/// native library search path a build script asked for.
+#[derive(Debug, Clone)]
+struct NativeSearchPath {
+    /// The package whose build script reported it (ordering only).
+    package_id: String,
+    /// `[KIND=]PATH`, exactly as Cargo reported it and passes it to
+    /// rustc as `-L`.
+    spec: String,
+    /// The side of the build script's package: target-side paths serve
+    /// the crates the dylib links, host-side ones the proc macros and
+    /// build scripts.
+    side: Side,
+    /// The directory, canonicalized, when it lies inside the build's
+    /// target or build directory.
+    loader_dir: Option<PathBuf>,
+}
+
+/// The directory of a `[KIND=]PATH` search-path spec.
+fn search_path_dir(spec: &str) -> &Path {
+    let path = ["dependency=", "crate=", "native=", "framework=", "all="]
+        .iter()
+        .find_map(|kind| spec.strip_prefix(kind))
+        .unwrap_or(spec);
+    Path::new(path)
 }
 
 /// One linkable library unit (rlib, Rust dylib, or proc macro).
@@ -443,6 +473,19 @@ pub struct FixtureDependencies {
     /// always resolves to the managed dylib). Paths point into
     /// [`Self::dependency_dir`].
     pub externs: Vec<ResolvedExtern>,
+    /// Native library search paths (`[KIND=]PATH`) that build scripts of
+    /// the crates the dylib links asked for, each passed to a fixture's
+    /// rustc as `-L`, as Cargo passes them when it links a crate that
+    /// depends on those crates: a fixture that links the dylib or an
+    /// `--extern` with a native dependency needs them. Deduplicated, in
+    /// package order.
+    pub native_search_paths: Vec<String>,
+    /// The native search directories (both sides) that lie inside the
+    /// suite's target and build directories. They join the dynamic
+    /// loader's search path of a fixture's rustc, as Cargo adds them for
+    /// its own rustc runs: rustc loads proc macros, and the linker reads
+    /// the managed dylib's shared-library dependencies.
+    pub native_library_dirs: Vec<PathBuf>,
 }
 
 /// [`FixtureDependencies`] plus the non-fatal notes resolution produced.
@@ -727,13 +770,65 @@ impl DependencyArtifacts {
             })
             .collect();
 
+        let (native_search_paths, native_library_dirs) = self.native_search();
         Ok(ResolvedDependencies {
             fixture: FixtureDependencies {
                 dependency_dir: Some(request.dir.to_path_buf()),
                 externs,
+                native_search_paths,
+                native_library_dirs,
             },
             warnings,
         })
+    }
+
+    /// The `-L` values and loader directories of
+    /// [`FixtureDependencies::native_search_paths`] /
+    /// [`FixtureDependencies::native_library_dirs`]: deterministic (sorted
+    /// by package, each build script's own order kept) and free of
+    /// duplicates, so the command line stays short.
+    fn native_search(&self) -> (Vec<String>, Vec<PathBuf>) {
+        let mut ordered: Vec<&NativeSearchPath> = self.native_paths.iter().collect();
+        // A stable sort keeps each package's own order.
+        ordered.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+        let mut search_paths: Vec<String> = Vec::new();
+        let mut library_dirs: Vec<PathBuf> = Vec::new();
+        for path in ordered {
+            if path.side == Side::Target && !search_paths.contains(&path.spec) {
+                search_paths.push(path.spec.clone());
+            }
+            if let Some(dir) = &path.loader_dir
+                && !library_dirs.contains(dir)
+            {
+                library_dirs.push(dir.clone());
+            }
+        }
+        (search_paths, library_dirs)
+    }
+
+    /// Record one `build-script-executed` message's search paths, on the
+    /// side its output directory lies on. A message whose output
+    /// directory is outside the layout counts as target-side: an extra
+    /// `-L` costs nothing, a missing one fails the link.
+    fn record_build_script(&mut self, script: BuildScriptExecuted, roots: &LayoutRoots) {
+        let side = script
+            .out_dir
+            .as_deref()
+            .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
+            .and_then(|dir| roots.side_of(&dir))
+            .unwrap_or(Side::Target);
+        let package_id = script.package_id.unwrap_or_default();
+        for spec in script.linked_paths {
+            let dir = search_path_dir(&spec);
+            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            let loader_dir = roots.side_of(&canonical).is_some().then_some(canonical);
+            self.native_paths.push(NativeSearchPath {
+                package_id: package_id.clone(),
+                spec,
+                side,
+                loader_dir,
+            });
+        }
     }
 
     /// The choice the entry's `@<version>` made, when it has one and the
@@ -2708,13 +2803,32 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     )
 }
 
+/// The `reason` every Cargo JSON message carries.
+#[derive(Debug, Deserialize)]
+struct MessageReason {
+    reason: String,
+}
+
+/// One `build-script-executed` JSON message line: what a build script
+/// told Cargo to pass on (here, only its native search paths).
+#[derive(Debug, Deserialize)]
+struct BuildScriptExecuted {
+    #[serde(default)]
+    package_id: Option<String>,
+    /// `cargo:rustc-link-search` values as `[KIND=]PATH`.
+    #[serde(default)]
+    linked_paths: Vec<String>,
+    /// The script's `OUT_DIR`, which says on which side it ran.
+    #[serde(default)]
+    out_dir: Option<PathBuf>,
+}
+
 /// One `compiler-artifact` JSON message line. Cargo emits one per
 /// compilation unit in the graph, including units that were already
 /// fresh. The primary is the one whose package identity matches the
 /// dylib_crate AND whose target crate-types include `"dylib"`.
 #[derive(Debug, Deserialize)]
 struct CompilerArtifact {
-    reason: String,
     #[serde(default)]
     package_id: Option<String>,
     #[serde(default)]
@@ -2734,7 +2848,8 @@ struct ArtifactTarget {
 
 /// Parse a suite build's `--message-format=json*` stdout into the
 /// primary dylib path plus the [`DependencyArtifacts`] record of every
-/// other library in the graph.
+/// other library in the graph and of the native search paths its build
+/// scripts reported (`build-script-executed` messages).
 ///
 /// Used by both the default dylib build and the staged suite-workspace
 /// build. The primary is the one target-side `compiler-artifact` message
@@ -2760,12 +2875,21 @@ pub fn parse_build_output(
     let mut primaries: Vec<(PathBuf, CompilerArtifact)> = Vec::new();
     let mut dependencies = DependencyArtifacts::default();
     for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<MessageReason>(line) else {
+            continue;
+        };
+        if message.reason == "build-script-executed" {
+            if let Ok(script) = serde_json::from_str::<BuildScriptExecuted>(line) {
+                dependencies.record_build_script(script, &roots);
+            }
+            continue;
+        }
+        if message.reason != "compiler-artifact" {
+            continue;
+        }
         let Ok(artifact) = serde_json::from_str::<CompilerArtifact>(line) else {
             continue;
         };
-        if artifact.reason != "compiler-artifact" {
-            continue;
-        }
         if artifact_is_package(&artifact, crate_name)
             && artifact_is_dylib(&artifact.target)
             && let Some(path) = artifact
@@ -4007,6 +4131,78 @@ mod tests {
             "filenames": [file],
         })
         .to_string()
+    }
+
+    /// Build scripts' `cargo:rustc-link-search` paths reach fixtures as
+    /// Cargo passes them to a crate that links those crates: every
+    /// target-side path as an `-L`, deduplicated and sorted by package
+    /// (each script's own order kept); host-side ones (proc-macro
+    /// dependencies) never as `-L`. Directories inside the build also
+    /// join the loader path, from both sides; system directories do not.
+    #[test]
+    fn build_script_search_paths_reach_fixtures_like_cargo_passes_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("lihaaf-build");
+        let layout = BuildLayout::new(&target_dir, TRIPLE);
+        let target_out = target_dir.join(format!("build/{TRIPLE}/release/build/z-sys/1/out"));
+        let host_out = target_dir.join("build/release/build/m-sys/2/out");
+        std::fs::create_dir_all(&target_out).unwrap();
+        std::fs::create_dir_all(&host_out).unwrap();
+        let dylib = target_dir.join(format!("{TRIPLE}/release/libconsumer.so"));
+        let script = |package_id: &str, out_dir: &Path, paths: &[String]| {
+            json!({
+                "reason": "build-script-executed",
+                "package_id": package_id,
+                "linked_libs": ["dylib=native"],
+                "linked_paths": paths,
+                "cfgs": [],
+                "env": [],
+                "out_dir": out_dir,
+            })
+            .to_string()
+        };
+        let target_native = format!("native={}", target_out.display());
+        let stdout = [
+            script(
+                "registry+https://example.org#z-sys@1.0.0",
+                &target_out,
+                &[target_native.clone(), "/usr/lib/z".to_string()],
+            ),
+            script(
+                "registry+https://example.org#a-sys@1.0.0",
+                &target_out,
+                &["framework=/opt/a".to_string(), target_native.clone()],
+            ),
+            script(
+                "registry+https://example.org#m-sys@1.0.0",
+                &host_out,
+                &[format!("native={}", host_out.display())],
+            ),
+            dylib_line(
+                "path+file:///p/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                dylib.to_str().unwrap(),
+            ),
+        ]
+        .join("\n");
+        let built = parse_build_output(&stdout, "consumer", String::new(), &layout).unwrap();
+        let (search_paths, library_dirs) = built.dependencies.native_search();
+        assert_eq!(
+            search_paths,
+            [
+                "framework=/opt/a".to_string(),
+                target_native.clone(),
+                "/usr/lib/z".to_string(),
+            ]
+        );
+        assert_eq!(
+            library_dirs,
+            [
+                target_out.canonicalize().unwrap(),
+                host_out.canonicalize().unwrap(),
+            ]
+        );
     }
 
     #[test]

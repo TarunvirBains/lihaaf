@@ -1054,6 +1054,95 @@ fn a_rustflags_variable_hides_configured_rustflags_as_in_cargo() {
     );
 }
 
+/// A `-sys`-style dependency whose build script compiles a native shared
+/// library with the system C compiler and links it the way such crates
+/// do (`cargo:rustc-link-search=native=` + `cargo:rustc-link-lib=dylib=`).
+/// Compile-pass fixtures that use it — through the dylib, or directly as
+/// an `extern_crates` entry — link against that library, so their rustc
+/// needs the search path. Cargo passes it to every crate that links the
+/// dependency; lihaaf did not, and the fixtures failed to link.
+#[cfg(target_os = "linux")]
+#[test]
+fn build_script_native_libraries_link_into_fixtures() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+probe-sys = { path = "probe-sys" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer", "probe-sys"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub fn answer() -> i32 { probe_sys::answer() }",
+    );
+    write(
+        root,
+        "probe-sys/Cargo.toml",
+        "[package]\nname = 'probe-sys'\nversion = '0.0.0'\nedition = '2021'\n\
+         links = 'nativeprobe'\n",
+    );
+    write(
+        root,
+        "probe-sys/build.rs",
+        r#"use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let source = out.join("nativeprobe.c");
+    std::fs::write(&source, "int nativeprobe_answer(void) { return 42; }\n").unwrap();
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(out.join("libnativeprobe.so"))
+        .arg(&source)
+        .status()
+        .expect("a C compiler (`cc`) is required to build the native probe library");
+    assert!(status.success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=dylib=nativeprobe");
+}
+"#,
+    );
+    write(
+        root,
+        "probe-sys/src/lib.rs",
+        "unsafe extern \"C\" {\n    fn nativeprobe_answer() -> i32;\n}\n\
+         pub fn answer() -> i32 {\n    unsafe { nativeprobe_answer() }\n}\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/through_the_dylib.rs",
+        "fn main() { let _: i32 = consumer::answer(); }",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/through_the_sys_crate.rs",
+        "fn main() { let _: i32 = probe_sys::answer(); }",
+    );
+
+    let output = run_lihaaf(root, &["-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+}
+
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]
