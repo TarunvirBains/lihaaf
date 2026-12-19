@@ -31,13 +31,16 @@ fn write_marker_package(root: &Path, dir: &str, package: &str) {
 }
 
 /// Run `cargo lihaaf <args>` in `root` with a private target dir and a
-/// relocated build dir, offline.
+/// relocated build dir, offline, and without the caller's compiler flags
+/// (tests that need flags pass them in `env`).
 fn run_lihaaf(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"));
     cmd.current_dir(root)
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("CARGO_BUILD_BUILD_DIR", root.join("build cache"))
         .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .arg("lihaaf")
         .args(args);
     for (key, value) in env {
@@ -873,6 +876,121 @@ features = [{features}]
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// A consumer whose dylib exports `PROBE` only when built with
+/// `--cfg lihaaf_probe`, and whose proc macro reports whether it saw the
+/// cfg: two suites, so a once-per-session message is visible as such.
+fn write_rustflags_probe(root: &Path) {
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+consumer-macros = { path = "macros" }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+fixture_dirs = ["fixtures/compile_pass"]
+
+[[package.metadata.lihaaf.suite]]
+name = "second"
+fixture_dirs = ["fixtures/second"]
+"#,
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub use consumer_macros::flavor;\n#[cfg(lihaaf_probe)]\npub const PROBE: bool = true;\n",
+    );
+    write(
+        root,
+        "macros/Cargo.toml",
+        "[package]\nname = 'consumer-macros'\nversion = '0.0.0'\nedition = '2021'\n\n\
+         [lib]\nproc-macro = true\n\n[lints.rust]\nunexpected_cfgs = { level = 'allow' }\n",
+    );
+    write(
+        root,
+        "macros/src/lib.rs",
+        "use proc_macro::TokenStream;\n\
+         #[proc_macro]\n\
+         pub fn flavor(_input: TokenStream) -> TokenStream {\n\
+             if cfg!(lihaaf_probe) { \"true\" } else { \"false\" }.parse().unwrap()\n\
+         }\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/probe.rs",
+        "fn main() { let _: bool = consumer::PROBE; }",
+    );
+    write(
+        root,
+        "fixtures/second/probe.rs",
+        "fn main() { let _: bool = consumer::PROBE; }",
+    );
+}
+
+/// RUSTFLAGS reaches the crates the dylib links but, under lihaaf's
+/// explicit `--target`, not proc macros: the session says so once.
+#[test]
+fn rustflags_reach_the_dylib_and_the_session_warns_once() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_rustflags_probe(root);
+    let flags = std::ffi::OsString::from("--cfg lihaaf_probe");
+    let output = run_lihaaf(root, &[], &[("RUSTFLAGS", flags.as_os_str())]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches(
+                "lihaaf: warning: RUSTFLAGS is set; lihaaf builds each suite with an \
+                      explicit `--target`"
+            )
+            .count(),
+        1,
+        "{stderr}"
+    );
+}
+
+/// With CARGO_ENCODED_RUSTFLAGS set, Cargo ignores RUSTFLAGS, so lihaaf's
+/// `-C prefer-dynamic` must join the encoded flags — without it the dylib
+/// links the standard library statically and no fixture can use it.
+#[test]
+fn encoded_rustflags_keep_prefer_dynamic() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_rustflags_probe(root);
+    let flags = std::ffi::OsString::from("--cfg\u{1f}lihaaf_probe");
+    let output = run_lihaaf(
+        root,
+        &["--verbose", "-j", "1"],
+        &[("CARGO_ENCODED_RUSTFLAGS", flags.as_os_str())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+    assert!(
+        stderr.contains("lihaaf: warning: CARGO_ENCODED_RUSTFLAGS is set;"),
+        "{stderr}"
+    );
 }
 
 /// A renamed dev-dependency collected by a staged suite and listed by its

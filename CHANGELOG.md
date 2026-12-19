@@ -71,8 +71,12 @@ existing setup.
   produces moves under `target/lihaaf-build[-<suite>]/<host>/release/`.
   lihaaf's builds ignore an adopter's `build.target` and `build.build-dir`
   settings (the adopter's own builds are unaffected), Cargo applies
-  `RUSTFLAGS` only to the crates the dylib links — not to proc macros or
-  build scripts — and `-Zbuild-std` is not supported.
+  `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` only to the crates the dylib links —
+  not to proc macros or build scripts — and `-Zbuild-std` is not supported.
+  A session whose environment sets either variable says so once, as a
+  `lihaaf: warning:` line. When `CARGO_ENCODED_RUSTFLAGS` is set (Cargo then
+  ignores `RUSTFLAGS`), lihaaf appends `-C prefer-dynamic` to it rather than to
+  `RUSTFLAGS`; 0.2 lost the flag there, and every fixture failed to link.
 - **Unresolvable `extern_crates` / `dev_deps` entries are `CONFIG_INVALID`.**
   0.2 skipped an entry with no library in the suite's build graph, leaving
   fixtures to fail on an unresolved crate whose errors `--bless` could record.
@@ -128,12 +132,13 @@ existing setup.
   `target/lihaaf/lib<crate>-current-<hash>.so`; the manifest's
   `managed_dylib_path` and `--verbose` invocations show the new path. Copies at
   the old path are no longer used and can be deleted.
-- **`lihaaf: warning:` lines print even under `--quiet`.** Two new warnings
-  describe dependency choices that are otherwise invisible: a library Cargo
+- **`lihaaf: warning:` lines print even under `--quiet`.** Three new warnings
+  describe build choices that are otherwise invisible: a library Cargo
   reported is ignored because lihaaf cannot use it (for example it lies outside
   the directories lihaaf gave Cargo; the line names the file and the reason),
-  and libraries were copied into the fixture dependency directory because the
-  filesystem could not hard-link them. Scripts that expect `--quiet` to print
+  libraries were copied into the fixture dependency directory because the
+  filesystem could not hard-link them, and compiler flags from the environment
+  do not reach proc macros or build scripts. Scripts that expect `--quiet` to print
   only failing verdicts and the summary should tolerate these lines.
 - **New exit code 68, `CRATE_LOAD_FAILED`.** A run that hits an unusable
   fixture environment ends with 68 instead of comparing the output against a

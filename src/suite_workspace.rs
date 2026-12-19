@@ -103,8 +103,7 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
             .arg(format!("{}/{}", params.dylib_crate, feature));
     }
 
-    let rustflags = dylib::suite_rustflags();
-    cmd.env("RUSTFLAGS", &rustflags);
+    let rustflags = dylib::SuiteRustflags::from_env().apply(&mut cmd);
 
     let feature_args = params
         .suite
@@ -113,15 +112,10 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         .map(|f| format!(" --features {}/{}", params.dylib_crate, f))
         .collect::<String>();
     let invocation = format!(
-        "RUSTFLAGS={:?} {build_dir_env} cargo build -p {} -p {} --release \
+        "{rustflags} {build_dir_env} cargo build -p {} -p {} --release \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
          {target_arg}{}",
-        rustflags,
-        params.dylib_crate,
-        COLLECTOR_PACKAGE,
-        plan.root_manifest,
-        params.target_dir,
-        feature_args
+        params.dylib_crate, COLLECTOR_PACKAGE, plan.root_manifest, params.target_dir, feature_args
     );
 
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {

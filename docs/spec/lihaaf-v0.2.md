@@ -705,10 +705,16 @@ The suite build must satisfy these behavioral requirements:
   copies are told apart by path alone. This shape is why lihaaf
   overrides an adopter's `build.target` and `build.build-dir` settings
   for its own builds (the adopter's builds are unaffected), and why
-  `RUSTFLAGS`, which Cargo applies only to target units when `--target`
-  is given, does not reach proc macros or build scripts. Builds of the
-  standard library (`-Zbuild-std`) are not supported: fixtures always
-  link the toolchain's prebuilt standard library.
+  `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS`, which Cargo applies only to
+  target units when `--target` is given, do not reach proc macros or
+  build scripts; a session whose environment sets either prints one
+  `lihaaf: warning:` line saying so. Builds of the standard library
+  (`-Zbuild-std`) are not supported: fixtures always link the
+  toolchain's prebuilt standard library.
+- `-C prefer-dynamic` joins the flags variable Cargo reads:
+  `CARGO_ENCODED_RUSTFLAGS` (flags separated by `\x1f`) whenever it is
+  set — Cargo then ignores `RUSTFLAGS` — and `RUSTFLAGS` otherwise, in
+  both cases after the caller's own flags.
 - lihaaf finds the `compiler-artifact` message for a target-side unit
   whose package name (parsed from Cargo's `package_id`) equals
   `dylib_crate` exactly, whose `target.crate_types` includes `"dylib"`,
@@ -742,7 +748,7 @@ prints a warning naming it.
 When `suite.build_targets` is empty, lihaaf uses the default
 `cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib
 --target <host>` shape with the suite's feature set and
-`RUSTFLAGS="-C prefer-dynamic"`.
+`-C prefer-dynamic` (see above).
 
 When `suite.build_targets == ["tests"]`, lihaaf synthesizes a temporary
 suite workspace under the suite target dir:

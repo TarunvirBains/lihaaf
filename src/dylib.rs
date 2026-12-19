@@ -6,7 +6,8 @@
 //! - **Cargo invocation** (the policy — "implementer chooses the specific
 //!   cargo subcommand"): `cargo rustc -p <crate> --lib --release
 //!   --crate-type=dylib --target <host> --message-format=json` with
-//!   `RUSTFLAGS="-C prefer-dynamic"`. Validated end-to-end by the
+//!   `-C prefer-dynamic` added to the caller's compiler flags (see
+//!   [`SuiteRustflags`]). Validated end-to-end by the
 //!   inventory-on-dylib spike (verdict `GO_NATIVE`; the policy).
 //!   `cargo rustc` is the only subcommand whose `--crate-type=dylib`
 //!   flag overrides the consumer's `[lib]` declaration without
@@ -2349,19 +2350,111 @@ pub struct BuildParams<'a> {
     pub toolchain: &'a Toolchain,
 }
 
-/// `RUSTFLAGS` for a suite build: the caller's value plus
-/// `-C prefer-dynamic`.
-///
-/// With an explicit `--target`, Cargo applies `RUSTFLAGS` only to units
-/// compiled for the target; proc macros and build scripts are built
-/// without it.
-pub(crate) fn suite_rustflags() -> String {
-    let prior = std::env::var("RUSTFLAGS").unwrap_or_default();
-    if prior.is_empty() {
-        "-C prefer-dynamic".to_string()
-    } else {
-        format!("{prior} -C prefer-dynamic")
+/// The environment variable a suite build passes its compiler flags in,
+/// with its value: the caller's flags plus `-C prefer-dynamic`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SuiteRustflags {
+    /// `RUSTFLAGS`, or `CARGO_ENCODED_RUSTFLAGS` when the caller set it.
+    pub(crate) variable: &'static str,
+    /// The value, in that variable's encoding.
+    pub(crate) value: String,
+}
+
+impl SuiteRustflags {
+    /// From the caller's environment (see [`Self::from_values`]).
+    pub(crate) fn from_env() -> Self {
+        Self::from_values(
+            std::env::var("RUSTFLAGS").ok().as_deref(),
+            std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+        )
     }
+
+    /// The flags for a suite build given the caller's `RUSTFLAGS` and
+    /// `CARGO_ENCODED_RUSTFLAGS` (each `None` when unset or not valid
+    /// Unicode, which Cargo treats as unset).
+    ///
+    /// Cargo reads `CARGO_ENCODED_RUSTFLAGS` whenever it is set — even to
+    /// an empty value — and then ignores `RUSTFLAGS`, so `-C
+    /// prefer-dynamic` must join that variable (its flags are separated
+    /// by the ASCII unit separator, `\x1f`) or the dylib would be built
+    /// without it. Otherwise it joins `RUSTFLAGS` (space-separated).
+    pub(crate) fn from_values(rustflags: Option<&str>, encoded: Option<&str>) -> Self {
+        match encoded {
+            Some(encoded) => Self {
+                variable: "CARGO_ENCODED_RUSTFLAGS",
+                value: if encoded.is_empty() {
+                    "-C\x1fprefer-dynamic".to_string()
+                } else {
+                    format!("{encoded}\x1f-C\x1fprefer-dynamic")
+                },
+            },
+            None => Self {
+                variable: "RUSTFLAGS",
+                value: match rustflags {
+                    Some(prior) if !prior.trim().is_empty() => {
+                        format!("{prior} -C prefer-dynamic")
+                    }
+                    _ => "-C prefer-dynamic".to_string(),
+                },
+            },
+        }
+    }
+
+    /// Set the variable on `cmd` and return the `NAME="value"` fragment
+    /// for the copy-pasteable invocation line.
+    pub(crate) fn apply(&self, cmd: &mut Command) -> String {
+        cmd.env(self.variable, &self.value);
+        format!("{}={:?}", self.variable, self.value)
+    }
+}
+
+/// The warning a session prints once when the caller's environment
+/// carries compiler flags for Cargo, or `None`.
+///
+/// lihaaf builds every suite with an explicit `--target`, and under it
+/// Cargo applies `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` only to the
+/// units compiled for the target — the crates the dylib links — and not
+/// to proc macros or build scripts. A flag that should reach a proc
+/// macro (a `--cfg` it checks, say) silently does not.
+pub(crate) fn rustflags_warning(
+    rustflags: Option<&std::ffi::OsStr>,
+    encoded: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let non_empty = |value: Option<&std::ffi::OsStr>| value.is_some_and(|v| !v.is_empty());
+    let unicode = |value: Option<&std::ffi::OsStr>| value.is_some_and(|v| v.to_str().is_some());
+    let scope = "lihaaf builds each suite with an explicit `--target`, so Cargo applies them only \
+                 to the crates the dylib links: proc macros and build scripts are built without \
+                 them";
+    let mut notes = Vec::new();
+    // Which variable Cargo reads, by its rules.
+    let active = if unicode(encoded) {
+        non_empty(encoded).then_some("CARGO_ENCODED_RUSTFLAGS")
+    } else if unicode(rustflags) {
+        non_empty(rustflags).then_some("RUSTFLAGS")
+    } else {
+        None
+    };
+    if let Some(variable) = active {
+        notes.push(format!("{variable} is set; {scope}."));
+    }
+    if unicode(encoded) && non_empty(rustflags) {
+        notes.push(
+            "RUSTFLAGS is ignored: Cargo reads CARGO_ENCODED_RUSTFLAGS instead whenever it is \
+             set."
+                .to_string(),
+        );
+    }
+    for (variable, value) in [
+        ("CARGO_ENCODED_RUSTFLAGS", encoded),
+        ("RUSTFLAGS", rustflags),
+    ] {
+        if value.is_some() && !unicode(value) {
+            notes.push(format!(
+                "{variable} is ignored: it is not valid Unicode, which Cargo requires."
+            ));
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// Point `cmd` (a Cargo build command) at `layout`: the host triple as
@@ -2420,20 +2513,18 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     }
 
     // `-C prefer-dynamic` is required for compile-time-link consumers
-    // (per the spike's findings). RUSTFLAGS is part of cargo's
+    // (per the spike's findings). The flags are part of cargo's
     // fingerprint hash; a dedicated target dir avoids thrashing the
     // adopter's normal `cargo build` cache.
-    let rustflags = suite_rustflags();
-    cmd.env("RUSTFLAGS", &rustflags);
+    let rustflags = SuiteRustflags::from_env().apply(&mut cmd);
 
     // Format the invocation for diagnostics. The Command's
     // shape (program + args + env) is mirrored so the adopter
     // can paste it into a shell verbatim.
     let invocation = format!(
-        "RUSTFLAGS={:?} {build_dir_env} cargo rustc -p {} --lib --release --crate-type=dylib \
+        "{rustflags} {build_dir_env} cargo rustc -p {} --lib --release --crate-type=dylib \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
          {target_arg}{}",
-        rustflags,
         params.crate_name,
         params.manifest_path,
         params.target_dir,
@@ -5374,5 +5465,94 @@ mod tests {
         );
         assert!(!message.contains("\"leaf@0.1"), "{message}");
         assert!(message.contains("list its key"), "{message}");
+    }
+
+    /// `-C prefer-dynamic` joins whichever variable Cargo reads: the
+    /// encoded one whenever it is set (even empty), `RUSTFLAGS` otherwise.
+    #[test]
+    fn prefer_dynamic_joins_the_flags_variable_cargo_reads() {
+        let cases = [
+            (None, None, "RUSTFLAGS", "-C prefer-dynamic"),
+            (Some("   "), None, "RUSTFLAGS", "-C prefer-dynamic"),
+            (
+                Some("--cfg probe"),
+                None,
+                "RUSTFLAGS",
+                "--cfg probe -C prefer-dynamic",
+            ),
+            (
+                Some("--cfg ignored"),
+                Some(""),
+                "CARGO_ENCODED_RUSTFLAGS",
+                "-C\x1fprefer-dynamic",
+            ),
+            (
+                None,
+                Some("--cfg\x1fprobe"),
+                "CARGO_ENCODED_RUSTFLAGS",
+                "--cfg\x1fprobe\x1f-C\x1fprefer-dynamic",
+            ),
+        ];
+        for (rustflags, encoded, variable, value) in cases {
+            let flags = SuiteRustflags::from_values(rustflags, encoded);
+            assert_eq!(
+                flags,
+                SuiteRustflags {
+                    variable,
+                    value: value.to_string(),
+                },
+                "{rustflags:?} {encoded:?}"
+            );
+            let mut cmd = Command::new("cargo");
+            let fragment = flags.apply(&mut cmd);
+            assert_eq!(fragment, format!("{variable}={value:?}"));
+            assert_eq!(
+                cmd.get_envs()
+                    .find_map(|(key, v)| (key == variable).then_some(v))
+                    .flatten()
+                    .and_then(|v| v.to_str()),
+                Some(value)
+            );
+        }
+    }
+
+    #[test]
+    fn rustflags_warning_names_what_cargo_reads_and_ignores() {
+        let os = std::ffi::OsStr::new;
+        assert_eq!(rustflags_warning(None, None), None);
+        assert_eq!(rustflags_warning(Some(os("")), None), None);
+
+        let plain = rustflags_warning(Some(os("--cfg probe")), None).unwrap();
+        assert!(plain.starts_with("RUSTFLAGS is set; "), "{plain}");
+        assert!(
+            plain.contains("proc macros and build scripts are built without them"),
+            "{plain}"
+        );
+
+        let encoded = rustflags_warning(None, Some(os("--cfg\x1fprobe"))).unwrap();
+        assert!(
+            encoded.starts_with("CARGO_ENCODED_RUSTFLAGS is set; "),
+            "{encoded}"
+        );
+
+        let both = rustflags_warning(Some(os("--cfg a")), Some(os("--cfg\x1fb"))).unwrap();
+        assert!(both.contains("CARGO_ENCODED_RUSTFLAGS is set"), "{both}");
+        assert!(both.contains("RUSTFLAGS is ignored"), "{both}");
+
+        let shadowed = rustflags_warning(Some(os("--cfg a")), Some(os(""))).unwrap();
+        assert!(shadowed.starts_with("RUSTFLAGS is ignored"), "{shadowed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustflags_warning_reports_flags_cargo_cannot_read() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let invalid = std::ffi::OsStr::from_bytes(b"--cfg \xff");
+        let message = rustflags_warning(Some(invalid), None).unwrap();
+        assert_eq!(
+            message,
+            "RUSTFLAGS is ignored: it is not valid Unicode, which Cargo requires."
+        );
     }
 }

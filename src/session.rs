@@ -224,6 +224,16 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         }
     }
 
+    // Once per session, even under `--quiet` like every
+    // `lihaaf: warning:` line: compiler flags from the environment do not
+    // reach proc macros or build scripts.
+    if let Some(warning) = dylib::rustflags_warning(
+        std::env::var_os("RUSTFLAGS").as_deref(),
+        std::env::var_os("CARGO_ENCODED_RUSTFLAGS").as_deref(),
+    ) {
+        eprintln!("lihaaf: warning: {warning}");
+    }
+
     let context = SessionContext {
         config: &config,
         cli: &cli,
