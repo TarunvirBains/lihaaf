@@ -56,6 +56,7 @@
 //! |---|---|
 //! | [`cli`] | `clap` argument parsing, flag-to-action mapping. |
 //! | [`config`] | Parse + validate `[package.metadata.lihaaf]`. |
+//! | `declarations` | `cargo metadata` dependency declarations for renamed dependencies and resolution diagnostics. (pub(crate)) |
 //! | `toolchain` | Capture `rustc --version --verbose` for drift checks. (pub(crate)) |
 //! | `dylib` | `cargo rustc --crate-type=dylib` invocation, copy mechanic. (pub(crate)) |
 //! | `suite_workspace` | Opted-in staged Cargo workspace that builds fixture `dev_deps` beside the dylib. (pub(crate)) |
@@ -82,6 +83,7 @@
 pub mod cli;
 pub(crate) mod compat;
 pub mod config;
+pub(crate) mod declarations;
 pub(crate) mod diff;
 pub(crate) mod discovery;
 pub(crate) mod dylib;

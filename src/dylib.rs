@@ -68,6 +68,7 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::config::{CrateSpec, Suite};
+use crate::declarations::{Declarations, DeclaredDependency, DependencyKind, PackageDeclarations};
 use crate::error::{Error, Outcome};
 use crate::toolchain::Toolchain;
 
@@ -81,6 +82,9 @@ pub struct BuildOutput {
     /// carries. It differs from `dylib_crate` when the package renames its
     /// `[lib]` target or uses `-` in its name.
     pub dylib_lib_name: String,
+    /// The `Cargo.toml` Cargo reported for the dylib package, when it
+    /// reported one.
+    pub dylib_manifest_path: Option<PathBuf>,
     /// The Rust libraries Cargo reported for the same build, including
     /// units that were already fresh.
     pub dependencies: DependencyArtifacts,
@@ -291,10 +295,76 @@ enum LibraryFile {
 /// One `--extern <name>=<path>` entry for fixture rustc invocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedExtern {
-    /// Crate name in rustc's spelling (`-` replaced by `_`).
+    /// The name fixtures use, in rustc's spelling (`-` replaced by `_`):
+    /// the library name, or the dependency key of a renamed dependency.
     pub name: String,
+    /// The library's own crate name, which differs from [`Self::name`]
+    /// for a renamed dependency; rustc uses it when it reports on the
+    /// library's dependencies.
+    pub crate_name: String,
     /// Library file the flag points at.
     pub path: PathBuf,
+}
+
+/// What [`DependencyArtifacts::fixture_dependencies`] needs besides the
+/// build graph.
+#[derive(Debug, Clone, Copy)]
+pub struct FixtureDependencyRequest<'a> {
+    /// `dylib_crate` from the metadata.
+    pub dylib_crate: &'a str,
+    /// The suite whose `extern_crates` / `dev_deps` are resolved.
+    pub suite: &'a Suite,
+    /// Dependency declarations of the dylib package and of the package
+    /// holding the configuration; `None` when the suite requests no
+    /// crate beyond the dylib.
+    pub declarations: Option<&'a Declarations>,
+    /// The host triple, for messages about platform-specific
+    /// dependencies.
+    pub host_triple: &'a str,
+    /// The suite's fixture dependency directory.
+    pub dir: &'a Path,
+    /// The managed dylib's file name, reserved in `dir`.
+    pub managed_file_name: &'a std::ffi::OsStr,
+}
+
+/// Which configuration key an entry comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKey {
+    ExternCrates,
+    DevDeps,
+}
+
+impl EntryKey {
+    fn name(self) -> &'static str {
+        match self {
+            Self::ExternCrates => "extern_crates",
+            Self::DevDeps => "dev_deps",
+        }
+    }
+}
+
+/// One entry being resolved.
+struct Entry<'a> {
+    key: EntryKey,
+    /// The entry as written.
+    text: &'a str,
+    spec: &'a CrateSpec,
+}
+
+/// How entries may spell a crate; appended to every resolution error.
+const SPELLING_HINT: &str = "Entries name a crate the way fixtures import it: by library name \
+     (`md5`), by package name (`md-5`), or by the key it is declared under in Cargo.toml \
+     (`alias` for `alias = { package = \"realpkg\" }`), optionally followed by `@<version>`. \
+     In a build_targets = [\"tests\"] suite, dev_deps entries use the [dev-dependencies] key \
+     or package name.";
+
+/// `` `a`, `b` `` (empty for no items).
+fn quoted_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("`{item}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Everything a fixture's rustc invocation needs from the suite build,
@@ -417,59 +487,74 @@ impl DependencyArtifacts {
         }
     }
 
-    /// Resolve `suite`'s `extern_crates[1..]` and `dev_deps` against the
-    /// build graph, then recreate the suite's fixture dependency
-    /// directory `dir`.
+    /// Resolve the request's `extern_crates[1..]` and `dev_deps` against
+    /// the build graph, then recreate the suite's fixture dependency
+    /// directory.
     ///
-    /// `dir` receives a hard link (or, where the filesystem cannot link,
-    /// a copy) of every library a fixture's rustc may load — every unit
-    /// compiled for the target, every proc macro, and every Rust `dylib`
-    /// a proc macro needs at load time — and nothing of Cargo's own
-    /// builds of the dylib crate. The caller adds the managed dylib copy
-    /// under the name `primary_file_name`, which is reserved here. `dir`
-    /// is then the only dependency search path: every library a fixture
-    /// loads, directly or as a dependency of another library, is one of
-    /// lihaaf's copies, and the only build of the dylib crate rustc can
-    /// find is the managed one. Hard links also pin the bytes: a later
-    /// Cargo build that replaces a file in its own directories cannot
-    /// change what the session links.
+    /// The directory receives a hard link (or, where the filesystem cannot
+    /// link, a copy) of every library a fixture's rustc may load — every
+    /// unit compiled for the target, every proc macro, and every Rust
+    /// `dylib` a proc macro needs at load time — and nothing of Cargo's
+    /// own builds of the dylib crate. The caller adds the managed dylib
+    /// copy under [`FixtureDependencyRequest::managed_file_name`], which is
+    /// reserved here. The directory is then the only dependency search
+    /// path: every library a fixture loads, directly or as a dependency of
+    /// another library, is one of lihaaf's copies, and the only build of
+    /// the dylib crate rustc can find is the managed one. Hard links also
+    /// pin the bytes: a later Cargo build that replaces a file in its own
+    /// directories cannot change what the session links.
     ///
-    /// Resolution is deterministic and depends only on the graph:
+    /// # Resolution
     ///
-    /// 1. An entry matches the libraries whose name equals it (`-` and `_`
-    ///    are interchangeable) and that fixtures can use: proc macros, and
-    ///    libraries compiled for the target. A library compiled only for
-    ///    the host is a build-time dependency of a proc macro or build
-    ///    script that the dylib does not link, so it never matches.
-    /// 2. `name@version` keeps only the libraries whose package version
-    ///    matches the partial version.
-    /// 3. Exactly one library must remain. Several distinct libraries
-    ///    (for example two semver-incompatible versions of one crate) are
-    ///    `CONFIG_INVALID`, listing the versions so the entry can name
-    ///    one; lihaaf never guesses.
+    /// Deterministic, and dependent only on the graph and the
+    /// declarations. An entry is a crate name, optionally with
+    /// `@<version>`; `-` and `_` are interchangeable. Only libraries
+    /// fixtures can use are candidates: proc macros, and libraries
+    /// compiled for the target (a library compiled only for the host is a
+    /// build-time dependency of a proc macro or build script that the
+    /// dylib does not link). The name is tried as:
     ///
-    /// Entries naming the dylib crate are skipped (the managed dylib is
-    /// always passed), and entries resolving to the same library collapse
-    /// to one `--extern`.
+    /// 1. the key of a dependency the suite build compiles — a
+    ///    `[dependencies]` entry of the dylib package, or for a
+    ///    `build_targets = ["tests"]` suite a top-level
+    ///    `[dev-dependencies]` entry of the package holding the
+    ///    configuration. The candidates are that dependency's package;
+    ///    fixtures receive it under the key, so a renamed dependency
+    ///    (`alias = { package = "realpkg" }`) is passed as
+    ///    `--extern alias=<librealpkg>`, as Cargo would. A declared key
+    ///    whose package Cargo did not build is an error naming the reason
+    ///    (an optional dependency the suite's features leave off, a
+    ///    dependency declared for another platform);
+    /// 2. otherwise a library name (`md5`);
+    /// 3. otherwise a package name (`md-5`), passed under the library's
+    ///    name.
+    ///
+    /// `@<version>` keeps only matching packages, and exactly one library
+    /// must remain: several distinct libraries (for example two
+    /// semver-incompatible versions of one crate) are `CONFIG_INVALID`,
+    /// listing the versions so the entry can name one; lihaaf never
+    /// guesses. Entries naming the dylib crate are skipped (the managed
+    /// dylib is always passed), and entries resolving to the same library
+    /// under the same name collapse to one `--extern`.
     ///
     /// # Errors
     ///
     /// - [`Outcome::ConfigInvalid`] when an entry resolves to no library,
-    ///   to several, or names a version the graph does not hold.
+    ///   to several, or names a version the graph does not hold; the
+    ///   message says why, from the build graph and the declarations.
     ///   Proceeding would make every fixture that uses the crate fail
     ///   with crate-resolution or type errors that `--bless` could record
     ///   as snapshots.
-    /// - [`Outcome::ConfigInvalid`] when two libraries of the graph share
-    ///   a file name, so one directory cannot hold both.
-    /// - [`Error::Io`] when `dir` cannot be recreated or a library can be
-    ///   neither linked nor copied into it.
+    /// - [`Outcome::ConfigInvalid`] when two entries pass different
+    ///   libraries under one name, or two libraries of the graph share a
+    ///   file name so one directory cannot hold both.
+    /// - [`Error::Io`] when the directory cannot be recreated or a library
+    ///   can be neither linked nor copied into it.
     pub fn fixture_dependencies(
         &self,
-        dylib_crate: &str,
-        suite: &Suite,
-        dir: &Path,
-        primary_file_name: &std::ffi::OsStr,
+        request: &FixtureDependencyRequest<'_>,
     ) -> Result<ResolvedDependencies, Error> {
+        let suite = request.suite;
         let mut warnings: Vec<String> = self
             .rejected
             .iter()
@@ -488,51 +573,64 @@ impl DependencyArtifacts {
             .extern_crates
             .iter()
             .skip(1)
-            .map(|entry| ("extern_crates", entry))
-            .chain(suite.dev_deps.iter().map(|entry| ("dev_deps", entry)));
+            .map(|entry| (EntryKey::ExternCrates, entry))
+            .chain(
+                suite
+                    .dev_deps
+                    .iter()
+                    .map(|entry| (EntryKey::DevDeps, entry)),
+            );
         // (extern name, index into `self.libraries`)
         let mut externs: Vec<(String, usize)> = Vec::new();
         for (key, entry) in requests {
             let spec = CrateSpec::parse(entry).map_err(|reason| {
                 config_invalid(format!(
-                    "suite \"{}\": {key} entry \"{entry}\" is not a crate name with an optional \
+                    "suite \"{}\": {} entry \"{entry}\" is not a crate name with an optional \
                      `@<version>`: {reason}.",
-                    suite.name
+                    suite.name,
+                    key.name()
                 ))
             })?;
-            let crate_name = spec.crate_name();
-            if self.primary_names.contains(&crate_name)
-                || crate_name == dylib_crate.replace('-', "_")
-            {
+            let entry = Entry {
+                key,
+                text: entry,
+                spec: &spec,
+            };
+            let Some((name, chosen)) = self.resolve_entry(request, &entry)? else {
                 continue;
-            }
-            let chosen = self.select_library(&spec).map_err(|error| {
-                self.selection_error(suite, key, entry, dylib_crate, &spec, error)
-            })?;
-            match externs.iter().find(|(name, _)| *name == crate_name) {
+            };
+            match externs.iter().find(|(existing, _)| *existing == name) {
                 Some((_, existing)) if *existing == chosen => {}
                 Some((_, existing)) => {
                     return Err(config_invalid(format!(
-                        "suite \"{suite_name}\": {key} entry \"{entry}\" resolves to {chosen}, but \
-                         another entry already passes {existing} as `{crate_name}`.\n\
+                        "suite \"{suite_name}\": {key} entry \"{text}\" resolves to {chosen}, but \
+                         another entry already passes {existing} as `{name}`.\n\
                          Why this matters: a fixture sees one crate per name; passing two \
-                         libraries as `--extern {crate_name}` would make rustc pick one \
+                         libraries as `--extern {name}` would make rustc pick one \
                          arbitrarily.\n\
-                         Fix: keep one entry for `{crate_name}`.",
+                         Fix: keep one entry for `{name}`.",
                         suite_name = suite.name,
+                        key = key.name(),
+                        text = entry.text,
                         chosen = describe_library(&self.libraries[chosen]),
                         existing = describe_library(&self.libraries[*existing]),
                     )));
                 }
-                None => externs.push((crate_name, chosen)),
+                None => externs.push((name, chosen)),
             }
         }
 
-        let linked = self.materialize(dir, primary_file_name, &mut warnings, &suite.name)?;
+        let linked = self.materialize(
+            request.dir,
+            request.managed_file_name,
+            &mut warnings,
+            &suite.name,
+        )?;
         let externs = externs
             .into_iter()
             .map(|(name, index)| ResolvedExtern {
                 name,
+                crate_name: self.libraries[index].crate_name.clone(),
                 path: linked[index]
                     .clone()
                     .unwrap_or_else(|| self.libraries[index].path.clone()),
@@ -541,11 +639,487 @@ impl DependencyArtifacts {
 
         Ok(ResolvedDependencies {
             fixture: FixtureDependencies {
-                dependency_dir: Some(dir.to_path_buf()),
+                dependency_dir: Some(request.dir.to_path_buf()),
                 externs,
             },
             warnings,
         })
+    }
+
+    /// Resolve one entry to `(extern name, library index)`, or `None` for
+    /// an entry naming the dylib crate. See [`Self::fixture_dependencies`].
+    fn resolve_entry(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+    ) -> Result<Option<(String, usize)>, Error> {
+        let crate_name = entry.spec.crate_name();
+        if self.primary_names.contains(&crate_name)
+            || crate_name == request.dylib_crate.replace('-', "_")
+        {
+            return Ok(None);
+        }
+        let staged = !request.suite.build_targets.is_empty();
+
+        // 1. The key of a dependency the suite build compiles.
+        if let Some(declarations) = request.declarations {
+            let keyed: Vec<(&PackageDeclarations, &DeclaredDependency)> = declarations
+                .linked(staged)
+                .filter(|(_, dep)| dep.has_key(&crate_name))
+                .collect();
+            if !keyed.is_empty() {
+                let packages: BTreeSet<&str> =
+                    keyed.iter().map(|(_, dep)| dep.package.as_str()).collect();
+                let renamed = keyed.iter().any(|(_, dep)| dep.rename.is_some());
+                return match self.select(entry.spec, |library| {
+                    library
+                        .package()
+                        .is_some_and(|(package, _)| packages.contains(package))
+                }) {
+                    Ok(index) => {
+                        // Cargo passes a renamed dependency under its key
+                        // and any other under its library name.
+                        let name = if renamed {
+                            crate_name
+                        } else {
+                            self.libraries[index].crate_name.clone()
+                        };
+                        Ok(Some((name, index)))
+                    }
+                    Err(SelectionError::Missing { host_only }) if host_only.is_empty() => {
+                        Err(self.unbuilt_declaration_error(request, entry, &keyed))
+                    }
+                    Err(error) => Err(self.selection_error(request, entry, error)),
+                };
+            }
+        }
+
+        // 2. A library name, then 3. a package name.
+        let by_library = self.select(entry.spec, |library| library.crate_name == crate_name);
+        let host_only = match by_library {
+            Ok(index) => return Ok(Some((crate_name, index))),
+            Err(SelectionError::Missing { host_only }) => host_only,
+            Err(error) => return Err(self.selection_error(request, entry, error)),
+        };
+        match self.select(entry.spec, |library| {
+            library
+                .package()
+                .is_some_and(|(package, _)| package.replace('-', "_") == crate_name)
+        }) {
+            Ok(index) => Ok(Some((self.libraries[index].crate_name.clone(), index))),
+            Err(SelectionError::Missing {
+                host_only: by_package,
+            }) => {
+                let mut host_only = host_only;
+                for library in by_package {
+                    if !host_only.iter().any(|known| known.path == library.path) {
+                        host_only.push(library);
+                    }
+                }
+                Err(self.selection_error(request, entry, SelectionError::Missing { host_only }))
+            }
+            Err(error) => Err(self.selection_error(request, entry, error)),
+        }
+    }
+
+    /// The single library `spec` selects among those `matches` accepts.
+    fn select(
+        &self,
+        spec: &CrateSpec,
+        matches: impl Fn(&LibraryArtifact) -> bool,
+    ) -> Result<usize, SelectionError<'_>> {
+        let named: Vec<(usize, &LibraryArtifact)> = self
+            .libraries
+            .iter()
+            .enumerate()
+            .filter(|(_, library)| matches(library))
+            .collect();
+        let usable: Vec<(usize, &LibraryArtifact)> = named
+            .iter()
+            .copied()
+            .filter(|(_, library)| library.usable_by_fixtures())
+            .collect();
+        if usable.is_empty() {
+            return Err(SelectionError::Missing {
+                host_only: named.into_iter().map(|(_, library)| library).collect(),
+            });
+        }
+        let mut matching: Vec<(usize, &LibraryArtifact)> = Vec::new();
+        for (index, library) in usable.iter().copied() {
+            let version_ok = spec.version.as_ref().is_none_or(|selector| {
+                library
+                    .package()
+                    .is_some_and(|(_, version)| selector.matches(version))
+            });
+            // One unit reported twice (same file) is one library.
+            if version_ok && !matching.iter().any(|(_, kept)| kept.path == library.path) {
+                matching.push((index, library));
+            }
+        }
+        match matching.as_slice() {
+            [(index, _)] => Ok(*index),
+            [] => Err(SelectionError::NoVersionMatch(
+                usable.into_iter().map(|(_, library)| library).collect(),
+            )),
+            _ => Err(SelectionError::Ambiguous(
+                matching.into_iter().map(|(_, library)| library).collect(),
+            )),
+        }
+    }
+
+    /// The `CONFIG_INVALID` error for an entry that is the key of a
+    /// dependency the suite build compiles, but whose package Cargo did
+    /// not build.
+    fn unbuilt_declaration_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        keyed: &[(&PackageDeclarations, &DeclaredDependency)],
+    ) -> Error {
+        let suite = request.suite;
+        let optional = keyed.iter().find(|(_, dep)| dep.optional);
+        let platform = keyed.iter().find(|(_, dep)| dep.target.is_some());
+        let (cause, fix) = if let Some((package, dep)) = optional {
+            let features = package.features_enabling(dep.key());
+            let features = if features.is_empty() {
+                "no feature".to_string()
+            } else {
+                format!(
+                    "feature{} {}",
+                    if features.len() == 1 { "" } else { "s" },
+                    quoted_list(&features)
+                )
+            };
+            (
+                format!(
+                    "`{key}` is an optional dependency of `{package}` (declared in {table}) that \
+                     this suite's build leaves off: suite \"{suite_name}\" builds with features \
+                     [{suite_features}], and `{package}` enables `{key}` through {features}.",
+                    key = dep.key(),
+                    package = package.name,
+                    table = dep.table(),
+                    suite_name = suite.name,
+                    suite_features = quoted_list(&suite.features),
+                ),
+                format!(
+                    "Fix: add the feature that enables `{key}` to suite \"{suite_name}\"'s \
+                     `features`, or remove the entry.",
+                    key = dep.key(),
+                    suite_name = suite.name,
+                ),
+            )
+        } else if let Some((package, dep)) = platform {
+            (
+                format!(
+                    "`{key}` is declared in {table} of `{package}`, and Cargo did not build it \
+                     for this host ({host}).",
+                    key = dep.key(),
+                    table = dep.table(),
+                    package = package.name,
+                    host = request.host_triple,
+                ),
+                "Fix: remove the entry, or run the suite on a host the dependency is declared \
+                 for."
+                    .to_string(),
+            )
+        } else {
+            let (package, dep) = keyed[0];
+            (
+                format!(
+                    "`{key}` is declared in {table} of `{package}`, but Cargo built no library \
+                     for it in this suite's build.",
+                    key = dep.key(),
+                    table = dep.table(),
+                    package = package.name,
+                ),
+                "Fix: check that the dependency has a library target, or remove the entry."
+                    .to_string(),
+            )
+        };
+        self.entry_error(request, entry, &cause, &fix)
+    }
+
+    /// Build the `CONFIG_INVALID` error for an entry that did not resolve
+    /// to exactly one library by library or package name.
+    fn selection_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        error: SelectionError<'_>,
+    ) -> Error {
+        let dylib_crate = request.dylib_crate;
+        let name = &entry.spec.name;
+        let (cause, fix) = match error {
+            SelectionError::Missing { host_only } if !host_only.is_empty() => (
+                format!(
+                    "`{name}` is a crate Cargo built only for the host, as a build-time \
+                     dependency of a proc macro or build script ({libraries}); `{dylib_crate}` \
+                     does not link it, so there is no build of it fixtures could use.",
+                    libraries = in_version_order(host_only)
+                        .iter()
+                        .map(|library| describe_library(library))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                format!("Fix: make `{name}` a dependency of `{dylib_crate}`, or remove the entry."),
+            ),
+            SelectionError::Missing { .. } => self.missing_cause(request, entry),
+            SelectionError::Ambiguous(libraries) => {
+                let libraries = in_version_order(libraries);
+                (
+                    format!(
+                        "it matches {count} different libraries in the dependency graph Cargo \
+                         built for `{dylib_crate}`: {listed}.",
+                        count = libraries.len(),
+                        listed = libraries
+                            .iter()
+                            .map(|library| describe_library(library))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ),
+                    format!(
+                        "Fix: name the version you mean, for example {}.",
+                        version_examples(name, &libraries)
+                    ),
+                )
+            }
+            SelectionError::NoVersionMatch(libraries) => {
+                let libraries = in_version_order(libraries);
+                (
+                    format!(
+                        "it names version {version}, but the dependency graph Cargo built for \
+                         `{dylib_crate}` holds only {listed}.",
+                        version = entry
+                            .spec
+                            .version
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                        listed = libraries
+                            .iter()
+                            .map(|library| describe_library(library))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ),
+                    format!(
+                        "Fix: name one of those versions, for example {}.",
+                        version_examples(name, &libraries)
+                    ),
+                )
+            }
+        };
+        self.entry_error(request, entry, &cause, &fix)
+    }
+
+    /// Why an entry matches nothing at all, from the declarations: a
+    /// `[dev-dependencies]` or `[build-dependencies]` entry the suite
+    /// build does not link, a dependency of the wrong package, an
+    /// unbuilt optional or platform-specific dependency spelled by its
+    /// package name, or no declaration.
+    fn missing_cause(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+    ) -> (String, String) {
+        let dylib_crate = request.dylib_crate;
+        let suite = request.suite;
+        let name = &entry.spec.name;
+        let crate_name = entry.spec.crate_name();
+        let staged = !suite.build_targets.is_empty();
+        let configuration_package = request
+            .declarations
+            .and_then(|declarations| declarations.metadata.as_ref())
+            .map_or(dylib_crate, |package| package.name.as_str());
+        let mentions = request
+            .declarations
+            .map(|declarations| declarations.mentioning(&crate_name))
+            .unwrap_or_default();
+        let collect_hint = format!(
+            "for a crate only fixtures use, declare it in [dev-dependencies] of \
+             `{configuration_package}`, list it in dev_deps, and set build_targets = \
+             [\"tests\"] on suite \"{suite_name}\"",
+            suite_name = suite.name
+        );
+        if let Some((package, dep)) = mentions.iter().find(|(_, dep)| dep.optional) {
+            return (
+                format!(
+                    "`{name}` is an optional dependency of `{package}` (`{key}` in {table}) that \
+                     this suite's build leaves off.",
+                    package = package.name,
+                    key = dep.key(),
+                    table = dep.table(),
+                ),
+                format!(
+                    "Fix: enable it with one of `{package}`'s features {features} in suite \
+                     \"{suite_name}\"'s `features`, or remove the entry.",
+                    package = package.name,
+                    features = quoted_list(&package.features_enabling(dep.key())),
+                    suite_name = suite.name,
+                ),
+            );
+        }
+        if let Some((package, dep)) = mentions.iter().find(|(_, dep)| dep.target.is_some()) {
+            return (
+                format!(
+                    "`{name}` is declared in {table} of `{package}`, and Cargo did not build it \
+                     for this host ({host}).",
+                    table = dep.table(),
+                    package = package.name,
+                    host = request.host_triple,
+                ),
+                "Fix: remove the entry, or run the suite on a host the dependency is declared \
+                 for."
+                    .to_string(),
+            );
+        }
+        if let Some((package, dep)) = mentions.first() {
+            let declared = format!(
+                "`{name}` is declared in {table} of `{package}`",
+                table = dep.table(),
+                package = package.name,
+            );
+            return match dep.kind {
+                DependencyKind::Build => (
+                    format!(
+                        "{declared}: build-script dependencies are compiled for the host and \
+                         never linked by `{dylib_crate}`."
+                    ),
+                    format!(
+                        "Fix: make `{name}` a [dependencies] entry of `{dylib_crate}` if fixtures \
+                         use it, or remove the entry."
+                    ),
+                ),
+                DependencyKind::Dev
+                    if staged
+                        || (package.name == dylib_crate
+                            && configuration_package != dylib_crate) =>
+                {
+                    (
+                        format!(
+                            "{declared}; lihaaf builds only the [dev-dependencies] of \
+                         `{configuration_package}` listed in dev_deps (with build_targets = \
+                         [\"tests\"]), never those of `{dylib_crate}`."
+                        ),
+                        format!("Fix: {collect_hint}, or remove the entry."),
+                    )
+                }
+                DependencyKind::Dev => (
+                    format!(
+                        "{declared}; the suite build compiles `{dylib_crate}`'s library and its \
+                         [dependencies] only."
+                    ),
+                    if entry.key == EntryKey::ExternCrates {
+                        format!(
+                            "Fix: extern_crates entries are never collected from \
+                             dev-dependencies: {collect_hint}; or remove the entry."
+                        )
+                    } else {
+                        format!(
+                            "Fix: set build_targets = [\"tests\"] on suite \"{suite_name}\" so \
+                             lihaaf builds the [dev-dependencies] listed in dev_deps, or remove \
+                             the entry.",
+                            suite_name = suite.name
+                        )
+                    },
+                ),
+                DependencyKind::Normal => (
+                    format!(
+                        "{declared}, which the suite build does not compile: it builds \
+                         `{dylib_crate}` and its dependencies."
+                    ),
+                    format!(
+                        "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect_hint}; or \
+                         remove the entry."
+                    ),
+                ),
+            };
+        }
+        let packages = if configuration_package == dylib_crate {
+            format!("`{dylib_crate}`")
+        } else {
+            format!("`{dylib_crate}` or `{configuration_package}`")
+        };
+        (
+            format!(
+                "no dependency of {packages} is named `{name}`, and no library in the dependency \
+                 graph Cargo built for the suite is."
+            ),
+            format!(
+                "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect_hint}; or remove \
+                 the entry."
+            ),
+        )
+    }
+
+    /// Assemble an entry's `CONFIG_INVALID` message: the cause, why it
+    /// matters, the fix (extended when the entry was inherited), the
+    /// spelling rule, and notes about libraries the graph does hold.
+    fn entry_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        cause: &str,
+        fix: &str,
+    ) -> Error {
+        let suite = request.suite;
+        let crate_name = entry.spec.crate_name();
+        let key = entry.key.name();
+        let mut message = format!(
+            "suite \"{suite_name}\": {key} entry \"{text}\" does not resolve: {cause}\n\
+             Why this matters: lihaaf passes every extern_crates / dev_deps entry to each \
+             fixture as an `--extern` flag. Without exactly one library to point at, fixtures \
+             that use `{crate_name}` would fail with crate-resolution or type errors instead of \
+             exercising `{dylib_crate}`, and `--bless` would record those errors as snapshots.\n\
+             {fix}",
+            suite_name = suite.name,
+            text = entry.text,
+            dylib_crate = request.dylib_crate,
+        );
+        // `write!` into a `String` cannot fail (`fmt::Write for String` is
+        // infallible), so the `fmt::Result`s below are discarded.
+        let inherited = match entry.key {
+            EntryKey::ExternCrates => suite.inherited.extern_crates,
+            EntryKey::DevDeps => suite.inherited.dev_deps,
+        };
+        if inherited {
+            let _ = write!(
+                message,
+                "\nNote: suite \"{suite_name}\" has no {key} of its own and inherits the \
+                 top-level [package.metadata.lihaaf] list, which is where \"{text}\" comes from. \
+                 If its fixtures do not use `{crate_name}`, give the suite its own {key} \
+                 ({key} = [] when it needs none). Features are not inherited, so a crate the \
+                 top-level features enable may be missing from a suite that sets none.",
+                suite_name = suite.name,
+                text = entry.text,
+            );
+        }
+        let mut hinted = BTreeSet::new();
+        for library in &self.libraries {
+            let Some((package, _)) = library.package() else {
+                continue;
+            };
+            if package.replace('-', "_") == crate_name
+                && library.crate_name != crate_name
+                && hinted.insert(library.crate_name.clone())
+            {
+                let _ = write!(
+                    message,
+                    "\nNote: package `{package}` provides the library `{}`, which fixtures \
+                     import as `{}`.",
+                    library.crate_name, library.crate_name
+                );
+            }
+        }
+        for rejected in self.rejected.iter().filter(|r| r.crate_name == crate_name) {
+            let _ = write!(
+                message,
+                "\nNote: Cargo reported {} for `{crate_name}`, but lihaaf could not use it: {}.",
+                rejected.path.display(),
+                rejected.reason
+            );
+        }
+        let _ = write!(message, "\n{SPELLING_HINT}");
+        config_invalid(message)
     }
 
     /// Recreate `dir` with every library's [`LibraryArtifact::fixture_files`].
@@ -618,197 +1192,6 @@ impl DependencyArtifacts {
             ));
         }
         Ok(linked)
-    }
-
-    /// Apply the selection rules documented on
-    /// [`Self::fixture_dependencies`] to one entry.
-    fn select_library(&self, spec: &CrateSpec) -> Result<usize, SelectionError<'_>> {
-        let crate_name = spec.crate_name();
-        let named: Vec<(usize, &LibraryArtifact)> = self
-            .libraries
-            .iter()
-            .enumerate()
-            .filter(|(_, library)| library.crate_name == crate_name)
-            .collect();
-        let usable: Vec<(usize, &LibraryArtifact)> = named
-            .iter()
-            .copied()
-            .filter(|(_, library)| library.usable_by_fixtures())
-            .collect();
-        if usable.is_empty() {
-            return Err(SelectionError::Missing {
-                host_only: named.into_iter().map(|(_, library)| library).collect(),
-            });
-        }
-        let mut matching: Vec<(usize, &LibraryArtifact)> = Vec::new();
-        for (index, library) in usable.iter().copied() {
-            let version_ok = spec.version.as_ref().is_none_or(|selector| {
-                library
-                    .package()
-                    .is_some_and(|(_, version)| selector.matches(version))
-            });
-            // One unit reported twice (same file) is one library.
-            if version_ok && !matching.iter().any(|(_, kept)| kept.path == library.path) {
-                matching.push((index, library));
-            }
-        }
-        match matching.as_slice() {
-            [(index, _)] => Ok(*index),
-            [] => Err(SelectionError::NoVersionMatch(
-                usable.into_iter().map(|(_, library)| library).collect(),
-            )),
-            _ => Err(SelectionError::Ambiguous(
-                matching.into_iter().map(|(_, library)| library).collect(),
-            )),
-        }
-    }
-
-    /// Build the `CONFIG_INVALID` error for an entry that did not resolve
-    /// to exactly one library.
-    fn selection_error(
-        &self,
-        suite: &Suite,
-        key: &str,
-        entry: &str,
-        dylib_crate: &str,
-        spec: &CrateSpec,
-        error: SelectionError<'_>,
-    ) -> Error {
-        // Cargo reports units in build order, which varies between runs;
-        // list candidates in version order so the message is stable.
-        let error = match error {
-            SelectionError::Missing { host_only } => SelectionError::Missing {
-                host_only: in_version_order(host_only),
-            },
-            SelectionError::Ambiguous(libraries) => {
-                SelectionError::Ambiguous(in_version_order(libraries))
-            }
-            SelectionError::NoVersionMatch(libraries) => {
-                SelectionError::NoVersionMatch(in_version_order(libraries))
-            }
-        };
-        let suite_name = &suite.name;
-        let crate_name = spec.crate_name();
-        let why = format!(
-            "Why this matters: lihaaf passes every extern_crates / dev_deps entry to each fixture \
-             as an `--extern` flag. Without exactly one library to point at, fixtures that use \
-             `{crate_name}` would fail with crate-resolution or type errors instead of exercising \
-             `{dylib_crate}`, and `--bless` would record those errors as snapshots."
-        );
-        let mut message = match error {
-            SelectionError::Missing { host_only } if !host_only.is_empty() => format!(
-                "suite \"{suite_name}\": {key} entry \"{entry}\" names a crate Cargo built only \
-                 for the host, as a build-time dependency of a proc macro or build script \
-                 ({libraries}); `{dylib_crate}` does not link it, so there is no build of it \
-                 fixtures could use.\n{why}\n\
-                 Fix: make `{name}` a dependency of `{dylib_crate}`, or remove the entry.",
-                libraries = host_only
-                    .iter()
-                    .map(|library| describe_library(library))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                name = spec.name,
-            ),
-            SelectionError::Missing { .. } => {
-                self.missing_message(suite, key, entry, dylib_crate, &why)
-            }
-            SelectionError::Ambiguous(libraries) => format!(
-                "suite \"{suite_name}\": {key} entry \"{entry}\" matches {count} different \
-                 libraries in the dependency graph Cargo built for `{dylib_crate}`: \
-                 {libraries}.\n{why}\n\
-                 Fix: name the version you mean, for example {examples}.",
-                count = libraries.len(),
-                libraries = libraries
-                    .iter()
-                    .map(|library| describe_library(library))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                examples = version_examples(&spec.name, &libraries),
-            ),
-            SelectionError::NoVersionMatch(libraries) => format!(
-                "suite \"{suite_name}\": {key} entry \"{entry}\" names version {version}, but the \
-                 dependency graph Cargo built for `{dylib_crate}` holds only {libraries}.\n{why}\n\
-                 Fix: name one of those versions, for example {examples}.",
-                version = spec
-                    .version
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-                libraries = libraries
-                    .iter()
-                    .map(|library| describe_library(library))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                examples = version_examples(&spec.name, &libraries),
-            ),
-        };
-
-        // `write!` into a `String` cannot fail (`fmt::Write for String` is
-        // infallible), so the `fmt::Result`s below are discarded.
-        for rejected in self.rejected.iter().filter(|r| r.crate_name == crate_name) {
-            let _ = write!(
-                message,
-                "\nNote: Cargo reported {} for `{crate_name}`, but lihaaf could not use it: {}.",
-                rejected.path.display(),
-                rejected.reason
-            );
-        }
-        config_invalid(message)
-    }
-
-    /// Message for an entry no library carries.
-    fn missing_message(
-        &self,
-        suite: &Suite,
-        key: &str,
-        requested: &str,
-        dylib_crate: &str,
-        why: &str,
-    ) -> String {
-        let crate_name = requested
-            .split('@')
-            .next()
-            .unwrap_or(requested)
-            .replace('-', "_");
-        let fix = if key == "extern_crates" {
-            format!(
-                "Fix: make `{requested}` a dependency of `{dylib_crate}`, or remove the entry. \
-                 extern_crates entries are never collected from dev-dependencies."
-            )
-        } else if suite.build_targets.is_empty() {
-            format!(
-                "Fix: make `{requested}` a dependency of `{dylib_crate}`; if only the crate \
-                 holding [package.metadata.lihaaf] depends on it (for example in \
-                 [dev-dependencies]), set build_targets = [\"tests\"] on this suite so lihaaf \
-                 builds it; otherwise remove the entry."
-            )
-        } else {
-            "Fix: list the library name of the package, which may differ from the \
-             [dev-dependencies] key, or remove the entry."
-                .to_string()
-        };
-        let mut message = format!(
-            "suite \"{suite_name}\": {key} entry \"{requested}\" matches no library in the \
-             dependency graph Cargo built for `{dylib_crate}`.\n{why}\n{fix}",
-            suite_name = suite.name,
-        );
-        let mut hinted = BTreeSet::new();
-        for library in &self.libraries {
-            let Some((package, _)) = library.package() else {
-                continue;
-            };
-            if package.replace('-', "_") == crate_name
-                && library.crate_name != crate_name
-                && hinted.insert(library.crate_name.clone())
-            {
-                let _ = write!(
-                    message,
-                    "\nNote: package `{package}` provides the library `{}`; list that name instead.",
-                    library.crate_name
-                );
-            }
-        }
-        message
     }
 }
 
@@ -1126,6 +1509,8 @@ struct CompilerArtifact {
     reason: String,
     #[serde(default)]
     package_id: Option<String>,
+    #[serde(default)]
+    manifest_path: Option<PathBuf>,
     target: ArtifactTarget,
     filenames: Vec<PathBuf>,
 }
@@ -1214,6 +1599,7 @@ pub fn parse_build_output(
     Ok(BuildOutput {
         cargo_dylib_path,
         dylib_lib_name,
+        dylib_manifest_path: primary.manifest_path,
         dependencies,
     })
 }
@@ -1394,6 +1780,27 @@ mod tests {
         std::ffi::OsStr::new("managed-consumer-dylib")
     }
 
+    impl DependencyArtifacts {
+        /// [`DependencyArtifacts::fixture_dependencies`] without
+        /// declarations, as for a workspace `cargo metadata` cannot see.
+        fn resolve(
+            &self,
+            dylib_crate: &str,
+            suite: &Suite,
+            dir: &Path,
+            managed_file_name: &std::ffi::OsStr,
+        ) -> Result<ResolvedDependencies, Error> {
+            self.fixture_dependencies(&FixtureDependencyRequest {
+                dylib_crate,
+                suite,
+                declarations: None,
+                host_triple: TRIPLE,
+                dir,
+                managed_file_name,
+            })
+        }
+    }
+
     /// One `compiler-artifact` line in Cargo's shape. Cargo also reports
     /// a `profile` object; lihaaf ignores it, so the lines carry one that
     /// would be misleading if it were read (every unit claims the
@@ -1449,6 +1856,7 @@ mod tests {
             strip_lines: vec![],
             strip_line_prefixes: vec![],
             keep_foreign_span_bodies: false,
+            inherited: Default::default(),
         }
     }
 
@@ -1547,7 +1955,7 @@ mod tests {
         let dir = scratch.path().join("lihaaf/deps");
         let resolved = output
             .dependencies
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 &suite(&["consumer", "macros"], &["leaf"]),
                 &dir,
@@ -1561,10 +1969,12 @@ mod tests {
             vec![
                 ResolvedExtern {
                     name: "macros".into(),
+                    crate_name: "macros".into(),
                     path: dir.join(name(&graph.macros)),
                 },
                 ResolvedExtern {
                     name: "leaf".into(),
+                    crate_name: "leaf".into(),
                     path: dir.join(name(&graph.target_leaf)),
                 },
             ],
@@ -1690,7 +2100,7 @@ mod tests {
             .dependencies;
         assert!(deps.libraries.is_empty());
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &["stray"]),
                 &tmp.path().join("fixture-deps"),
@@ -1751,7 +2161,7 @@ mod tests {
 
         // The proc macro itself is host-side by definition and resolves.
         let resolved = deps
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 &suite(&["consumer", "macros"], &[]),
                 &tmp.path().join("fixture-deps"),
@@ -1766,7 +2176,7 @@ mod tests {
         );
 
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &["syn"]),
                 &tmp.path().join("fixture-deps"),
@@ -1836,7 +2246,7 @@ mod tests {
         // The cdylib `.so` is not a Rust library; the rlib is what links.
         assert_eq!(deps.libraries[0].path, wasm_rlib.canonicalize().unwrap());
         let dir = tmp.path().join("deps");
-        deps.fixture_dependencies("consumer", &suite(&["consumer"], &[]), &dir, managed_name())
+        deps.resolve("consumer", &suite(&["consumer"], &[]), &dir, managed_name())
             .unwrap();
         assert_eq!(
             dir_entries(&dir),
@@ -1897,7 +2307,7 @@ mod tests {
         let dir = tmp.path().join("fixture-deps");
 
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &["rand_core"]),
                 &dir,
@@ -1906,7 +2316,9 @@ mod tests {
             .unwrap_err(),
         );
         assert!(
-            message.contains("dev_deps entry \"rand_core\" matches 2 different libraries"),
+            message.contains(
+                "dev_deps entry \"rand_core\" does not resolve: it matches 2 different libraries"
+            ),
             "{message}"
         );
         assert!(message.contains("rand_core@0.10.1"), "{message}");
@@ -1931,7 +2343,7 @@ mod tests {
             ("rand-core@0.10.1", &new),
         ] {
             let resolved = deps
-                .fixture_dependencies(
+                .resolve(
                     "consumer",
                     &suite(&["consumer"], &[entry]),
                     &dir,
@@ -1942,6 +2354,7 @@ mod tests {
                 resolved.fixture.externs,
                 vec![ResolvedExtern {
                     name: "rand_core".into(),
+                    crate_name: "rand_core".into(),
                     path: dir.join(expected.file_name().unwrap()),
                 }],
                 "{entry}"
@@ -1954,7 +2367,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (_, deps, _, _) = two_versions(tmp.path());
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &["rand_core@0.7"]),
                 &tmp.path().join("fixture-deps"),
@@ -1974,7 +2387,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (_, deps, _, _) = two_versions(tmp.path());
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer", "rand_core@0.6"], &["rand_core@0.10"]),
                 &tmp.path().join("fixture-deps"),
@@ -2051,7 +2464,7 @@ mod tests {
             .dependencies;
         let dir = tmp.path().join("fixture-deps");
         let err = deps
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 &suite(&["consumer"], &["leaf", "absent"]),
                 &dir,
@@ -2063,9 +2476,16 @@ mod tests {
             message.contains("suite \"default\": dev_deps entry \"absent\""),
             "{message}"
         );
-        assert!(message.contains("matches no library"), "{message}");
+        assert!(
+            message.contains("no dependency of `consumer` is named `absent`"),
+            "{message}"
+        );
         assert!(message.contains("Why this matters:"), "{message}");
         assert!(message.contains("build_targets = [\"tests\"]"), "{message}");
+        assert!(
+            message.contains("by library name"),
+            "every resolution error explains the spellings: {message}"
+        );
         assert!(
             !dir.exists(),
             "the dependency directory is not touched for a failed resolution"
@@ -2085,17 +2505,25 @@ mod tests {
         let deps = parse_build_output(&graph.stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
-        let err = deps
-            .fixture_dependencies(
-                "consumer",
-                &suite(&["consumer", "consumer-derive"], &[]),
-                &tmp.path().join("fixture-deps"),
-                managed_name(),
-            )
-            .unwrap_err();
-        let message = config_invalid_message(err);
+        let declarations =
+            consumer_declarations(vec![declared("consumer-derive", None, DependencyKind::Dev)]);
+        let message = config_invalid_message(
+            deps.fixture_dependencies(&FixtureDependencyRequest {
+                dylib_crate: "consumer",
+                suite: &suite(&["consumer", "consumer-derive"], &[]),
+                declarations: Some(&declarations),
+                host_triple: TRIPLE,
+                dir: &tmp.path().join("fixture-deps"),
+                managed_file_name: managed_name(),
+            })
+            .unwrap_err(),
+        );
         assert!(
             message.contains("extern_crates entry \"consumer-derive\""),
+            "{message}"
+        );
+        assert!(
+            message.contains("declared in [dev-dependencies] of `consumer`"),
             "{message}"
         );
         assert!(
@@ -2139,13 +2567,23 @@ mod tests {
         let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
-        let mut staged = suite(&["consumer"], &["md-5"]);
-        staged.build_targets = crate::config::BuildTargets::try_from(vec!["tests".into()]).unwrap();
-        let message = config_invalid_message(
-            deps.fixture_dependencies(
+        let dir = tmp.path().join("fixture-deps");
+        // The package name resolves, passed under the library name.
+        let resolved = deps
+            .resolve(
                 "consumer",
-                &staged,
-                &tmp.path().join("fixture-deps"),
+                &suite(&["consumer"], &["md-5"]),
+                &dir,
+                managed_name(),
+            )
+            .unwrap();
+        assert_eq!(resolved.fixture.externs[0].name, "md5");
+        // When the entry still fails, the note names the library.
+        let message = config_invalid_message(
+            deps.resolve(
+                "consumer",
+                &suite(&["consumer"], &["md-5@1"]),
+                &dir,
                 managed_name(),
             )
             .unwrap_err(),
@@ -2170,7 +2608,7 @@ mod tests {
             .unwrap()
             .dependencies;
         let resolved = deps
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 // `consumer` is always the managed dylib; `leaf` is
                 // requested four times across both keys and spellings.
@@ -2226,7 +2664,7 @@ mod tests {
 
         // Not requested: the run continues with a warning.
         let resolved = deps
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 &suite(&["consumer"], &[]),
                 &tmp.path().join("fixture-deps"),
@@ -2242,7 +2680,7 @@ mod tests {
 
         // Requested: the error explains why the library is unusable.
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &["demo"]),
                 &tmp.path().join("fixture-deps"),
@@ -2599,7 +3037,7 @@ mod tests {
         // A leftover from an earlier session must not survive.
         touch(dir.join("libstale-0.rlib"));
         let resolved = deps
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 &suite(&["consumer", "macros"], &["leaf"]),
                 &dir,
@@ -2632,7 +3070,7 @@ mod tests {
         let (deps, _, layout) = mixed_graph(tmp.path());
         let dir = tmp.path().join("lihaaf/deps");
         let resolved = deps
-            .fixture_dependencies(
+            .resolve(
                 "consumer",
                 &suite(&["consumer"], &["leaf"]),
                 &dir,
@@ -2655,7 +3093,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (deps, _, _) = mixed_graph(tmp.path());
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &[]),
                 &tmp.path().join("deps"),
@@ -2695,7 +3133,7 @@ mod tests {
             .unwrap()
             .dependencies;
         let message = config_invalid_message(
-            deps.fixture_dependencies(
+            deps.resolve(
                 "consumer",
                 &suite(&["consumer"], &[]),
                 &tmp.path().join("deps"),
@@ -2728,5 +3166,281 @@ mod tests {
             "a fresh name on the same filesystem links"
         );
         assert_eq!(std::fs::read(&fresh).unwrap(), b"new bytes");
+    }
+
+    fn declared(package: &str, rename: Option<&str>, kind: DependencyKind) -> DeclaredDependency {
+        DeclaredDependency {
+            package: package.into(),
+            rename: rename.map(str::to_string),
+            kind,
+            target: None,
+            optional: false,
+        }
+    }
+
+    /// Declarations of a `consumer` package that is both the dylib and
+    /// the package holding the configuration.
+    fn consumer_declarations(dependencies: Vec<DeclaredDependency>) -> Declarations {
+        Declarations {
+            dylib: Some(PackageDeclarations {
+                name: "consumer".into(),
+                features: std::collections::BTreeMap::from([(
+                    "with-extra".to_string(),
+                    vec!["dep:extra".to_string()],
+                )]),
+                dependencies,
+            }),
+            metadata: None,
+        }
+    }
+
+    /// A graph holding the target-side library `realpkg` and the dylib.
+    fn realpkg_graph(tmp: &Path) -> DependencyArtifacts {
+        let layout = BuildLayout::new(&tmp.join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let realpkg = touch(
+            layout
+                .build_dir()
+                .join(TRIPLE)
+                .join("release/deps/librealpkg-1.rlib"),
+        );
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let stream = [
+            artifact_line(
+                "path+file:///w/realpkg#0.1.0",
+                "realpkg",
+                &["lib"],
+                &[realpkg],
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary],
+            ),
+        ]
+        .join("\n");
+        parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies
+    }
+
+    fn resolve_with(
+        deps: &DependencyArtifacts,
+        suite: &Suite,
+        declarations: &Declarations,
+        dir: &Path,
+    ) -> Result<ResolvedDependencies, Error> {
+        deps.fixture_dependencies(&FixtureDependencyRequest {
+            dylib_crate: "consumer",
+            suite,
+            declarations: Some(declarations),
+            host_triple: TRIPLE,
+            dir,
+            managed_file_name: managed_name(),
+        })
+    }
+
+    /// A renamed dependency is passed under its key, as Cargo passes it to
+    /// the crate that declares it; its package and library names work too.
+    #[test]
+    fn renamed_dependency_keys_resolve_under_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let declarations = consumer_declarations(vec![declared(
+            "realpkg",
+            Some("alias"),
+            DependencyKind::Normal,
+        )]);
+        let dir = tmp.path().join("fixture-deps");
+        for (entry, name) in [
+            ("alias", "alias"),
+            ("alias@0.1", "alias"),
+            ("realpkg", "realpkg"),
+        ] {
+            let resolved =
+                resolve_with(&deps, &suite(&["consumer"], &[entry]), &declarations, &dir).unwrap();
+            assert_eq!(
+                resolved.fixture.externs,
+                vec![ResolvedExtern {
+                    name: name.into(),
+                    crate_name: "realpkg".into(),
+                    path: dir.join("librealpkg-1.rlib"),
+                }],
+                "{entry}"
+            );
+        }
+    }
+
+    /// A declared key is authoritative: when its package was not built,
+    /// the entry fails with the reason instead of matching some other
+    /// library that happens to carry the name.
+    #[test]
+    fn a_declared_key_that_was_not_built_does_not_fall_back_to_a_library_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let mut optional = declared("extra-impl", Some("realpkg"), DependencyKind::Normal);
+        optional.optional = true;
+        let declarations = consumer_declarations(vec![optional]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["realpkg"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("`realpkg` is an optional dependency"),
+            "{message}"
+        );
+    }
+
+    /// An optional dependency the suite's features leave off; the suite
+    /// inherited the entry, which the message names with the fix.
+    #[test]
+    fn inherited_entry_for_an_optional_dependency_names_the_feature_and_the_inheritance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let mut extra = declared("extra", None, DependencyKind::Normal);
+        extra.optional = true;
+        let declarations = consumer_declarations(vec![extra]);
+        let mut lean = suite(&["consumer"], &["extra"]);
+        lean.name = "lean".into();
+        lean.inherited.dev_deps = true;
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &lean,
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("suite \"lean\": dev_deps entry \"extra\" does not resolve"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`extra` is an optional dependency of `consumer`"),
+            "{message}"
+        );
+        assert!(message.contains("builds with features []"), "{message}");
+        assert!(message.contains("feature `with-extra`"), "{message}");
+        assert!(
+            message.contains("inherits the top-level [package.metadata.lihaaf] list"),
+            "{message}"
+        );
+        assert!(message.contains("dev_deps = []"), "{message}");
+        assert!(message.contains("Features are not inherited"), "{message}");
+    }
+
+    #[test]
+    fn platform_specific_dependency_names_the_platform_and_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let mut windows = declared("winapi", None, DependencyKind::Normal);
+        windows.target = Some("cfg(windows)".into());
+        let declarations = consumer_declarations(vec![windows]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["winapi"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("declared in [target.'cfg(windows)'.dependencies] of `consumer`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("this host ({TRIPLE})")),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Note: suite"),
+            "the default suite inherits nothing: {message}"
+        );
+    }
+
+    #[test]
+    fn dev_and_build_dependencies_explain_why_they_are_not_built() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let declarations = consumer_declarations(vec![
+            declared("helper", None, DependencyKind::Dev),
+            declared("cc", None, DependencyKind::Build),
+        ]);
+        let dir = tmp.path().join("fixture-deps");
+        let dev = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["helper"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            dev.contains("declared in [dev-dependencies] of `consumer`"),
+            "{dev}"
+        );
+        assert!(
+            dev.contains("set build_targets = [\"tests\"] on suite \"default\""),
+            "{dev}"
+        );
+        let build = config_invalid_message(
+            resolve_with(&deps, &suite(&["consumer"], &["cc"]), &declarations, &dir).unwrap_err(),
+        );
+        assert!(
+            build.contains("build-script dependencies are compiled for the host"),
+            "{build}"
+        );
+    }
+
+    /// The configuration lives in a package other than the dylib: a
+    /// `[dependencies]` entry of the configuration's package is not part
+    /// of the suite build.
+    #[test]
+    fn dependency_of_the_configuration_package_is_not_built_for_fixtures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let declarations = Declarations {
+            dylib: Some(PackageDeclarations {
+                name: "consumer".into(),
+                features: std::collections::BTreeMap::new(),
+                dependencies: vec![],
+            }),
+            metadata: Some(PackageDeclarations {
+                name: "consumer-macros".into(),
+                features: std::collections::BTreeMap::new(),
+                dependencies: vec![declared("syn", None, DependencyKind::Normal)],
+            }),
+        };
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["syn"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("declared in [dependencies] of `consumer-macros`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("[dev-dependencies] of `consumer-macros`"),
+            "the fix points at the configuration's package: {message}"
+        );
     }
 }

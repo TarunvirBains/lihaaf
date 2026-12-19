@@ -274,6 +274,22 @@ pub struct Suite {
     /// `features`.
     #[serde(default)]
     pub keep_foreign_span_bodies: bool,
+
+    /// Which keys this named suite took from the top-level table because
+    /// it omitted them. Diagnostics use it to name the inheritance as the
+    /// reason an entry is present. Not serialized: it describes how the
+    /// TOML was written, not the suite.
+    #[serde(skip)]
+    pub(crate) inherited: InheritedKeys,
+}
+
+/// Inherited crate-list keys of a named suite (see [`Suite`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InheritedKeys {
+    /// `extern_crates` came from the top-level table.
+    pub(crate) extern_crates: bool,
+    /// `dev_deps` came from the top-level table.
+    pub(crate) dev_deps: bool,
 }
 
 impl Suite {
@@ -780,6 +796,7 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         strip_lines,
         strip_line_prefixes,
         keep_foreign_span_bodies: raw.keep_foreign_span_bodies.unwrap_or(false),
+        inherited: Default::default(),
     })
 }
 
@@ -800,6 +817,10 @@ fn finalize_named_suite(
     let name = raw.name.unwrap_or_default();
     validate_named_suite_name(index, &name)?;
 
+    let inherited = InheritedKeys {
+        extern_crates: raw.extern_crates.is_none(),
+        dev_deps: raw.dev_deps.is_none(),
+    };
     let extern_crates = raw
         .extern_crates
         .unwrap_or_else(|| default_suite.extern_crates.clone());
@@ -926,6 +947,7 @@ fn finalize_named_suite(
         strip_lines,
         strip_line_prefixes,
         keep_foreign_span_bodies: raw.keep_foreign_span_bodies.unwrap_or(false),
+        inherited,
     })
 }
 

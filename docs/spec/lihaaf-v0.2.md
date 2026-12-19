@@ -323,11 +323,13 @@ features = ["testing"]
 edition = "2021"
 
 # DEFAULT: []. Extra crates beyond extern_crates that fixtures import
-# directly (e.g., serde, serde_json). Resolved against the dependency
-# graph Cargo reports for the suite build (Section 5.3) and forwarded as
-# `--extern` flags. An entry the graph does not contain, or that matches
-# several versions, is CONFIG_INVALID; `name@version` (for example
-# "rand_core@0.6") picks one of several versions.
+# directly (e.g., serde, serde_json), named by library name, package
+# name, or the dependency key in Cargo.toml (a renamed dependency's
+# key). Resolved against the dependency graph Cargo reports for the
+# suite build (Section 5.3) and forwarded as `--extern` flags. An entry
+# the graph does not contain, or that matches several versions, is
+# CONFIG_INVALID; `name@version` (for example "rand_core@0.6") picks
+# one of several versions.
 dev_deps = ["serde", "serde_json"]
 
 # DEFAULT: []. v0.1.0 accepts only ["tests"]. Opts the suite into a
@@ -570,7 +572,16 @@ at session startup with the list of valid names.
   an upstream-watch suite's body-preservation. See §6.6.
 - `extern_crates`, `dev_deps`, `edition`, `compile_fail_marker`,
   `fixture_timeout_secs`, `per_fixture_memory_mb`, and `allow_lints`
-  DO inherit from the default suite when omitted.
+  DO inherit from the default suite when omitted. Because `features`
+  does not, an inherited `extern_crates` / `dev_deps` entry can name a
+  crate the named suite's build never compiles (typically an optional
+  dependency the top-level features enable). That is `CONFIG_INVALID`
+  naming the inheritance, the enabling feature, and the two fixes —
+  give the suite its own list (`dev_deps = []` when it needs none) or
+  enable the feature — rather than a silently skipped entry: skipping
+  would hand that suite's fixtures an unresolved crate whose errors
+  `--bless` could record, and explicit per-suite lists keep what each
+  suite's fixtures see visible in the configuration.
 - The reserved name `default` cannot be claimed by a `[[suite]]` entry.
 - Suite names must contain only `[A-Za-z0-9_-]` (used in filesystem
   paths and on the CLI).
@@ -729,7 +740,14 @@ suite workspace under the suite target dir:
   both `rlib` and `dylib`, and does not receive promoted `dev_deps`;
 - a synthetic collector package depends on the explicit metadata-side
   `dev_deps`, so their rlibs are present for per-fixture `--extern`
-  resolution;
+  resolution. Each `dev_deps` entry names a top-level
+  `[dev-dependencies]` entry by its key or, for a renamed entry, by its
+  package name; the collector copies that entry's spec (renames
+  included), and fixtures import the crate under the name Cargo would
+  give it — the key of a renamed entry, the library name otherwise (so
+  `pkg-a` with `[lib] name = "liba"` is listed as `pkg-a` and imported
+  as `liba`). An entry naming no `[dev-dependencies]` entry is
+  `CONFIG_INVALID` before Cargo runs;
 - path dependencies and selected `{ workspace = true }` dependencies
   that target the dylib crate are rewritten to the staged dylib member,
   preserving one `dylib_crate` identity in the graph;
@@ -1027,21 +1045,45 @@ Where:
   file timestamp. An entry is a crate name, optionally followed by
   `@<version>` (`MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
   `MAJOR.MINOR.PATCH-PRE`, matched like a partial version in a Cargo
-  package id spec). It matches the recorded libraries of that name
-  that fixtures can use: proc macros, and libraries compiled for the
-  target. A library compiled only for the host is a build-time
-  dependency the dylib does not link, so it never matches; when a crate
-  is compiled for both sides (one package built for the dylib and for a
-  proc macro), the target-side copy is therefore the only candidate —
-  the copy the dylib links, so values crossing into the dylib keep
-  their types. The version, when given, keeps only matching packages.
-  Exactly one library must remain: none, several (for example two
-  semver-incompatible versions — the message lists them and suggests
-  `name@version` entries), or a version no library has, are all
-  `CONFIG_INVALID`. Passing nothing, or a guess, would leave fixtures
-  failing on crate-resolution or type errors that `--bless` could
-  record. The dylib crate itself always uses `<managed_dylib_path>` so
-  fixture workers never link the cargo-managed original.
+  package id spec); `-` and `_` are interchangeable. The candidates
+  are the recorded libraries fixtures can use: proc macros, and
+  libraries compiled for the target. A library compiled only for the
+  host is a build-time dependency the dylib does not link, so it is
+  never a candidate; when a crate is compiled for both sides (one
+  package built for the dylib and for a proc macro), the target-side
+  copy is therefore the only candidate — the copy the dylib links, so
+  values crossing into the dylib keep their types. The name is tried,
+  in order, as:
+  1. the key of a dependency the suite build compiles (a
+     `[dependencies]` entry of the dylib package, or for a
+     `build_targets = ["tests"]` suite a top-level `[dev-dependencies]`
+     entry of the package holding the configuration), read with
+     `cargo metadata --no-deps`. Fixtures receive that package's library
+     under the key, as Cargo passes it to the declaring crate: a
+     renamed dependency (`alias = { package = "realpkg" }`) becomes
+     `--extern alias=<librealpkg>`. A declared key whose package Cargo
+     did not build is an error naming why — an optional dependency the
+     suite's features leave off, or a dependency declared for another
+     platform — rather than a match on some other library of that name;
+  2. a library name (`md5`);
+  3. a package name (`md-5`), passed under the library's name.
+
+  The version, when given, keeps only matching packages. Exactly one
+  library must remain: none, several (for example two
+  semver-incompatible versions — the message lists them in version
+  order and suggests `name@version` entries), or a version no library
+  has, are all `CONFIG_INVALID`, and so are two entries passing
+  different libraries under one name. Passing nothing, or a guess,
+  would leave fixtures failing on crate-resolution or type errors that
+  `--bless` could record. An entry that matches nothing is explained
+  from the declarations: a crate built only for the host, a
+  `[dev-dependencies]` or `[build-dependencies]` entry the suite build
+  does not link, a dependency of the configuration's package rather
+  than the dylib's, or no declaration at all — and when the entry came
+  to a named suite by inheritance (Section 3.6), the message says so
+  and how to give the suite its own list. The dylib crate itself always
+  uses `<managed_dylib_path>` so fixture workers never link the
+  cargo-managed original.
 - The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the fixture
   dependency directory (the managed dylib and every Rust `dylib`
   dependency) and the sysroot's library directory for the host triple

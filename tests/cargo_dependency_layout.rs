@@ -394,6 +394,239 @@ fn dylib_extension() -> &'static str {
     }
 }
 
+/// A dependency renamed in `Cargo.toml` (`alias = { package = "realpkg" }`)
+/// is listed by its key and reaches fixtures under it, as Cargo would
+/// pass it.
+#[test]
+fn renamed_dependency_reaches_fixtures_under_its_key() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+alias = { package = "realpkg", path = "realpkg" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["alias"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub use alias::R;");
+    write_marker_package(root, "realpkg", "realpkg");
+    write(root, "realpkg/src/lib.rs", "pub struct R;");
+    write(
+        root,
+        "fixtures/compile_pass/uses_alias.rs",
+        "fn main() { let _: consumer::R = alias::R; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// In a `build_targets = ["tests"]` suite, a dev-dependency whose library
+/// name differs from its package name (`pkg-a` with `[lib] name = "liba"`)
+/// is listed by its key and imported by fixtures as `liba`; listing the
+/// library name gets a precise hint.
+#[test]
+fn staged_dev_dep_is_listed_by_key_and_imported_by_library_name() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |dev_dep: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+pkg-a = {{ path = "pkg-a" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["{dev_dep}"]
+build_targets = ["tests"]
+fixture_dirs = ["staged"]
+"#
+        )
+    };
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "pkg-a/Cargo.toml",
+        "[package]\nname = 'pkg-a'\nversion = '0.0.0'\nedition = '2021'\n\n[lib]\nname = 'liba'\n",
+    );
+    write(root, "pkg-a/src/lib.rs", "pub struct A;");
+    write(
+        root,
+        "staged/uses_liba.rs",
+        "fn main() { let _ = (consumer::Marker, liba::A); }",
+    );
+
+    write(root, "Cargo.toml", &manifest("pkg-a"));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+
+    write(root, "Cargo.toml", &manifest("liba"));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("`liba` is the library of the [dev-dependencies] entry `pkg-a`"),
+        "{stderr}"
+    );
+}
+
+/// A named suite that inherits `dev_deps` naming an optional dependency
+/// its own (non-inherited) features leave off is CONFIG_INVALID, and the
+/// message names the inheritance, the feature, and both fixes. Skipping
+/// the entry would hand that suite's fixtures an unresolved crate whose
+/// errors `--bless` could record.
+#[test]
+fn inherited_entry_for_an_unbuilt_optional_dependency_is_explained() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-extra = ["dep:extra"]
+
+[dependencies]
+extra = { path = "extra", optional = true }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+features = ["with-extra"]
+dev_deps = ["extra"]
+fixture_dirs = ["fixtures/default"]
+
+[[package.metadata.lihaaf.suite]]
+name = "lean"
+fixture_dirs = ["fixtures/lean"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write_marker_package(root, "extra", "extra");
+    write(
+        root,
+        "fixtures/default/uses_extra.rs",
+        "fn main() { let _ = (consumer::Marker, extra::Marker); }",
+    );
+    write(
+        root,
+        "fixtures/lean/plain.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    for expected in [
+        "suite \"lean\": dev_deps entry \"extra\" does not resolve",
+        "`extra` is an optional dependency of `consumer`",
+        "feature `with-extra`",
+        "inherits the top-level [package.metadata.lihaaf] list",
+        "dev_deps = []",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+
+    // Following the fix: the suite gets its own list.
+    let fixed = fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap()
+        .replace(
+            "fixture_dirs = [\"fixtures/lean\"]",
+            "fixture_dirs = [\"fixtures/lean\"]\ndev_deps = []",
+        );
+    write(root, "Cargo.toml", &fixed);
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+}
+
+/// A dependency declared only for another platform is not built here;
+/// the error names the platform table and the host.
+#[cfg(not(windows))]
+#[test]
+fn platform_specific_dependency_for_another_host_is_explained() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[target.'cfg(windows)'.dependencies]
+winonly = { path = "winonly" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["winonly"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write_marker_package(root, "winonly", "winonly");
+    write(
+        root,
+        "fixtures/compile_pass/plain.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("declared in [target.'cfg(windows)'.dependencies] of `consumer`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("did not build it for this host"),
+        "{stderr}"
+    );
+}
+
 /// A `dev_deps` entry the build graph does not contain stops the session
 /// with CONFIG_INVALID before any fixture runs, instead of handing
 /// fixtures a crate-resolution error to compare or bless.
@@ -431,7 +664,7 @@ fixture_dirs = ["fixtures/compile_fail"]
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(64), "{stderr}");
     assert!(
-        stderr.contains("dev_deps entry \"absent\" matches no library"),
+        stderr.contains("dev_deps entry \"absent\" does not resolve: no dependency of `consumer` is named `absent`"),
         "{stderr}"
     );
     assert!(

@@ -157,7 +157,12 @@ impl WorkerContext {
                     .unwrap_or_else(|_| entry.replace('-', "_"))
             });
         let provided_crates = std::iter::once(dylib_extern_name.to_string())
-            .chain(dependencies.externs.iter().map(|e| e.name.clone()))
+            .chain(
+                dependencies
+                    .externs
+                    .iter()
+                    .flat_map(|e| [e.name.clone(), e.crate_name.clone()]),
+            )
             .chain(requested)
             .collect();
         let norm_ctx = norm_ctx
@@ -2225,6 +2230,7 @@ plain text line
             strip_lines: vec![],
             strip_line_prefixes: vec![],
             keep_foreign_span_bodies: keep,
+            inherited: Default::default(),
         }
     }
 
@@ -2814,6 +2820,7 @@ plain text line
             dependency_dir: Some(PathBuf::from("/t/lihaaf/deps")),
             externs: vec![crate::dylib::ResolvedExtern {
                 name: "leaf".into(),
+                crate_name: "leaf".into(),
                 path: PathBuf::from("/t/lihaaf/deps/libleaf-1.rlib"),
             }],
         };

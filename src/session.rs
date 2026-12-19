@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::Cli;
 use crate::config::{self, Config, Suite};
+use crate::declarations;
 use crate::discovery;
 use crate::dylib;
 use crate::error::{Error, Outcome};
@@ -364,12 +365,29 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
     // adopter cannot otherwise see.
     let dependency_dir = dylib::fixture_dependency_dir(workspace_target, &suite.name);
     let managed_path = dylib::managed_dylib_path(&dependency_dir, &build_out.cargo_dylib_path);
-    let resolved = build_out.dependencies.fixture_dependencies(
-        &config.dylib_crate,
-        suite,
-        &dependency_dir,
-        managed_path.file_name().unwrap_or_default(),
-    )?;
+    // Dependency declarations are only needed to resolve entries beyond
+    // the dylib crate itself (renamed dependencies, precise errors).
+    let requests_crates = suite.extern_crates.len() > 1 || !suite.dev_deps.is_empty();
+    let declarations = if requests_crates {
+        Some(declarations::load(
+            manifest_path,
+            &config.dylib_crate,
+            build_out.dylib_manifest_path.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let resolved =
+        build_out
+            .dependencies
+            .fixture_dependencies(&dylib::FixtureDependencyRequest {
+                dylib_crate: &config.dylib_crate,
+                suite,
+                declarations: declarations.as_ref(),
+                host_triple: &toolchain.host,
+                dir: &dependency_dir,
+                managed_file_name: managed_path.file_name().unwrap_or_default(),
+            })?;
     for warning in &resolved.warnings {
         eprintln!("lihaaf: warning: {warning}");
     }
@@ -932,6 +950,7 @@ mod tests {
             strip_lines: vec![],
             strip_line_prefixes: vec![],
             keep_foreign_span_bodies: false,
+            inherited: Default::default(),
         }
     }
 

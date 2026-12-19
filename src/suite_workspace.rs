@@ -489,6 +489,18 @@ impl SynthesisContext {
     }
 }
 
+/// The collector's `[dependencies]`: the top-level `[dev-dependencies]`
+/// entries of the configuration's package that `suite.dev_deps` names,
+/// copied with their specs (renames included) and path dependencies
+/// staged.
+///
+/// A `dev_deps` entry names a `[dev-dependencies]` entry by its key or,
+/// for a renamed entry (`alias = { package = "realpkg" }`), by its
+/// package name; a `@<version>` suffix only matters later, when the
+/// built library is chosen. Fixtures then receive the crate under the
+/// name Cargo would give it (the key of a renamed entry, the library name
+/// otherwise), so a package whose library name differs (`pkg-a` with
+/// `[lib] name = "liba"`) is listed as `pkg-a` and imported as `liba`.
 fn collector_dependencies(
     suite: &Suite,
     metadata: &ManifestDoc,
@@ -502,32 +514,146 @@ fn collector_dependencies(
         .unwrap_or_default();
     let mut out = toml::value::Table::new();
 
-    for dep in &suite.dev_deps {
-        let Some(mut spec) = dev_deps.get(dep).cloned() else {
-            if target_specific_dev_dep_exists(&metadata.table, dep) {
-                return Err(config_invalid(format!(
-                    "dev_dep `{dep}` exists only in target-specific dev-dependencies; \
-                     staged suite workspaces support only top-level [dev-dependencies]."
-                )));
-            }
-            return Err(config_invalid(format!(
-                "dev_dep `{dep}` is missing from top-level [dev-dependencies] in `{}`.",
-                metadata.path.display()
-            )));
+    for entry in &suite.dev_deps {
+        let name = crate::config::CrateSpec::parse(entry)
+            .map(|spec| spec.name)
+            .map_err(|reason| {
+                config_invalid(format!(
+                    "suite \"{}\": dev_deps entry \"{entry}\" is not a crate name with an \
+                     optional `@<version>`: {reason}.",
+                    suite.name
+                ))
+            })?;
+        let Some((key, mut spec)) = find_dev_dependency(&dev_deps, &name) else {
+            return Err(missing_dev_dependency(
+                suite, entry, &name, metadata, &dev_deps, ctx,
+            ));
         };
+        if out.contains_key(&key) {
+            continue;
+        }
 
-        reject_renamed_or_optional_dev_dep(dep, &spec)?;
+        reject_optional_dev_dep(&key, &spec)?;
         ctx.rewrite_dependency_value(
-            dep,
+            &key,
             &mut spec,
             &metadata.dir,
             &ctx.workspace_dir.join("collector"),
             CurrentPackage::Other,
         )?;
-        out.insert(dep.clone(), spec);
+        out.insert(key, spec);
     }
 
     Ok(out)
+}
+
+/// The `[dev-dependencies]` entry `name` refers to — by key (`-` and `_`
+/// interchangeable), or by the `package` of a renamed entry — with its
+/// key.
+fn find_dev_dependency(dev_deps: &toml::value::Table, name: &str) -> Option<(String, toml::Value)> {
+    let normalized = name.replace('-', "_");
+    let by_key = dev_deps
+        .iter()
+        .find(|(key, _)| key.as_str() == name)
+        .or_else(|| {
+            dev_deps
+                .iter()
+                .find(|(key, _)| key.replace('-', "_") == normalized)
+        });
+    let by_package = || {
+        dev_deps.iter().find(|(_, spec)| {
+            spec.get("package")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|package| package.replace('-', "_") == normalized)
+        })
+    };
+    by_key
+        .or_else(by_package)
+        .map(|(key, spec)| (key.clone(), spec.clone()))
+}
+
+/// The `CONFIG_INVALID` error for a `dev_deps` entry that names no
+/// top-level `[dev-dependencies]` entry, with the most specific fix.
+fn missing_dev_dependency(
+    suite: &Suite,
+    entry: &str,
+    name: &str,
+    metadata: &ManifestDoc,
+    dev_deps: &toml::value::Table,
+    ctx: &SynthesisContext,
+) -> Error {
+    let why = "Why this matters: with build_targets = [\"tests\"], lihaaf builds exactly the \
+               [dev-dependencies] entries dev_deps names, so each entry must name one — by its \
+               key, or by the package name of a renamed entry.";
+    if target_specific_dev_dep_exists(&metadata.table, name) {
+        return config_invalid(format!(
+            "suite \"{suite_name}\": dev_deps entry \"{entry}\" exists only in target-specific \
+             dev-dependencies of `{manifest}`; staged suite workspaces build only top-level \
+             [dev-dependencies].\n{why}\n\
+             Fix: declare it in the top-level [dev-dependencies] table, or remove the entry.",
+            suite_name = suite.name,
+            manifest = metadata.path.display(),
+        ));
+    }
+    let fix = match library_owner(dev_deps, name, metadata, ctx) {
+        Some(key) => format!(
+            "Fix: `{name}` is the library of the [dev-dependencies] entry `{key}`; list \"{key}\" \
+             instead (fixtures still import it as `{library}`).",
+            library = name.replace('-', "_"),
+        ),
+        None if dev_deps.is_empty() => {
+            "Fix: declare the crate in [dev-dependencies], or remove the entry.".to_string()
+        }
+        None => format!(
+            "Fix: list one of the [dev-dependencies] keys ({keys}), declare the crate in \
+             [dev-dependencies], or remove the entry.",
+            keys = dev_deps
+                .keys()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    };
+    config_invalid(format!(
+        "suite \"{suite_name}\": dev_deps entry \"{entry}\" names no top-level \
+         [dev-dependencies] entry of `{manifest}`.\n{why}\n{fix}",
+        suite_name = suite.name,
+        manifest = metadata.path.display(),
+    ))
+}
+
+/// The key of the path `[dev-dependencies]` entry (direct or through
+/// `{ workspace = true }`) whose library is named `name`, if any. Only
+/// path dependencies can be checked before Cargo runs; a manifest that
+/// cannot be read here just yields no suggestion, since this only
+/// sharpens an error that is reported either way.
+fn library_owner(
+    dev_deps: &toml::value::Table,
+    name: &str,
+    metadata: &ManifestDoc,
+    ctx: &SynthesisContext,
+) -> Option<String> {
+    let normalized = name.replace('-', "_");
+    dev_deps.iter().find_map(|(key, spec)| {
+        let path = match spec.get("path").and_then(toml::Value::as_str) {
+            Some(path) => absolutize_path(&metadata.dir, Path::new(path)),
+            None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+                let path = ctx.workspace_dependencies.get(key)?.get("path")?.as_str()?;
+                absolutize_path(&ctx.workspace_dir, Path::new(path))
+            }
+            None => return None,
+        };
+        let manifest = read_manifest(&path.join("Cargo.toml")).ok()?;
+        let library = manifest
+            .table
+            .get("lib")
+            .and_then(|lib| lib.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| package_name(&manifest).ok())?
+            .replace('-', "_");
+        (library == normalized).then(|| key.clone())
+    })
 }
 
 fn collector_manifest_table(dependencies: toml::value::Table) -> toml::value::Table {
@@ -756,20 +882,14 @@ fn workspace_members(ctx: &SynthesisContext) -> Vec<toml::Value> {
     members
 }
 
-fn reject_renamed_or_optional_dev_dep(dep: &str, spec: &toml::Value) -> Result<(), Error> {
-    let Some(table) = spec.as_table() else {
-        return Ok(());
-    };
-    if table.contains_key("package") {
+/// Cargo itself rejects `optional = true` in `[dev-dependencies]`; this
+/// names the entry before Cargo's less specific error does.
+fn reject_optional_dev_dep(key: &str, spec: &toml::Value) -> Result<(), Error> {
+    if spec.get("optional").and_then(toml::Value::as_bool) == Some(true) {
         return Err(config_invalid(format!(
-            "dev_dep `{dep}` uses `package = ...`; renamed collector dependencies need extern \
-             alias support and are not implemented in v0.1.0."
-        )));
-    }
-    if table.get("optional").and_then(toml::Value::as_bool) == Some(true) {
-        return Err(config_invalid(format!(
-            "dev_dep `{dep}` is optional; collector feature-forcing semantics are not \
-             implemented in v0.1.0."
+            "the [dev-dependencies] entry `{key}` is marked `optional = true`, which Cargo does \
+             not support for dev-dependencies.\n\
+             Fix: remove `optional = true` from `{key}`."
         )));
     }
     Ok(())
@@ -1218,6 +1338,7 @@ mod tests {
             strip_lines: Vec::new(),
             strip_line_prefixes: Vec::new(),
             keep_foreign_span_bodies: false,
+            inherited: Default::default(),
         }
     }
 
@@ -1381,7 +1502,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dev-dependencies]
-renamed = { package = "actual", version = "1" }
+present = "1"
 optional_dep = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -1392,25 +1513,92 @@ target_only = "1"
 
         let missing =
             synthesize_workspace("core", &suite(&["missing"]), &manifest, tmp.path()).unwrap_err();
-        assert!(config_invalid_message(missing).contains("missing"));
+        let missing_msg = config_invalid_message(missing);
+        assert!(
+            missing_msg
+                .contains("dev_deps entry \"missing\" names no top-level [dev-dependencies]"),
+            "{missing_msg}"
+        );
+        assert!(
+            missing_msg.contains("`present`"),
+            "lists the keys: {missing_msg}"
+        );
 
         let target_only =
             synthesize_workspace("core", &suite(&["target_only"]), &manifest, tmp.path())
                 .unwrap_err();
         assert!(config_invalid_message(target_only).contains("target-specific"));
 
-        let renamed =
-            synthesize_workspace("core", &suite(&["renamed"]), &manifest, tmp.path()).unwrap_err();
-        let renamed_msg = config_invalid_message(renamed);
-        assert!(renamed_msg.contains("renamed"));
-        assert!(renamed_msg.contains("package"));
-
         let optional =
             synthesize_workspace("core", &suite(&["optional_dep"]), &manifest, tmp.path())
                 .unwrap_err();
         let optional_msg = config_invalid_message(optional);
-        assert!(optional_msg.contains("optional_dep"));
-        assert!(optional_msg.contains("optional"));
+        assert!(optional_msg.contains("`optional_dep`"), "{optional_msg}");
+        assert!(
+            optional_msg.contains("Cargo does not support for dev-dependencies"),
+            "{optional_msg}"
+        );
+    }
+
+    /// A package whose library name differs from its name and key is
+    /// listed by key (or package name); a renamed entry by key or by
+    /// package. The collector copies each spec once, under its key.
+    #[test]
+    fn dev_deps_name_entries_by_key_or_package() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest = tmp.path().join("Cargo.toml");
+        write(
+            &manifest,
+            r#"
+[package]
+name = "core"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+pkg-a = { path = "pkg-a" }
+alias = { package = "realpkg", version = "1" }
+"#,
+        );
+        write(&tmp.path().join("src/lib.rs"), "");
+        write(
+            &tmp.path().join("pkg-a/Cargo.toml"),
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"liba\"\n",
+        );
+        write(&tmp.path().join("pkg-a/src/lib.rs"), "");
+
+        let out = synthesize_workspace(
+            "core",
+            &suite(&["pkg-a", "pkg_a@0.1", "alias", "realpkg"]),
+            &manifest,
+            tmp.path(),
+        )
+        .expect("synthesis succeeds");
+        let collector = read_toml(&out.collector_manifest);
+        let deps = table(&collector, "dependencies");
+        assert_eq!(
+            deps.keys().cloned().collect::<Vec<_>>(),
+            ["alias", "pkg-a"],
+            "{collector:#?}"
+        );
+        assert_eq!(
+            dep_table(&collector, "dependencies", "alias")
+                .get("package")
+                .and_then(toml::Value::as_str),
+            Some("realpkg"),
+            "the rename is kept"
+        );
+
+        // The library name of a path dev-dependency gets a precise hint.
+        let err =
+            synthesize_workspace("core", &suite(&["liba"]), &manifest, tmp.path()).unwrap_err();
+        let message = config_invalid_message(err);
+        assert!(
+            message.contains(
+                "`liba` is the library of the [dev-dependencies] entry `pkg-a`; list \"pkg-a\""
+            ),
+            "{message}"
+        );
     }
 
     #[test]

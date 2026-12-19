@@ -46,6 +46,21 @@ existing setup.
   settings (the adopter's own builds are unaffected), Cargo applies
   `RUSTFLAGS` only to the crates the dylib links — not to proc macros or
   build scripts — and `-Zbuild-std` is not supported.
+- **Unresolvable `extern_crates` / `dev_deps` entries are `CONFIG_INVALID`.**
+  0.2 skipped an entry with no library in the suite's build graph, leaving
+  fixtures to fail on an unresolved crate whose errors `--bless` could record.
+  The error now names the entry and the actual cause, read from the build graph
+  and `cargo metadata`: an optional dependency the suite's features leave off, a
+  dependency declared for another platform, a `[dev-dependencies]` or
+  `[build-dependencies]` entry the suite build does not link, a dependency of the
+  configuration's package rather than the dylib's, a crate built only for proc
+  macros, or no declaration at all.
+- **Named suites no longer drop inherited entries they cannot build.** A named
+  suite that omits `dev_deps` / `extern_crates` inherits the top-level list, but
+  not the top-level `features`; an inherited entry for, say, an optional
+  dependency only the top-level features enable is now `CONFIG_INVALID` naming
+  the inheritance. Give such a suite its own list (`dev_deps = []` when it needs
+  none) or enable the feature in its `features`.
 - **Ambiguous `extern_crates` / `dev_deps` entries are rejected.** An entry
   that matches several libraries — typically two semver-incompatible versions
   of one crate — is `CONFIG_INVALID`, listing the versions. Name one with
@@ -111,6 +126,16 @@ existing setup.
 
 ### Added
 
+- **Package names and dependency keys in `extern_crates` and `dev_deps`.** An
+  entry may name a crate by library name (`md5`), package name (`md-5`), or the
+  key it is declared under in `Cargo.toml`. A renamed dependency
+  (`alias = { package = "realpkg" }`) is listed as `alias` and reaches fixtures
+  as `--extern alias=...`, the name Cargo gives it. In a
+  `build_targets = ["tests"]` suite, entries name `[dev-dependencies]` entries
+  by key or, for a renamed entry, by package name, and renamed entries are now
+  collected (they used to be rejected); a package whose library is named
+  differently (`pkg-a` with `[lib] name = "liba"`) is listed as `pkg-a` and
+  imported as `liba`.
 - **Version selectors in `extern_crates` and `dev_deps`.** `"name@version"`,
   with a partial version (`MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
   `MAJOR.MINOR.PATCH-PRE`) matched like a Cargo package id spec, picks one of
@@ -136,9 +161,6 @@ existing setup.
 
 ### Changed
 
-- An `extern_crates` or `dev_deps` entry with no library in the suite's build
-  graph is now `CONFIG_INVALID`, naming the entry and the fix. It used to be
-  skipped silently, leaving fixtures to fail on an unresolved crate.
 - **Fixture dependency directory.** Each suite gets one lihaaf-owned
   directory, `target/lihaaf/deps` (named suites: `target/lihaaf/deps-<suite>`),
   holding the managed dylib copy and a hard link to every library a fixture
