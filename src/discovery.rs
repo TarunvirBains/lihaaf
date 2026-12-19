@@ -215,7 +215,7 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
     }
 
     // Sort lexicographically by relative path for deterministic
-    // emission (the policy).
+    // emission.
     fixtures.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
     Ok(fixtures)
@@ -337,7 +337,7 @@ fn bullet_list(items: &[String]) -> String {
         .join("\n")
 }
 
-/// Classify a fixture directory by name. the policy: a fixture is
+/// Classify a fixture directory by name: a fixture is
 /// compile_fail if its enclosing directory name (relative to crate
 /// root) contains the `compile_fail_marker` substring; otherwise
 /// compile_pass.

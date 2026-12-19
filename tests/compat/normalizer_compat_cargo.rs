@@ -83,7 +83,7 @@ fn non_compat_mode_collapses_registry_hash_and_strips_foreign_tail() {
     // Non-compat mode: the literal-prefix substitution rewrites the
     // registry path to $CARGO/registry, then the Class K-fix collapses
     // the volatile `<host>-<16hex>` hash segment to $CARGO_HASH. The
-    // :LINE:COL tail is stripped by D-3a for foreign pointers.
+    // :LINE:COL tail is stripped for foreign pointers.
     let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:3:1\n";
     let out = normalize(input, &ctx_non_compat(), &PathBuf::from("/p/x"));
     assert_eq!(

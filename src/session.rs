@@ -113,7 +113,8 @@ pub struct Report {
 }
 
 impl Report {
-    /// Compute the binary's exit code per the policy (max-severity rule).
+    /// Compute the binary's exit code: the most severe code of the
+    /// verdicts and outcomes (spec §10.3).
     pub fn exit_code(&self) -> ExitCode {
         let mut code = ExitCode::Ok;
         for r in &self.results {
@@ -215,7 +216,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     }
     check_fixture_selection(&selection, &cli.filter)?;
 
-    // List mode short-circuits before the dylib build (the policy).
+    // List mode short-circuits before the dylib build.
     // Multi-suite list mode prints each selected suite's fixtures; the
     // per-suite header is only emitted when more than one suite is
     // selected so single-suite output stays unchanged.
@@ -255,7 +256,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // for its `Drop`.
     let _session_lock = lock::SessionLock::acquire(&workspace_target)?;
 
-    // `--no-cache` (the policy): force a fresh dylib build by removing
+    // `--no-cache`: force a fresh dylib build by removing
     // every per-suite manifest, lihaaf-build target dir, and fixture
     // dependency directory BEFORE any build. Removing across all suites
     // (not just the selected ones) keeps `--no-cache` semantics simple:
@@ -724,7 +725,7 @@ fn build_suite<'a>(
     let manifest_dest = manifest::manifest_path_for_suite(workspace_target, &suite.name);
     manifest_obj.write(&manifest_dest)?;
 
-    // Capture the four policy invariants from per-suite startup state.
+    // Capture the four freshness invariants from per-suite startup state.
     // Re-checked per-fixture inside the worker pool dispatch loop. The
     // snapshot is per-suite because each suite has its own managed dylib
     // (different feature sets produce different SHA-256s).
@@ -778,7 +779,7 @@ fn dispatch_suite(
         );
     }
 
-    // Parallelism cap (the policy). Recomputed per-suite because the
+    // Parallelism cap (spec §5.2). Recomputed per-suite because the
     // RAM cap is derived from the suite's `per_fixture_memory_mb`, which
     // adopters may set higher for a heavier feature set. Each suite gets
     // a fresh dispatch pool, so OOM-driven parallelism reductions do not
@@ -811,7 +812,7 @@ fn dispatch_suite(
         built.freshness_snapshot,
     );
 
-    // Toolchain drift check (the policy) before this suite's fixtures:
+    // Toolchain drift check (spec §4.6) before this suite's fixtures:
     // the captured rustc identity is compared against a fresh capture
     // across the four-field key (release_line, host, commit_hash,
     // sysroot). The rendered Outcome carries the full key for both sides
@@ -860,11 +861,11 @@ fn dispatch_suite(
             // Emit any non-fatal per-fixture warning on a separate line,
             // independent of `--quiet` (a warning that the adopter asked
             // for visibility into shouldn't be hidden by a verdict-only
-            // quiet mode). the policy mandates the LARGE_SNAPSHOT line.
+            // quiet mode), including the LARGE_SNAPSHOT line.
             emit_fixture_warnings(r);
         });
 
-    // the policy: a per-dispatch freshness failure is a session-level
+    // A per-dispatch freshness failure is a session-level
     // hard fail, mapped onto exit code 67 (same as TOOLCHAIN_DRIFT).
     // Every dispatched fixture has a verdict or ended in an environment
     // failure, so the rest never ran.
@@ -1183,11 +1184,11 @@ fn print_per_suite_aggregate(suite: &Suite, results: &[FixtureResult]) {
 }
 
 /// Render any non-fatal warnings attached to a fixture result. Today
-/// this is only `LARGE_SNAPSHOT` (the policy complexity ceiling), but
+/// this is only `LARGE_SNAPSHOT` (the diff complexity ceiling, spec §7.2), but
 /// the emit point is generic so additional warning kinds slot in
 /// without touching the dispatch loop.
 ///
-/// Format pinned by the policy:
+/// The format is fixed:
 /// `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`.
 /// The line is separate from the verdict line and does NOT alter the
 /// fixture's verdict or the session exit code.
@@ -1208,7 +1209,7 @@ fn emit_fixture_warnings(r: &FixtureResult) {
     }
 }
 
-/// Bucketed counts for the policy aggregate line. Captures the four
+/// Bucketed counts for the aggregate line. Captures the four
 /// names the worked example calls out (`ok`, `failed`, `timeout`,
 /// `memory_exhausted`); every other verdict folds into `failed` so the
 /// line stays at four buckets regardless of how exotic a run got.
@@ -1220,14 +1221,14 @@ struct AggregateCounts {
     memory_exhausted: usize,
 }
 
-/// Bucket per-fixture verdicts into the four the policy aggregate names.
+/// Bucket per-fixture verdicts into the four buckets the aggregate line names.
 ///
 /// `Ok` and `Blessed` count as `ok` (verdict-table footnote: "Treated as
 /// OK for exit-code purposes"). `Timeout` and `MemoryExhausted` are
-/// dedicated buckets per the policy. Everything else (`SnapshotDiff`,
+/// dedicated buckets. Everything else (`SnapshotDiff`,
 /// `SnapshotMissing`, `WorkerCrashed`, `MalformedDiagnostic`,
 /// `SnapshotDiffTooLarge`, `ExpectedFailButPassed`,
-/// `ExpectedPassButFailed`) folds into `failed` — the policy worked
+/// `ExpectedPassButFailed`) folds into `failed` — the worked
 /// example's "failed" bucket is the catch-all for "fixture did not pass
 /// for a reason other than timeout or memory_exhausted."
 fn aggregate_counts(results: &[FixtureResult]) -> AggregateCounts {
@@ -1256,7 +1257,7 @@ fn compute_parallelism(cli: &Cli, suite: &Suite) -> usize {
         None => cpu_cap, // honest fallback when the platform doesn't expose RAM
     };
     // `cli.jobs` is guaranteed positive: the clap value parser rejects
-    // `-j 0` per the policy. The platform-derived `cpu_cap` and `ram_cap`
+    // `-j 0`. The platform-derived `cpu_cap` and `ram_cap`
     // both clamp to >= 1 above. No defensive `max(1)` here — policy
     // forbids the silent-zero coercion.
     let cli_cap: usize = cli.jobs.map(|n| n as usize).unwrap_or(cpu_cap);

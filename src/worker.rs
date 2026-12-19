@@ -55,7 +55,7 @@ use crate::verdict::{CleanupFailure, FixtureResult, FixtureWarning, MalformedSou
 pub struct WorkerContext {
     /// Resolved consumer-crate root (parent of Cargo.toml).
     pub crate_root: PathBuf,
-    /// Path to the lihaaf-managed dylib (the policy).
+    /// Path to the lihaaf-managed dylib (spec §4.3).
     pub managed_dylib: PathBuf,
     /// The suite build's dependency graph as each fixture's rustc sees
     /// it: the fixture dependency directory (the only dependency search
@@ -113,7 +113,7 @@ pub struct WorkerContext {
     /// the same one Cargo built the dylib with (see
     /// [`crate::toolchain`]).
     pub rustc: std::ffi::OsString,
-    /// Snapshot of the four the policy invariants captured at session
+    /// Snapshot of the four freshness invariants captured at session
     /// startup. Re-checked before every per-fixture dispatch via
     /// [`crate::freshness::check`]; on drift, [`dispatch_pool`] /
     /// [`dispatch_serial`] short-circuit and bubble back a
@@ -220,7 +220,7 @@ impl WorkerContext {
 /// Result of a worker-pool dispatch.
 ///
 /// Carries the per-fixture results PLUS an optional freshness failure
-/// — if any fixture's per-dispatch the policy check fails, the pool stops
+/// — if any fixture's per-dispatch freshness check fails, the pool stops
 /// dispatching new work, drains the in-flight fixtures, and bubbles
 /// the failure back to [`crate::session::run`] for conversion to a
 /// session-level `Outcome::FreshnessDrift` exit.
@@ -230,7 +230,7 @@ pub struct DispatchOutcome {
     /// Will be a partial set if `freshness_failure` or
     /// `crate_load_failure` is Some.
     pub results: Vec<FixtureResult>,
-    /// `Some` if a per-dispatch the policy invariant drifted; `None` on a
+    /// `Some` if a per-dispatch freshness invariant drifted; `None` on a
     /// clean run.
     pub freshness_failure: Option<FreshnessFailure>,
     /// `Some` if a fixture's rustc could not load a crate lihaaf supplies
@@ -267,9 +267,9 @@ pub struct CrateLoadFailure {
     pub diagnostics: String,
 }
 
-/// Permit pool for the policy dynamic-parallelism rule.
+/// Permit pool for the dynamic-parallelism rule (spec §5.4).
 ///
-/// the policy: "If RSS exceeds `per_fixture_memory_mb`, the worker is
+/// The specification: "If RSS exceeds `per_fixture_memory_mb`, the worker is
 /// terminated … The fixture is marked needs-retry; parallelism is
 /// dynamically reduced (floor: 1); the fixture re-dispatches
 /// serially. If the serial retry also OOMs … the verdict is
@@ -377,7 +377,7 @@ impl ParallelismGate {
         }
     }
 
-    /// Permanently reduce the cap by 1 (floor: 1). the policy: "first
+    /// Permanently reduce the cap by 1 (floor: 1). The specification: "first
     /// OOM, parallelism drops by 1 (floor: 1) for ALL subsequent
     /// dispatches."
     ///
@@ -516,12 +516,12 @@ fn record_lost_verdicts(
 
 /// Run all fixtures serially. Returns one [`FixtureResult`] per
 /// fixture in the input order, plus an optional freshness failure if
-/// the policy per-dispatch check tripped on any fixture (in which
+/// the per-dispatch freshness check tripped on any fixture (in which
 /// case the iteration short-circuits and the result vector is
 /// partial).
 ///
 /// Used both for `-j 1` and as the fallback when parallelism reduces
-/// to 1 mid-session. Serial mode is already at the policy floor;
+/// to 1 mid-session. Serial mode is already at the parallelism floor;
 /// OOM events still observe the retry path inside `run_one` but the
 /// "reduce parallelism by 1" rule is a no-op at the floor. A run that
 /// panics becomes that fixture's `WORKER_CRASHED` verdict, and the
@@ -535,7 +535,7 @@ fn dispatch_serial(
 ) -> DispatchOutcome {
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixtures.len());
     for fx in fixtures {
-        // the policy: re-check the four invariants before each dispatch.
+        // Re-check the four freshness invariants before each dispatch.
         if let Err(failure) = freshness::check(&ctx.freshness_snapshot) {
             return DispatchOutcome {
                 results,
@@ -570,9 +570,9 @@ fn dispatch_serial(
 /// Run all fixtures in a worker pool of up to `parallelism` threads.
 /// Verdicts emit in completion order via `progress`; the returned vec
 /// is sorted lexicographically by `relative_path` for the deterministic
-/// final report (the policy).
+/// final report.
 ///
-/// Each worker thread re-checks the four the policy invariants
+/// Each worker thread re-checks the four freshness invariants
 /// (existence / mtime / SHA-256 / rustc release) before pulling its
 /// next fixture from the queue. On the first detected failure, the
 /// failure is recorded into a shared `Mutex<Option<FreshnessFailure>>`
@@ -592,11 +592,11 @@ fn dispatch_serial(
 /// result (see [`record_lost_verdicts`]), whether or not dispatch stopped
 /// early.
 ///
-/// the policy dynamic-parallelism reduction: the pool is governed by an
+/// Dynamic-parallelism reduction (spec §5.4): the pool is governed by an
 /// internal permit gate. On every harness-attributed OOM kill (the
 /// worker observes a harness-initiated kill on the initial attempt —
 /// NOT external OS OOMkills, which surface as `WORKER_CRASHED` per
-/// the policy attribution heuristic), the gate's cap drops by 1
+/// the OOM-attribution heuristic), the gate's cap drops by 1
 /// permanently (floor: 1). Subsequent dispatches across all workers
 /// run at the reduced cap. The reduction is on the FIRST OOM, not
 /// the double-OOM `MEMORY_EXHAUSTED` case — this matches
@@ -658,7 +658,7 @@ fn dispatch_pool_with(
                 let Some(_permit) = g.acquire() else {
                     break;
                 };
-                // the policy: re-check before pulling. If a peer worker
+                // Re-check before pulling. If a peer worker
                 // already recorded a failure, exit promptly without
                 // pulling more work.
                 if lock(&ff).is_some() || lock(&clf).is_some() {
@@ -679,7 +679,7 @@ fn dispatch_pool_with(
                 };
                 lock(&d).push(fx.relative_path.clone());
                 let outcome = run_guarded(&*r, &fx, &c);
-                // the policy: every harness-attributed OOM
+                // Every harness-attributed OOM
                 // event reduces the cap by 1, on every
                 // subsequent dispatch across all workers.
                 if outcome.harness_oom_observed {
@@ -753,12 +753,12 @@ fn dispatch_pool_with(
 struct RunOneOutcome {
     completion: RunCompletion,
     /// True iff the harness initiated an OOM kill on this fixture (on
-    /// either the initial attempt or the serial retry). the policy
+    /// either the initial attempt or the serial retry). The specification
     /// requires parallelism to drop by 1 (floor: 1) on EVERY OOM-
     /// attributed kill, not just on `MEMORY_EXHAUSTED` (the "double
     /// OOM" case). External kills (OS OOMkiller, signal from outside,
     /// etc.) do NOT set this flag — they surface as `WORKER_CRASHED`
-    /// per the OOM-attribution heuristic in the policy.
+    /// per the OOM-attribution heuristic (spec §5.4).
     harness_oom_observed: bool,
 }
 
@@ -813,7 +813,7 @@ struct EnvironmentFailure {
 
 /// Run one fixture: spawn rustc, monitor RSS + timeout, capture
 /// stderr, classify, normalize, diff, optionally bless. Cleanup is
-/// unconditional (the policy) unless `keep_output` is set.
+/// unconditional unless `keep_output` is set.
 fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
     let started = Instant::now();
     let workdir = fixture_workdir(&ctx.session_temp, fx);
@@ -836,13 +836,13 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
     let outcome = spawn_and_monitor(fx, ctx, &workdir, false);
     let (final_kind, harness_oom_observed) = match outcome.kind {
         MonitorKind::HarnessKilledMemory => {
-            // the policy first OOM. The OOM observation is reported
+            // First OOM. The OOM observation is reported
             // regardless of how the retry ends, so the dispatch loop
             // reduces parallelism whether the retry succeeds, fails, or
             // double-OOMs. The reduction is on the first OOM, not the
             // double-OOM case.
             //
-            // Per the policy, retry serially once before declaring
+            // Retry serially once before declaring
             // MEMORY_EXHAUSTED. The workdir reset is best-effort: a
             // leftover file from the killed attempt cannot change the
             // retry's verdict, and a missing workdir makes rustc's own
@@ -873,7 +873,7 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
         }
     };
 
-    // Cleanup. Per the policy + cleanup-failure policy.
+    // Cleanup, with the cleanup-failure policy (spec §5.3).
     let cleanup_failure = if ctx.keep_output {
         None
     } else {
@@ -1204,10 +1204,10 @@ fn fixture_workdir(session_temp: &Path, fx: &Fixture) -> PathBuf {
 ///
 /// The warning (currently only `LARGE_SNAPSHOT`) rides alongside the
 /// verdict — it does not change the exit-code aggregation. See
-/// the policy complexity ceiling for the soft / hard thresholds.
+/// the diff complexity ceiling (spec §7.2) for the soft / hard thresholds.
 ///
 /// UTF-8 validation is performed here, exactly once, on the raw
-/// rustc-emitted bytes. the policy ("Non-UTF-8 / binary-content
+/// rustc-emitted bytes. The specification ("Non-UTF-8 / binary-content
 /// handling"): any byte sequence that fails UTF-8 validation surfaces
 /// as `MALFORMED_DIAGNOSTIC` with the precise byte offset of the first
 /// invalid byte (returned by [`std::str::Utf8Error::valid_up_to`]).
@@ -1219,7 +1219,7 @@ fn classify_exit(
     ok: bool,
     stderr_bytes: &[u8],
 ) -> Classification {
-    // the policy: a non-UTF-8 byte in rustc's diagnostic stream IS the
+    // A non-UTF-8 byte in rustc's diagnostic stream IS the
     // verdict. Silently substituting replacement characters and
     // continuing is refused — that would erase the signal adopters
     // need to debug whatever produced the bad bytes.
@@ -1251,7 +1251,7 @@ fn classify_exit(
                     let result = crate::diff::unified_diff(&expected, &normalized);
                     // Capture LARGE_SNAPSHOT before consuming the
                     // result via diff_to_verdict — the `warn` flag is
-                    // the only place this the policy condition surfaces.
+                    // the only place this condition surfaces.
                     let warning = match &result {
                         crate::diff::DiffResult::Diff { warn: true, .. } => {
                             Some(FixtureWarning::LargeSnapshot {
@@ -1375,7 +1375,7 @@ struct MonitorOutcome {
 
 enum MonitorKind {
     /// rustc finished. `stderr` is the raw bytes — UTF-8 validation is
-    /// the caller's responsibility. the policy mandates that any
+    /// the caller's responsibility. Any
     /// non-UTF-8 sequence in the diagnostic stream surfaces as a
     /// `MALFORMED_DIAGNOSTIC` verdict with the precise byte offset of
     /// the first invalid byte; lossy decoding here would erase that
@@ -1614,7 +1614,7 @@ fn spawn_and_monitor(
                 // rustc returns 1 for compilation errors, 101 for ICEs.
                 // Everything except a signal-kill is treated as a normal
                 // exit; a signal-kill (when not harness-initiated) is
-                // crash territory per the policy.
+                // crash territory (spec §5.5).
                 #[cfg(unix)]
                 let signal = std::os::unix::process::ExitStatusExt::signal(&status);
                 #[cfg(not(unix))]
@@ -1711,8 +1711,8 @@ fn terminate(child: &mut Child) {
 /// Send a signal to a Unix process via `libc::kill`.
 ///
 /// Wrapper kept for call-site clarity — the signal numbers (SIGTERM=15
-/// at the call site above) stay close to the policy termination
-/// contract rather than scattering `libc::SIGTERM` across the module.
+/// at the call site above) stay close to the termination
+/// contract (spec §5.4) rather than scattering `libc::SIGTERM` across the module.
 #[cfg(unix)]
 unsafe fn libc_kill(pid: i32, sig: i32) {
     unsafe { libc::kill(pid, sig) };
@@ -2367,7 +2367,7 @@ plain text line
 
     #[test]
     fn classify_exit_emits_malformed_diagnostic_with_correct_offset() {
-        // the policy: a non-UTF-8 byte in rustc's stderr surfaces as
+        // A non-UTF-8 byte in rustc's stderr surfaces as
         // MALFORMED_DIAGNOSTIC with the precise byte offset of the
         // first invalid byte. A minimal WorkerContext is constructed
         // (no rustc spawn — classify_exit is pure given its inputs)

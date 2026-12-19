@@ -1,9 +1,9 @@
-//! Toolchain capture (the policy stage 2).
+//! Toolchain capture (stage 2 of a session, spec §4.1).
 //!
 //! `rustc --version --verbose` produces a multi-line text block, parsed
 //! into a [`Toolchain`] struct; the parsed scalars
 //! `(release_line, host, commit_hash, sysroot)` form the drift-detection
-//! key for the policy. Any single dimension changing trips the hard-fail.
+//! key (spec §4.6). Any single dimension changing trips the hard-fail.
 //!
 //! ## Sample output
 //!
@@ -48,7 +48,7 @@
 //!
 //! ## Why parse, not just stash the raw output
 //!
-//! The drift check (the policy) compares each of the four key scalars
+//! The drift check compares each of the four key scalars
 //! independently, not the full raw block. Parsing once at startup and
 //! re-running rustc per dispatch lets `matches` compare four `String`
 //! / `PathBuf` equalities rather than normalizing whole multi-line
@@ -68,7 +68,7 @@ use crate::error::Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolchain {
     /// First line verbatim (`rustc 1.95.0 (...)`). The drift-detection
-    /// key — the policy compares this line.
+    /// key — the drift check compares this line.
     pub release_line: String,
     /// `release: 1.95.0` parsed value.
     pub release: String,

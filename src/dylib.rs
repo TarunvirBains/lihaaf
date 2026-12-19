@@ -3,16 +3,16 @@
 //!
 //! ## Implementer choices recorded here
 //!
-//! - **Cargo invocation** (the policy — "implementer chooses the specific
-//!   cargo subcommand"): `cargo rustc -p <crate> --lib --release
+//! - **Cargo invocation**: `cargo rustc -p <crate> --lib --release
 //!   --crate-type=dylib --target <host> --message-format=json` with
 //!   `-C prefer-dynamic` added to the compiler flags Cargo resolves,
-//!   wherever it reads them from (see [`crate::cargo_probe`]). Validated end-to-end by the
-//!   inventory-on-dylib spike (verdict `GO_NATIVE`; the policy).
+//!   wherever it reads them from (see [`crate::cargo_probe`]).
 //!   `cargo rustc` is the only subcommand whose `--crate-type=dylib`
 //!   flag overrides the consumer's `[lib]` declaration without
-//!   modifying its `Cargo.toml`. The `prefer-dynamic` flag is required
-//!   for compile-time-link consumers per the spike's findings.
+//!   modifying its `Cargo.toml`. `-C prefer-dynamic` makes the dylib link
+//!   the standard library dynamically, as the fixtures that link the
+//!   dylib do; with a statically linked one in the dylib, a fixture would
+//!   see the standard library twice.
 //!
 //! - **Explicit host target and private build directory**: every suite
 //!   build passes `--target <host triple>` (the host `rustc -vV`
@@ -29,8 +29,7 @@
 //!   the explicit `--target` likewise overrides an adopter's
 //!   `build.target`. See [`BuildLayout`].
 //!
-//! - **File copy primitive** (the policy — "implementer chooses the file-copy
-//!   primitive"): `std::fs::copy` for the managed dylib. POSIX semantics
+//! - **File copy primitive**: `std::fs::copy` for the managed dylib. POSIX semantics
 //!   on Linux/macOS, `CopyFileW` on Windows. The cost (a few hundred ms
 //!   on a warm cache) is acceptable; copy-on-write clones (reflinks) are
 //!   not used.
@@ -45,7 +44,7 @@
 //!   copies of the dylib crate, are never searched. See
 //!   [`DependencyArtifacts::fixture_dependencies`].
 //!
-//! - **Dedicated `CARGO_TARGET_DIR`** (spike note): the added
+//! - **Dedicated `CARGO_TARGET_DIR`**: the added
 //!   `-C prefer-dynamic` is part of cargo's fingerprint hash, so
 //!   alternating between a normal `cargo build` and the lihaaf dylib
 //!   build in the same target dir thrashes the entire dependency graph.
@@ -2653,8 +2652,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
 
     // Compose the cargo invocation. `cargo rustc` is the subcommand
     // because it's the only one whose `--crate-type=dylib` overrides
-    // `[lib]` without modifying the consumer's Cargo.toml — confirmed
-    // by the inventory-on-dylib spike (the policy).
+    // `[lib]` without modifying the consumer's Cargo.toml.
     let mut cmd = params.toolchain.cargo_command();
     cmd.arg("rustc")
         .arg("-p")
@@ -2673,8 +2671,8 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         cmd.arg("--features").arg(f);
     }
 
-    // `-C prefer-dynamic` is required for compile-time-link consumers
-    // (per the spike's findings). The flags are part of cargo's
+    // `-C prefer-dynamic` makes the dylib share the dynamically linked
+    // standard library of the fixtures that link it. The flags are part of cargo's
     // fingerprint hash; a dedicated target dir avoids thrashing the
     // adopter's normal `cargo build` cache.
     let rustflags_env = params.rustflags.apply(&mut cmd);
@@ -2908,8 +2906,8 @@ pub fn managed_dylib_path(dependency_dir: &Path, cargo_dylib: &Path) -> PathBuf 
 }
 
 /// Copy the cargo-emitted dylib to the lihaaf-managed location.
-/// the policy: copy is unconditional on every session start; the implementer
-/// chooses the file-copy primitive (here: `std::fs::copy`).
+/// The copy is unconditional on every session start (spec §4.3), with
+/// `std::fs::copy`.
 pub fn copy_dylib(cargo_dylib: &Path, managed: &Path) -> Result<(), Error> {
     if let Some(parent) = managed.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -2939,7 +2937,7 @@ pub fn copy_dylib(cargo_dylib: &Path, managed: &Path) -> Result<(), Error> {
 }
 
 /// Symlink the cargo-emitted dylib at the lihaaf-managed location.
-/// the policy `--use-symlink` opt-in. Unsafe-by-default — the
+/// The `--use-symlink` opt-in. Unsafe-by-default — the
 /// caller asserts no concurrent cargo build will modify `target/`.
 pub fn symlink_dylib(cargo_dylib: &Path, managed: &Path) -> Result<(), Error> {
     if let Some(parent) = managed.parent() {

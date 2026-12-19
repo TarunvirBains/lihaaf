@@ -347,7 +347,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
         push_path(&mut substitutions, reg, "$CARGO/registry");
     }
     // Sort by descending source-string length so the longest prefix
-    // wins (the policy longest-prefix-wins rule).
+    // wins (spec §6.4).
     substitutions.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
 
     // Step 1: line endings.
@@ -363,9 +363,9 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
 
     for (idx, &line) in raw_lines.iter().enumerate() {
         let mut s = line.to_string();
-        // Backslashes inside path-shaped substrings: the policy says to
-        // rewrite "backslashes in paths" — restricted to `--> ` and
-        // `::: ` lines (the policy documents the limitation). For the
+        // Backslashes inside path-shaped substrings: the specification
+        // rewrites "backslashes in paths" (§6.2), restricted to `--> ` and
+        // `::: ` lines (the composition order in §6.6). For the
         // path-prefix substitution, a copy with backslashes pre-converted
         // is used so the prefix match works on either OS.
         if has_path_marker(&s) {
@@ -379,8 +379,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
         // `$DIR` matches don't leak through.
         s = rewrite_long_type_note_path(&s);
         for (needle, repl) in &substitutions {
-            // Replace every occurrence; the policy just says rewrite
-            // matches. Using `str::replace` here would scan repeatedly
+            // Replace every occurrence. Using `str::replace` here would scan repeatedly
             // for already-replaced content; instead the walk goes left-to-
             // right, advancing past each replacement so no accidental
             // match occurs inside the placeholder.
@@ -725,7 +724,7 @@ fn collapse_registry_hash(s: &str) -> String {
     out
 }
 
-/// Rewrite TypeId hashes (the policy final paragraph): every occurrence
+/// Rewrite TypeId hashes (spec §6.2): every occurrence
 /// of `#` followed by one or more ASCII digits is replaced with
 /// `$TYPEID`.
 fn rewrite_type_ids(s: &str) -> String {
@@ -760,7 +759,7 @@ fn rewrite_type_ids(s: &str) -> String {
     out
 }
 
-/// Unify CRLF / CR / LF to LF. the policy.
+/// Unify CRLF / CR / LF to LF (spec §6.2).
 fn unify_line_endings(s: &str) -> String {
     if !s.contains('\r') {
         return s.to_string();
@@ -792,8 +791,8 @@ fn unify_line_endings(s: &str) -> String {
 }
 
 /// True when a line looks like it carries a path (rustc's `--> ` or
-/// `::: ` marker). Used to gate the backslash-to-slash rewrite per
-/// the policy.
+/// `::: ` marker). Used to gate the backslash-to-slash rewrite to those
+/// lines.
 fn has_path_marker(line: &str) -> bool {
     line.contains("--> ") || line.contains("::: ")
 }
@@ -961,7 +960,7 @@ mod tests {
     fn rewrites_dir_prefix_then_workspace_prefix() {
         // rustc preserves indentation in path-marker lines as part of
         // diagnostic formatting. The normalizer does NOT strip leading
-        // whitespace — only trailing (the policy). The test fixture
+        // whitespace — only trailing (spec §6.2). The test fixture
         // mirrors rustc's two-space pad so adopters reading the test
         // corpus see the byte-equivalent shape.
         let input = "  --> /p/tests/lihaaf/compile_fail/foo.rs:3:1\n";

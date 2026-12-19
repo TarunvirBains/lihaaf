@@ -1,6 +1,6 @@
-//! Per-dispatch freshness validation (the policy).
+//! Per-dispatch freshness validation (spec §4.5).
 //!
-//! the policy: "Before each fixture worker dispatches, the harness
+//! The specification: "Before each fixture worker dispatches, the harness
 //! re-checks four invariants against the in-memory manifest captured at
 //! startup":
 //!
@@ -15,12 +15,12 @@
 //!    per-dispatch loop so a same-release-line drift on host /
 //!    commit_hash / sysroot still trips here.
 //!
-//! the policy: "ANY divergence → blow the cache, re-run from stage 3
+//! On drift it says: "ANY divergence → blow the cache, re-run from stage 3
 //! (dylib build), re-copy, re-validate, then proceed. No 'try anyway'
 //! fallback."
 //!
 //! In practice lihaaf hard-fails with a diagnostic similar in shape to
-//! the policy `TOOLCHAIN_DRIFT` rather than attempting a mid-session
+//! `TOOLCHAIN_DRIFT` (spec §4.6) rather than attempting a mid-session
 //! rebuild. A mid-session rebuild is not implemented: it requires
 //! re-issuing the dylib build under whatever rustc is currently active,
 //! re-copying, and re-validating every in-flight worker; safer to refuse
@@ -32,7 +32,7 @@
 //! A long-running session can outlive a `rustup update`, a sibling
 //! cargo build that touches `target/lihaaf/`, or a clock skew event.
 //! The freshness check is the only line of defense against silent ABI
-//! mismatch (per the policy: "load-time crash (loud, survivable) or silent
+//! mismatch (in the specification's words: "load-time crash (loud, survivable) or silent
 //! miscompilation (quiet, catastrophic)"). The per-dispatch cost is
 //! dominated by the SHA-256 over a page-cache-warm artifact (~30 ms
 //! for a 10–50 MB dylib on a laptop) plus a short `rustc --version
@@ -107,8 +107,8 @@ pub enum FreshnessFailure {
         observed_sha256: String,
     },
     /// Invariant 4: captured toolchain key drifted between session
-    /// startup and this dispatch. Same shape as the policy
-    /// `TOOLCHAIN_DRIFT`, but fired from the per-dispatch path rather
+    /// startup and this dispatch. Same shape as the session-start
+    /// `TOOLCHAIN_DRIFT` check, but fired from the per-dispatch path rather
     /// than the one-shot pre-dispatch check. Any of `release_line`,
     /// `host`, `commit_hash`, or `sysroot` may differ — the rendered
     /// detail names which dimension(s) drifted.

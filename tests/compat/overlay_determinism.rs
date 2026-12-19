@@ -2462,7 +2462,7 @@ path = "src/lib.rs"
 /// is not accessible from the staged overlay dir; post-mirror, the
 /// staged-overlay's `src/` is a symlink (or copy) to upstream's
 /// `src/`, so the build script can read it. The test validates BOTH
-/// the policy correctness AND the mirror correctness in a single
+/// the self-patch policy's correctness AND the mirror correctness in a single
 /// fixture.
 ///
 /// **What this test bites.** Two simultaneous regressions:
@@ -3323,7 +3323,7 @@ compile_error!("probe_file_missing: staged-mirror did not provide build/probe.rs
 /// contract).
 ///
 /// **Why this is a separate test from the unit-test inode pin.** That
-/// pin is in `src/compat/overlay.rs::tests` and exercises the policy
+/// pin is in `src/compat/overlay.rs::tests` and exercises the self-patch policy
 /// from inside the crate. This test is at the integration-crate
 /// boundary, going through the
 /// `lihaaf::compat_overlay_materialize` re-export. A future

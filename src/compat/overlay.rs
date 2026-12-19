@@ -6332,7 +6332,7 @@ edition = "2021"
     }
 
     /// defense-in-depth. Input where `[package]` exists but
-    /// `name` is missing (or empty) — the policy returns `Ok(_)` and
+    /// `name` is missing (or empty) — the self-patch policy returns `Ok(_)` and
     /// no `[patch.crates-io]` entry is injected.
     #[test]
     fn apply_self_patch_no_entry_when_package_name_absent() {
@@ -6349,7 +6349,7 @@ version = "0.1.0"
         // Either no `[patch.crates-io]` table at all OR the table
         // exists but does NOT contain a self-keyed entry. Both are
         // acceptable since the absent crate-name short-circuits Step 1
-        // of the policy before any `crates-io` table mutation.
+        // of the self-patch policy before any `crates-io` table mutation.
         if let Some(c) = patch {
             assert!(
                 c.as_table().is_none_or(|t| t.is_empty()),
@@ -6500,7 +6500,7 @@ version = "0.1.0"
     }
 
     /// Rule 2 (REMAP) cxx-shape pin. Upstream carries
-    /// `[patch.crates-io.demo] = { path = "." }`. The policy must
+    /// `[patch.crates-io.demo] = { path = "." }`. The self-patch policy must
     /// REMAP to the staged-overlay-dir.
     #[test]
     fn apply_self_patch_remap_when_upstream_self_patch_cxx_shape_rule2() {
@@ -6727,7 +6727,7 @@ demo = { path = "." }
         );
         assert!(
             serde_entry.get("path").is_none(),
-            "serde patch entry has no path (git-form), must not gain one through the policy"
+            "serde patch entry has no path (git-form), must not gain one through the self-patch policy"
         );
         drop(tmp);
     }

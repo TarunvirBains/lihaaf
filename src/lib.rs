@@ -63,7 +63,7 @@
 //! | `dylib` | `cargo rustc --crate-type=dylib` invocation, copy mechanic. (pub(crate)) |
 //! | `suite_workspace` | Opted-in staged Cargo workspace that builds fixture `dev_deps` beside the dylib. (pub(crate)) |
 //! | `manifest` | `target/lihaaf/manifest.json` schema + atomic write. (pub(crate)) |
-//! | `freshness` | Per-dispatch the policy invariant re-check (mtime / SHA-256 / rustc). (pub(crate)) |
+//! | `freshness` | Per-dispatch freshness re-check (mtime / SHA-256 / rustc). (pub(crate)) |
 //! | `lock` | Session-wide advisory file lock on `target/lihaaf/.session.lock`. (pub(crate)) |
 //! | `discovery` | Walk `fixture_dirs`, classify pass/fail, sort. (pub(crate)) |
 //! | `worker` | Per-fixture `rustc` spawn, RSS sampling, OOM, timeout. (pub(crate)) |
@@ -71,8 +71,8 @@
 //! | `diff` | Hand-rolled Myers diff with line granularity. (pub(crate)) |
 //! | `snapshot` | `.stderr` file I/O + `--bless` semantics. (pub(crate)) |
 //! | [`verdict`] | Per-fixture verdict + session reporter. |
-//! | [`exit`] | Exit-code mapping per the policy. |
-//! | `session` | Lifecycle orchestration (stages 1–9 of the policy). (pub(crate)) |
+//! | [`exit`] | Exit-code mapping (spec §10.3). |
+//! | `session` | Lifecycle orchestration (the stages of spec §4.1). (pub(crate)) |
 //! | `error` | Crate-wide error type. (pub(crate)) |
 //! | `util` | Atomic file write + sha256 helpers. (pub(crate)) |
 
