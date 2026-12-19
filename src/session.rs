@@ -2,27 +2,38 @@
 //!
 //! ## Orchestration
 //!
-//! `run` follows a simple staged flow. Failure in any stage stops
-//! immediately with a report; this keeps behavior predictable.
-//! The flow maps roughly onto:
+//! `run` follows a staged flow. Failure in any stage stops immediately
+//! with a report; this keeps behavior predictable. The flow maps onto:
 //!
 //! 1. Configuration load → [`crate::config::load`].
 //! 2. Toolchain capture → [`crate::toolchain::capture`].
 //! 3. Suite selection — apply `--suite` filtering across `config.suites`.
-//! 4. For each selected suite (in declared metadata order):
+//! 4. Checks, for every selected suite before any build: fixture
+//!    discovery → [`crate::discovery::collect`], the staged suite
+//!    workspace → [`crate::suite_workspace::prepare`], and the
+//!    normalization root.
+//! 5. Builds, for every selected suite before any fixture runs (in
+//!    declared metadata order):
 //!    a. Dylib build for the suite's feature set → [`crate::dylib::build`]
 //!    or [`crate::suite_workspace::build`] for opted-in dev-dep
 //!    collector suites, then resolution of `extern_crates` / `dev_deps`
-//!    against the dependency graph that build reported →
+//!    against the dependency graph that build reported, which also
+//!    recreates the fixture dependency directory →
 //!    [`crate::dylib::DependencyArtifacts::fixture_dependencies`].
-//!    b. Dylib copy → [`crate::dylib::copy_dylib`] / `symlink_dylib`.
+//!    b. Dylib copy into that directory → [`crate::dylib::copy_dylib`] /
+//!    `symlink_dylib`.
 //!    c. Manifest refresh — per-suite manifest path under
 //!    `target/lihaaf/manifest{,-<suite>}.json`.
-//!    d. Fixture discovery → [`crate::discovery::collect`].
-//!    e. Worker pool dispatch → [`crate::worker::dispatch_pool`].
-//!    f. Per-suite result aggregation.
-//! 5. Cross-suite result aggregation → [`Report`].
-//! 6. Exit → caller maps [`Report::exit_code`] to a process exit code.
+//! 6. Dispatch, suite by suite: toolchain drift check, then the worker
+//!    pool → [`crate::worker::dispatch_pool`], then per-suite
+//!    aggregation. A session-level failure here returns
+//!    [`Error::Interrupted`] carrying the verdicts already reached.
+//! 7. Cross-suite result aggregation → [`Report`].
+//! 8. Exit → caller maps [`Report::exit_code`] to a process exit code.
+//!
+//! Running every check and build first means a configuration or build
+//! error in any selected suite stops the session before a single fixture
+//! runs or snapshot is blessed.
 //!
 //! ## Multi-suite
 //!
@@ -82,9 +93,12 @@ pub struct Report {
     /// time and discovery so the value is comparable across single-suite
     /// and multi-suite runs.
     pub wall_ms: u64,
-    /// Names of suites that actually ran, in execution order. Useful
-    /// for tests and CI scripts that want to confirm a `--suite NAME`
-    /// invocation routed correctly.
+    /// Names of suites whose fixtures all ran, in execution order.
+    /// Useful for tests and CI scripts that want to confirm a
+    /// `--suite NAME` invocation routed correctly. In the report of an
+    /// [`Error::Interrupted`] it lists the suites that finished before the
+    /// failure (the interrupted suite's completed fixtures are in
+    /// [`Self::results`]).
     pub suites_run: Vec<String>,
 }
 
@@ -104,10 +118,31 @@ impl Report {
 
 /// Run the full session.
 ///
-/// On success, returns a [`Report`] (potentially with non-OK verdicts
-/// that the caller maps to a non-zero exit code). On a session-level
-/// failure (config invalid, dylib build failed, etc.), returns
-/// [`Error::Session`].
+/// A session runs in three phases so that a failure in one suite cannot
+/// surface after another suite already ran fixtures or blessed
+/// snapshots:
+///
+/// 1. **Checks** — for every selected suite, everything that needs no
+///    Cargo build: fixture discovery, the staged suite workspace (for
+///    `build_targets = ["tests"]` suites), and the normalization root.
+/// 2. **Builds** — for every selected suite, the Cargo build, resolution
+///    of `extern_crates` / `dev_deps`, the fixture dependency directory,
+///    and the manifest.
+/// 3. **Dispatch** — suite by suite, in declared order, the fixtures.
+///
+/// Only phase 3 can fail after fixtures ran: a toolchain or freshness
+/// drift, or a fixture environment failure (`CRATE_LOAD_FAILED`).
+///
+/// # Errors
+///
+/// - [`Error::Session`] for a session-level failure in phases 1 and 2
+///   (configuration invalid, dylib build failed, ...): no fixture ran and
+///   no snapshot was written.
+/// - [`Error::Interrupted`] for a session-level failure in phase 3. It
+///   carries the outcome and a [`Report`] of every verdict reached
+///   before the failure (including snapshots already blessed); the
+///   session prints that partial summary before returning.
+/// - Other [`Error`] variants for I/O and subprocess failures.
 pub fn run(cli: Cli) -> Result<Report, Error> {
     // Mode-consistency validation. This is also enforced in
     // `cli::parse_from`, but a Rust caller can adjust the public fields
@@ -133,9 +168,8 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
 
     // List mode short-circuits before the dylib build (the policy).
     // Multi-suite list mode walks each selected suite and prints its
-    // fixtures; the per-suite header is only emitted when more than
-    // one suite is selected so the single-suite output stays
-    // byte-identical to v0.1.0-alpha.2.
+    // fixtures; the per-suite header is only emitted when more than one
+    // suite is selected so single-suite output stays unchanged.
     if cli.list {
         for &idx in &selected_indexes {
             let suite = &config.suites[idx];
@@ -168,10 +202,10 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     let _session_lock = lock::SessionLock::acquire(&workspace_target)?;
 
     // `--no-cache` (the policy): force a fresh dylib build by removing
-    // every per-suite manifest AND every per-suite lihaaf-build target
-    // dir BEFORE stage 4. Removing across all suites (not just the
-    // selected ones) keeps `--no-cache` semantics simple: the user asked
-    // for a clean slate, they get a clean slate.
+    // every per-suite manifest, lihaaf-build target dir, and fixture
+    // dependency directory BEFORE any build. Removing across all suites
+    // (not just the selected ones) keeps `--no-cache` semantics simple:
+    // the user asked for a clean slate, they get a clean slate.
     if cli.no_cache {
         for suite in &config.suites {
             let manifest_dest = manifest::manifest_path_for_suite(&workspace_target, &suite.name);
@@ -190,69 +224,73 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         }
     }
 
-    // Per-session temp dir (shared across suites). Each fixture's
-    // workdir lives underneath; cleanup-residue / --keep-output behavior
-    // applies to the whole session-temp parent, not per-suite.
+    let context = SessionContext {
+        config: &config,
+        cli: &cli,
+        crate_root: &crate_root,
+        manifest_path: &manifest_path,
+        workspace_target: &workspace_target,
+        toolchain: &toolchain,
+        multi_suite,
+    };
+
+    // Phase 1 — checks for every selected suite.
+    let prepared = selected_indexes
+        .iter()
+        .map(|&idx| prepare_suite(&context, &config.suites[idx]))
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    // Phase 2 — build and resolve every selected suite.
+    let built = prepared
+        .into_iter()
+        .map(|prepared| build_suite(&context, prepared))
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    // Phase 3 — dispatch. The per-session temp dir (shared across
+    // suites) holds each fixture's workdir; cleanup-residue /
+    // --keep-output behavior applies to the whole session-temp parent.
     let session_temp = create_session_temp_dir(&workspace_target)?;
     let session_temp_path = session_temp.path().to_path_buf();
 
     let total_dispatch_start = std::time::Instant::now();
     let mut all_results: Vec<FixtureResult> = Vec::new();
-    let mut suites_run: Vec<String> = Vec::with_capacity(selected_indexes.len());
+    let mut suites_run: Vec<String> = Vec::with_capacity(built.len());
 
-    for &idx in &selected_indexes {
-        let suite = &config.suites[idx];
-        if multi_suite && !cli.quiet {
-            eprintln!("lihaaf: === suite \"{}\" ===", suite.name);
+    for suite in built {
+        let suite_name = suite.suite.name.clone();
+        match dispatch_suite(&context, suite, &session_temp_path) {
+            Ok(suite_results) => {
+                all_results.extend(suite_results);
+                suites_run.push(suite_name);
+            }
+            Err(Stopped { outcome, results }) => {
+                all_results.extend(results);
+                let wall_ms = total_dispatch_start.elapsed().as_millis() as u64;
+                let cleanup_residue = all_results.iter().any(|r| r.cleanup_failure.is_some());
+                print_aggregate(&all_results, wall_ms, cleanup_residue);
+                print_interruption(&suite_name, &suites_run, &all_results);
+                keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
+                return Err(Error::Interrupted {
+                    outcome,
+                    report: Box::new(Report {
+                        results: all_results,
+                        cleanup_residue,
+                        wall_ms,
+                        suites_run,
+                    }),
+                });
+            }
         }
-        let suite_results = run_one_suite(SuiteRunInput {
-            suite,
-            config: &config,
-            cli: &cli,
-            crate_root: &crate_root,
-            manifest_path: &manifest_path,
-            workspace_target: &workspace_target,
-            toolchain: &toolchain,
-            session_temp: &session_temp_path,
-        })?;
-        if multi_suite {
-            print_per_suite_aggregate(suite, &suite_results);
-        }
-        all_results.extend(suite_results);
-        suites_run.push(suite.name.clone());
     }
 
     let wall_ms = total_dispatch_start.elapsed().as_millis() as u64;
-
     let cleanup_residue = all_results.iter().any(|r| r.cleanup_failure.is_some());
 
-    // Print the cross-suite aggregate report. Same shape as the v0.1.0-alpha.2
-    // single-suite aggregate so CI scripts that grep on the existing
-    // `lihaaf: N ok, N failed, N timeout, N memory_exhausted` line keep
-    // working.
+    // The cross-suite aggregate report keeps the single-suite shape so CI
+    // scripts that grep the `lihaaf: N ok, N failed, N timeout,
+    // N memory_exhausted` line keep working.
     print_aggregate(&all_results, wall_ms, cleanup_residue);
-
-    // Preserve the per-session temp directory in two cases:
-    //
-    // 1. `--keep-output` is set (local-development escape hatch).
-    // 2. Any fixture's per-fixture workdir cleanup failed (`CLEANUP_RESIDUE` case).
-    //
-    // `tempfile::TempDir` removes the directory on drop; `std::mem::
-    // forget` is the documented way to suppress that drop while
-    // keeping the path alive on disk.
-    if cli.keep_output {
-        eprintln!(
-            "lihaaf: --keep-output set; per-fixture workdirs preserved under {}",
-            session_temp_path.display()
-        );
-        std::mem::forget(session_temp);
-    } else if cleanup_residue {
-        eprintln!(
-            "lihaaf: CLEANUP_RESIDUE detected; session-temp parent preserved at {}",
-            session_temp_path.display()
-        );
-        std::mem::forget(session_temp);
-    }
+    keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
 
     Ok(Report {
         results: all_results,
@@ -260,6 +298,63 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         wall_ms,
         suites_run,
     })
+}
+
+/// Preserve the per-session temp directory when `--keep-output` is set
+/// (local-development escape hatch) or a workdir cleanup failed
+/// (`CLEANUP_RESIDUE`), and remove it otherwise.
+///
+/// `tempfile::TempDir` removes the directory on drop; `std::mem::forget`
+/// suppresses that drop while keeping the path alive on disk.
+fn keep_session_temp_if_needed(session_temp: tempfile::TempDir, cli: &Cli, cleanup_residue: bool) {
+    let path = session_temp.path().to_path_buf();
+    if cli.keep_output {
+        eprintln!(
+            "lihaaf: --keep-output set; per-fixture workdirs preserved under {}",
+            path.display()
+        );
+        std::mem::forget(session_temp);
+    } else if cleanup_residue {
+        eprintln!(
+            "lihaaf: CLEANUP_RESIDUE detected; session-temp parent preserved at {}",
+            path.display()
+        );
+        std::mem::forget(session_temp);
+    }
+}
+
+/// The progress line printed when dispatch stops early: which suites
+/// finished, and what the interrupted session already did to the tree.
+fn print_interruption(suite: &str, completed: &[String], results: &[FixtureResult]) {
+    eprintln!("{}", interruption_summary(suite, completed, results));
+}
+
+/// See [`print_interruption`].
+fn interruption_summary(suite: &str, completed: &[String], results: &[FixtureResult]) -> String {
+    let blessed = results
+        .iter()
+        .filter(|r| matches!(r.verdict, crate::verdict::Verdict::Blessed { .. }))
+        .count();
+    let completed = if completed.is_empty() {
+        "no suite completed".to_string()
+    } else {
+        format!(
+            "completed suite{} {}",
+            if completed.len() == 1 { "" } else { "s" },
+            completed
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "lihaaf: session stopped while running suite \"{suite}\" ({completed}); {} fixture \
+         verdict{} recorded and {blessed} snapshot{} blessed before the failure.",
+        results.len(),
+        if results.len() == 1 { "" } else { "s" },
+        if blessed == 1 { "" } else { "s" },
+    )
 }
 
 fn create_session_temp_dir(workspace_target: &std::path::Path) -> Result<tempfile::TempDir, Error> {
@@ -299,33 +394,97 @@ mod session_temp_parent_tests {
     }
 }
 
-/// Bundle of inputs for [`run_one_suite`]. Grouped into a struct so the
-/// signature stays readable as the per-suite stage list grows.
-struct SuiteRunInput<'a> {
-    suite: &'a Suite,
+/// Session-wide inputs every phase reads.
+struct SessionContext<'a> {
     config: &'a Config,
     cli: &'a Cli,
     crate_root: &'a Path,
     manifest_path: &'a Path,
     workspace_target: &'a Path,
     toolchain: &'a Toolchain,
-    session_temp: &'a Path,
+    multi_suite: bool,
 }
 
-/// Stages 4a–4f for one suite. Returns the per-suite fixture results.
-/// Session-level failures (dylib build, freshness drift, etc.) bubble
-/// up via `Result::Err` and short-circuit the outer suite loop.
-fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> {
-    let SuiteRunInput {
+/// A suite that passed every check that needs no Cargo build.
+struct PreparedSuite<'a> {
+    suite: &'a Suite,
+    fixtures: Vec<discovery::Fixture>,
+    /// The synthesized workspace of a `build_targets = ["tests"]` suite.
+    staged: Option<suite_workspace::StagedWorkspace>,
+    normalization_root: PathBuf,
+}
+
+/// A suite built and resolved, ready to dispatch.
+struct BuiltSuite<'a> {
+    suite: &'a Suite,
+    fixtures: Vec<discovery::Fixture>,
+    normalization_root: PathBuf,
+    managed_path: PathBuf,
+    fixture_dependencies: dylib::FixtureDependencies,
+    dylib_lib_name: String,
+    freshness_snapshot: FreshnessSnapshot,
+}
+
+/// A session-level failure during dispatch, with the verdicts the
+/// stopped suite reached before it.
+struct Stopped {
+    outcome: Outcome,
+    results: Vec<FixtureResult>,
+}
+
+/// Phase 1 for one suite: everything that needs no Cargo build.
+///
+/// Fixture discovery (a suite whose `fixture_dirs` resolve to no
+/// directory is `CONFIG_INVALID`), the staged suite workspace of a
+/// `build_targets = ["tests"]` suite (every `dev_deps` entry must name a
+/// `[dev-dependencies]` entry; unsupported manifest shapes are rejected),
+/// and the normalization root (which reads ancestor manifests for staged
+/// suites).
+fn prepare_suite<'a>(
+    context: &SessionContext<'_>,
+    suite: &'a Suite,
+) -> Result<PreparedSuite<'a>, Error> {
+    let fixtures = discovery::collect(suite, context.crate_root, &context.cli.filter)?;
+    let staged = if suite.build_targets.is_empty() {
+        None
+    } else {
+        let target_dir = dylib::build_dir_for_suite(context.workspace_target, &suite.name);
+        Some(suite_workspace::prepare(&suite_workspace::BuildParams {
+            dylib_crate: &context.config.dylib_crate,
+            suite,
+            metadata_manifest_path: context.manifest_path,
+            target_dir: &target_dir,
+            toolchain: context.toolchain,
+        })?)
+    };
+    let normalization_root =
+        normalization_root_for_suite(suite, context.manifest_path, context.crate_root)?;
+    Ok(PreparedSuite {
         suite,
+        fixtures,
+        staged,
+        normalization_root,
+    })
+}
+
+/// Phase 2 for one suite: the Cargo build, resolution of `extern_crates`
+/// / `dev_deps`, the fixture dependency directory with the managed dylib,
+/// and the manifest. Resolution failures stop the session here, before
+/// any suite's fixtures run, so a missing crate can never become a
+/// blessable diagnostic.
+fn build_suite<'a>(
+    context: &SessionContext<'_>,
+    prepared: PreparedSuite<'a>,
+) -> Result<BuiltSuite<'a>, Error> {
+    let SessionContext {
         config,
         cli,
-        crate_root,
         manifest_path,
         workspace_target,
         toolchain,
-        session_temp,
-    } = input;
+        ..
+    } = *context;
+    let suite = prepared.suite;
 
     // Per-suite cargo target dir. The default suite uses the unsuffixed
     // `target/lihaaf-build/` for cache-key stability; named suites get
@@ -335,34 +494,41 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
 
     // Stage 4a — dylib build with this suite's features.
     let build_started = std::time::Instant::now();
-    let build_out = if suite.build_targets.is_empty() {
-        dylib::build(&dylib::BuildParams {
+    let build_out = match &prepared.staged {
+        None => dylib::build(&dylib::BuildParams {
             crate_name: &config.dylib_crate,
             features: &suite.features,
             manifest_path,
             target_dir: &lihaaf_build_dir,
             toolchain,
-        })?
-    } else {
-        suite_workspace::build(&suite_workspace::BuildParams {
-            dylib_crate: &config.dylib_crate,
-            suite,
-            metadata_manifest_path: manifest_path,
-            target_dir: &lihaaf_build_dir,
-            toolchain,
-        })?
+        })?,
+        Some(staged) => suite_workspace::build(
+            staged,
+            &suite_workspace::BuildParams {
+                dylib_crate: &config.dylib_crate,
+                suite,
+                metadata_manifest_path: manifest_path,
+                target_dir: &lihaaf_build_dir,
+                toolchain,
+            },
+        )?,
     };
     if !cli.quiet {
         let secs = build_started.elapsed().as_secs_f64();
-        eprintln!("lihaaf: built {} dylib in {:.1}s", config.dylib_crate, secs);
+        if context.multi_suite {
+            eprintln!(
+                "lihaaf: built {} dylib for suite \"{}\" in {secs:.1}s",
+                config.dylib_crate, suite.name
+            );
+        } else {
+            eprintln!("lihaaf: built {} dylib in {secs:.1}s", config.dylib_crate);
+        }
     }
 
     // Resolve the suite's extern crates against the graph Cargo just
     // reported, and recreate the suite's fixture dependency directory.
-    // Resolution failures stop the session here, before any fixture can
-    // turn a missing crate into a blessable diagnostic. Warnings print
-    // even under `--quiet`: each one describes a dependency choice the
-    // adopter cannot otherwise see.
+    // Warnings print even under `--quiet`: each one describes a
+    // dependency choice the adopter cannot otherwise see.
     let dependency_dir = dylib::fixture_dependency_dir(workspace_target, &suite.name);
     let managed_path = dylib::managed_dylib_path(&dependency_dir, &build_out.cargo_dylib_path);
     // Dependency declarations are only needed to resolve entries beyond
@@ -432,52 +598,75 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
     let freshness_snapshot = FreshnessSnapshot {
         managed_dylib_path: managed_path.clone(),
         original_mtime_unix_secs: dylib_mtime,
-        original_sha256: dylib_sha.clone(),
+        original_sha256: dylib_sha,
         original_toolchain: toolchain.clone(),
     };
 
-    // Stage 4d — fixture discovery for this suite.
-    let fixtures = discovery::collect(suite, crate_root, &cli.filter)?;
+    Ok(BuiltSuite {
+        suite,
+        fixtures: prepared.fixtures,
+        normalization_root: prepared.normalization_root,
+        managed_path,
+        fixture_dependencies: resolved.fixture,
+        dylib_lib_name: build_out.dylib_lib_name,
+        freshness_snapshot,
+    })
+}
+
+/// Phase 3 for one suite: the toolchain drift check, then the fixtures.
+/// A session-level failure comes back as [`Stopped`] with the verdicts
+/// this suite reached before it.
+fn dispatch_suite(
+    context: &SessionContext<'_>,
+    built: BuiltSuite<'_>,
+    session_temp: &Path,
+) -> Result<Vec<FixtureResult>, Stopped> {
+    let SessionContext {
+        cli,
+        crate_root,
+        toolchain,
+        multi_suite,
+        ..
+    } = *context;
+    let suite = built.suite;
+    if multi_suite && !cli.quiet {
+        eprintln!("lihaaf: === suite \"{}\" ===", suite.name);
+    }
     if !cli.quiet {
-        let cf = fixtures
+        let cf = built
+            .fixtures
             .iter()
             .filter(|f| matches!(f.kind, discovery::FixtureKind::CompileFail))
             .count();
-        let cp = fixtures.len() - cf;
+        let cp = built.fixtures.len() - cf;
         eprintln!(
             "lihaaf: {} fixtures discovered (compile_fail: {cf}, compile_pass: {cp})",
-            fixtures.len()
+            built.fixtures.len()
         );
     }
 
     // Parallelism cap (the policy). Recomputed per-suite because the
     // RAM cap is derived from the suite's `per_fixture_memory_mb`, which
-    // adopters may set higher for a heavier feature set.
-    //
-    // v0.1.0-alpha.3 intentionally does not carry `ParallelismGate`
-    // OOM reductions across suite boundaries: each suite gets a fresh
-    // dispatch pool and a fresh gate. Sharing that state would require
-    // plumbing a mutable gate through `worker::dispatch_pool`; defer
-    // until a real adopter reports cross-suite OOM cascades.
+    // adopters may set higher for a heavier feature set. Each suite gets
+    // a fresh dispatch pool, so OOM-driven parallelism reductions do not
+    // carry across suites.
     let parallelism = compute_parallelism(cli, suite);
     if !cli.quiet {
         eprintln!("lihaaf: parallelism = {parallelism}");
     }
 
-    // Build the worker context for this suite. The compat driver
-    // (`compat::mod::build_inner_cli`) sets `inner_compat_normalize =
-    // true` on the inner Cli so this session emits trybuild-shaped
-    // short-form `$CARGO/<crate>-<ver>/...` snapshots per §3.2.2. Non-
-    // compat callers leave the flag at its default `false` and observe
-    // byte-identical v0.1 normalizer output.
-    let normalization_root = normalization_root_for_suite(suite, manifest_path, crate_root)?;
-    let norm_ctx = NormalizationContext::new(normalization_root, toolchain.sysroot.clone())
+    // The compat driver (`compat::mod::build_inner_cli`) sets
+    // `inner_compat_normalize = true` on the inner Cli so this session
+    // emits trybuild-shaped short-form `$CARGO/<crate>-<ver>/...`
+    // snapshots per §3.2.2. Non-compat callers leave the flag at its
+    // default `false`.
+    let norm_ctx = NormalizationContext::new(built.normalization_root, toolchain.sysroot.clone())
         .with_compat_short_cargo(cli.inner_compat_normalize);
     let worker_ctx = WorkerContext::new(
         crate_root.to_path_buf(),
-        managed_path.clone(),
-        resolved.fixture,
-        &build_out.dylib_lib_name,
+        built.managed_path,
+        built.fixture_dependencies,
+        &built.dylib_lib_name,
         suite,
         cli.effective_bless(),
         cli.verbose,
@@ -485,69 +674,90 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
         session_temp.to_path_buf(),
         norm_ctx,
         toolchain,
-        freshness_snapshot,
+        built.freshness_snapshot,
     );
 
-    // Mid-suite toolchain drift check (the policy): the captured
-    // rustc identity is compared against a fresh capture across the
-    // four-field key (release_line, host, commit_hash, sysroot). Cheap;
-    // cost is dwarfed by the per-fixture rustc. The rendered Outcome
-    // carries the full key string for both sides so an adopter seeing
-    // a host/commit_hash/sysroot drift gets a diagnostic that names the
-    // dimension, not two identical release lines.
-    let post_capture = toolchain::capture()?;
+    // Toolchain drift check (the policy) before this suite's fixtures:
+    // the captured rustc identity is compared against a fresh capture
+    // across the four-field key (release_line, host, commit_hash,
+    // sysroot). The rendered Outcome carries the full key for both sides
+    // so a host/commit_hash/sysroot drift names the dimension.
+    let post_capture = match toolchain::capture() {
+        Ok(capture) => capture,
+        // A rustc that can no longer report its identity drifted too.
+        Err(error) => {
+            return Err(Stopped {
+                outcome: Outcome::ToolchainDrift {
+                    original: toolchain::format_drift_key(toolchain),
+                    current: format!("rustc could not be captured: {error}"),
+                },
+                results: Vec::new(),
+            });
+        }
+    };
     if !toolchain::matches(toolchain, &post_capture) {
-        return Err(Error::Session(Outcome::ToolchainDrift {
-            original: toolchain::format_drift_key(toolchain),
-            current: toolchain::format_drift_key(&post_capture),
-        }));
+        return Err(Stopped {
+            outcome: Outcome::ToolchainDrift {
+                original: toolchain::format_drift_key(toolchain),
+                current: toolchain::format_drift_key(&post_capture),
+            },
+            results: Vec::new(),
+        });
     }
 
     // Stage 4e — worker pool dispatch.
     let progress_quiet = cli.quiet;
-    let dispatch_outcome = worker::dispatch_pool(&fixtures, &worker_ctx, parallelism, move |r| {
-        if progress_quiet {
-            if !r.verdict.is_pass() {
-                eprintln!("lihaaf: {} {}", r.verdict.label(), r.relative_path);
+    let dispatch_outcome =
+        worker::dispatch_pool(&built.fixtures, &worker_ctx, parallelism, move |r| {
+            if progress_quiet {
+                if !r.verdict.is_pass() {
+                    eprintln!("lihaaf: {} {}", r.verdict.label(), r.relative_path);
+                }
+            } else {
+                eprintln!(
+                    "lihaaf: {:>26} {} ({} ms)",
+                    r.verdict.label(),
+                    r.relative_path,
+                    r.wall_ms
+                );
             }
-        } else {
-            eprintln!(
-                "lihaaf: {:>26} {} ({} ms)",
-                r.verdict.label(),
-                r.relative_path,
-                r.wall_ms
-            );
-        }
-        // Emit any non-fatal per-fixture warning on a separate line,
-        // independent of `--quiet` (a warning that the adopter asked
-        // for visibility into shouldn't be hidden by a verdict-only
-        // quiet mode). the policy mandates the LARGE_SNAPSHOT line.
-        emit_fixture_warnings(r);
-    });
+            // Emit any non-fatal per-fixture warning on a separate line,
+            // independent of `--quiet` (a warning that the adopter asked
+            // for visibility into shouldn't be hidden by a verdict-only
+            // quiet mode). the policy mandates the LARGE_SNAPSHOT line.
+            emit_fixture_warnings(r);
+        });
 
     // the policy: a per-dispatch freshness failure is a session-level
-    // hard fail. Convert to the typed outcome and let main() map it
-    // onto exit code 67 (same as the policy TOOLCHAIN_DRIFT).
+    // hard fail, mapped onto exit code 67 (same as TOOLCHAIN_DRIFT).
     if let Some(failure) = dispatch_outcome.freshness_failure {
-        return Err(Error::Session(Outcome::FreshnessDrift {
-            invariant: failure.invariant_label().to_string(),
-            detail: failure.detail(),
-        }));
+        return Err(Stopped {
+            outcome: Outcome::FreshnessDrift {
+                invariant: failure.invariant_label().to_string(),
+                detail: failure.detail(),
+            },
+            results: dispatch_outcome.results,
+        });
     }
 
-    // A fixture whose rustc could not load a crate lihaaf supplies means
-    // the fixture environment is broken. Checked after freshness, which
-    // is the likelier root cause when both fire (a replaced managed
-    // dylib also breaks crate loading).
+    // A fixture environment failure stops the session. Checked after
+    // freshness, which is the likelier root cause when both fire (a
+    // replaced managed dylib also breaks crate loading).
     if let Some(failure) = dispatch_outcome.crate_load_failure {
-        return Err(Error::Session(Outcome::CrateLoadFailed {
-            suite: suite.name.clone(),
-            fixture: failure.fixture,
-            cause: failure.cause,
-            diagnostics: failure.diagnostics,
-        }));
+        return Err(Stopped {
+            outcome: Outcome::CrateLoadFailed {
+                suite: suite.name.clone(),
+                fixture: failure.fixture,
+                cause: failure.cause,
+                diagnostics: failure.diagnostics,
+            },
+            results: dispatch_outcome.results,
+        });
     }
 
+    if multi_suite {
+        print_per_suite_aggregate(suite, &dispatch_outcome.results);
+    }
     Ok(dispatch_outcome.results)
 }
 
@@ -1001,6 +1211,34 @@ mod tests {
         // Even with an absurd per-fixture cap, the result must not be 0.
         let p = compute_parallelism(&cli, &suite(DEFAULT_SUITE_NAME, u32::MAX / 2));
         assert!(p >= 1);
+    }
+
+    #[test]
+    fn interruption_summary_names_completed_suites_and_blessed_snapshots() {
+        use crate::verdict::{FixtureResult, Verdict};
+        let result = |verdict| FixtureResult {
+            relative_path: "x".into(),
+            verdict,
+            cleanup_failure: None,
+            wall_ms: 0,
+            warning: None,
+        };
+        let results = vec![
+            result(Verdict::Ok),
+            result(Verdict::Blessed {
+                snapshot_path: PathBuf::from("a.stderr"),
+            }),
+        ];
+        assert_eq!(
+            interruption_summary("spatial", &["default".to_string()], &results),
+            "lihaaf: session stopped while running suite \"spatial\" (completed suite \
+             \"default\"); 2 fixture verdicts recorded and 1 snapshot blessed before the failure."
+        );
+        assert_eq!(
+            interruption_summary("default", &[], &[]),
+            "lihaaf: session stopped while running suite \"default\" (no suite completed); 0 \
+             fixture verdicts recorded and 0 snapshots blessed before the failure."
+        );
     }
 
     #[test]

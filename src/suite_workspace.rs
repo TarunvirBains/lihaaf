@@ -31,16 +31,45 @@ pub struct BuildParams<'a> {
     pub toolchain: &'a crate::toolchain::Toolchain,
 }
 
-/// Build the staged dylib package and synthetic dev-deps collector.
-pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
-    validate_entry_guard(params.suite)?;
+/// A synthesized staged suite workspace, ready for [`build`].
+#[derive(Debug)]
+pub struct StagedWorkspace {
+    plan: Synthesis,
+}
 
+/// Validate an opted-in suite and synthesize its staged workspace: every
+/// check that needs no Cargo run (the `build_targets` / `dev_deps` entry
+/// guard, the `[dev-dependencies]` lookup of every `dev_deps` entry, the
+/// manifest shapes the staging rewrites). The session runs this for
+/// every selected suite before building any, so a configuration error in
+/// one suite cannot surface after another suite already ran fixtures.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] for an unsupported suite or manifest
+/// shape; [`Error::Io`] / [`Error::TomlParse`] when a manifest cannot be
+/// read or the staged workspace cannot be written.
+pub fn prepare(params: &BuildParams<'_>) -> Result<StagedWorkspace, Error> {
+    validate_entry_guard(params.suite)?;
     let plan = synthesize_workspace(
         params.dylib_crate,
         params.suite,
         params.metadata_manifest_path,
         params.target_dir,
     )?;
+    Ok(StagedWorkspace { plan })
+}
+
+/// Build the staged dylib package and synthetic dev-deps collector of a
+/// workspace [`prepare`] synthesized from the same `params`.
+///
+/// # Errors
+///
+/// [`Outcome::DylibBuildFailed`] when Cargo fails (with an offline-cache
+/// note when that looks like the cause), and the errors of
+/// [`dylib::parse_build_output`].
+pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
+    let plan = &staged.plan;
 
     // Same explicit host target and pinned build directory as the
     // default build path; see `dylib::BuildLayout`.
@@ -92,7 +121,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
 
     if !output.status.success() {
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        append_offline_lockfile_note(&mut stderr, &plan);
+        append_offline_lockfile_note(&mut stderr, plan);
         return Err(Error::Session(Outcome::DylibBuildFailed {
             invocation,
             stderr,

@@ -34,6 +34,24 @@ existing setup.
 - **`Substitution` is nameable** as `lihaaf::config::Substitution`, the element
   type of `Suite::extra_substitutions`. It is `#[non_exhaustive]`, so values
   come only from deserialization, which validates them.
+- **Failures while fixtures run come back with the partial report.**
+  `lihaaf::run` returns the new `Error::Interrupted { outcome, report }` when
+  dispatch stops on `CRATE_LOAD_FAILED`, `TOOLCHAIN_DRIFT`, or a freshness
+  drift. `report` holds the verdicts already reached (including snapshots
+  already blessed) and `report.suites_run` the suites that finished. 0.2
+  returned `Err(Error::Session(..))` for the drift outcomes, and the
+  `CRATE_LOAD_FAILED` outcome is new. Outcomes reached before any fixture
+  runs stay `Error::Session`. The binary prints the partial aggregate and a
+  line naming the interrupted suite, the finished suites, and how many
+  snapshots were blessed; `Error::exit_code` covers every variant.
+- **Every selected suite is checked and built before any fixture runs.** A
+  configuration, build, or resolution error in a later suite used to surface
+  after earlier suites had already run — and, with `--bless`, written
+  snapshots. Now discovery, staged-workspace checks, builds, and `extern_crates`
+  / `dev_deps` resolution run for every selected suite first. Multi-suite output
+  changes accordingly: the build lines (`lihaaf: built <crate> dylib for suite
+  "<name>" in ...`) come first, then each suite's `=== suite ===` section.
+  Single-suite output is unchanged.
 - **Stability policy.** The README, crate documentation, and spec now state
   one policy: lihaaf follows Cargo's semver rules, and before 1.0 the minor
   version is the compatibility boundary.
@@ -89,6 +107,9 @@ existing setup.
 
 ### Fixed
 
+- **No partial runs on a misconfigured later suite.** See the upgrade note on
+  suite phases: no fixture runs, and nothing is blessed, until every selected
+  suite has passed its checks and built.
 - **`--bless` records the classified run.** A drifted snapshot used to be
   blessed from a second rustc run, whose output nobody had classified; if that
   run saw a different environment its output was written anyway. The snapshot

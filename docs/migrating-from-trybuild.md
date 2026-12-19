@@ -577,12 +577,24 @@ invocation. If a fixture fails with `error[E0432]: unresolved import` for a crat
 that is in `[dev-dependencies]` but not in `extern_crates` or `dev_deps`, add it
 to `dev_deps`.
 
+An entry may name the crate by its library name (`md5`), its package name
+(`md-5`), or the key it is declared under in `Cargo.toml` — for a renamed
+dependency such as `alias = { package = "realpkg" }`, list `alias`, and fixtures
+import it as `alias`, just as trybuild would have compiled them. When the build
+graph holds several versions of a crate, add the version: `"rand_core@0.6"`.
+
 When the crate is also a dependency of the dylib crate, `dev_deps` is enough. If
-it is not, lihaaf stops before running any fixture with a `CONFIG_INVALID` error
-naming the entry; opt that suite into `build_targets = ["tests"]` so the staged
-dev-dep collector builds it. Named suites inherit `dev_deps` when they omit it,
-but they do not inherit `build_targets`, so add the opt-in to each named suite
-that needs the staged dev-dep collector.
+it is not, the run ends with a `CONFIG_INVALID` error that names the entry and
+the reason (for example a `[dev-dependencies]` entry the suite build does not
+compile, or an optional dependency the suite's features leave off) before any
+fixture of any selected suite runs. For a `[dev-dependencies]` entry, opt that
+suite into `build_targets = ["tests"]` so the staged dev-dep collector builds it;
+in such a suite, `dev_deps` entries name `[dev-dependencies]` entries by key (or,
+for a renamed entry, by package name). Named suites inherit `dev_deps` when they
+omit it, but they do not inherit `features` or `build_targets`: give a named suite
+its own `dev_deps` (`dev_deps = []` when it needs none) when the inherited list
+names crates its build does not compile, and add the `build_targets` opt-in to
+each named suite that needs the staged dev-dep collector.
 
 If a run ends with `CRATE_LOAD_FAILED` (exit code 68), a fixture's rustc showed
 that the environment lihaaf built is unusable: it could not load a crate lihaaf

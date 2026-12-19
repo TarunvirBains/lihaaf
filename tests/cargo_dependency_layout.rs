@@ -553,6 +553,10 @@ fixture_dirs = ["fixtures/lean"]
     let output = run_lihaaf(root, &[], &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        !stderr.contains("fixtures/default/uses_extra.rs"),
+        "no suite's fixtures run before every suite resolved: {stderr}"
+    );
     for expected in [
         "suite \"lean\": dev_deps entry \"extra\" does not resolve",
         "`extra` is an optional dependency of `consumer`",
@@ -625,6 +629,95 @@ fixture_dirs = ["fixtures/compile_pass"]
         stderr.contains("did not build it for this host"),
         "{stderr}"
     );
+}
+
+/// Two suites: `default` (a compile_fail fixture without a snapshot) and
+/// `second`, configured by `second_suite`. Running with `--bless` would
+/// create `fixtures/default/first.stderr` if the default suite's
+/// fixtures ran.
+fn write_two_suite_consumer(root: &Path, extra_package: &str, second_suite: &str) {
+    write(
+        root,
+        "Cargo.toml",
+        &format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+{extra_package}
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+fixture_dirs = ["fixtures/default"]
+
+[[package.metadata.lihaaf.suite]]
+name = "second"
+{second_suite}
+"#
+        ),
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "fixtures/default/first.rs",
+        "fn main() { let _: u8 = consumer::Marker; }",
+    );
+}
+
+/// A configuration error that needs no build — here a named suite whose
+/// fixture directory does not exist — stops the session before any suite
+/// is built or any fixture runs, even when it is in a later suite.
+#[test]
+fn a_later_suites_static_error_stops_the_session_before_any_build() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_two_suite_consumer(root, "", "fixture_dirs = [\"fixtures/missing\"]");
+
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("suite \"second\".fixture_dirs resolves to zero existing directories"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("built consumer dylib"), "{stderr}");
+    assert!(!root.join("fixtures/default/first.stderr").exists());
+}
+
+/// A resolution error in a later suite surfaces after every suite is
+/// built but before any fixture runs: nothing is blessed.
+#[test]
+fn a_later_suites_resolution_error_stops_the_session_before_any_fixture() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_two_suite_consumer(
+        root,
+        "",
+        "fixture_dirs = [\"fixtures/second\"]\ndev_deps = [\"absent\"]",
+    );
+    write(
+        root,
+        "fixtures/second/plain.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &["--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("suite \"second\": dev_deps entry \"absent\" does not resolve"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("BLESSED"), "{stderr}");
+    assert!(!root.join("fixtures/default/first.stderr").exists());
 }
 
 /// A `dev_deps` entry the build graph does not contain stops the session

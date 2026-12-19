@@ -34,10 +34,26 @@ use std::path::PathBuf;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// A session-level outcome. The binary's exit code is
-    /// derived from the wrapped `Outcome::exit_code()`; the diagnostic
-    /// is printed to stderr verbatim.
+    /// A session-level outcome reached before any fixture ran. The
+    /// binary's exit code is derived from the wrapped
+    /// `Outcome::exit_code()`; the diagnostic is printed to stderr
+    /// verbatim.
     Session(Outcome),
+
+    /// A session-level outcome reached while fixtures were running
+    /// (`TOOLCHAIN_DRIFT`, a freshness drift, or `CRATE_LOAD_FAILED`).
+    ///
+    /// `report` holds every verdict reached before the failure — the
+    /// suites that finished (listed in `report.suites_run`) and the
+    /// fixtures of the interrupted suite that completed — including
+    /// snapshots already blessed. The session prints that partial
+    /// summary before returning; the exit code is the outcome's.
+    Interrupted {
+        /// What stopped the session.
+        outcome: Outcome,
+        /// The verdicts reached before the failure.
+        report: Box<crate::session::Report>,
+    },
 
     /// Filesystem / I/O failure. The path that was being touched is
     /// preserved so error messages name what failed.
@@ -465,7 +481,7 @@ impl fmt::Display for Outcome {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Session(o) => write!(f, "{o}"),
+            Self::Session(o) | Self::Interrupted { outcome: o, .. } => write!(f, "{o}"),
             Self::Io {
                 source,
                 context,
@@ -570,7 +586,7 @@ impl Error {
     /// to interpret.
     pub fn exit_code(&self) -> crate::exit::ExitCode {
         match self {
-            Self::Session(o) => o.exit_code(),
+            Self::Session(o) | Self::Interrupted { outcome: o, .. } => o.exit_code(),
             Self::Cli {
                 clap_exit_code: 0, ..
             } => crate::exit::ExitCode::Ok,

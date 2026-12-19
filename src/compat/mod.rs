@@ -646,14 +646,17 @@ fn build_mismatch_examples(
 /// Map an inner [`crate::session::run`] error to the §3.3 envelope's
 /// `results.lihaaf.exit_code` integer.
 ///
-/// `Error::Session(outcome)` maps through [`crate::error::Outcome::exit_code`]
+/// `Error::Session(outcome)` and `Error::Interrupted { outcome, .. }` map
+/// through [`crate::error::Outcome::exit_code`]
 /// (the same mapping the `cargo-lihaaf` binary uses for non-compat
 /// runs). Any other variant maps to `CONFIG_INVALID` (`64`); the
 /// compat driver records the full `Display` body in the envelope's
 /// `errors[]` for diagnosis.
 fn inner_error_exit_code(e: &Error) -> i32 {
     match e {
-        Error::Session(outcome) => i32::from(outcome.exit_code() as u8),
+        Error::Session(outcome) | Error::Interrupted { outcome, .. } => {
+            i32::from(outcome.exit_code() as u8)
+        }
         _ => i32::from(crate::exit::ExitCode::ConfigInvalid as u8),
     }
 }

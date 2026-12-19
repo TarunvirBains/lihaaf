@@ -81,35 +81,28 @@ fn main() -> ProcessExitCode {
         };
         return match run_compat(args) {
             Ok(()) => ProcessExitCode::from(ExitCode::Ok as u8),
-            Err(Error::Session(outcome)) => {
-                eprintln!("{outcome}");
-                ProcessExitCode::from(outcome.exit_code() as u8)
-            }
-            Err(other) => {
-                eprintln!("lihaaf: {other}");
-                ProcessExitCode::from(ExitCode::ConfigInvalid as u8)
-            }
+            Err(error) => report_error(&error),
         };
     }
 
     match run(parsed) {
         Ok(report) => ProcessExitCode::from(report.exit_code() as u8),
-        Err(Error::Session(outcome)) => {
-            // Pre-v0.1.0-alpha.3 this branch was silent — the exit code
-            // told the story but the diagnostic body was dropped on the
-            // floor. The multi-suite work expanded the surface area of
-            // session-level config errors (`--suite NAME` mismatch,
-            // duplicate suite names, fixture_dirs collisions across
-            // suites), so the diagnostic message is now printed before
-            // the exit-code mapping. The Display impl on Outcome
-            // already produces a fully-rendered, byte-deterministic
-            // message — see `src/error.rs`.
-            eprintln!("{outcome}");
-            ProcessExitCode::from(outcome.exit_code() as u8)
-        }
-        Err(other) => {
-            eprintln!("lihaaf: {other}");
-            ProcessExitCode::from(ExitCode::ConfigInvalid as u8)
-        }
+        Err(error) => report_error(&error),
     }
+}
+
+/// Print a session error and map it to the process exit code.
+///
+/// A session outcome — whether it stopped the session before any fixture
+/// ran (`Error::Session`) or while fixtures were running
+/// (`Error::Interrupted`, whose partial summary the session already
+/// printed) — renders as a fully formed, byte-deterministic message (see
+/// `src/error.rs`), so it is printed verbatim. Other errors get the
+/// `lihaaf:` prefix. The exit code always comes from `Error::exit_code`.
+fn report_error(error: &Error) -> ProcessExitCode {
+    match error {
+        Error::Session(_) | Error::Interrupted { .. } => eprintln!("{error}"),
+        other => eprintln!("lihaaf: {other}"),
+    }
+    ProcessExitCode::from(error.exit_code() as u8)
 }

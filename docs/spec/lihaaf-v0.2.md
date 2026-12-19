@@ -632,7 +632,13 @@ to link.
 ### 4.1 Stages
 
 A `cargo lihaaf` invocation runs these stages in order. Any stage's
-failure is terminal — lihaaf does not skip ahead.
+failure is terminal — lihaaf does not skip ahead. With several selected
+suites, the checks that need no build (fixture discovery, the staged
+suite workspace, the normalization root) run for every suite first, then
+stages 3–5 run for every suite, and only then does any suite's stage 7
+dispatch start, suite by suite in declared order. A configuration,
+build, or resolution error in any selected suite therefore stops the
+session before a single fixture runs or snapshot is blessed.
 
 1. **Configuration load** — read and validate
    `[package.metadata.lihaaf]` (Section 3).
@@ -2148,9 +2154,15 @@ authoritative result for that fixture in the run.
 
 ### 10.2 Session-level outcomes
 
-Independent of per-fixture verdicts, the session itself can fail
-before fixtures run. These are sticky — a session-level failure means
-no per-fixture verdicts are reported.
+Independent of per-fixture verdicts, the session itself can fail.
+`CONFIG_INVALID`, `DYLIB_BUILD_FAILED`, and `DYLIB_NOT_FOUND` happen
+before any fixture runs (Section 4.1): no verdict exists and no snapshot
+was written. `TOOLCHAIN_DRIFT` and `CRATE_LOAD_FAILED` can happen while
+fixtures run; dispatch stops, and lihaaf prints the aggregate of the
+verdicts already reached plus a line naming the interrupted suite, the
+suites that finished, and how many snapshots were blessed before the
+failure. A Rust caller receives the same partial report in the error.
+The outcome's exit code applies either way.
 
 | Outcome | Meaning |
 |---|---|

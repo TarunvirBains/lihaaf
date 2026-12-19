@@ -284,7 +284,9 @@ fixture_dirs = ["tests/lihaaf/compile_pass_spatial"]
 ```
 
 Each suite triggers an independent dylib build with its own feature
-set. Per-suite manifest paths (`target/lihaaf/manifest-<name>.json`)
+set. lihaaf checks and builds every selected suite before running any
+suite's fixtures, so a configuration or build error in any suite stops
+the run before a fixture runs or a snapshot is blessed. Per-suite manifest paths (`target/lihaaf/manifest-<name>.json`)
 and per-suite cargo target dirs (`target/lihaaf-build-<name>/`) keep
 incremental caches isolated. `cargo lihaaf` (no `--suite`) runs every
 defined suite in declared order; `cargo lihaaf --suite spatial`
