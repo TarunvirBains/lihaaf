@@ -31,6 +31,7 @@
 //!   adopter's normal `cargo test` loop doesn't fight lihaaf's
 //!   invocations.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,16 +44,51 @@ use crate::toolchain::Toolchain;
 /// Result of a successful dylib build.
 #[derive(Debug, Clone)]
 pub struct BuildOutput {
-    /// The cargo-emitted dylib path (in the dedicated lihaaf target
-    /// dir — `target/lihaaf-build/release/deps/lib<crate>-<hash>.so`).
+    /// The primary dylib reported by Cargo.
     pub cargo_dylib_path: PathBuf,
-    /// The `target/release/deps` directory containing the rest of the
-    /// link tree (rlibs of dev_deps, etc.) — needed for `-L dependency=`.
-    pub deps_dir: PathBuf,
-    /// The cargo invocation as a single line, for diagnostics if a
-    /// later step trips.
-    #[allow(dead_code)] // populated for diagnostic plumbing; not currently read by any caller.
-    pub invocation: String,
+    /// Libraries from this Cargo invocation, including cached dependencies.
+    pub dependencies: DependencyArtifacts,
+}
+
+/// Cargo can put each build unit in a separate directory. Both rustc's
+/// transitive lookup and explicit externs must use the current build graph.
+#[derive(Debug, Clone, Default)]
+pub struct DependencyArtifacts {
+    /// All library directories, in stable order for rustc's search path.
+    pub dirs: BTreeSet<PathBuf>,
+    /// Direct externs keyed by Cargo target name, using Rust's spelling.
+    pub by_name: HashMap<String, PathBuf>,
+}
+
+impl DependencyArtifacts {
+    fn record(&mut self, name: &str, file: &Path) {
+        let Some(parent) = file.parent() else { return };
+        let Some(ext) = file.extension().and_then(|ext| ext.to_str()) else {
+            return;
+        };
+        if ext != "rlib" && !dylib_extensions().contains(&ext) {
+            return;
+        }
+        // Keep the same regular-file and containment checks as extern lookup.
+        if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let Ok(path) = crate::util::canonicalize_within_base(parent, file) else {
+            return;
+        };
+        self.dirs.insert(parent.to_owned());
+
+        // Multiple versions of the same crate can occur in one graph. Preserve
+        // the newest-artifact rule for explicit externs, with a stable tie break.
+        let key = name.replace('-', "_");
+        if let Some(old) = self.by_name.get(&key) {
+            let modified = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+            if (modified(old), old) >= (modified(&path), &path) {
+                return;
+            }
+        }
+        self.by_name.insert(key, path);
+    }
 }
 
 /// Parameters needed to build the dylib.
@@ -143,38 +179,17 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
 
     if !output.status.success() {
         return Err(Error::Session(Outcome::DylibBuildFailed {
-            invocation: invocation.clone(),
+            invocation,
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    let dylib_path = parse_dylib_path(&stdout, params.crate_name).ok_or_else(|| {
-        Error::Session(Outcome::DylibNotFound {
-            invocation: invocation.clone(),
-            crate_name: params.crate_name.to_string(),
-        })
-    })?;
-
-    // Cargo emits the dylib at `<target>/release/lib<crate>.so` AND
-    // hard-links a copy into `<target>/release/deps/lib<crate>.so`.
-    // Fixtures need the deps dir on `-L dependency=` so transitive
-    // crates resolve; the path points at deps/ rather than the release/ root.
-    let deps_dir = dylib_path
-        .parent()
-        .map(|p| p.join("deps"))
-        .unwrap_or_else(|| params.target_dir.join("release/deps"));
-
-    // Toolchain shape is captured separately for drift checks;
-    // recorded on the output for rendering.
     let _ = params.toolchain;
-
-    Ok(BuildOutput {
-        cargo_dylib_path: dylib_path,
-        deps_dir,
+    parse_build_output(
+        &String::from_utf8_lossy(&output.stdout),
+        params.crate_name,
         invocation,
-    })
+    )
 }
 
 /// One `compiler-artifact` JSON message line. Cargo emits one per
@@ -198,49 +213,54 @@ struct ArtifactTarget {
     crate_types: Vec<String>,
 }
 
-/// Parse the `--message-format=json-render-diagnostics` stdout stream
-/// for the cargo invocation and recover the dylib path matching
-/// `crate_name`.
-///
-/// the policy: "lihaaf finds the `compiler-artifact` message whose
-/// package identity equals `dylib_crate` and whose `target.crate_types`
-/// includes `"dylib"`, reads the `filenames` array, and selects the first
-/// entry matching the platform's dynamic-library extension. Cargo streams
-/// from older or synthetic callers may omit `package_id`; when absent,
-/// `target.name` is used as the package identity substitute.
-/// If multiple `compiler-artifact` messages match, the last one wins.
-pub fn parse_dylib_path(stdout: &str, crate_name: &str) -> Option<PathBuf> {
-    let extensions = dylib_extensions();
-    let mut last_match: Option<PathBuf> = None;
+/// Read Cargo's JSON stream once for both ordinary and staged builds.
+/// The last matching dylib message wins. Keep dependency messages even
+/// when Cargo marked them fresh, since rustc still needs those libraries.
+pub fn parse_build_output(
+    stdout: &str,
+    crate_name: &str,
+    invocation: String,
+) -> Result<BuildOutput, Error> {
+    let mut last_match = None;
+    let mut dependencies = DependencyArtifacts::default();
     for line in stdout.lines() {
-        if !line.starts_with('{') {
+        let Ok(artifact) = serde_json::from_str::<CompilerArtifact>(line) else {
             continue;
-        }
-        let artifact: CompilerArtifact = match serde_json::from_str(line) {
-            Ok(a) => a,
-            Err(_) => continue,
         };
         if artifact.reason != "compiler-artifact" {
             continue;
         }
-        if !artifact_matches_crate(&artifact, crate_name) {
+        if artifact_matches_crate(&artifact, crate_name) && artifact_is_dylib(&artifact.target) {
+            if let Some(path) = artifact.filenames.into_iter().find(|path| {
+                path.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| dylib_extensions().contains(&ext))
+            }) {
+                last_match = Some(path);
+            }
             continue;
         }
-        if !artifact_is_dylib(&artifact.target) {
-            continue;
-        }
-        // Walk filenames; the first whose extension matches wins for
-        // this artifact. Cargo orders them deterministically.
-        for filename in &artifact.filenames {
-            if let Some(ext) = filename.extension().and_then(|e| e.to_str())
-                && extensions.contains(&ext)
-            {
-                last_match = Some(filename.clone());
-                break;
+        if artifact
+            .target
+            .kind
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"))
+        {
+            for path in artifact.filenames {
+                dependencies.record(&artifact.target.name, &path);
             }
         }
     }
-    last_match
+    let cargo_dylib_path = last_match.ok_or_else(|| {
+        Error::Session(Outcome::DylibNotFound {
+            invocation,
+            crate_name: crate_name.to_string(),
+        })
+    })?;
+    Ok(BuildOutput {
+        cargo_dylib_path,
+        dependencies,
+    })
 }
 
 fn artifact_matches_crate(artifact: &CompilerArtifact, crate_name: &str) -> bool {
@@ -452,6 +472,81 @@ pub fn validate_params(_params: &BuildParams<'_>, _suite: &Suite) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_artifacts_cover_shared_and_per_unit_directories_on_warm_builds() {
+        let temp = tempfile::tempdir().unwrap();
+        let flat = temp.path().join("release");
+        let shared = flat.join("deps");
+        let unit = temp.path().join("other build/first/abc/out");
+        let macros = temp.path().join("other build/macros/def/out");
+        let ext = dylib_extensions()[0];
+        let dependency = |dir: &Path, name: &str, kind: &str, suffix: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join(format!("lib{name}-abc.{suffix}"));
+            std::fs::write(&path, b"stub").unwrap();
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": name, "kind": [kind]},
+                "filenames": [path],
+                "fresh": true,
+            })
+            .to_string()
+        };
+        let stream = [
+            dependency(&flat, "flat", "lib", "rlib"),
+            dependency(&unit, "first", "lib", "rlib"),
+            dependency(&shared, "second", "rlib", "rlib"),
+            dependency(&shared, "third", "lib", "rlib"),
+            dependency(&macros, "macros", "proc-macro", ext),
+            dependency(temp.path(), "build_script", "custom-build", "rlib"),
+            dependency(temp.path(), "metadata", "lib", "rmeta"),
+            dependency(temp.path(), "consumer", "dylib", ext),
+        ]
+        .join("\n");
+        // A previous feature set can leave newer but incompatible artifacts.
+        std::fs::write(shared.join("libfirst-stale.rlib"), b"stale").unwrap();
+        let output = parse_build_output(&stream, "consumer", String::new()).unwrap();
+        assert_eq!(
+            output.dependencies.by_name["first"],
+            unit.join("libfirst-abc.rlib").canonicalize().unwrap()
+        );
+        assert_eq!(output.dependencies.by_name.len(), 5);
+        assert_eq!(
+            output.dependencies.dirs,
+            BTreeSet::from([flat, shared, unit, macros])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_artifacts_skip_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let deps_dir = tmp.path().join("deps");
+        std::fs::create_dir(&deps_dir).unwrap();
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_rlib = outside.join("libdemo-abc.rlib");
+        std::fs::write(&outside_rlib, b"stub").unwrap();
+        symlink(&outside_rlib, deps_dir.join("libdemo-abc.rlib")).unwrap();
+
+        let mut artifacts = DependencyArtifacts::default();
+        artifacts.record("demo", &deps_dir.join("libdemo-abc.rlib"));
+        assert!(artifacts.dirs.is_empty());
+        assert!(
+            !artifacts.by_name.contains_key("demo"),
+            "symlinked artifacts escaping deps dir must be ignored"
+        );
+    }
+
+    fn parse_dylib_path(stdout: &str, crate_name: &str) -> Option<PathBuf> {
+        parse_build_output(stdout, crate_name, String::new())
+            .ok()
+            .map(|out| out.cargo_dylib_path)
+    }
 
     #[test]
     fn parse_dylib_path_picks_dylib_crate_type_and_extension() {

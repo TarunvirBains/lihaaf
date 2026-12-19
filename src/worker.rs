@@ -28,7 +28,7 @@
 //! parallel [`dispatch_pool`] uses `std::thread` with a bounded
 //! channel.
 
-use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -37,11 +37,10 @@ use std::time::{Duration, Instant};
 
 use crate::config::Suite;
 use crate::discovery::{Fixture, FixtureKind};
-use crate::error::Error;
+use crate::dylib::DependencyArtifacts;
 use crate::freshness::{self, FreshnessFailure, FreshnessSnapshot};
 use crate::normalize::{self, NormalizationContext};
 use crate::snapshot;
-use crate::util;
 use crate::verdict::{CleanupFailure, FixtureResult, FixtureWarning, MalformedSource, Verdict};
 
 /// Per-session worker context. Shared (read-only) across all worker
@@ -52,8 +51,8 @@ pub struct WorkerContext {
     pub crate_root: PathBuf,
     /// Path to the lihaaf-managed dylib (the policy).
     pub managed_dylib: PathBuf,
-    /// `target/release/deps` containing the rest of the link tree.
-    pub deps_dir: PathBuf,
+    /// Rust libraries reported by this suite's Cargo invocation.
+    pub dependencies: DependencyArtifacts,
     /// `dylib_crate` from the metadata.
     pub dylib_crate: String,
     /// `extern_crates` from the metadata, sans `dylib_crate` (which is
@@ -82,9 +81,6 @@ pub struct WorkerContext {
     /// Per-session temp directory parent (one workdir per fixture
     /// underneath).
     pub session_temp: PathBuf,
-    /// Map from non-dylib extern crate name → resolved artifact path.
-    /// Built by [`resolve_extern_paths`] before dispatch.
-    pub extern_paths: HashMap<String, PathBuf>,
     /// Normalization context (re-used per fixture; cheap to clone).
     pub norm_ctx: NormalizationContext,
     /// Sysroot lib dir for `LD_LIBRARY_PATH`. Required when the dylib
@@ -125,7 +121,7 @@ impl WorkerContext {
     pub fn new(
         crate_root: PathBuf,
         managed_dylib: PathBuf,
-        deps_dir: PathBuf,
+        dependencies: DependencyArtifacts,
         dylib_crate: &str,
         suite: &Suite,
         bless: bool,
@@ -162,7 +158,7 @@ impl WorkerContext {
         Self {
             crate_root,
             managed_dylib,
-            deps_dir: deps_dir.clone(),
+            dependencies,
             dylib_crate: dylib_crate.to_string(),
             extra_extern_crates,
             dev_deps: suite.dev_deps.clone(),
@@ -175,7 +171,6 @@ impl WorkerContext {
             verbose,
             keep_output,
             session_temp,
-            extern_paths: HashMap::new(),
             norm_ctx,
             sysroot_lib_dir: sysroot.join("lib"),
             freshness_snapshot,
@@ -324,91 +319,6 @@ impl ParallelismGate {
     fn current_cap(&self) -> usize {
         self.inner.lock().unwrap().cap
     }
-}
-
-/// Resolve `--extern` paths for crates other than the dylib_crate.
-///
-/// Looks under `deps_dir` for an `.rlib` matching each name. The
-/// search prefers `lib<name>-<hash>.rlib` (cargo's normal layout) and
-/// falls back to `<name>-<hash>.rlib` (proc-macro crates). Multiple
-/// matches → the most recently modified file wins (matches cargo's
-/// own "newest artifact" rule).
-pub fn resolve_extern_paths(
-    deps_dir: &Path,
-    crate_names: &[String],
-) -> Result<HashMap<String, PathBuf>, Error> {
-    let mut out = HashMap::new();
-    if crate_names.is_empty() {
-        return Ok(out);
-    }
-    let deps_dir_real = deps_dir.canonicalize().map_err(|e| {
-        Error::io(
-            e,
-            "canonicalizing deps dir for extern resolution",
-            Some(deps_dir.to_path_buf()),
-        )
-    })?;
-    let entries = std::fs::read_dir(&deps_dir_real).map_err(|e| {
-        Error::io(
-            e,
-            "reading deps dir for extern resolution",
-            Some(deps_dir.to_path_buf()),
-        )
-    })?;
-    let mut all_files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| Error::io(e, "iterating deps dir", Some(deps_dir.to_path_buf())))?;
-        let file_type = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        let p = entry.path();
-        let p_real = match util::canonicalize_within_base(&deps_dir_real, &p) {
-            Ok(cp) => cp,
-            Err(_) => continue,
-        };
-        all_files.push(p_real);
-    }
-    for name in crate_names {
-        // Cargo's lib name uses `_` for `-` in crate names.
-        let normalized = name.replace('-', "_");
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        for f in &all_files {
-            let stem = match f.file_stem().and_then(|s| s.to_str()) {
-                Some(s) => s,
-                None => continue,
-            };
-            let ext = f.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if ext != "rlib" && ext != "so" && ext != "dylib" && ext != "dll" {
-                continue;
-            }
-            let with_lib = format!("lib{normalized}-");
-            let with_lib_no_hash = format!("lib{normalized}");
-            if stem.starts_with(&with_lib) || stem == with_lib_no_hash {
-                candidates.push(f.clone());
-                continue;
-            }
-            // proc-macro crates: no `lib` prefix, e.g.
-            // `consumer_macros-abc.so`.
-            if stem.starts_with(&format!("{normalized}-")) || stem == normalized {
-                candidates.push(f.clone());
-            }
-        }
-        candidates.sort_by(|a, b| {
-            std::fs::metadata(b)
-                .and_then(|m| m.modified())
-                .ok()
-                .cmp(&std::fs::metadata(a).and_then(|m| m.modified()).ok())
-        });
-        if let Some(best) = candidates.into_iter().next() {
-            out.insert(name.clone(), best);
-        }
-    }
-    Ok(out)
 }
 
 /// Run all fixtures serially. Returns one [`FixtureResult`] per
@@ -913,7 +823,7 @@ enum MonitorKind {
 ///
 /// * **`LD_LIBRARY_PATH`** — the dylib is linked with `-C
 ///   prefer-dynamic`, so the loader needs the directory holding the
-///   managed dylib, `target/release/deps`, and the sysroot's
+///   managed dylib, Cargo library directories, and the sysroot's
 ///   `rustlib/<host>/lib` (for `libstd-<hash>.so`). Pre-existing
 ///   `LD_LIBRARY_PATH` entries are preserved at the back so the parent
 ///   process's env is not lost.
@@ -947,7 +857,7 @@ fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
         .map(|s| std::env::split_paths(&s).collect::<Vec<_>>())
         .unwrap_or_default();
     ld_paths.insert(0, host_lib);
-    ld_paths.insert(0, ctx.deps_dir.clone());
+    ld_paths.splice(0..0, ctx.dependencies.dirs.iter().cloned());
     if let Some(parent) = ctx.managed_dylib.parent() {
         ld_paths.insert(0, parent.to_path_buf());
     }
@@ -981,6 +891,23 @@ fn apply_allow_lints(cmd: &mut Command, lints: &[String]) {
     }
 }
 
+fn apply_dependency_args(cmd: &mut Command, ctx: &WorkerContext) {
+    for dir in &ctx.dependencies.dirs {
+        let mut path = OsString::from("dependency=");
+        path.push(dir);
+        cmd.arg("-L").arg(path);
+    }
+    for name in ctx.extra_extern_crates.iter().chain(&ctx.dev_deps) {
+        let name = name.replace('-', "_");
+        if let Some(path) = ctx.dependencies.by_name.get(&name) {
+            let mut arg = OsString::from(name);
+            arg.push("=");
+            arg.push(path);
+            cmd.arg("--extern").arg(arg);
+        }
+    }
+}
+
 fn spawn_and_monitor(
     fx: &Fixture,
     ctx: &WorkerContext,
@@ -998,8 +925,6 @@ fn spawn_and_monitor(
         .arg("-o")
         .arg(&bin_path)
         .arg("-L")
-        .arg(format!("dependency={}", ctx.deps_dir.display()))
-        .arg("-L")
         .arg(format!("native={}", ctx.sysroot_lib_dir.display()))
         // dylib comes through as the canonical extern.
         .arg("--extern")
@@ -1009,19 +934,7 @@ fn spawn_and_monitor(
             ctx.managed_dylib.display()
         ));
 
-    // Other extern crates.
-    for name in &ctx.extra_extern_crates {
-        if let Some(path) = ctx.extern_paths.get(name) {
-            cmd.arg("--extern")
-                .arg(format!("{}={}", name.replace('-', "_"), path.display()));
-        }
-    }
-    for name in &ctx.dev_deps {
-        if let Some(path) = ctx.extern_paths.get(name) {
-            cmd.arg("--extern")
-                .arg(format!("{}={}", name.replace('-', "_"), path.display()));
-        }
-    }
+    apply_dependency_args(&mut cmd, ctx);
 
     // Features as `--cfg feature="<f>"`. Extracted helper so the
     // multi-suite regression guard (the `suite_demo` fixture and
@@ -1554,7 +1467,7 @@ plain text line
         WorkerContext {
             crate_root: PathBuf::from("/p"),
             managed_dylib: PathBuf::from("/p/target/lihaaf/lib.so"),
-            deps_dir: PathBuf::from("/p/target/release/deps"),
+            dependencies: DependencyArtifacts::default(),
             dylib_crate: "consumer".into(),
             extra_extern_crates: vec![],
             dev_deps: vec![],
@@ -1567,7 +1480,6 @@ plain text line
             verbose: false,
             keep_output: false,
             session_temp: PathBuf::from("/tmp/lihaaf-session"),
-            extern_paths: HashMap::new(),
             norm_ctx: NormalizationContext {
                 workspace_root: PathBuf::from("/p"),
                 sysroot: PathBuf::from("/r"),
@@ -1855,28 +1767,6 @@ plain text line
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn resolve_extern_paths_skips_symlink_escape() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let deps_dir = tmp.path().join("deps");
-        std::fs::create_dir(&deps_dir).unwrap();
-
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        let outside_rlib = outside.join("libdemo-abc.rlib");
-        std::fs::write(&outside_rlib, b"stub").unwrap();
-        symlink(&outside_rlib, deps_dir.join("libdemo-abc.rlib")).unwrap();
-
-        let resolved = resolve_extern_paths(&deps_dir, &["demo".to_string()]).unwrap();
-        assert!(
-            !resolved.contains_key("demo"),
-            "symlinked artifacts escaping deps dir must be ignored"
-        );
-    }
-
     // -- §8.4c worker plumbing tests --
 
     /// Build a WorkerContext via the REAL WorkerContext::new from a Suite, so the
@@ -1885,7 +1775,7 @@ plain text line
         WorkerContext::new(
             PathBuf::from("/p"),
             PathBuf::from("/p/target/lihaaf/lib.so"),
-            PathBuf::from("/p/target/release/deps"),
+            DependencyArtifacts::default(),
             "consumer",
             suite,
             false,

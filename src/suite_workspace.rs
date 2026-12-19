@@ -98,22 +98,12 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         }));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let cargo_dylib_path =
-        dylib::parse_dylib_path(&stdout, params.dylib_crate).ok_or_else(|| {
-            Error::Session(Outcome::DylibNotFound {
-                invocation: invocation.clone(),
-                crate_name: params.dylib_crate.to_string(),
-            })
-        })?;
-
     let _ = params.toolchain;
-
-    Ok(BuildOutput {
-        cargo_dylib_path,
-        deps_dir: params.target_dir.join("release/deps"),
+    dylib::parse_build_output(
+        &String::from_utf8_lossy(&output.stdout),
+        params.dylib_crate,
         invocation,
-    })
+    )
 }
 
 #[derive(Debug)]

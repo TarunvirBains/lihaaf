@@ -430,10 +430,10 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
     let normalization_root = normalization_root_for_suite(suite, manifest_path, crate_root)?;
     let norm_ctx = NormalizationContext::new(normalization_root, toolchain.sysroot.clone())
         .with_compat_short_cargo(cli.inner_compat_normalize);
-    let mut worker_ctx = WorkerContext::new(
+    let worker_ctx = WorkerContext::new(
         crate_root.to_path_buf(),
         managed_path.clone(),
-        build_out.deps_dir.clone(),
+        build_out.dependencies,
         &config.dylib_crate,
         suite,
         cli.effective_bless(),
@@ -444,11 +444,6 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
         &toolchain.sysroot,
         freshness_snapshot,
     );
-
-    // Resolve `--extern` paths for the non-dylib crates.
-    let mut extra_names = worker_ctx.extra_extern_crates.clone();
-    extra_names.extend(worker_ctx.dev_deps.iter().cloned());
-    worker_ctx.extern_paths = worker::resolve_extern_paths(&build_out.deps_dir, &extra_names)?;
 
     // Mid-suite toolchain drift check (the policy): the captured
     // rustc identity is compared against a fresh capture across the
