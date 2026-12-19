@@ -1571,11 +1571,14 @@ standard-library type disappears), and sizes the line-number gutter —
 and so the indentation of the whole diagnostic, the fixture's own lines
 included — without that file. Section 6.2 makes the path agree;
 lihaaf does not normalize the layout, which would mean rewriting what
-existing snapshots record. Snapshots of such diagnostics therefore match only between runs
-with the same `rust-src` state; install the component everywhere lihaaf
-runs (or nowhere). When a run without `rust-src` compares or blesses a
-snapshot that points into the standard library, lihaaf prints one
-`lihaaf: warning:` line naming those fixtures.
+existing snapshots record. Snapshots of such diagnostics therefore match
+only between runs with the same `rust-src` state; install the component
+everywhere lihaaf runs (or nowhere). When a run without `rust-src`
+compares or blesses a snapshot that points into the standard library,
+lihaaf prints one `lihaaf: warning:` line naming those fixtures. When a
+run with `rust-src` finds such snapshots differing, the line names them
+as possibly recorded without the component and says to re-bless them
+with it.
 
 The OS qualifier is honest: rustc messages can mention `\\` inside
 strings (a fixture containing `\\` in source) and the normalizer

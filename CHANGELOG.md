@@ -163,9 +163,11 @@ existing setup.
   re-bless; snapshots recorded with it are unchanged. rustc still lays out
   such diagnostics differently without the source (no quoted body, other
   spans and labels, a narrower gutter), and lihaaf does not normalize the
-  layout, so a run without `rust-src` that compares or blesses a snapshot pointing
-  into the standard library now prints a `lihaaf: warning:` line naming
-  those fixtures. Install `rust-src` wherever lihaaf runs.
+  layout, so a run without `rust-src` that compares or blesses a snapshot
+  pointing into the standard library now prints a `lihaaf: warning:` line
+  naming those fixtures, and a run with `rust-src` whose snapshots of such
+  diagnostics differ names them as possibly recorded without it. Install
+  `rust-src` wherever lihaaf runs.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
   declarations (`cargo metadata --no-deps`, run when a suite requests crates
   beyond the dylib) can fail; the session now ends with

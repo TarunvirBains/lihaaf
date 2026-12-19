@@ -1016,40 +1016,51 @@ fn rust_src_installed(toolchain: &Toolchain) -> bool {
         .is_file()
 }
 
-/// The warning a run prints when, without the `rust-src` component, it
-/// compared or recorded snapshots of diagnostics that point into the
-/// standard library; `None` otherwise.
+/// The warning a run prints when snapshots of diagnostics that point into
+/// the standard library were at stake and the `rust-src` component may
+/// explain the outcome; `None` otherwise.
 ///
 /// rustc renders a standard-library span differently when it cannot read
 /// the source: it quotes nothing, may pick another span or drop a label,
 /// and sizes the line-number gutter without that file. lihaaf normalizes
 /// the path (see [`NormalizationContext::with_rust_commit_hash`]), but not
 /// the layout, so a snapshot recorded with `rust-src` installed differs
-/// from a run without it, and the reverse. Only fixtures whose snapshot
-/// bytes were at stake (a diff, a missing or blessed snapshot) are named;
-/// a passing comparison means the snapshot was recorded the same way.
+/// from a run without it, and the reverse. Without `rust-src`, the warning
+/// names the fixtures whose snapshot bytes were at stake (a diff, a missing
+/// or blessed snapshot): this run's output is the one that differs. With
+/// it, the warning names the fixtures whose snapshots differ, which were
+/// perhaps recorded without it. A passing comparison means the snapshot
+/// was recorded the same way, so it is never named.
 fn std_source_warning(results: &[FixtureResult], rust_src_installed: bool) -> Option<String> {
     use crate::normalize::STD_SOURCE_PLACEHOLDER;
     use crate::verdict::Verdict;
-    if rust_src_installed {
-        return None;
-    }
+    let differs = |verdict: &Verdict| match verdict {
+        Verdict::SnapshotDiff { diff } => diff.contains(STD_SOURCE_PLACEHOLDER),
+        Verdict::SnapshotDiffTooLarge {
+            actual_head,
+            expected_head,
+            ..
+        } => {
+            actual_head.contains(STD_SOURCE_PLACEHOLDER)
+                || expected_head.contains(STD_SOURCE_PLACEHOLDER)
+        }
+        _ => false,
+    };
     let affected: Vec<&str> = results
         .iter()
-        .filter(|r| match &r.verdict {
-            Verdict::SnapshotDiff { diff } => diff.contains(STD_SOURCE_PLACEHOLDER),
-            Verdict::SnapshotMissing { actual } => actual.contains(STD_SOURCE_PLACEHOLDER),
-            Verdict::SnapshotDiffTooLarge {
-                actual_head,
-                expected_head,
-                ..
-            } => {
-                actual_head.contains(STD_SOURCE_PLACEHOLDER)
-                    || expected_head.contains(STD_SOURCE_PLACEHOLDER)
-            }
-            Verdict::Blessed { snapshot_path } => std::fs::read_to_string(snapshot_path)
-                .is_ok_and(|snapshot| snapshot.contains(STD_SOURCE_PLACEHOLDER)),
-            _ => false,
+        .filter(|r| {
+            differs(&r.verdict)
+                || (!rust_src_installed
+                    && match &r.verdict {
+                        Verdict::SnapshotMissing { actual } => {
+                            actual.contains(STD_SOURCE_PLACEHOLDER)
+                        }
+                        Verdict::Blessed { snapshot_path } => {
+                            std::fs::read_to_string(snapshot_path)
+                                .is_ok_and(|snapshot| snapshot.contains(STD_SOURCE_PLACEHOLDER))
+                        }
+                        _ => false,
+                    })
         })
         .map(|r| r.relative_path.as_str())
         .collect();
@@ -1066,17 +1077,31 @@ fn std_source_warning(results: &[FixtureResult], rust_src_installed: bool) -> Op
     if affected.len() > SHOWN {
         named.push_str(&format!(", and {} more", affected.len() - SHOWN));
     }
-    Some(format!(
-        "{} fixture snapshot{} pointing into the standard library {} compared or blessed without \
-         the toolchain's rust-src component ({named}). Without the standard library's source, \
-         rustc quotes no source for such spans and may choose other spans, labels, and \
-         line-number widths, so a snapshot recorded with rust-src installed differs from this \
-         run, and the reverse. Run lihaaf with rust-src installed everywhere (`rustup component \
-         add rust-src`), or nowhere.",
-        affected.len(),
-        if affected.len() == 1 { "" } else { "s" },
-        if affected.len() == 1 { "was" } else { "were" },
-    ))
+    let one = affected.len() == 1;
+    let count = affected.len();
+    let plural = if one { "" } else { "s" };
+    Some(if rust_src_installed {
+        format!(
+            "{count} fixture snapshot{plural} pointing into the standard library {} from this run \
+             ({named}). This toolchain has the rust-src component; a snapshot recorded without it \
+             quotes no source for such spans and may show other spans, labels, and line-number \
+             widths. If {} recorded without rust-src, re-bless {} here and install rust-src \
+             everywhere lihaaf runs (`rustup component add rust-src`).",
+            if one { "differs" } else { "differ" },
+            if one { "it was" } else { "they were" },
+            if one { "it" } else { "them" },
+        )
+    } else {
+        format!(
+            "{count} fixture snapshot{plural} pointing into the standard library {} compared or \
+             blessed without the toolchain's rust-src component ({named}). Without the standard \
+             library's source, rustc quotes no source for such spans and may choose other spans, \
+             labels, and line-number widths, so a snapshot recorded with rust-src installed \
+             differs from this run, and the reverse. Run lihaaf with rust-src installed everywhere \
+             (`rustup component add rust-src`), or nowhere.",
+            if one { "was" } else { "were" },
+        )
+    })
 }
 
 fn print_aggregate(results: &[FixtureResult], wall_ms: u64, cleanup_residue: bool) {
@@ -1511,10 +1536,33 @@ mod tests {
             warning.contains("rustup component add rust-src"),
             "{warning}"
         );
-        // With rust-src installed, or with no standard-library span at
-        // stake, there is nothing to say.
-        assert_eq!(std_source_warning(&results, true), None);
+        // With no standard-library span at stake, there is nothing to say.
         assert_eq!(std_source_warning(&results[2..], false), None);
+        assert_eq!(std_source_warning(&results[2..], true), None);
+
+        // With rust-src installed, a differing snapshot may have been
+        // recorded without it; a blessed or missing one is this run's own
+        // output, recorded the recommended way.
+        let warning = std_source_warning(&results, true).unwrap();
+        assert!(
+            warning.starts_with(
+                "1 fixture snapshot pointing into the standard library differs from this run \
+                 (a.rs). This toolchain has the rust-src component;"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("If it was recorded without rust-src, re-bless it here"),
+            "{warning}"
+        );
+        let missing = [result(
+            "e.rs",
+            Verdict::SnapshotMissing {
+                actual: std_diff.into(),
+            },
+        )];
+        assert_eq!(std_source_warning(&missing, true), None);
+        assert!(std_source_warning(&missing, false).is_some());
     }
 
     #[test]

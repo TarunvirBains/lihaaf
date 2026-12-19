@@ -404,8 +404,9 @@ felt easiest to keep stable and debuggable in day-to-day use:
   spans and labels, a narrower line-number gutter), and lihaaf does not
   normalize the layout: snapshots that point into the standard library match
   only where `rust-src` is installed the same way. Install it everywhere
-  lihaaf runs; a run without it that compares or blesses such a snapshot
-  prints a warning naming the fixtures.
+  lihaaf runs. A run without it that compares or blesses such a snapshot
+  prints a warning naming the fixtures; a run with it names the differing
+  ones as possibly recorded without it.
 
 - **File copy primitive**: `std::fs::copy` for the managed dylib, hard
   links for the other libraries in the fixture dependency directory. It's
