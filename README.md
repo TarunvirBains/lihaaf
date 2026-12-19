@@ -376,19 +376,26 @@ felt easiest to keep stable and debuggable in day-to-day use:
 - **Cargo invocation for the dylib build**:
   `cargo rustc -p <crate> --lib --release --crate-type=dylib
   --target <host> --message-format=json-render-diagnostics
-  --target-dir=<lihaaf-build>` with `-C prefer-dynamic` added to
-  `RUSTFLAGS` (or to `CARGO_ENCODED_RUSTFLAGS` when that is set) and
+  --target-dir=<lihaaf-build>` with `-C prefer-dynamic` added to the
+  compiler flags Cargo already uses and
   `CARGO_BUILD_BUILD_DIR=<lihaaf-build>/build` when `build_targets` is
-  omitted. With `build_targets = ["tests"]`, lihaaf instead runs
+  omitted. The flag joins `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` when
+  one is set (Cargo then reads only that variable); otherwise it is passed
+  as `--config build.rustflags=[...]` or `--config
+  target."<host>".rustflags=[...]`, whichever key Cargo reads in that
+  directory — lihaaf asks Cargo with a one-line probe build — so flags in
+  `.cargo/config.toml` (or `CARGO_BUILD_RUSTFLAGS`) keep applying. With `build_targets = ["tests"]`, lihaaf instead runs
   `cargo build` against the staged suite workspace described above, with
   the same target and build directory. The explicit host `--target`
   makes Cargo compile the crates the dylib links apart from build-time
   crates (proc macros, build scripts, and their dependencies), so when
   one crate is compiled for both, fixtures receive the dylib's copy. It
   also means lihaaf's own builds ignore an adopter's `build.target` and
-  `build.build-dir` settings, apply `RUSTFLAGS` only to target crates
-  (proc macros and build scripts are built without them; a session with
-  such flags set says so once), and do not support `-Zbuild-std`.
+  `build.build-dir` settings, apply compiler flags — from the
+  environment or from configuration — only to target crates (proc macros
+  and build scripts are built without them; a session whose environment
+  sets them says so once), and do not support `-Zbuild-std`. Fixtures
+  themselves are compiled without the adopter's compiler flags.
 
 - **One compiler, one Cargo**: lihaaf compiles fixtures with the
   compiler `RUSTC` names (else `CARGO_BUILD_RUSTC`, else `rustc` on

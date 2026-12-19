@@ -29,6 +29,8 @@ pub struct BuildParams<'a> {
     /// Captured rustc identity: its host triple is the `--target` of the
     /// build.
     pub toolchain: &'a crate::toolchain::Toolchain,
+    /// How the build adds `-C prefer-dynamic` (resolved once per session).
+    pub rustflags: &'a dylib::SuiteRustflags,
 }
 
 /// A synthesized staged suite workspace, ready for [`build`].
@@ -102,7 +104,7 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
             .arg(format!("{}/{}", params.dylib_crate, feature));
     }
 
-    let rustflags = dylib::SuiteRustflags::from_env().apply(&mut cmd);
+    let (rustflags_env, rustflags_args) = params.rustflags.apply(&mut cmd);
 
     let feature_args = params
         .suite
@@ -111,9 +113,9 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         .map(|f| format!(" --features {}/{}", params.dylib_crate, f))
         .collect::<String>();
     let invocation = format!(
-        "{rustflags} {build_dir_env} {} build -p {} -p {} --release \
+        "{rustflags_env} {build_dir_env} {} build -p {} -p {} --release \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
-         {target_arg}{}",
+         {target_arg}{rustflags_args}{}",
         params.toolchain.cargo_invocation_prefix(),
         params.dylib_crate,
         COLLECTOR_PACKAGE,

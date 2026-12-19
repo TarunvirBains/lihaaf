@@ -732,10 +732,12 @@ The suite build must satisfy these behavioral requirements:
   copies are told apart by path alone. This shape is why lihaaf
   overrides an adopter's `build.target` and `build.build-dir` settings
   for its own builds (the adopter's builds are unaffected), and why
-  `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS`, which Cargo applies only to
-  target units when `--target` is given, do not reach proc macros or
-  build scripts; a session whose environment sets either prints one
-  `lihaaf: warning:` line saying so. Builds of the standard library
+  compiler flags — `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` and the
+  configured `build.rustflags` / `target.*` `rustflags` alike, which
+  Cargo applies only to target units when `--target` is given — do not
+  reach proc macros or build scripts; a session whose environment sets
+  either variable prints one `lihaaf: warning:` line saying so (and that
+  configured flags are then ignored). Builds of the standard library
   (`-Zbuild-std`) are not supported: fixtures always link the
   toolchain's prebuilt standard library.
 - One compiler and one Cargo serve the whole session. lihaaf runs the
@@ -750,10 +752,26 @@ The suite build must satisfy these behavioral requirements:
   own compiler runs never go through a wrapper: a caching wrapper gains
   nothing on one-off fixture compiles, and a wrapper that changed the
   compiler's output would change snapshots.
-- `-C prefer-dynamic` joins the flags variable Cargo reads:
+- `-C prefer-dynamic` joins the flags Cargo already uses for the
+  target, from whichever single source Cargo reads them:
   `CARGO_ENCODED_RUSTFLAGS` (flags separated by `\x1f`) whenever it is
-  set — Cargo then ignores `RUSTFLAGS` — and `RUSTFLAGS` otherwise, in
-  both cases after the caller's own flags.
+  set — Cargo then ignores `RUSTFLAGS` and its configuration — then
+  `RUSTFLAGS` when it is set, in both cases after the caller's own
+  flags. With neither variable set, lihaaf never sets one (that would
+  hide every configured flag): it passes `--config
+  build.rustflags=["-C", "prefer-dynamic"]` or `--config
+  target."<host>".rustflags=[...]`, which Cargo joins with the same key
+  from its configuration files and `CARGO_BUILD_RUSTFLAGS` /
+  `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. Cargo reads the `target.*` key
+  whenever a `target.<triple>` or `target.<cfg>` `rustflags` matches the
+  host, and `build.rustflags` otherwise; lihaaf asks Cargo instead of
+  reading configuration itself, by building a dependency-free one-line
+  library under `target/lihaaf/rustflags-probe/` that compiles only when
+  a `--cfg` added through `build.rustflags` takes effect. The probe runs
+  once per session, from the directory the suite builds run from, and a
+  probe failure is reported as `DYLIB_BUILD_FAILED` with its invocation.
+  Configured flags reach the suite build only; fixtures are compiled
+  without the adopter's compiler flags.
 - lihaaf finds the `compiler-artifact` message for a target-side unit
   whose package name (parsed from Cargo's `package_id`) equals
   `dylib_crate` exactly, whose `target.crate_types` includes `"dylib"`,

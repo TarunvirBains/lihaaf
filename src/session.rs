@@ -282,6 +282,13 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         eprintln!("lihaaf: warning: {warning}");
     }
 
+    // How every suite build adds `-C prefer-dynamic` while keeping the
+    // flags Cargo would otherwise use (environment or configuration).
+    let rustflags = dylib::SuiteRustflags::resolve(
+        &toolchain,
+        &workspace_target.join("lihaaf").join("rustflags-probe"),
+    )?;
+
     let context = SessionContext {
         config: &config,
         cli: &cli,
@@ -289,6 +296,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         manifest_path: &manifest_path,
         workspace_target: &workspace_target,
         toolchain: &toolchain,
+        rustflags: &rustflags,
         multi_suite,
     };
 
@@ -481,6 +489,7 @@ struct SessionContext<'a> {
     manifest_path: &'a Path,
     workspace_target: &'a Path,
     toolchain: &'a Toolchain,
+    rustflags: &'a dylib::SuiteRustflags,
     multi_suite: bool,
 }
 
@@ -537,6 +546,7 @@ fn prepare_suite<'a>(
             metadata_manifest_path: context.manifest_path,
             target_dir: &target_dir,
             toolchain: context.toolchain,
+            rustflags: context.rustflags,
         })?)
     };
     let normalization_root =
@@ -583,6 +593,7 @@ fn build_suite<'a>(
             manifest_path,
             target_dir: &lihaaf_build_dir,
             toolchain,
+            rustflags: context.rustflags,
         })?,
         Some(staged) => suite_workspace::build(
             staged,
@@ -592,6 +603,7 @@ fn build_suite<'a>(
                 metadata_manifest_path: manifest_path,
                 target_dir: &lihaaf_build_dir,
                 toolchain,
+                rustflags: context.rustflags,
             },
         )?,
     };

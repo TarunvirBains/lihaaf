@@ -6,8 +6,8 @@
 //! - **Cargo invocation** (the policy — "implementer chooses the specific
 //!   cargo subcommand"): `cargo rustc -p <crate> --lib --release
 //!   --crate-type=dylib --target <host> --message-format=json` with
-//!   `-C prefer-dynamic` added to the caller's compiler flags (see
-//!   [`SuiteRustflags`]). Validated end-to-end by the
+//!   `-C prefer-dynamic` added to the compiler flags Cargo already uses,
+//!   wherever it reads them from (see [`SuiteRustflags`]). Validated end-to-end by the
 //!   inventory-on-dylib spike (verdict `GO_NATIVE`; the policy).
 //!   `cargo rustc` is the only subcommand whose `--crate-type=dylib`
 //!   flag overrides the consumer's `[lib]` declaration without
@@ -45,8 +45,8 @@
 //!   copies of the dylib crate, are never searched. See
 //!   [`DependencyArtifacts::fixture_dependencies`].
 //!
-//! - **Dedicated `CARGO_TARGET_DIR`** (spike note): `RUSTFLAGS=
-//!   "-C prefer-dynamic"` is part of cargo's fingerprint hash, so
+//! - **Dedicated `CARGO_TARGET_DIR`** (spike note): the added
+//!   `-C prefer-dynamic` is part of cargo's fingerprint hash, so
 //!   alternating between a normal `cargo build` and the lihaaf dylib
 //!   build in the same target dir thrashes the entire dependency graph.
 //!   lihaaf unconditionally builds into `target/lihaaf-build/` so the
@@ -2348,64 +2348,209 @@ pub struct BuildParams<'a> {
     /// Captured rustc identity: its host triple is the `--target` of the
     /// build.
     pub toolchain: &'a Toolchain,
+    /// How the build adds `-C prefer-dynamic` (resolved once per session).
+    pub rustflags: &'a SuiteRustflags,
 }
 
-/// The environment variable a suite build passes its compiler flags in,
-/// with its value: the caller's flags plus `-C prefer-dynamic`.
+/// How a suite build adds `-C prefer-dynamic` to the compiler flags
+/// Cargo uses for the crates the dylib links, keeping the caller's own
+/// flags wherever Cargo reads them from.
+///
+/// Cargo reads target flags from exactly one source, the first that is
+/// set: `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, the `target.<triple>` /
+/// `target.<cfg>` `rustflags` of its configuration (joined), and finally
+/// `build.rustflags`. Setting either variable would hide every
+/// configuration-file flag, so lihaaf joins `-C prefer-dynamic` to the
+/// source Cargo already reads: to the variable when the caller set one,
+/// and otherwise through `--config <key>=[...]`, which Cargo joins with
+/// the same key from its configuration files and environment
+/// (`CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`). Which
+/// configuration key that is, `build.rustflags` or
+/// `target.<host>.rustflags`, is Cargo's answer, not lihaaf's guess: see
+/// [`Self::resolve`]. Without the flag the dylib would link the standard
+/// library statically and no fixture could use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SuiteRustflags {
-    /// `RUSTFLAGS`, or `CARGO_ENCODED_RUSTFLAGS` when the caller set it.
-    pub(crate) variable: &'static str,
-    /// The value, in that variable's encoding.
-    pub(crate) value: String,
+pub(crate) enum SuiteRustflags {
+    /// Append to the environment variable Cargo reads.
+    Env {
+        /// `RUSTFLAGS`, or `CARGO_ENCODED_RUSTFLAGS` when the caller set it.
+        variable: &'static str,
+        /// The value, in that variable's encoding.
+        value: String,
+    },
+    /// Join through `--config <key>=["-C", "prefer-dynamic"]`.
+    Config {
+        /// `build.rustflags` or `target."<host>".rustflags`.
+        key: String,
+    },
 }
+
+/// The `--config` value that appends `-C prefer-dynamic` to `key`.
+fn prefer_dynamic_config(key: &str) -> String {
+    format!("{key}=[\"-C\", \"prefer-dynamic\"]")
+}
+
+/// The cfg the probe adds through `build.rustflags`.
+const RUSTFLAGS_PROBE_CFG: &str = "lihaaf_rustflags_probe";
+
+/// The marker the probe's `compile_error!` prints when the cfg is absent.
+const RUSTFLAGS_PROBE_MARKER: &str = "lihaaf-rustflags-probe: build.rustflags is not in effect";
 
 impl SuiteRustflags {
-    /// From the caller's environment (see [`Self::from_values`]).
-    pub(crate) fn from_env() -> Self {
-        Self::from_values(
+    /// Decide how this session's suite builds add `-C prefer-dynamic`.
+    ///
+    /// When the caller sets `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`
+    /// (see [`Self::from_env_values`]) the flag joins it. Otherwise lihaaf
+    /// asks Cargo which configuration key it reads: it builds a one-line
+    /// library in `probe_dir` for the host target, from the current
+    /// directory (where Cargo looks for its configuration, as it does for
+    /// the suite builds), with `--config build.rustflags=["--cfg", ...]`.
+    /// The library compiles only if that cfg is set, which happens exactly
+    /// when Cargo reads `build.rustflags` — no `target.*` `rustflags`
+    /// applies to the host. The probe has no dependencies and is cached in
+    /// `probe_dir` like any Cargo build, so it costs one short Cargo run
+    /// per session.
+    ///
+    /// # Errors
+    ///
+    /// [`Outcome::DylibBuildFailed`] when the probe fails for another
+    /// reason (its invocation and Cargo's stderr; the suite build would
+    /// fail the same way), [`Error::SubprocessSpawn`] when Cargo cannot be
+    /// run, and [`Error::Io`] when the probe cannot be written.
+    pub(crate) fn resolve(toolchain: &Toolchain, probe_dir: &Path) -> Result<Self, Error> {
+        if let Some(env) = Self::from_env_values(
             std::env::var("RUSTFLAGS").ok().as_deref(),
             std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
-        )
+        ) {
+            return Ok(env);
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|e| Error::io(e, "reading the current directory", None))?;
+        Ok(if build_rustflags_in_effect(toolchain, probe_dir, &cwd)? {
+            Self::Config {
+                key: "build.rustflags".to_string(),
+            }
+        } else {
+            Self::Config {
+                key: format!("target.{:?}.rustflags", toolchain.host),
+            }
+        })
     }
 
     /// The flags for a suite build given the caller's `RUSTFLAGS` and
     /// `CARGO_ENCODED_RUSTFLAGS` (each `None` when unset or not valid
-    /// Unicode, which Cargo treats as unset).
+    /// Unicode, which Cargo treats as unset), or `None` when Cargo reads
+    /// neither.
     ///
     /// Cargo reads `CARGO_ENCODED_RUSTFLAGS` whenever it is set — even to
     /// an empty value — and then ignores `RUSTFLAGS`, so `-C
     /// prefer-dynamic` must join that variable (its flags are separated
     /// by the ASCII unit separator, `\x1f`) or the dylib would be built
-    /// without it. Otherwise it joins `RUSTFLAGS` (space-separated).
-    pub(crate) fn from_values(rustflags: Option<&str>, encoded: Option<&str>) -> Self {
-        match encoded {
-            Some(encoded) => Self {
+    /// without it. Otherwise a set `RUSTFLAGS`, even a blank one, is what
+    /// Cargo reads, and the flag joins it (space-separated).
+    pub(crate) fn from_env_values(rustflags: Option<&str>, encoded: Option<&str>) -> Option<Self> {
+        match (encoded, rustflags) {
+            (Some(encoded), _) => Some(Self::Env {
                 variable: "CARGO_ENCODED_RUSTFLAGS",
                 value: if encoded.is_empty() {
                     "-C\x1fprefer-dynamic".to_string()
                 } else {
                     format!("{encoded}\x1f-C\x1fprefer-dynamic")
                 },
-            },
-            None => Self {
+            }),
+            (None, Some(prior)) => Some(Self::Env {
                 variable: "RUSTFLAGS",
-                value: match rustflags {
-                    Some(prior) if !prior.trim().is_empty() => {
-                        format!("{prior} -C prefer-dynamic")
-                    }
-                    _ => "-C prefer-dynamic".to_string(),
+                value: if prior.trim().is_empty() {
+                    "-C prefer-dynamic".to_string()
+                } else {
+                    format!("{prior} -C prefer-dynamic")
                 },
-            },
+            }),
+            (None, None) => None,
         }
     }
 
-    /// Set the variable on `cmd` and return the `NAME="value"` fragment
-    /// for the copy-pasteable invocation line.
-    pub(crate) fn apply(&self, cmd: &mut Command) -> String {
-        cmd.env(self.variable, &self.value);
-        format!("{}={:?}", self.variable, self.value)
+    /// Add the flag to `cmd` and return the `(environment, arguments)`
+    /// fragments for the copy-pasteable invocation line (each empty when
+    /// unused).
+    pub(crate) fn apply(&self, cmd: &mut Command) -> (String, String) {
+        match self {
+            Self::Env { variable, value } => {
+                cmd.env(variable, value);
+                (format!("{variable}={value:?}"), String::new())
+            }
+            Self::Config { key } => {
+                let config = prefer_dynamic_config(key);
+                cmd.arg("--config").arg(&config);
+                (String::new(), format!(" --config {config:?}"))
+            }
+        }
     }
+}
+
+/// Whether Cargo, run from `cwd` for `toolchain`'s host, reads target
+/// flags from `build.rustflags` (see [`SuiteRustflags::resolve`]).
+fn build_rustflags_in_effect(
+    toolchain: &Toolchain,
+    probe_dir: &Path,
+    cwd: &Path,
+) -> Result<bool, Error> {
+    let manifest = probe_dir.join("Cargo.toml");
+    // An empty `[workspace]` keeps Cargo from attaching the probe to a
+    // workspace above it; the check-cfg entry keeps the probe free of
+    // warnings that a caller's `-D warnings` would turn into errors.
+    crate::util::write_file_atomic(
+        &manifest,
+        format!(
+            "[package]\nname = \"lihaaf-rustflags-probe\"\nversion = \"0.0.0\"\n\
+             edition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n\
+             [lints.rust]\nunexpected_cfgs = {{ level = \"warn\", check-cfg = \
+             ['cfg({RUSTFLAGS_PROBE_CFG})'] }}\n\n[workspace]\n"
+        )
+        .as_bytes(),
+    )?;
+    crate::util::write_file_atomic(
+        &probe_dir.join("lib.rs"),
+        format!(
+            "#[cfg(not({RUSTFLAGS_PROBE_CFG}))]\ncompile_error!(\"{RUSTFLAGS_PROBE_MARKER}\");\n"
+        )
+        .as_bytes(),
+    )?;
+    let target_dir = probe_dir.join("target");
+    let layout = BuildLayout::new(&target_dir, &toolchain.host);
+    let probe_config = format!("build.rustflags=[\"--cfg\", \"{RUSTFLAGS_PROBE_CFG}\"]");
+    let mut cmd = toolchain.cargo_command();
+    cmd.current_dir(cwd)
+        .arg("build")
+        .arg("--quiet")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .arg("--config")
+        .arg(&probe_config);
+    let (build_dir_env, target_arg) = apply_layout(&mut cmd, &layout);
+    let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
+        program: Path::new(&toolchain.cargo).display().to_string(),
+        source: e,
+    })?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains(RUSTFLAGS_PROBE_MARKER) {
+        return Ok(false);
+    }
+    Err(Error::Session(Outcome::DylibBuildFailed {
+        invocation: format!(
+            "{build_dir_env} {} build --quiet --manifest-path {manifest:?} --target-dir \
+             {target_dir:?} --config {probe_config:?} {target_arg} (lihaaf's check of which \
+             rustflags setting Cargo reads, run from {})",
+            toolchain.cargo_invocation_prefix(),
+            cwd.display()
+        ),
+        stderr: stderr.into_owned(),
+    }))
 }
 
 /// The warning a session prints once when the caller's environment
@@ -2415,7 +2560,11 @@ impl SuiteRustflags {
 /// Cargo applies `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` only to the
 /// units compiled for the target — the crates the dylib links — and not
 /// to proc macros or build scripts. A flag that should reach a proc
-/// macro (a `--cfg` it checks, say) silently does not.
+/// macro (a `--cfg` it checks, say) silently does not. While either
+/// variable is set, Cargo also ignores the `rustflags` of its
+/// configuration files, and the warning says so: an adopter who moved
+/// flags into `.cargo/config.toml` would otherwise not know why they
+/// vanished.
 pub(crate) fn rustflags_warning(
     rustflags: Option<&std::ffi::OsStr>,
     encoded: Option<&std::ffi::OsStr>,
@@ -2435,7 +2584,10 @@ pub(crate) fn rustflags_warning(
         None
     };
     if let Some(variable) = active {
-        notes.push(format!("{variable} is set; {scope}."));
+        notes.push(format!(
+            "{variable} is set; {scope}. Cargo also ignores `build.rustflags` and \
+             `target.<triple>.rustflags` from its configuration while it is set."
+        ));
     }
     if unicode(encoded) && non_empty(rustflags) {
         notes.push(
@@ -2516,15 +2668,15 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     // (per the spike's findings). The flags are part of cargo's
     // fingerprint hash; a dedicated target dir avoids thrashing the
     // adopter's normal `cargo build` cache.
-    let rustflags = SuiteRustflags::from_env().apply(&mut cmd);
+    let (rustflags_env, rustflags_args) = params.rustflags.apply(&mut cmd);
 
     // Format the invocation for diagnostics. The Command's
     // shape (program + args + env) is mirrored so the adopter
     // can paste it into a shell verbatim.
     let invocation = format!(
-        "{rustflags} {build_dir_env} {} rustc -p {} --lib --release --crate-type=dylib \
+        "{rustflags_env} {build_dir_env} {} rustc -p {} --lib --release --crate-type=dylib \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
-         {target_arg}{}",
+         {target_arg}{rustflags_args}{}",
         params.toolchain.cargo_invocation_prefix(),
         params.crate_name,
         params.manifest_path,
@@ -5469,11 +5621,13 @@ mod tests {
     }
 
     /// `-C prefer-dynamic` joins whichever variable Cargo reads: the
-    /// encoded one whenever it is set (even empty), `RUSTFLAGS` otherwise.
+    /// encoded one whenever it is set (even empty), `RUSTFLAGS` when it is
+    /// set (even blank), and neither when neither is set — Cargo then
+    /// reads its configuration, which a set variable would hide.
     #[test]
     fn prefer_dynamic_joins_the_flags_variable_cargo_reads() {
+        assert_eq!(SuiteRustflags::from_env_values(None, None), None);
         let cases = [
-            (None, None, "RUSTFLAGS", "-C prefer-dynamic"),
             (Some("   "), None, "RUSTFLAGS", "-C prefer-dynamic"),
             (
                 Some("--cfg probe"),
@@ -5495,18 +5649,20 @@ mod tests {
             ),
         ];
         for (rustflags, encoded, variable, value) in cases {
-            let flags = SuiteRustflags::from_values(rustflags, encoded);
+            let flags = SuiteRustflags::from_env_values(rustflags, encoded).unwrap();
             assert_eq!(
                 flags,
-                SuiteRustflags {
+                SuiteRustflags::Env {
                     variable,
                     value: value.to_string(),
                 },
                 "{rustflags:?} {encoded:?}"
             );
             let mut cmd = Command::new("cargo");
-            let fragment = flags.apply(&mut cmd);
-            assert_eq!(fragment, format!("{variable}={value:?}"));
+            let (env_fragment, args_fragment) = flags.apply(&mut cmd);
+            assert_eq!(env_fragment, format!("{variable}={value:?}"));
+            assert_eq!(args_fragment, "");
+            assert_eq!(cmd.get_args().count(), 0);
             assert_eq!(
                 cmd.get_envs()
                     .find_map(|(key, v)| (key == variable).then_some(v))
@@ -5514,6 +5670,75 @@ mod tests {
                     .and_then(|v| v.to_str()),
                 Some(value)
             );
+        }
+    }
+
+    /// Through configuration, the flag is one `--config` argument that
+    /// Cargo joins with the same key from its configuration files, and no
+    /// variable is set (a set variable would hide those files).
+    #[test]
+    fn prefer_dynamic_joins_a_configuration_key_through_config() {
+        let flags = SuiteRustflags::Config {
+            key: "target.\"x86_64-unknown-linux-gnu\".rustflags".to_string(),
+        };
+        let mut cmd = Command::new("cargo");
+        let (env_fragment, args_fragment) = flags.apply(&mut cmd);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--config",
+                "target.\"x86_64-unknown-linux-gnu\".rustflags=[\"-C\", \"prefer-dynamic\"]"
+            ]
+        );
+        assert_eq!(cmd.get_envs().count(), 0);
+        assert_eq!(env_fragment, "");
+        assert!(args_fragment.starts_with(" --config "), "{args_fragment}");
+    }
+
+    /// Cargo's own answer decides the configuration key: `build.rustflags`
+    /// unless a `target.*` `rustflags` applies to the host. Runs Cargo on
+    /// the dependency-free probe, from directories holding different
+    /// `.cargo/config.toml` files.
+    #[test]
+    fn the_probe_asks_cargo_which_rustflags_key_it_reads() {
+        let toolchain = crate::toolchain::capture().expect("rustc and cargo are on PATH");
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("probe");
+        let runs = std::cell::Cell::new(0);
+        let in_dir = |config: &str| {
+            runs.set(runs.get() + 1);
+            let cwd = tmp.path().join(format!("cwd-{}", runs.get()));
+            std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
+            std::fs::write(cwd.join(".cargo/config.toml"), config).unwrap();
+            build_rustflags_in_effect(&toolchain, &probe, &cwd)
+        };
+        assert!(in_dir("").unwrap(), "no configured flags: build.rustflags");
+        assert!(
+            in_dir("[build]\nrustflags = [\"--cfg\", \"adopter\"]\n").unwrap(),
+            "configured build.rustflags"
+        );
+        assert!(
+            !in_dir(&format!(
+                "[target.{}]\nrustflags = [\"--cfg\", \"adopter\"]\n",
+                toolchain.host
+            ))
+            .unwrap(),
+            "target.<host>.rustflags take precedence"
+        );
+        assert!(
+            !in_dir("[target.'cfg(all())']\nrustflags = [\"--cfg\", \"adopter\"]\n").unwrap(),
+            "a matching target.<cfg>.rustflags takes precedence too"
+        );
+
+        // A probe failure that is not the probe's own verdict is reported
+        // with its invocation, not mistaken for an answer.
+        let err = in_dir("[build]\nrustflags = [\"--cfg\", \"not a valid cfg\"]\n").unwrap_err();
+        match err {
+            Error::Session(Outcome::DylibBuildFailed { invocation, .. }) => {
+                assert!(invocation.contains("build --quiet"), "{invocation}");
+            }
+            other => panic!("expected DylibBuildFailed, got {other:?}"),
         }
     }
 

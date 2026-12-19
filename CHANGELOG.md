@@ -105,6 +105,21 @@ existing setup.
   apply to the dylib build only; fixtures never run through a wrapper.
   Build-failure and `cargo metadata` invocation lines now start with the
   `RUSTC=...` and Cargo program they ran.
+- **Configured rustflags reach the dylib build.** lihaaf set `RUSTFLAGS`
+  for its builds to add `-C prefer-dynamic`, and Cargo ignores every
+  configured `build.rustflags` / `target.<triple>.rustflags` while that
+  variable is set — so flags from `.cargo/config.toml` or
+  `CARGO_BUILD_RUSTFLAGS` (a `--cfg` that changes the crate's API, say)
+  silently missed the dylib. Unless the environment sets `RUSTFLAGS` or
+  `CARGO_ENCODED_RUSTFLAGS`, lihaaf now adds the flag with `--config` to
+  the configuration key Cargo reads, which it learns from a one-line probe
+  build under `target/lihaaf/rustflags-probe/` (one short Cargo run per
+  session; its failure is `DYLIB_BUILD_FAILED`). Dylibs built with
+  configured flags can change compiled behavior, and the first run
+  rebuilds each suite. Like the variables, configured flags apply only to
+  the crates the dylib links, not to proc macros, build scripts, or
+  fixtures. The once-per-session `RUSTFLAGS` warning now adds that Cargo
+  ignores configured rustflags while the variable is set.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
   declarations (`cargo metadata --no-deps`, run when a suite requests crates
   beyond the dylib) can fail; the session now ends with
