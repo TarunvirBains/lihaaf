@@ -1,13 +1,11 @@
 name: lihaaf compat gate (§5 dry-run)
 
-# Implements the v0.1.0-beta.4 dry-run scaffolding for the §5 pilot
-# gate (see `docs/compatibility-plan.md` §5 and
-# `docs/superpowers/plans/2026-05-13-compat-mode-implementation-plan.md`
-# Phase 10).
+# Dry-run wiring for the §5 pilot gate (see `docs/compatibility-plan.md`
+# §5 and `compat/PILOTS.md`).
 #
-# For v0.1.0-beta.4 this is a NO-OP gate — no pilot crates are enrolled
-# in `compat/baseline.toml`, no pilot fork emits a §3.3 envelope yet,
-# and the gate-evaluation step is documentation only. The workflow
+# This is a NO-OP gate: no pilot crate is enrolled in
+# `compat/baseline.toml`, the workflow does not download a pilot's
+# §3.3 envelope, and the gate-evaluation step is documentation only. The workflow
 # itself is wired up so subsequent pilot-PR additions don't need to add
 # net-new CI machinery.
 #
@@ -110,17 +108,17 @@ jobs:
           print(f"compat/baseline.toml: schema valid, {len(data)} crate ceiling(s) enrolled")
           PY
 
-      - name: §5 dry-run gate verdict (v0.1.0-beta.4)
+      - name: §5 dry-run gate verdict
         run: |
           set -euo pipefail
           echo "================================================================"
-          echo "lihaaf-compat-gate v0.1.0-beta.4 — §5 DRY-RUN"
+          echo "lihaaf-compat-gate — §5 DRY-RUN"
           echo "================================================================"
           echo
           echo "This workflow is wired up for the §5 pilot-gate flow."
-          echo "v0.1.0-beta.4 ships with an empty compat/baseline.toml — no"
-          echo "pilot crates are enrolled yet, and no pilot fork emits a §3.3"
-          echo "envelope. The gate step below is a NO-OP for this release."
+          echo "This workflow does not download a pilot's §3.3 envelope"
+          echo "yet, so the gate step below is a NO-OP. The enrollment"
+          echo "count in compat/baseline.toml follows."
           echo
           echo "Future pilot-fork PRs to this repository will:"
           echo "  1. add their crate to compat/baseline.toml (with the"
@@ -136,7 +134,7 @@ jobs:
             ROWS=$(grep -c '^\[' compat/baseline.toml || true)
             echo "compat/baseline.toml: present, ${ROWS} crate ceiling(s) enrolled"
           else
-            echo "compat/baseline.toml: present, empty (v0.1.0-beta.4 default)"
+            echo "compat/baseline.toml: present, empty"
           fi
           echo
           echo "gate verdict: ALLOW (dry-run; no envelope to evaluate)"

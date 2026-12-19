@@ -98,8 +98,8 @@ permissions:
 jobs:
   compat-run:
     name: stage-2 compat run (${{ inputs.pilot_name }})
-    # v0.1 ships ubuntu-24.04 only. The KNOWN_DIFFS Windows-cleanup
-    # divergence is v0.2 work; macOS is not on the v0.1 matrix.
+    # ubuntu-24.04 only: the KNOWN_DIFFS Windows-cleanup divergence
+    # is open, and macOS is not on the matrix.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -130,10 +130,10 @@ jobs:
         # is consumed by the `--compat-commit` flag (writes the SHA
         # into the §3.3 envelope's `commit` field) and by the
         # workflow-level `fork_sha` output (surfaced to the
-        # orchestrator for cross-fork audit). Prior to round-3 a
-        # separate `git rev-parse HEAD` step recomputed this — that
-        # step is removed because actions/checkout already exposes
-        # the value natively.
+        # orchestrator for cross-fork audit). There is no separate
+        # `git rev-parse HEAD` step to recompute this: the value comes
+        # from actions/checkout, which already exposes it
+        # natively.
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2 as of 2026-05-16
         with:
           repository: ${{ inputs.fork_repo }}
@@ -158,7 +158,7 @@ jobs:
         # `--locked` honors lihaaf's published Cargo.lock so transitive
         # deps are deterministic across pilot runs.
         #
-        # Injection-defense (round-4 hardening, Codex FIX-1):
+        # Injection-defense:
         # - `lihaaf_version` is read via env: (not direct ${{ }}
         #   interpolation into the script body), so GitHub never
         #   expands operator input into the shell command line.
@@ -298,7 +298,7 @@ jobs:
         # pilot-name discriminator, `upload-artifact@v4` would reject
         # the second uploader with a duplicate-name error.
         #
-        # Injection-defense (round-3): `pilot_name` reaches the shell
+        # Injection-defense: `pilot_name` reaches the shell
         # via env: rather than direct ${{ }} interpolation. Even though
         # pilot_name is set by the orchestrator (not an untrusted
         # external party), the consistent env-only rule for every
@@ -334,7 +334,7 @@ jobs:
 
       - name: Write step summary
         if: always()
-        # Injection-defense (round-3 hardening):
+        # Injection-defense:
         # Same pattern as the install step above — every `${{ ... }}`
         # expression that would otherwise be expanded INTO the shell
         # script body is lifted into an env: block and referenced as

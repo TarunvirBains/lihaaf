@@ -68,7 +68,7 @@ jobs:
         # `compile_fail/` + `compile_pass/`, then the named
         # `suite_demo` suite over `compile_pass_suite_demo/` with
         # `--features suite_demo` activated. The named suite proves
-        # the v0.1.0-alpha.3 multi-suite capability propagates the
+        # the multi-suite capability propagates the
         # feature set to BOTH the dylib build AND the per-fixture rustc
         # invocation: the demo fixture references
         # `lihaaf::SUITE_DEMO_MARKER` (only exposed under the feature),

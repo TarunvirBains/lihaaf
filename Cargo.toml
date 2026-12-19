@@ -22,7 +22,7 @@ readme = "README.md"
 # manifests as part of the package and the corpus would ship to
 # crates.io.
 #
-# The Phase 6 (§3.2.1) `tests/compat/discovery_corpus/` fixtures are
+# The §3.2.1 discovery corpus under `tests/compat/discovery_corpus/` is
 # DELIBERATELY NOT excluded — the `discovery_syn` integration test
 # registered below asserts that the corpus exists on disk and feeds
 # each scenario to the syn AST walker. Excluding them would ship a
@@ -122,7 +122,7 @@ semver = "1"
 tempfile = "3"
 
 # Static AST analysis for compat-mode fixture-invocation discovery
-# (Spec §3.2.1, Phase 6). A string-scan over `tests/*.rs` would
+# (Spec §3.2.1). A string-scan over `tests/*.rs` would
 # produce non-deterministic matches across crate styles; `syn`'s typed
 # visitor (`syn::visit::Visit<'_>`) bounds the recognized set to the
 # three patterns the spec names (direct `TestCases` calls, glob
@@ -207,7 +207,7 @@ suite_demo = []
 # The default suite (top-level table) compiles the corpus with no
 # Cargo features. The `suite_demo` named suite compiles a separate
 # fixture directory with `--features suite_demo` enabled — proving the
-# v0.1.0-alpha.3 multi-suite capability propagates the feature set to
+# multi-suite capability propagates the feature set to
 # both the dylib build AND the per-fixture rustc dispatch. CI runs
 # `cargo run --bin cargo-lihaaf -- lihaaf` (no `--suite`), which
 # exercises every defined suite in declared metadata order.

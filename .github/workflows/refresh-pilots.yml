@@ -1,12 +1,12 @@
 name: refresh pilots (stage-2 cross-repo)
 
-# v0.1 pilot-refresh orchestrator. Invokes the reusable
+# Pilot-refresh orchestrator. Invokes the reusable
 # `pilot-stage2.yml` workflow over every enrolled pilot fork
 # synchronously via cross-repo `workflow_call`. See
-# `compat/PILOTS.md` for the full operational flow and the v0.2
-# refresh strategy.
+# `compat/PILOTS.md` for the full operational flow and the
+# scheduled-refresh plan.
 #
-# Execution-context (corrected from round-1):
+# Execution context:
 # Per GitHub Actions docs
 # (https://docs.github.com/en/actions/concepts/workflows-and-actions/reusing-workflow-configurations),
 # a called reusable workflow runs as part of the CALLER's workflow
@@ -25,7 +25,7 @@ name: refresh pilots (stage-2 cross-repo)
 #   trigger. Reason: cross-repo `workflow_call` from a PR-triggered
 #   workflow would expose orchestrator inputs to PR authors, and
 #   manual `workflow_dispatch` requires `repo` write scope which PR
-#   authors don't have. Manual-only invocation matches the v0.1
+#   authors don't have. Manual-only invocation matches the
 #   manual drift-detection cadence and keeps the dispatch surface
 #   gated to maintainers.
 # - `permissions: contents: read` at workflow level. No issue / PR /
@@ -39,10 +39,10 @@ name: refresh pilots (stage-2 cross-repo)
 #   https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iduses,
 #   hence the six duplicated job blocks.
 #
-# v0.2 may add a scheduled trigger:
+# A scheduled trigger can be added:
 #   schedule:
 #     - cron: '0 6 * * 1'  # Mondays 06:00 UTC
-# Intentionally NOT enabled for v0.1: scheduled refreshes blur the
+# Intentionally NOT enabled: scheduled refreshes blur the
 # stage-3 enrollment audit trail (a baseline.toml ceiling drift caused
 # by a midnight refresh is harder to attribute than one tied to an
 # explicit `Run workflow` click).
@@ -66,8 +66,7 @@ permissions:
 # others (the `fail-fast: false` matrix idiom is satisfied here
 # by independent jobs).
 #
-# Round 1 (v0.1.0-beta.4 era): cxx, serde-json, anyhow, thiserror.
-# Round 2 (v0.1.0-beta.9 + #53 workspace-member entry): derive_more,
+# Pilots: cxx, serde-json, anyhow, thiserror, derive_more, and
 # axum-macros. The axum-macros job sets `package: axum-macros` so the
 # lihaaf compat driver enters the tokio-rs/axum workspace via that
 # member; see `docs/compatibility-plan.md` §4.3 for the
@@ -137,8 +136,8 @@ jobs:
     # entry shape via `--compat-root <workspace-root>` + `--package
     # axum-macros` (see compatibility-plan.md §3.2 "Workspace-member
     # entry via `--package`"). This depends on lihaaf >= 0.1.0-beta.9
-    # (issue #53). For Round 1 single-crate forks `package` stays
-    # empty (template default).
+    # (issue #53). For the other forks `package` stays empty
+    # (template default).
     uses: TarunvirBains/axum-lihaaf-pilot/.github/workflows/pilot-stage2.yml@383a724dc3a11122a5987463c96b624d5c0f9541
     with:
       fork_repo: TarunvirBains/axum-lihaaf-pilot

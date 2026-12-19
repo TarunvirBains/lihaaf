@@ -36,9 +36,6 @@
 //!   fails loudly with "The process cannot access the file because
 //!   it is being used by another process" and the user knows to kill
 //!   the hung process instead.
-//!
-//! See `docs/superpowers/specs/2026-05-13-fix-before-beta-toctou-session-lock-design.md`
-//! for the full design rationale.
 //
 // MANUAL_VERIFY: from two terminals, run `cargo lihaaf` concurrently
 // against the same checkout. The second invocation must print
@@ -46,10 +43,9 @@
 // immediately on contention, block, and then run to completion after
 // the first releases. If the wait crosses `POST_WAIT_REPORT_MS`
 // (50 ms), a follow-up `lihaaf: acquired session lock after N ms`
-// addendum is emitted. The spec authorizes deferring the automated
-// stderr-capture test for this diagnostic (spec §5, fallback
-// paragraph) — wiring an in-process stderr-capture seam costs more
-// than it saves at this scope; the manual procedure above remains
+// addendum is emitted. There is no automated stderr-capture test for
+// this diagnostic: wiring an in-process stderr-capture seam costs more
+// than it saves at this scope, so the manual procedure above remains
 // the regression guard for the session-lock implementation.
 
 use std::path::{Path, PathBuf};

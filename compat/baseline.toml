@@ -7,7 +7,7 @@
 # stabler run reduces its ceiling) but MUST NOT INCREASE without
 # explicit review.
 #
-# v0.1.0-beta.4 ships this table empty: no pilots are enrolled. Each
+# The table is empty while no pilots are enrolled. Each
 # pilot crate adds its first entry via a PR to this repo once its first
 # stable run is recorded. The shrinking-only rule is enforced by PR
 # review, not by the gate itself (the gate reads only the current
