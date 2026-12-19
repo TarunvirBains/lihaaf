@@ -302,11 +302,49 @@ pub enum CrateLoadCause {
     DuplicateCrate {
         /// The crate rustc named.
         crate_name: String,
+        /// The choice an `extern_crates` / `dev_deps` entry's
+        /// `@<version>` made, when that entry supplied the crate and the
+        /// suite's build holds other builds of it; `None` otherwise.
+        /// Boxed to keep [`Outcome`] (and so every `Result<_, Error>`)
+        /// small.
+        selection: Option<Box<VersionSelection>>,
     },
     /// rustc exited with an error status without reporting any error
     /// diagnostic: it failed before it could compile the fixture, for
     /// example because an argument lihaaf passed was unusable.
     NoDiagnostic,
+}
+
+/// The build an `extern_crates` / `dev_deps` entry's `@<version>` chose
+/// among several builds of one crate in a suite's build graph.
+///
+/// [`CrateLoadCause::DuplicateCrate`] carries it when the duplicated crate
+/// is the one such an entry supplied: the fixture then mixed the selected
+/// build with another build that a crate it uses (typically the dylib
+/// crate) was compiled against, and the fix is to select that build.
+/// `#[non_exhaustive]`: values come from lihaaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VersionSelection {
+    /// The entry as written (`leaf@0.1`).
+    pub entry: String,
+    /// The version of the build the entry selected (`0.1.0`).
+    pub version: String,
+    /// The versions of the crate's other builds in the suite's graph, in
+    /// ascending order.
+    pub other_versions: Vec<String>,
+}
+
+impl VersionSelection {
+    /// A selection made by `entry`, which picked `version` while the
+    /// graph also held `other_versions`.
+    pub(crate) fn new(entry: String, version: String, other_versions: Vec<String>) -> Self {
+        Self {
+            entry,
+            version,
+            other_versions,
+        }
+    }
 }
 
 impl CrateLoadCause {
@@ -326,7 +364,7 @@ impl CrateLoadCause {
             Self::InvalidLibrary => "rustc could not use a library lihaaf supplies (unreadable, \
                  the wrong kind, or indistinguishable from another)"
                 .into(),
-            Self::DuplicateCrate { crate_name } => format!(
+            Self::DuplicateCrate { crate_name, .. } => format!(
                 "rustc saw two different builds of crate `{crate_name}` in the fixture's \
                  dependency graph"
             ),
@@ -357,7 +395,31 @@ impl CrateLoadCause {
             Self::InvalidLibrary => "a library is corrupt or two libraries cannot be told apart. \
                  Re-run with `--no-cache` to rebuild the suite from scratch."
                 .into(),
-            Self::DuplicateCrate { crate_name } => format!(
+            Self::DuplicateCrate {
+                crate_name,
+                selection: Some(selection),
+            } => {
+                let name = selection
+                    .entry
+                    .split_once('@')
+                    .map_or(selection.entry.as_str(), |(name, _)| name);
+                format!(
+                    "fixtures received `{crate_name}` {version}, the build the entry \"{entry}\" \
+                     selects, but the fixture also uses a crate compiled against another build of \
+                     `{crate_name}` in the suite's graph ({others}) — typically the dylib crate. \
+                     Change the entry to the version that crate links, for example {examples}.",
+                    version = selection.version,
+                    entry = selection.entry,
+                    others = selection.other_versions.join(", "),
+                    examples = selection
+                        .other_versions
+                        .iter()
+                        .map(|version| format!("\"{name}@{version}\""))
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                )
+            }
+            Self::DuplicateCrate { crate_name, .. } => format!(
                 "fixtures received one build of `{crate_name}` while a crate they use was \
                  compiled against another. Re-run with `--no-cache`; if it persists, report \
                  it with the `--verbose` output."
@@ -677,6 +739,7 @@ mod tests {
             (
                 CrateLoadCause::DuplicateCrate {
                     crate_name: "leaf".into(),
+                    selection: None,
                 },
                 "two different builds of crate `leaf`",
                 "one build of `leaf`",
@@ -696,6 +759,31 @@ mod tests {
             assert!(rendered.contains(headline), "{cause:?}: {rendered}");
             assert!(rendered.contains(advice), "{cause:?}: {rendered}");
         }
+    }
+
+    /// When an entry's version selector supplied the duplicated crate,
+    /// the advice names the entry, its build, and the other builds to
+    /// select instead — not a rebuild that cannot help.
+    #[test]
+    fn duplicate_crate_advice_names_the_selecting_entry() {
+        let rendered = rendered_for(CrateLoadCause::DuplicateCrate {
+            crate_name: "leaf".into(),
+            selection: Some(Box::new(VersionSelection::new(
+                "leaf@0.1".into(),
+                "0.1.0".into(),
+                vec!["0.2.0".into()],
+            ))),
+        });
+        assert!(
+            rendered.contains("`leaf` 0.1.0, the build the entry \"leaf@0.1\" selects"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("(0.2.0)"), "{rendered}");
+        assert!(
+            rendered.contains("for example \"leaf@0.2.0\""),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("--no-cache"), "{rendered}");
     }
 
     #[test]

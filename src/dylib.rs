@@ -72,7 +72,7 @@ use crate::declarations::{
     Declarations, DeclaredDependency, DependencyKind, LinkGroup, LinkedDeclaration,
     PackageDeclarations,
 };
-use crate::error::{Error, Outcome};
+use crate::error::{Error, Outcome, VersionSelection};
 use crate::toolchain::Toolchain;
 
 /// Result of a successful suite build.
@@ -349,6 +349,10 @@ pub struct ResolvedExtern {
     pub crate_name: String,
     /// Library file the flag points at.
     pub path: PathBuf,
+    /// When the entry's `@<version>` chose this build among several
+    /// builds of the crate, that choice — for the advice when rustc later
+    /// sees two builds of the crate meet.
+    pub selection: Option<VersionSelection>,
 }
 
 /// What [`DependencyArtifacts::fixture_dependencies`] needs besides the
@@ -660,8 +664,8 @@ impl DependencyArtifacts {
                     .iter()
                     .map(|entry| (EntryKey::DevDeps, entry)),
             );
-        // (extern name, index into `self.libraries`)
-        let mut externs: Vec<(String, usize)> = Vec::new();
+        // (extern name, index into `self.libraries`, version choice)
+        let mut externs: Vec<(String, usize, Option<VersionSelection>)> = Vec::new();
         for (key, entry) in requests {
             let spec = CrateSpec::parse(entry).map_err(|reason| {
                 config_invalid(format!(
@@ -679,9 +683,9 @@ impl DependencyArtifacts {
             let Some((name, chosen)) = self.resolve_entry(request, &entry)? else {
                 continue;
             };
-            match externs.iter().find(|(existing, _)| *existing == name) {
-                Some((_, existing)) if *existing == chosen => {}
-                Some((_, existing)) => {
+            match externs.iter().find(|(existing, _, _)| *existing == name) {
+                Some((_, existing, _)) if *existing == chosen => {}
+                Some((_, existing, _)) => {
                     return Err(config_invalid(format!(
                         "suite \"{suite_name}\": {key} entry \"{text}\" resolves to {chosen}, but \
                          another entry already passes {existing} as `{name}`.\n\
@@ -696,7 +700,10 @@ impl DependencyArtifacts {
                         existing = describe_library(&self.libraries[*existing]),
                     )));
                 }
-                None => externs.push((name, chosen)),
+                None => {
+                    let selection = self.version_selection(&entry, chosen);
+                    externs.push((name, chosen, selection));
+                }
             }
         }
 
@@ -709,12 +716,13 @@ impl DependencyArtifacts {
         )?;
         let externs = externs
             .into_iter()
-            .map(|(name, index)| ResolvedExtern {
+            .map(|(name, index, selection)| ResolvedExtern {
                 name,
                 crate_name: self.libraries[index].crate_name.clone(),
                 path: linked[index]
                     .clone()
                     .unwrap_or_else(|| self.libraries[index].path.clone()),
+                selection,
             })
             .collect();
 
@@ -724,6 +732,37 @@ impl DependencyArtifacts {
                 externs,
             },
             warnings,
+        })
+    }
+
+    /// The choice the entry's `@<version>` made, when it has one and the
+    /// graph holds other builds of the chosen library's crate that
+    /// fixtures could use.
+    fn version_selection(&self, entry: &Entry<'_>, chosen: usize) -> Option<VersionSelection> {
+        entry.spec.version.as_ref()?;
+        let library = &self.libraries[chosen];
+        let version = library.version()?;
+        let mut others: Vec<&LibraryArtifact> = self
+            .libraries
+            .iter()
+            .filter(|other| {
+                other.usable_by_fixtures()
+                    && other.crate_name == library.crate_name
+                    && other.path != library.path
+                    && other.version().is_some_and(|other| other != version)
+            })
+            .collect();
+        others = in_version_order(others);
+        let mut other_versions: Vec<String> = Vec::new();
+        for other in others {
+            if let Some(other) = other.version()
+                && !other_versions.iter().any(|known| known == other)
+            {
+                other_versions.push(other.to_string());
+            }
+        }
+        (!other_versions.is_empty()).then(|| {
+            VersionSelection::new(entry.text.to_string(), version.to_string(), other_versions)
         })
     }
 
@@ -1288,19 +1327,13 @@ impl DependencyArtifacts {
                 let libraries = in_version_order(libraries);
                 (
                     format!(
-                        "it matches {count} different libraries in the dependency graph Cargo \
-                         built for `{dylib_crate}`: {listed}.",
+                        "it matches {count} different libraries Cargo built for the suite: \
+                         {listed}. {provenance}",
                         count = libraries.len(),
-                        listed = libraries
-                            .iter()
-                            .map(|library| describe_library(library))
-                            .collect::<Vec<_>>()
-                            .join("; "),
+                        listed = self.describe_marked(request, &libraries),
+                        provenance = provenance(request),
                     ),
-                    format!(
-                        "Fix: name the version you mean, for example {}.",
-                        version_examples(name, &libraries)
-                    ),
+                    self.choose_version_fix(request, entry, &libraries),
                 )
             }
             SelectionError::NoVersionMatch(libraries) => {
@@ -1308,89 +1341,176 @@ impl DependencyArtifacts {
                 (
                     format!(
                         "it names version {version}, but the dependency graph Cargo built for \
-                         `{dylib_crate}` holds only {listed}.",
+                         the suite holds only {listed}. {provenance}",
                         version = entry
                             .spec
                             .version
                             .as_ref()
                             .map(ToString::to_string)
                             .unwrap_or_default(),
-                        listed = libraries
-                            .iter()
-                            .map(|library| describe_library(library))
-                            .collect::<Vec<_>>()
-                            .join("; "),
+                        listed = self.describe_marked(request, &libraries),
+                        provenance = provenance(request),
                     ),
-                    format!(
-                        "Fix: name one of those versions, for example {}.",
-                        version_examples(name, &libraries)
-                    ),
+                    self.choose_version_fix(request, entry, &libraries),
                 )
             }
         };
         self.entry_error(request, entry, &cause, &fix)
     }
 
+    /// The declaration of the suite build that names `library`'s build,
+    /// if any: `` `key` `` and where it is declared, for marking the
+    /// candidates of an undeclared entry.
+    fn declaring<'d>(
+        &self,
+        request: &'d FixtureDependencyRequest<'_>,
+        library: &LibraryArtifact,
+    ) -> Option<LinkedDeclaration<'d>> {
+        request
+            .declarations?
+            .linked()
+            .into_iter()
+            .find(|declaration| {
+                self.narrow(declaration.dep)
+                    .iter()
+                    .any(|&index| self.libraries[index].path == library.path)
+            })
+    }
+
+    /// The candidates described and joined with `; `, each build a
+    /// declaration of the suite build names marked with it.
+    fn describe_marked(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        libraries: &[&LibraryArtifact],
+    ) -> String {
+        libraries
+            .iter()
+            .map(|library| match self.declaring(request, library) {
+                Some(declaration) => format!(
+                    "{} — the build {}",
+                    describe_library(library),
+                    declared_as(&declaration)
+                ),
+                None => describe_library(library),
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The fix for an undeclared entry that names a version no candidate
+    /// has, or none while several candidates remain: example selectors,
+    /// the build a declaration names first. Candidates sharing a version
+    /// cannot be told apart by one, so they get an explanation instead.
+    fn choose_version_fix(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        libraries: &[&LibraryArtifact],
+    ) -> String {
+        let name = &entry.spec.name;
+        let shares_version = |library: &LibraryArtifact| {
+            libraries
+                .iter()
+                .filter(|other| other.version() == library.version())
+                .count()
+                > 1
+        };
+        let (tied, distinct): (Vec<&LibraryArtifact>, Vec<&LibraryArtifact>) = libraries
+            .iter()
+            .copied()
+            .partition(|library| shares_version(library));
+        // The build a declaration of the suite build names comes first.
+        let mut ordered = distinct;
+        ordered.sort_by_key(|library| self.declaring(request, library).is_none());
+        let mut fix = String::new();
+        if let Some(first) = ordered.first() {
+            fix = format!(
+                "Fix: name the version you mean, for example {}",
+                version_examples(name, &ordered)
+            );
+            if let Some(declaration) = self.declaring(request, first) {
+                let _ = write!(
+                    fix,
+                    " — the first is the build {}",
+                    declared_as(&declaration)
+                );
+            }
+            fix.push('.');
+        }
+        if tied.is_empty() {
+            return fix;
+        }
+        let one_package = tied.iter().all(|library| {
+            library.package_id.is_some() && library.package_id == tied[0].package_id
+        });
+        let tie = if one_package {
+            format!(
+                "Cargo built {} more than once for the suite, and a version cannot tell the \
+                 builds apart: lihaaf cannot know which one fixtures need. Report this with the \
+                 `--verbose` output.",
+                describe_package(tied[0])
+            )
+        } else {
+            let declared = tied
+                .iter()
+                .find_map(|library| self.declaring(request, library));
+            match declared {
+                Some(declaration) => format!(
+                    "{listed} share a version, so a version cannot tell them apart; list \
+                     \"{key}\" to get the build {as_declared}.",
+                    listed = tied
+                        .iter()
+                        .map(|library| describe_library(library))
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                    key = declaration.dep.key(),
+                    as_declared = declared_as(&declaration),
+                ),
+                None => format!(
+                    "{listed} share a version but come from different sources, so a version \
+                     cannot tell them apart. Declare the one fixtures need — as a dependency of \
+                     `{dylib_crate}`, or {collect} — and list its key: lihaaf then picks the \
+                     build by its source.",
+                    listed = tied
+                        .iter()
+                        .map(|library| describe_library(library))
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                    dylib_crate = request.dylib_crate,
+                    collect = self.collect_hint(request, entry),
+                ),
+            }
+        };
+        if fix.is_empty() {
+            format!("Fix: {tie}")
+        } else {
+            format!("{fix} {tie}")
+        }
+    }
+
     /// Why an entry matches nothing at all, from the declarations: a
     /// `[dev-dependencies]` or `[build-dependencies]` entry the suite
-    /// build does not link, a dependency of the wrong package, an
-    /// unbuilt optional or platform-specific dependency spelled by its
-    /// package name, or no declaration.
+    /// build does not link, a dependency of the configuration's package
+    /// rather than the dylib's, or no declaration. (A declaration of the
+    /// dylib's own `[dependencies]` never gets here: it is resolved, or
+    /// explained when unbuilt, by [`Self::resolve_declared`].)
     fn missing_cause(
         &self,
         request: &FixtureDependencyRequest<'_>,
         entry: &Entry<'_>,
     ) -> (String, String) {
         let dylib_crate = request.dylib_crate;
-        let suite = request.suite;
         let name = &entry.spec.name;
         let crate_name = entry.spec.crate_name();
         let configuration_package = request
             .declarations
-            .and_then(|declarations| declarations.metadata.as_ref())
+            .and_then(Declarations::configuration_package)
             .map_or(dylib_crate, |package| package.name.as_str());
         let mentions = request
             .declarations
             .map(|declarations| declarations.mentioning(&crate_name))
             .unwrap_or_default();
-        let collect_hint = format!(
-            "for a crate only fixtures use, declare it in [dev-dependencies] of \
-             `{configuration_package}`, list it in dev_deps, and set build_targets = \
-             [\"tests\"] on suite \"{suite_name}\"",
-            suite_name = suite.name
-        );
-        if let Some((package, dep)) = mentions.iter().find(|(_, dep)| dep.optional) {
-            return (
-                format!(
-                    "`{name}` is an optional dependency of `{package}` (`{key}` in {table}) that \
-                     this suite's build leaves off.",
-                    package = package.name,
-                    key = dep.key(),
-                    table = dep.table(),
-                ),
-                format!(
-                    "Fix: enable it with one of `{package}`'s features {features} in suite \
-                     \"{suite_name}\"'s `features`, or remove the entry.",
-                    package = package.name,
-                    features = quoted_list(&package.features_enabling(dep.key())),
-                    suite_name = suite.name,
-                ),
-            );
-        }
-        if let Some((package, dep)) = mentions.iter().find(|(_, dep)| dep.target.is_some()) {
-            return (
-                format!(
-                    "`{name}` is declared in {table} of `{package}`, and Cargo did not build it \
-                     for this host ({host}).",
-                    table = dep.table(),
-                    package = package.name,
-                    host = request.host_triple,
-                ),
-                "Fix: remove the entry, or run the suite on a host the dependency is declared \
-                 for."
-                    .to_string(),
-            );
-        }
         if let Some((package, dep)) = mentions.first() {
             let (reason, fix) = self.unlinked_cause(request, entry, package, dep);
             return (
@@ -1413,10 +1533,91 @@ impl DependencyArtifacts {
                  graph Cargo built for the suite is."
             ),
             format!(
-                "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect_hint}; or remove \
-                 the entry."
+                "Fix: make `{name}` a dependency of `{dylib_crate}`; {collect}; or remove the \
+                 entry.",
+                collect = self.collect_hint(request, entry),
             ),
         )
+    }
+
+    /// "for a crate only fixtures use, declare it in [dev-dependencies]
+    /// of `<configuration package>`, list it in dev_deps, and set
+    /// build_targets" — extended, for a suite without `build_targets`,
+    /// with the other entries its `dev_deps` would then have to move (see
+    /// [`Self::move_to_extern_crates`]).
+    fn collect_hint(&self, request: &FixtureDependencyRequest<'_>, entry: &Entry<'_>) -> String {
+        let suite = request.suite;
+        let configuration_package = request
+            .declarations
+            .and_then(Declarations::configuration_package)
+            .map_or(request.dylib_crate, |package| package.name.as_str());
+        let mut hint = format!(
+            "for a crate only fixtures use, declare it in [dev-dependencies] of \
+             `{configuration_package}`, list it in dev_deps, and set build_targets = \
+             [\"tests\"] on suite \"{suite_name}\"",
+            suite_name = suite.name
+        );
+        if let Some(clause) = self.move_to_extern_crates(request, entry) {
+            hint.push_str(&clause);
+        }
+        hint
+    }
+
+    /// For a suite without `build_targets`, the clause telling the reader
+    /// to move the suite's other `dev_deps` entries that are dependencies
+    /// of the dylib — they name no top-level `[dev-dependencies]` entry of
+    /// the configuration's package, and resolve through the dylib's
+    /// declarations or graph — to `extern_crates`: once
+    /// `build_targets = ["tests"]` is set, `dev_deps` may name
+    /// `[dev-dependencies]` entries only. `None` when there is nothing to
+    /// move.
+    fn move_to_extern_crates(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        current: &Entry<'_>,
+    ) -> Option<String> {
+        let suite = request.suite;
+        if is_staged(suite) {
+            return None;
+        }
+        let declarations = request.declarations?;
+        let configuration = declarations.configuration_package()?;
+        let current = current.spec.crate_name();
+        let linked = declarations.linked();
+        let movable: Vec<String> = suite
+            .dev_deps
+            .iter()
+            .filter(|entry| {
+                let Ok(spec) = CrateSpec::parse(entry) else {
+                    return false;
+                };
+                let name = spec.crate_name();
+                let dev_dependency = configuration.dependencies.iter().any(|dep| {
+                    dep.kind == DependencyKind::Dev
+                        && dep.target.is_none()
+                        && (dep.has_key(&name) || dep.renames_package(&name))
+                });
+                let of_the_dylib = linked
+                    .iter()
+                    .any(|d| d.dep.has_key(&name) || d.dep.renames_package(&name))
+                    || self.libraries.iter().any(|library| {
+                        library.usable_by_fixtures()
+                            && (library.crate_name == name
+                                || library
+                                    .package_name()
+                                    .is_some_and(|package| package.replace('-', "_") == name))
+                    });
+                name != current && !dev_dependency && of_the_dylib
+            })
+            .cloned()
+            .collect();
+        (!movable.is_empty()).then(|| {
+            format!(
+                ", and move {} from dev_deps to extern_crates (such a suite's dev_deps name \
+                 [dev-dependencies] entries only)",
+                quoted_list(&movable)
+            )
+        })
     }
 
     /// Why the suite build does not compile `dep`, a declaration of
@@ -1432,17 +1633,11 @@ impl DependencyArtifacts {
         let dylib_crate = request.dylib_crate;
         let suite = request.suite;
         let name = &entry.spec.name;
-        let staged = is_staged(suite);
         let configuration_package = request
             .declarations
             .and_then(Declarations::configuration_package)
             .map_or(dylib_crate, |package| package.name.as_str());
-        let collect_hint = format!(
-            "for a crate only fixtures use, declare it in [dev-dependencies] of \
-             `{configuration_package}`, list it in dev_deps, and set build_targets = \
-             [\"tests\"] on suite \"{suite_name}\"",
-            suite_name = suite.name
-        );
+        let collect_hint = self.collect_hint(request, entry);
         match dep.kind {
             DependencyKind::Build => (
                 format!(
@@ -1454,36 +1649,65 @@ impl DependencyArtifacts {
                      it, or remove the entry."
                 ),
             ),
+            // A top-level dev-dependency of the configuration's package:
+            // collectable.
             DependencyKind::Dev
-                if staged
-                    || (package.name == dylib_crate && configuration_package != dylib_crate) =>
+                if package.name == configuration_package && dep.target.is_none() =>
             {
-                (
-                    format!(
-                        "lihaaf builds only the [dev-dependencies] of `{configuration_package}` \
-                         listed in dev_deps (with build_targets = [\"tests\"]), never those of \
-                         `{dylib_crate}`."
-                    ),
-                    format!("Fix: {collect_hint}, or remove the entry."),
-                )
-            }
-            DependencyKind::Dev => (
-                format!(
-                    "The suite build compiles `{dylib_crate}`'s library and its [dependencies] \
-                     only."
-                ),
-                if entry.key == EntryKey::ExternCrates {
-                    format!(
-                        "Fix: extern_crates entries are never collected from dev-dependencies: \
-                         {collect_hint}; or remove the entry."
+                if is_staged(suite) {
+                    (
+                        "A build_targets = [\"tests\"] suite builds only the [dev-dependencies] \
+                         its dev_deps lists, and this one is not listed."
+                            .to_string(),
+                        format!(
+                            "Fix: add \"{key}\" to suite \"{suite_name}\"'s dev_deps, or remove \
+                             the entry.",
+                            key = dep.key(),
+                            suite_name = suite.name,
+                        ),
                     )
                 } else {
+                    let moving = self
+                        .move_to_extern_crates(request, entry)
+                        .unwrap_or_default();
+                    (
+                        format!(
+                            "The suite build compiles `{dylib_crate}`'s library and its \
+                             [dependencies] only."
+                        ),
+                        if entry.key == EntryKey::ExternCrates {
+                            format!(
+                                "Fix: extern_crates entries are never collected from \
+                                 dev-dependencies: list \"{key}\" in dev_deps and set \
+                                 build_targets = [\"tests\"] on suite \"{suite_name}\"{moving}; or \
+                                 remove the entry.",
+                                key = dep.key(),
+                                suite_name = suite.name,
+                            )
+                        } else {
+                            format!(
+                                "Fix: set build_targets = [\"tests\"] on suite \"{suite_name}\" so \
+                                 lihaaf builds the [dev-dependencies] listed in dev_deps{moving}; \
+                                 or remove the entry.",
+                                suite_name = suite.name
+                            )
+                        },
+                    )
+                }
+            }
+            DependencyKind::Dev => (
+                if dep.target.is_some() {
+                    "lihaaf collects only top-level [dev-dependencies], not platform-specific \
+                     ones."
+                        .to_string()
+                } else {
                     format!(
-                        "Fix: set build_targets = [\"tests\"] on suite \"{suite_name}\" so lihaaf \
-                         builds the [dev-dependencies] listed in dev_deps, or remove the entry.",
-                        suite_name = suite.name
+                        "lihaaf collects only the [dev-dependencies] of `{configuration_package}` \
+                         (with build_targets = [\"tests\"]), never those of `{package}`.",
+                        package = package.name,
                     )
                 },
+                format!("Fix: {collect_hint}; or remove the entry."),
             ),
             DependencyKind::Normal => (
                 format!(
@@ -1529,13 +1753,32 @@ impl DependencyArtifacts {
             EntryKey::DevDeps => suite.inherited.dev_deps,
         };
         if inherited {
+            // Each suggestion must be a list the configuration accepts:
+            // extern_crates starts with the dylib crate, and a staged
+            // suite needs at least one dev_deps entry.
+            let own_list = match entry.key {
+                EntryKey::ExternCrates => format!(
+                    "give the suite its own extern_crates (extern_crates = [\"{dylib}\"] when \
+                     its fixtures use only `{dylib}`)",
+                    dylib = request.dylib_crate,
+                ),
+                EntryKey::DevDeps if is_staged(suite) => {
+                    "give the suite its own dev_deps listing only the [dev-dependencies] its \
+                     fixtures use (a build_targets = [\"tests\"] suite needs at least one), or \
+                     drop build_targets from the suite"
+                        .to_string()
+                }
+                EntryKey::DevDeps => {
+                    "give the suite its own dev_deps (dev_deps = [] when it needs none)".to_string()
+                }
+            };
             let _ = write!(
                 message,
                 "\nNote: suite \"{suite_name}\" has no {key} of its own and inherits the \
                  top-level [package.metadata.lihaaf] list, which is where \"{text}\" comes from. \
-                 If its fixtures do not use `{crate_name}`, give the suite its own {key} \
-                 ({key} = [] when it needs none). Features are not inherited, so a crate the \
-                 top-level features enable may be missing from a suite that sets none.",
+                 If its fixtures do not use `{crate_name}`, {own_list}. Features are not \
+                 inherited, so a crate the top-level features enable may be missing from a suite \
+                 that sets none.",
                 suite_name = suite.name,
                 text = entry.text,
             );
@@ -1668,6 +1911,50 @@ impl DependencyArtifacts {
             ));
         }
         Ok(linked)
+    }
+}
+
+/// Where the candidates of an undeclared entry come from. In a plain
+/// suite every one is part of the dylib's own dependency graph; a staged
+/// suite's graph also holds the collected `[dev-dependencies]`, and lihaaf
+/// cannot tell which of their libraries the dylib itself links.
+fn provenance(request: &FixtureDependencyRequest<'_>) -> String {
+    if is_staged(request.suite) {
+        format!(
+            "The graph holds `{dylib}`'s dependencies and the collected [dev-dependencies]; a \
+             crate a fixture uses with `{dylib}` must be the build `{dylib}` links.",
+            dylib = request.dylib_crate
+        )
+    } else {
+        format!(
+            "Every one of them is in `{dylib}`'s dependency graph.",
+            dylib = request.dylib_crate
+        )
+    }
+}
+
+/// "`consumer` declares as `md-5`" / "collected as the [dev-dependencies]
+/// entry `alias` of `consumer`", for marking a declared build.
+fn declared_as(declaration: &LinkedDeclaration<'_>) -> String {
+    match declaration.group {
+        LinkGroup::Dylib => format!(
+            "`{}` declares as `{}`",
+            declaration.declarer.name,
+            declaration.dep.key()
+        ),
+        LinkGroup::Collected => format!(
+            "collected as the [dev-dependencies] entry `{}` of `{}`",
+            declaration.dep.key(),
+            declaration.declarer.name
+        ),
+    }
+}
+
+/// `name@version` of a library's package (its path without a package id).
+fn describe_package(library: &LibraryArtifact) -> String {
+    match library.package() {
+        Some((name, version)) => format!("{name}@{version}"),
+        None => library.path.display().to_string(),
     }
 }
 
@@ -2657,11 +2944,13 @@ mod tests {
                     name: "macros".into(),
                     crate_name: "macros".into(),
                     path: dir.join(name(&graph.macros)),
+                    selection: None,
                 },
                 ResolvedExtern {
                     name: "leaf".into(),
                     crate_name: "leaf".into(),
                     path: dir.join(name(&graph.target_leaf)),
+                    selection: None,
                 },
             ],
             "the target copy of `leaf` must win over the host copy at {}",
@@ -3022,11 +3311,13 @@ mod tests {
             "the dependency directory is not touched for a failed resolution"
         );
 
-        for (entry, expected) in [
-            ("rand_core@0.6", &old),
-            ("rand_core@0.6.4", &old),
-            ("rand_core@0.10", &new),
-            ("rand-core@0.10.1", &new),
+        // The selector's choice is recorded with the other build's
+        // version, for the advice if rustc later sees the builds meet.
+        for (entry, expected, version, other) in [
+            ("rand_core@0.6", &old, "0.6.4", "0.10.1"),
+            ("rand_core@0.6.4", &old, "0.6.4", "0.10.1"),
+            ("rand_core@0.10", &new, "0.10.1", "0.6.4"),
+            ("rand-core@0.10.1", &new, "0.10.1", "0.6.4"),
         ] {
             let resolved = deps
                 .resolve(
@@ -3042,6 +3333,11 @@ mod tests {
                     name: "rand_core".into(),
                     crate_name: "rand_core".into(),
                     path: dir.join(expected.file_name().unwrap()),
+                    selection: Some(VersionSelection::new(
+                        entry.into(),
+                        version.into(),
+                        vec![other.into()],
+                    )),
                 }],
                 "{entry}"
             );
@@ -4247,6 +4543,7 @@ mod tests {
                     name: name.into(),
                     crate_name: "realpkg".into(),
                     path: dir.join("librealpkg-1.rlib"),
+                    selection: None,
                 }],
                 "{entry}"
             );
@@ -4799,6 +5096,7 @@ mod tests {
                 name: "alias".into(),
                 crate_name: "realpkg".into(),
                 path: dir.join("librealpkg-0.rlib"),
+                selection: None,
             }]
         );
 
@@ -4875,5 +5173,206 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.fixture.externs[0].name, "serde");
+    }
+
+    /// An inherited entry's note suggests a list the configuration
+    /// accepts: extern_crates must start with the dylib crate, a staged
+    /// suite needs at least one dev_deps entry.
+    #[test]
+    fn inherited_entry_notes_suggest_lists_the_configuration_accepts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let mut extra = declared("extra", None, DependencyKind::Normal);
+        extra.optional = true;
+        let declarations = consumer_declarations(vec![extra]);
+        let dir = tmp.path().join("fixture-deps");
+
+        let mut lean = suite(&["consumer", "extra"], &[]);
+        lean.name = "lean".into();
+        lean.inherited.extern_crates = true;
+        let message =
+            config_invalid_message(resolve_with(&deps, &lean, &declarations, &dir).unwrap_err());
+        assert!(
+            message
+                .contains("give the suite its own extern_crates (extern_crates = [\"consumer\"]"),
+            "{message}"
+        );
+        assert!(!message.contains("extern_crates = []"), "{message}");
+
+        let mut staged = suite(&["consumer"], &["extra"]);
+        staged.name = "staged".into();
+        staged.inherited.dev_deps = true;
+        staged.build_targets = vec!["tests".to_string()].try_into().unwrap();
+        let message =
+            config_invalid_message(resolve_with(&deps, &staged, &declarations, &dir).unwrap_err());
+        assert!(
+            message.contains("needs at least one), or drop build_targets from the suite"),
+            "{message}"
+        );
+        assert!(!message.contains("dev_deps = []"), "{message}");
+    }
+
+    /// Advice to set build_targets = ["tests"] also names the dev_deps
+    /// entries that such a suite would reject — dependencies of the
+    /// dylib, which move to extern_crates.
+    #[test]
+    fn build_targets_advice_names_the_entries_that_move_to_extern_crates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let declarations = consumer_declarations(vec![
+            declared("realpkg", None, DependencyKind::Normal),
+            declared("helper", None, DependencyKind::Dev),
+        ]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["realpkg", "helper"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("dev_deps entry \"helper\" does not resolve"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "set build_targets = [\"tests\"] on suite \"default\" so lihaaf builds the \
+                 [dev-dependencies] listed in dev_deps, and move `realpkg` from dev_deps to \
+                 extern_crates"
+            ),
+            "{message}"
+        );
+    }
+
+    /// An optional dependency of a configuration package other than the
+    /// dylib is not a feature question — suite features apply to the
+    /// dylib — but a dependency the suite build does not compile.
+    #[test]
+    fn an_optional_dependency_of_the_configuration_package_suggests_no_feature() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let mut extra = declared("extra", None, DependencyKind::Normal);
+        extra.optional = true;
+        let declarations = Declarations {
+            dylib: Some(PackageDeclarations {
+                name: "consumer".into(),
+                ..Default::default()
+            }),
+            metadata: Some(PackageDeclarations {
+                name: "consumer-tests".into(),
+                features: std::collections::BTreeMap::from([(
+                    "with-extra".to_string(),
+                    vec!["dep:extra".to_string()],
+                )]),
+                dependencies: vec![extra],
+            }),
+            staged: None,
+        };
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["extra"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(!message.contains("with-extra"), "{message}");
+        assert!(
+            message.contains("declared in [dependencies] of `consumer-tests`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("declare it in [dev-dependencies] of `consumer-tests`"),
+            "{message}"
+        );
+    }
+
+    /// Candidates of an undeclared entry are marked with the declaration
+    /// that names one of them, and that build's version is suggested
+    /// first.
+    #[test]
+    fn undeclared_candidates_mark_and_suggest_the_declared_build_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#md-5@0.9.0"),
+                    name: "md5",
+                    dir: "/r/md-5-0.9.0",
+                },
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#md-5@0.10.6"),
+                    name: "md5",
+                    dir: "/r/md-5-0.10.6",
+                },
+            ],
+        );
+        let declarations = consumer_declarations(vec![registry_dep("md-5", "^0.10")]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["md5"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("md-5@0.10.6 (")
+                && message.contains("— the build `consumer` declares as `md-5`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "for example \"md5@0.10\" or \"md5@0.9\" — the first is the build `consumer` \
+                 declares as `md-5`"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("Every one of them is in `consumer`'s dependency graph"),
+            "{message}"
+        );
+    }
+
+    /// Two builds sharing a version cannot be told apart by a selector;
+    /// the message says so instead of offering the version.
+    #[test]
+    fn candidates_sharing_a_version_are_not_offered_as_selectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#leaf@0.1.0"),
+                    name: "leaf",
+                    dir: "/r/leaf-0.1.0",
+                },
+                UnitSpec {
+                    id: "git+https://example.com/leaf#leaf@0.1.0",
+                    name: "leaf",
+                    dir: "/g/leaf",
+                },
+            ],
+        );
+        let message = config_invalid_message(
+            deps.resolve(
+                "consumer",
+                &suite(&["consumer"], &["leaf"]),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("share a version but come from different sources"),
+            "{message}"
+        );
+        assert!(!message.contains("\"leaf@0.1"), "{message}");
+        assert!(message.contains("list its key"), "{message}");
     }
 }

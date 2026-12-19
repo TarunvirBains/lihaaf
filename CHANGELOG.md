@@ -21,7 +21,8 @@ existing setup.
   the 0.3 series, so a `match` on one of them needs a wildcard arm. `ExitCode`
   values still convert with `code as u8`. New in this release:
   `Error::Interrupted`, `Outcome::CrateLoadFailed`, `Outcome::DylibAmbiguous`,
-  `ExitCode::CrateLoadFailed`, and the `CrateLoadCause` enum.
+  `ExitCode::CrateLoadFailed`, the `CrateLoadCause` enum, and the
+  `VersionSelection` struct it carries.
 - **Public structs are `#[non_exhaustive]`.** `Cli`, `Config`, `Suite`,
   `Report`, `FixtureResult`, and `CleanupFailure` can no longer be built with a
   struct literal outside lihaaf. Build a `Cli` with `lihaaf::cli::parse_from`
@@ -80,13 +81,19 @@ existing setup.
   dependency declared for another platform, a `[dev-dependencies]` or
   `[build-dependencies]` entry the suite build does not link, a dependency of the
   configuration's package rather than the dylib's, a crate built only for proc
-  macros, or no declaration at all.
+  macros, or no declaration at all. The fix it suggests validates when followed:
+  feature advice names only features of the dylib package that enable the
+  dependency, the advice to set `build_targets = ["tests"]` names the entries
+  that must then move from `dev_deps` to `extern_crates`, and builds of one
+  version that a selector cannot tell apart are explained rather than offered.
 - **Named suites no longer drop inherited entries they cannot build.** A named
   suite that omits `dev_deps` / `extern_crates` inherits the top-level list, but
   not the top-level `features`; an inherited entry for, say, an optional
   dependency only the top-level features enable is now `CONFIG_INVALID` naming
-  the inheritance. Give such a suite its own list (`dev_deps = []` when it needs
-  none) or enable the feature in its `features`.
+  the inheritance. Give such a suite its own list — `extern_crates =
+  ["<dylib_crate>"]` or `dev_deps = []` when it needs nothing more; a
+  `build_targets = ["tests"]` suite needs at least one `dev_deps` entry, or no
+  `build_targets` — or enable the feature in its `features`.
 - **Declared dependencies resolve to the build their declaration names.** An
   entry naming a dependency the suite build compiles — by its key, or a renamed
   dependency by its package name — gets exactly the library that declaration
@@ -213,7 +220,10 @@ existing setup.
   run. The message names the cause (missing crate, missing standard library,
   compiler or target mismatch, unusable library, duplicate crate, or no
   diagnostic) with matching advice; Rust callers get it as
-  `Outcome::CrateLoadFailed { cause: CrateLoadCause, .. }`. A crate an entry
+  `Outcome::CrateLoadFailed { cause: CrateLoadCause, .. }`. When the duplicated
+  crate came from an entry whose `@<version>` chose among several builds, the
+  advice names the entry, its version, and the versions to choose instead
+  (`CrateLoadCause::DuplicateCrate`'s `selection`). A crate an entry
   supplies counts under the name its `--extern` carries and its library name,
   not under the entry's spelling: an E0463 for a renamed dependency's package
   name, say, is the fixture's own diagnostic.

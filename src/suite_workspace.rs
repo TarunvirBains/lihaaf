@@ -243,7 +243,8 @@ fn synthesize_workspace(
         CurrentPackage::Dylib,
     )?;
 
-    let collector_dependencies = collector_dependencies(suite, &metadata, &mut ctx)?;
+    let collector_dependencies =
+        collector_dependencies(suite, &metadata, &dylib_manifest, &mut ctx)?;
     let collector_table = collector_manifest_table(collector_dependencies);
 
     if !ctx.workspace_dependencies.is_empty() {
@@ -547,6 +548,7 @@ impl SynthesisContext {
 fn collector_dependencies(
     suite: &Suite,
     metadata: &ManifestDoc,
+    dylib: &ManifestDoc,
     ctx: &mut SynthesisContext,
 ) -> Result<toml::value::Table, Error> {
     let dev_deps = metadata
@@ -569,7 +571,7 @@ fn collector_dependencies(
             })?;
         let Some((key, mut spec)) = find_dev_dependency(&dev_deps, &name) else {
             return Err(missing_dev_dependency(
-                suite, entry, &name, metadata, &dev_deps, ctx,
+                suite, entry, &name, metadata, dylib, &dev_deps, ctx,
             ));
         };
         if out.contains_key(&key) {
@@ -616,56 +618,92 @@ fn find_dev_dependency(dev_deps: &toml::value::Table, name: &str) -> Option<(Str
 }
 
 /// The `CONFIG_INVALID` error for a `dev_deps` entry that names no
-/// top-level `[dev-dependencies]` entry, with the most specific fix.
+/// top-level `[dev-dependencies]` entry, with the most specific fix: the
+/// key whose library the entry names, `extern_crates` for a dependency of
+/// the dylib, or the keys there are. An inherited entry says so, with a
+/// way out that the configuration accepts.
 fn missing_dev_dependency(
     suite: &Suite,
     entry: &str,
     name: &str,
     metadata: &ManifestDoc,
+    dylib: &ManifestDoc,
     dev_deps: &toml::value::Table,
     ctx: &SynthesisContext,
 ) -> Error {
     let why = "Why this matters: with build_targets = [\"tests\"], lihaaf builds exactly the \
                [dev-dependencies] entries dev_deps names, so each entry must name one — by its \
                key, or by the package name of a renamed entry.";
+    let note = if suite.inherited.dev_deps {
+        format!(
+            "\nNote: suite \"{suite_name}\" has no dev_deps of its own and inherits the top-level \
+             [package.metadata.lihaaf] list, which is where \"{entry}\" comes from. Give the suite \
+             its own dev_deps listing only the [dev-dependencies] its fixtures use (a \
+             build_targets = [\"tests\"] suite needs at least one), or drop build_targets from the \
+             suite.",
+            suite_name = suite.name,
+        )
+    } else {
+        String::new()
+    };
     if target_specific_dev_dep_exists(&metadata.table, name) {
         return config_invalid(format!(
             "suite \"{suite_name}\": dev_deps entry \"{entry}\" exists only in target-specific \
              dev-dependencies of `{manifest}`; staged suite workspaces build only top-level \
              [dev-dependencies].\n{why}\n\
-             Fix: declare it in the top-level [dev-dependencies] table, or remove the entry.",
+             Fix: declare it in the top-level [dev-dependencies] table, or remove the entry.{note}",
             suite_name = suite.name,
             manifest = metadata.path.display(),
         ));
     }
+    let dylib_crate = &ctx.dylib_crate;
     let fix = match library_owner(dev_deps, name, metadata, ctx) {
-        Some(key) => format!(
+        Some(owner) => format!(
             "Fix: `{name}` is the library of the [dev-dependencies] entry `{key}`; list \"{key}\" \
-             instead (fixtures still import it as `{library}`).",
-            library = name.replace('-', "_"),
+             instead (fixtures import it as `{imported_as}`).",
+            key = owner.key,
+            imported_as = owner.imported_as,
         ),
-        None if dev_deps.is_empty() => {
-            "Fix: declare the crate in [dev-dependencies], or remove the entry.".to_string()
-        }
-        None => format!(
-            "Fix: list one of the [dev-dependencies] keys ({keys}), declare the crate in \
-             [dev-dependencies], or remove the entry.",
-            keys = dev_deps
-                .keys()
-                .map(|key| format!("`{key}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
+        None => match dylib_dependency_key(dylib, name) {
+            Some(key) => format!(
+                "Fix: `{name}` is a dependency of `{dylib_crate}` (`{key}` in its \
+                 [dependencies]); move it from dev_deps to extern_crates, whose entries resolve \
+                 against `{dylib_crate}`'s dependencies, or remove the entry."
+            ),
+            None if dev_deps.is_empty() => format!(
+                "Fix: declare the crate in [dev-dependencies], move the entry to extern_crates if \
+                 `{dylib_crate}` depends on the crate, or remove the entry."
+            ),
+            None => format!(
+                "Fix: list one of the [dev-dependencies] keys ({keys}), declare the crate in \
+                 [dev-dependencies], move the entry to extern_crates if `{dylib_crate}` depends on \
+                 the crate, or remove the entry.",
+                keys = dev_deps
+                    .keys()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        },
     };
     config_invalid(format!(
         "suite \"{suite_name}\": dev_deps entry \"{entry}\" names no top-level \
-         [dev-dependencies] entry of `{manifest}`.\n{why}\n{fix}",
+         [dev-dependencies] entry of `{manifest}`.\n{why}\n{fix}{note}",
         suite_name = suite.name,
         manifest = metadata.path.display(),
     ))
 }
 
-/// The key of the path `[dev-dependencies]` entry (direct or through
+/// The `[dev-dependencies]` entry [`library_owner`] found.
+struct LibraryOwner {
+    /// Its key.
+    key: String,
+    /// The name fixtures import it under: the key of a renamed entry,
+    /// the library name otherwise (rustc spelling).
+    imported_as: String,
+}
+
+/// The path `[dev-dependencies]` entry (direct or through
 /// `{ workspace = true }`) whose library is named `name`, if any. Only
 /// path dependencies can be checked before Cargo runs; a manifest that
 /// cannot be read here just yields no suggestion, since this only
@@ -675,7 +713,7 @@ fn library_owner(
     name: &str,
     metadata: &ManifestDoc,
     ctx: &SynthesisContext,
-) -> Option<String> {
+) -> Option<LibraryOwner> {
     let normalized = name.replace('-', "_");
     dev_deps.iter().find_map(|(key, spec)| {
         let path = match spec.get("path").and_then(toml::Value::as_str) {
@@ -687,16 +725,57 @@ fn library_owner(
             None => return None,
         };
         let manifest = read_manifest(&path.join("Cargo.toml")).ok()?;
+        let package = package_name(&manifest).ok()?;
         let library = manifest
             .table
             .get("lib")
             .and_then(|lib| lib.get("name"))
             .and_then(toml::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| package_name(&manifest).ok())?
+            .map_or_else(|| package.clone(), str::to_string)
             .replace('-', "_");
-        (library == normalized).then(|| key.clone())
+        // Cargo hands a renamed dependency to the package's tests under
+        // its key, whatever its library is called.
+        let renamed = key.replace('-', "_") != package.replace('-', "_");
+        (library == normalized).then(|| LibraryOwner {
+            key: key.clone(),
+            imported_as: if renamed {
+                key.replace('-', "_")
+            } else {
+                library
+            },
+        })
     })
+}
+
+/// The key of the dylib manifest's `[dependencies]` entry (top-level or
+/// platform-specific) that `name` names by key or, for a renamed entry,
+/// by package name.
+fn dylib_dependency_key(dylib: &ManifestDoc, name: &str) -> Option<String> {
+    let normalized = name.replace('-', "_");
+    let names = |key: &str, spec: &toml::Value| {
+        key.replace('-', "_") == normalized
+            || spec
+                .get("package")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|package| package.replace('-', "_") == normalized)
+    };
+    let top_level = dylib
+        .table
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .into_iter();
+    let per_target = dylib
+        .table
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values())
+        .filter_map(|target| target.get("dependencies").and_then(toml::Value::as_table));
+    top_level
+        .chain(per_target)
+        .flat_map(|deps| deps.iter())
+        .find(|(key, spec)| names(key, spec))
+        .map(|(key, _)| key.clone())
 }
 
 fn collector_manifest_table(dependencies: toml::value::Table) -> toml::value::Table {
@@ -2184,5 +2263,90 @@ helper = "1"
         assert!(stderr.contains(source_lock.to_str().expect("utf8 path")));
         assert!(stderr.contains("Warm Cargo"));
         assert!(stderr.contains("build_targets"));
+    }
+
+    /// A staged suite's dev_deps entry that is a dependency of the dylib
+    /// is pointed at extern_crates; a renamed dev-dependency's library is
+    /// imported under its key; an inherited entry says where it came from
+    /// and offers a list the configuration accepts.
+    #[test]
+    fn missing_dev_dependency_advice_follows_what_the_entry_is() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest = tmp.path().join("Cargo.toml");
+        write(
+            &manifest,
+            r#"
+[package]
+name = "core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+leaf = { path = "leaf" }
+
+[target.'cfg(unix)'.dependencies]
+unixonly = { path = "unixonly" }
+
+[dev-dependencies]
+alias = { package = "pkg-a", path = "pkg-a" }
+"#,
+        );
+        write(&tmp.path().join("src/lib.rs"), "");
+        write(
+            &tmp.path().join("pkg-a/Cargo.toml"),
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"liba\"\n",
+        );
+        write(&tmp.path().join("pkg-a/src/lib.rs"), "");
+        for name in ["leaf", "unixonly"] {
+            write(
+                &tmp.path().join(format!("{name}/Cargo.toml")),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            );
+            write(&tmp.path().join(format!("{name}/src/lib.rs")), "");
+        }
+
+        for (entry, expected) in [
+            (
+                "leaf",
+                "`leaf` is a dependency of `core` (`leaf` in its [dependencies]); move it from \
+                 dev_deps to extern_crates",
+            ),
+            (
+                "unixonly",
+                "`unixonly` is a dependency of `core` (`unixonly` in its [dependencies])",
+            ),
+            (
+                "liba",
+                "`liba` is the library of the [dev-dependencies] entry `alias`; list \"alias\" \
+                 instead (fixtures import it as `alias`)",
+            ),
+            (
+                "elsewhere",
+                "move the entry to extern_crates if `core` depends on the crate",
+            ),
+        ] {
+            let message = config_invalid_message(
+                synthesize_workspace("core", &suite(&[entry]), &manifest, tmp.path()).unwrap_err(),
+            );
+            assert!(message.contains(expected), "{entry}: {message}");
+            assert!(!message.contains("Note:"), "{entry}: {message}");
+        }
+
+        let mut inherited = suite(&["leaf"]);
+        inherited.name = "staged".into();
+        inherited.inherited.dev_deps = true;
+        let message = config_invalid_message(
+            synthesize_workspace("core", &inherited, &manifest, tmp.path()).unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "Note: suite \"staged\" has no dev_deps of its own and inherits the top-level"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("needs at least one), or drop build_targets from the suite"),
+            "{message}"
+        );
     }
 }

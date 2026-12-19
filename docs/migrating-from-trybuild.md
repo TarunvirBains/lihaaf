@@ -596,9 +596,13 @@ suite into `build_targets = ["tests"]` so the staged dev-dep collector builds it
 in such a suite, `dev_deps` entries name `[dev-dependencies]` entries by key (or,
 for a renamed entry, by package name). Named suites inherit `dev_deps` when they
 omit it, but they do not inherit `features` or `build_targets`: give a named suite
-its own `dev_deps` (`dev_deps = []` when it needs none) when the inherited list
-names crates its build does not compile, and add the `build_targets` opt-in to
-each named suite that needs the staged dev-dep collector.
+its own `dev_deps` (`dev_deps = []` when it needs none; a suite with
+`build_targets = ["tests"]` needs at least one `[dev-dependencies]` entry) when the
+inherited list names crates its build does not compile, and add the
+`build_targets` opt-in to each named suite that needs the staged dev-dep
+collector. In such a suite, crates the dylib depends on belong in
+`extern_crates`. The same goes for `extern_crates`, whose own list starts with the
+dylib crate (`extern_crates = ["consumer"]` when fixtures use nothing else).
 
 If a run ends with `CRATE_LOAD_FAILED` (exit code 68), a fixture's rustc showed
 that the environment lihaaf built is unusable: it could not load a crate lihaaf

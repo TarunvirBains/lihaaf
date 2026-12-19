@@ -259,9 +259,10 @@ impl std::fmt::Display for Requirement {
 impl PackageDeclarations {
     /// Features of this package that enable the optional dependency
     /// declared under `key` directly: those listing `dep:<key>`, `<key>`,
-    /// `<key>/<feature>`, or `<key>?/<feature>`, plus the implicit feature
-    /// Cargo creates for an optional dependency no feature names with
-    /// `dep:`.
+    /// or `<key>/<feature>`, plus the implicit feature Cargo creates for an
+    /// optional dependency no feature names with `dep:`. A weak
+    /// `<key>?/<feature>` only adds a feature to the dependency if
+    /// something else enables it, so it does not count.
     pub(crate) fn features_enabling(&self, key: &str) -> Vec<String> {
         let explicit = format!("dep:{key}");
         let mut enabling: Vec<String> = self
@@ -271,9 +272,7 @@ impl PackageDeclarations {
                 enables.iter().any(|item| {
                     item == &explicit
                         || item == key
-                        || item
-                            .split_once('/')
-                            .is_some_and(|(dep, _)| dep.trim_end_matches('?') == key)
+                        || item.split_once('/').is_some_and(|(dep, _)| dep == key)
                 })
             })
             .map(|(feature, _)| feature.clone())
@@ -678,9 +677,17 @@ mod tests {
             dependencies: vec![],
         };
         assert_eq!(package.features_enabling("extra"), ["with-extra"]);
-        // No `dep:serde` anywhere, so the implicit `serde` feature exists.
-        assert_eq!(package.features_enabling("serde"), ["serde", "serde-std"]);
+        // No `dep:serde` anywhere, so the implicit `serde` feature exists;
+        // the weak `serde?/std` of `serde-std` does not enable it.
+        assert_eq!(package.features_enabling("serde"), ["serde"]);
         assert_eq!(package.features_enabling("legacy"), ["legacy", "old"]);
+        // `<key>/<feature>` enables the dependency.
+        let strong = PackageDeclarations {
+            name: "consumer".into(),
+            features: BTreeMap::from([("fmt".to_string(), vec!["log/std".to_string()])]),
+            dependencies: vec![],
+        };
+        assert_eq!(strong.features_enabling("log"), ["fmt", "log"]);
     }
 
     #[test]

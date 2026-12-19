@@ -271,7 +271,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
                 print_interruption(&suite_name, &suites_run, &all_results);
                 keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
                 return Err(Error::Interrupted {
-                    outcome,
+                    outcome: *outcome,
                     report: Box::new(Report {
                         results: all_results,
                         cleanup_residue,
@@ -426,9 +426,10 @@ struct BuiltSuite<'a> {
 }
 
 /// A session-level failure during dispatch, with the verdicts the
-/// stopped suite reached before it.
+/// stopped suite reached before it. The outcome is boxed: it is large,
+/// and this is the error side of every dispatch result.
 struct Stopped {
-    outcome: Outcome,
+    outcome: Box<Outcome>,
     results: Vec<FixtureResult>,
 }
 
@@ -697,20 +698,20 @@ fn dispatch_suite(
         // A rustc that can no longer report its identity drifted too.
         Err(error) => {
             return Err(Stopped {
-                outcome: Outcome::ToolchainDrift {
+                outcome: Box::new(Outcome::ToolchainDrift {
                     original: toolchain::format_drift_key(toolchain),
                     current: format!("rustc could not be captured: {error}"),
-                },
+                }),
                 results: Vec::new(),
             });
         }
     };
     if !toolchain::matches(toolchain, &post_capture) {
         return Err(Stopped {
-            outcome: Outcome::ToolchainDrift {
+            outcome: Box::new(Outcome::ToolchainDrift {
                 original: toolchain::format_drift_key(toolchain),
                 current: toolchain::format_drift_key(&post_capture),
-            },
+            }),
             results: Vec::new(),
         });
     }
@@ -742,10 +743,10 @@ fn dispatch_suite(
     // hard fail, mapped onto exit code 67 (same as TOOLCHAIN_DRIFT).
     if let Some(failure) = dispatch_outcome.freshness_failure {
         return Err(Stopped {
-            outcome: Outcome::FreshnessDrift {
+            outcome: Box::new(Outcome::FreshnessDrift {
                 invariant: failure.invariant_label().to_string(),
                 detail: failure.detail(),
-            },
+            }),
             results: dispatch_outcome.results,
         });
     }
@@ -755,12 +756,12 @@ fn dispatch_suite(
     // replaced managed dylib also breaks crate loading).
     if let Some(failure) = dispatch_outcome.crate_load_failure {
         return Err(Stopped {
-            outcome: Outcome::CrateLoadFailed {
+            outcome: Box::new(Outcome::CrateLoadFailed {
                 suite: suite.name.clone(),
                 fixture: failure.fixture,
                 cause: failure.cause,
                 diagnostics: failure.diagnostics,
-            },
+            }),
             results: dispatch_outcome.results,
         });
     }

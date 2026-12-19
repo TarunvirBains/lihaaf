@@ -231,20 +231,29 @@ fn dev_dep_resolves_to_the_dylibs_copy_under_a_wildcard_package_profile() {
 }
 
 /// `leaf` 0.1.0 in `leaf1/` (with `pub struct One;`) and `leaf` 0.2.0 in
-/// `leaf2/` (with `pub struct Two;`): one package name, two packages.
+/// `leaf2/` (with `pub struct Two;`), both with `pub struct Shared;`: one
+/// package name, two packages.
 fn write_two_leaf_versions(root: &Path) {
     write(
         root,
         "leaf1/Cargo.toml",
         "[package]\nname = 'leaf'\nversion = '0.1.0'\nedition = '2021'\n",
     );
-    write(root, "leaf1/src/lib.rs", "pub struct One;");
+    write(
+        root,
+        "leaf1/src/lib.rs",
+        "pub struct One;\npub struct Shared;\n",
+    );
     write(
         root,
         "leaf2/Cargo.toml",
         "[package]\nname = 'leaf'\nversion = '0.2.0'\nedition = '2021'\n",
     );
-    write(root, "leaf2/src/lib.rs", "pub struct Two;");
+    write(
+        root,
+        "leaf2/src/lib.rs",
+        "pub struct Two;\npub struct Shared;\n",
+    );
 }
 
 /// True when the library file at `path` was compiled from the package in
@@ -513,10 +522,10 @@ fixture_dirs = ["{fixtures}"]
     write(
         root,
         "src/lib.rs",
-        "pub use mid1::One;\npub use mid2::Two;\n",
+        "pub use mid1::One;\npub use mid2::{Shared, Two};\n",
     );
     write_two_leaf_versions(root);
-    for (mid, leaf, item) in [("mid1", "leaf1", "One"), ("mid2", "leaf2", "Two")] {
+    for (mid, leaf, item) in [("mid1", "leaf1", "One"), ("mid2", "leaf2", "{Shared, Two}")] {
         write(
             root,
             &format!("{mid}/Cargo.toml"),
@@ -531,6 +540,339 @@ fixture_dirs = ["{fixtures}"]
             &format!("pub use leaf::{item};"),
         );
     }
+}
+
+/// A version selector that hands fixtures the other build of a crate
+/// the dylib links: when the fixture mixes the two, the session stops
+/// with CRATE_LOAD_FAILED, blesses nothing, and the advice names the
+/// entry, the build it selected, and the version to select instead —
+/// not a rebuild.
+#[test]
+fn a_selected_version_that_meets_the_dylibs_build_names_the_entry() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_two_versions_through_two_dependencies(root, "leaf@0.1", "fixtures/compile_fail");
+    write(
+        root,
+        "fixtures/compile_fail/mix.rs",
+        "fn main() { let _: consumer::Shared = leaf::Shared; }",
+    );
+
+    let output = run_lihaaf(root, &["--bless", "-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(68), "{stderr}");
+    for expected in [
+        "two different builds of crate `leaf`",
+        "fixtures received `leaf` 0.1.0, the build the entry \"leaf@0.1\" selects",
+        "for example \"leaf@0.2.0\"",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert!(!stderr.contains("--no-cache"), "{stderr}");
+    assert!(!root.join("fixtures/compile_fail/mix.stderr").exists());
+
+    // Following the advice: the fixture's error is now its own.
+    write_two_versions_through_two_dependencies(root, "leaf@0.2.0", "fixtures/compile_fail");
+    write(
+        root,
+        "fixtures/compile_fail/mix.rs",
+        "fn main() { let _: consumer::Shared = leaf::Two; }",
+    );
+    let output = run_lihaaf(root, &["--bless", "-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let blessed = fs::read_to_string(root.join("fixtures/compile_fail/mix.stderr")).unwrap();
+    assert!(blessed.contains("mismatched types"), "{blessed}");
+    assert!(
+        !blessed.contains("multiple different versions"),
+        "{blessed}"
+    );
+}
+
+/// A named suite inheriting an extern_crates entry it cannot build is
+/// told to give itself a list the configuration accepts — one starting
+/// with the dylib crate, never an empty one — and following that works.
+#[test]
+fn inherited_extern_crates_advice_validates_when_followed() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-extra = ["dep:extra"]
+
+[dependencies]
+extra = { path = "extra", optional = true }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer", "extra"]
+features = ["with-extra"]
+fixture_dirs = ["fixtures/default"]
+
+[[package.metadata.lihaaf.suite]]
+name = "lean"
+fixture_dirs = ["fixtures/lean"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write_marker_package(root, "extra", "extra");
+    write(
+        root,
+        "fixtures/default/uses_extra.rs",
+        "fn main() { let _ = (consumer::Marker, extra::Marker); }",
+    );
+    write(
+        root,
+        "fixtures/lean/plain.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("give the suite its own extern_crates (extern_crates = [\"consumer\"]"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("extern_crates = []"), "{stderr}");
+
+    let fixed = fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap()
+        .replace(
+            "fixture_dirs = [\"fixtures/lean\"]",
+            "fixture_dirs = [\"fixtures/lean\"]\nextern_crates = [\"consumer\"]",
+        );
+    write(root, "Cargo.toml", &fixed);
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+}
+
+/// The advice to collect a dev-dependency with build_targets = ["tests"]
+/// also says to move the dev_deps entries such a suite would reject —
+/// dependencies of the dylib — to extern_crates; following both works.
+#[test]
+fn build_targets_advice_moves_dylib_dependencies_to_extern_crates() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |lists: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = {{ path = "leaf" }}
+
+[dev-dependencies]
+helper = {{ path = "helper" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+fixture_dirs = ["fixtures"]
+{lists}
+"#
+        )
+    };
+    write(
+        root,
+        "Cargo.toml",
+        &manifest("extern_crates = [\"consumer\"]\ndev_deps = [\"leaf\", \"helper\"]"),
+    );
+    write(root, "src/lib.rs", "pub use leaf::Marker;");
+    write_marker_package(root, "leaf", "leaf");
+    write_marker_package(root, "helper", "helper");
+    write(
+        root,
+        "fixtures/uses.rs",
+        "fn main() { let _ = (consumer::Marker, leaf::Marker, helper::Marker); }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains(
+            "set build_targets = [\"tests\"] on suite \"default\" so lihaaf builds the \
+             [dev-dependencies] listed in dev_deps, and move `leaf` from dev_deps to extern_crates"
+        ),
+        "{stderr}"
+    );
+
+    write(
+        root,
+        "Cargo.toml",
+        &manifest(
+            "extern_crates = [\"consumer\", \"leaf\"]\ndev_deps = [\"helper\"]\n\
+             build_targets = [\"tests\"]",
+        ),
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// The configuration lives in a package other than the dylib, and the
+/// entry names that package's optional dependency: the suite's features
+/// apply to the dylib, so the advice is to collect the crate as a
+/// dev-dependency — not to enable a feature the dylib does not have —
+/// and following it works.
+#[test]
+fn a_configuration_package_dependency_gets_advice_that_builds() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"consumer\", \"tests-pkg\", \"extra\"]\nresolver = \"2\"\n",
+    );
+    write_marker_package(root, "consumer", "consumer");
+    write_marker_package(root, "extra", "extra");
+    let manifest = |dev_dependencies: &str, build_targets: &str| {
+        format!(
+            r#"[package]
+name = "consumer-tests"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-extra = ["dep:extra"]
+
+[dependencies]
+consumer = {{ path = "../consumer" }}
+extra = {{ path = "../extra", optional = true }}
+{dev_dependencies}
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["extra"]
+fixture_dirs = ["fixtures"]
+{build_targets}
+"#
+        )
+    };
+    write(root, "tests-pkg/Cargo.toml", &manifest("", ""));
+    write(root, "tests-pkg/src/lib.rs", "");
+    write(
+        root,
+        "tests-pkg/fixtures/uses.rs",
+        "fn main() { let _ = (consumer::Marker, extra::Marker); }",
+    );
+
+    let pkg = root.join("tests-pkg");
+    let output = run_lihaaf(&pkg, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(!stderr.contains("with-extra"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "declare it in [dev-dependencies] of `consumer-tests`, list it in dev_deps, and set \
+             build_targets = [\"tests\"] on suite \"default\""
+        ),
+        "{stderr}"
+    );
+
+    write(
+        root,
+        "tests-pkg/Cargo.toml",
+        &manifest(
+            "\n[dev-dependencies]\nextra = { path = \"../extra\" }\n",
+            "build_targets = [\"tests\"]",
+        ),
+    );
+    let output = run_lihaaf(&pkg, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// A weak dependency feature (`extra?/std`) does not enable the optional
+/// dependency, so the advice names only the feature that does — and
+/// enabling it works.
+#[test]
+fn optional_dependency_advice_names_only_features_that_enable_it() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |features: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-extra = ["dep:extra"]
+extra-std = ["extra?/std"]
+
+[dependencies]
+extra = {{ path = "extra", optional = true }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["extra"]
+fixture_dirs = ["fixtures"]
+features = [{features}]
+"#
+        )
+    };
+    write(root, "Cargo.toml", &manifest("\"extra-std\""));
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "extra/Cargo.toml",
+        "[package]\nname = 'extra'\nversion = '0.0.0'\nedition = '2021'\n\n[features]\nstd = []\n",
+    );
+    write(root, "extra/src/lib.rs", "pub struct Extra;");
+    write(
+        root,
+        "fixtures/uses.rs",
+        "fn main() { let _ = (consumer::Marker, extra::Extra); }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("`consumer` enables `extra` through feature `with-extra`."),
+        "{stderr}"
+    );
+
+    write(root, "Cargo.toml", &manifest("\"with-extra\""));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
 }
 
 /// A renamed dev-dependency collected by a staged suite and listed by its

@@ -578,8 +578,13 @@ at session startup with the list of valid names.
   crate the named suite's build never compiles (typically an optional
   dependency the top-level features enable). That is `CONFIG_INVALID`
   naming the inheritance, the enabling feature, and the two fixes —
-  give the suite its own list (`dev_deps = []` when it needs none) or
-  enable the feature — rather than a silently skipped entry: skipping
+  give the suite its own list, or enable the feature — rather than a
+  silently skipped entry. The suggested list is one the configuration
+  accepts: `extern_crates = ["<dylib_crate>"]` for extern_crates (it
+  must start with the dylib crate), `dev_deps = []` for a plain suite's
+  dev_deps, and for a `build_targets = ["tests"]` suite the
+  `[dev-dependencies]` its fixtures use (at least one) or no
+  `build_targets` at all. Skipping
   would hand that suite's fixtures an unresolved crate whose errors
   `--bless` could record, and explicit per-suite lists keep what each
   suite's fixtures see visible in the configuration.
@@ -1125,7 +1130,17 @@ Where:
   does not link, a dependency of the configuration's package rather
   than the dylib's, or no declaration at all — and when the entry came
   to a named suite by inheritance (Section 3.6), the message says so
-  and how to give the suite its own list. The dylib crate itself always
+  and how to give the suite its own list. Every fix a message suggests
+  validates when followed literally: an optional-dependency fix names
+  only features of the dylib package that enable the dependency (not a
+  weak `dep?/feature`), a dependency of a configuration package other
+  than the dylib gets the collection fix rather than a feature, and the
+  advice to set `build_targets = ["tests"]` also names the other
+  `dev_deps` entries that are dependencies of the dylib, which move to
+  `extern_crates`. When several undeclared builds match, the one a
+  declaration of the suite build names is marked and its version
+  suggested first; builds sharing a version, which no version can tell
+  apart, are explained instead of offered. The dylib crate itself always
   uses `<managed_dylib_path>` so fixture workers never link the
   cargo-managed original.
 - The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the fixture
@@ -1140,15 +1155,20 @@ Where:
   fixtures, and ends the session with `CRATE_LOAD_FAILED` (Section 10.2).
   The cases, each with its own cause and advice in the message:
   - rustc cannot load a crate lihaaf supplies: E0463 naming the dylib
-    crate, an `extern_crates` / `dev_deps` entry, or a standard-library
-    crate, or naming two crates (rustc's form for a missing dependency
+    crate, a crate an `extern_crates` / `dev_deps` entry resolved to
+    (under the name its `--extern` carries, or its library name — not
+    the entry's spelling), or a standard-library crate, or naming two
+    crates (rustc's form for a missing dependency
     of a supplied crate; reached through a `use` import, the same
     missing dependency is reported against the supplied crate itself);
     any other crate-locator error (E0460, E0461, E0462, E0464, E0514,
     E0519, E0523, E0786); or a missing `--extern` file;
   - an error carries rustc's note that two different builds of one
     crate met ("there are multiple different versions of crate `x` in
-    the dependency graph"), whatever its error code;
+    the dependency graph"), whatever its error code. When an entry's
+    `@<version>` chose the build of `x` fixtures received among several,
+    the advice names that entry, the version it chose, and the other
+    versions to choose instead; otherwise it suggests a fresh build;
   - rustc exits with an error status without reporting any error-level
     diagnostic: it failed before compiling the fixture.
 

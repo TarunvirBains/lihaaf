@@ -441,8 +441,8 @@ The covered surface is:
   rules — a change that would alter them needs a re-bless, so it ships in a
   new minor version;
 - the public Rust API: the crate-root re-exports (`run`, `Cli`, `Config`,
-  `Report`, `Verdict`, `ExitCode`, `Error`, `Outcome`, `CrateLoadCause`) and
-  the `cli`, `config`, `exit`, and `verdict` modules. Items marked
+  `Report`, `Verdict`, `ExitCode`, `Error`, `Outcome`, `CrateLoadCause`,
+  `VersionSelection`) and the `cli`, `config`, `exit`, and `verdict` modules. Items marked
   `#[doc(hidden)]` (compat-mode plumbing) are not covered.
 
 Releases within a minor series may add flags, configuration keys, verdicts,

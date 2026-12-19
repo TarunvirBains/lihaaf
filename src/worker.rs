@@ -728,8 +728,9 @@ fn classify_monitor(fx: &Fixture, ctx: &WorkerContext, kind: MonitorKind) -> Cla
         MonitorKind::Exited { ok, stderr } => {
             if !ok
                 && let Ok(text) = std::str::from_utf8(&stderr)
-                && let Some(failure) = environment_failure(text, &ctx.provided_crates)
+                && let Some(mut failure) = environment_failure(text, &ctx.provided_crates)
             {
+                attach_selection(&mut failure.cause, &ctx.dependencies.externs);
                 return Classified::CrateLoadFailed(failure);
             }
             Classified::Verdict(classify_exit(fx, ctx, ok, &stderr))
@@ -941,8 +942,29 @@ fn diagnostic_environment_cause(
             }
         }
     }
-    duplicate_crate_note(&diagnostic.children)
-        .map(|crate_name| CrateLoadCause::DuplicateCrate { crate_name })
+    duplicate_crate_note(&diagnostic.children).map(|crate_name| CrateLoadCause::DuplicateCrate {
+        crate_name,
+        selection: None,
+    })
+}
+
+/// When `cause` is a duplicate crate that an entry's `@<version>`
+/// supplied — an extern passing that crate carries the selection — attach
+/// the selection, so the advice can name the entry and the other builds
+/// instead of suggesting a rebuild.
+fn attach_selection(cause: &mut CrateLoadCause, externs: &[crate::dylib::ResolvedExtern]) {
+    if let CrateLoadCause::DuplicateCrate {
+        crate_name,
+        selection,
+    } = cause
+        && selection.is_none()
+    {
+        *selection = externs
+            .iter()
+            .filter(|e| e.crate_name == *crate_name || e.name == *crate_name)
+            .find_map(|e| e.selection.clone())
+            .map(Box::new);
+    }
 }
 
 /// The crate named by the first "different versions of crate" note among
@@ -2444,7 +2466,8 @@ plain text line
             assert_eq!(
                 failure.cause,
                 CrateLoadCause::DuplicateCrate {
-                    crate_name: "leaf".into()
+                    crate_name: "leaf".into(),
+                    selection: None,
                 }
             );
             assert!(failure.diagnostics.starts_with("error[E0"), "{failure:?}");
@@ -2826,6 +2849,7 @@ plain text line
                 name: "leaf".into(),
                 crate_name: "leaf".into(),
                 path: PathBuf::from("/t/lihaaf/deps/libleaf-1.rlib"),
+                selection: None,
             }],
         };
         let mut cmd = Command::new("rustc");
@@ -2892,16 +2916,19 @@ plain text line
                     name: "consumer_macros".into(),
                     crate_name: "consumer_macros".into(),
                     path: PathBuf::from("/d/libconsumer_macros-1.so"),
+                    selection: None,
                 },
                 crate::dylib::ResolvedExtern {
                     name: "alias".into(),
                     crate_name: "realpkg".into(),
                     path: PathBuf::from("/d/librealpkg-2.rlib"),
+                    selection: None,
                 },
                 crate::dylib::ResolvedExtern {
                     name: "serde_json".into(),
                     crate_name: "serde_json".into(),
                     path: PathBuf::from("/d/libserde_json-3.rlib"),
+                    selection: None,
                 },
             ],
         };
@@ -2920,5 +2947,49 @@ plain text line
             !ctx.provided_crates.contains("consumer"),
             "the dylib is supplied under its library name only"
         );
+    }
+
+    /// A duplicate crate an entry's version selector supplied carries the
+    /// selection; any other keeps none.
+    #[test]
+    fn duplicate_crates_carry_the_selection_of_the_entry_that_supplied_them() {
+        let selection = crate::error::VersionSelection::new(
+            "leaf@0.1".into(),
+            "0.1.0".into(),
+            vec!["0.2.0".into()],
+        );
+        let externs = [crate::dylib::ResolvedExtern {
+            name: "leaf".into(),
+            crate_name: "leaf".into(),
+            path: PathBuf::from("/d/libleaf-1.rlib"),
+            selection: Some(selection.clone()),
+        }];
+        let mut cause = CrateLoadCause::DuplicateCrate {
+            crate_name: "leaf".into(),
+            selection: None,
+        };
+        attach_selection(&mut cause, &externs);
+        assert_eq!(
+            cause,
+            CrateLoadCause::DuplicateCrate {
+                crate_name: "leaf".into(),
+                selection: Some(Box::new(selection)),
+            }
+        );
+        let mut other = CrateLoadCause::DuplicateCrate {
+            crate_name: "serde".into(),
+            selection: None,
+        };
+        attach_selection(&mut other, &externs);
+        assert_eq!(
+            other,
+            CrateLoadCause::DuplicateCrate {
+                crate_name: "serde".into(),
+                selection: None,
+            }
+        );
+        let mut missing = CrateLoadCause::MissingCrate;
+        attach_selection(&mut missing, &externs);
+        assert_eq!(missing, CrateLoadCause::MissingCrate);
     }
 }
