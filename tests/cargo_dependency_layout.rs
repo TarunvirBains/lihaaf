@@ -1266,6 +1266,44 @@ fixture_dirs = ["fixtures/compile_fail"]
     assert!(!snapshot.contains("$WORKSPACE/consumer/"), "{snapshot}");
 }
 
+/// A staged build that fails to compile — here on source that mentions
+/// "offline" — is not a dependency download failure, so its error carries
+/// no offline-cache note. The note used to match the word anywhere.
+#[test]
+fn a_staged_compile_error_mentioning_offline_gets_no_offline_note() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dev-dependencies]\nhelper = { path = \"helper\" }\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\ndev_deps = [\"helper\"]\n\
+         build_targets = [\"tests\"]\nfixture_dirs = [\"fixtures/compile_pass\"]\n",
+    );
+    write(root, "src/lib.rs", "pub fn mode() -> u8 { offline_mode }\n");
+    write_marker_package(root, "helper", "helper");
+    write(
+        root,
+        "fixtures/compile_pass/uses.rs",
+        "fn main() { let _ = helper::Marker; }",
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(65), "{stderr}");
+    assert!(stderr.contains("offline_mode"), "{stderr}");
+    assert!(
+        !stderr.contains("staged suite workspace note"),
+        "a compile error is not an offline failure: {stderr}"
+    );
+}
+
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]

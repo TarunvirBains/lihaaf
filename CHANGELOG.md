@@ -305,6 +305,13 @@ existing setup.
   in the overlay's own `target/`, at
   `target/lihaaf-overlay/target/lihaaf-compat-converted/` from the crate
   root, which the envelope's `generated_paths` report.
+- **The staged build's offline note fires only for download failures.** A
+  failed `build_targets = ["tests"]` build used to get a note about the
+  offline cache and the copied `Cargo.lock` whenever its error output
+  mentioned "offline" anywhere — a compile error included. The note now
+  needs one of Cargo's own lines (`error: failed to download`,
+  `error: no matching package named`, `error: failed to get`, or
+  `--offline was specified`) and no compile failure.
 - **Native libraries from build scripts reach fixtures.** A crate the
   dylib links whose build script links a native library
   (`cargo:rustc-link-search` + `cargo:rustc-link-lib=dylib=`, as `-sys`

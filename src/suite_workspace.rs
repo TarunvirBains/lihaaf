@@ -144,7 +144,7 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
 
     if !output.status.success() {
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        append_offline_lockfile_note(&mut stderr, plan);
+        append_offline_lockfile_note(&mut stderr, &String::from_utf8_lossy(&output.stdout), plan);
         return Err(Error::Session(Outcome::DylibBuildFailed {
             invocation,
             stderr,
@@ -1340,8 +1340,8 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     crate::util::write_file_atomic(path, bytes)
 }
 
-fn append_offline_lockfile_note(stderr: &mut String, plan: &Synthesis) {
-    if !looks_like_ambient_offline_failure(stderr) {
+fn append_offline_lockfile_note(stderr: &mut String, stdout: &str, plan: &Synthesis) {
+    if !looks_like_ambient_offline_failure(stderr, stdout) {
         return;
     }
     let staged_lockfile = plan
@@ -1364,13 +1364,48 @@ fn append_offline_lockfile_note(stderr: &mut String, plan: &Synthesis) {
     );
 }
 
-fn looks_like_ambient_offline_failure(stderr: &str) -> bool {
-    let stderr = stderr.to_ascii_lowercase();
-    stderr.contains("offline")
-        || stderr.contains("no matching package named")
-        || stderr.contains("failed to download")
-        || stderr.contains("could not download")
-        || stderr.contains("failed to fetch")
+/// Whether a failed staged build failed to obtain dependencies — the case
+/// the offline note explains — rather than to compile them.
+///
+/// Only Cargo's own error lines count (`error: failed to download`,
+/// `error: no matching package named`, `error: failed to get`, or
+/// `--offline was specified`), and only when nothing failed to compile: no
+/// error-level `compiler-message` in the JSON messages on `stdout`, and —
+/// because `--message-format=json-render-diagnostics` renders compiler
+/// diagnostics to `stderr` instead — no `error: could not compile` line
+/// there. A compile error that mentions "offline", or that prints a line
+/// like one of Cargo's, is not a missing dependency.
+fn looks_like_ambient_offline_failure(stderr: &str, stdout: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct CompilerMessage {
+        reason: String,
+        #[serde(default)]
+        message: Option<Level>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Level {
+        level: String,
+    }
+    let compile_error = stdout.lines().any(|line| {
+        serde_json::from_str::<CompilerMessage>(line).is_ok_and(|message| {
+            message.reason == "compiler-message"
+                && message.message.is_some_and(|m| m.level == "error")
+        })
+    });
+    if compile_error
+        || stderr
+            .lines()
+            .any(|line| line.starts_with("error: could not compile"))
+    {
+        return false;
+    }
+    stderr.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error: failed to download")
+            || line.starts_with("error: no matching package named")
+            || line.starts_with("error: failed to get")
+            || line.contains("--offline was specified")
+    })
 }
 
 fn package_name(manifest: &ManifestDoc) -> Result<String, Error> {
@@ -2294,6 +2329,38 @@ helper = "1"
     }
 
     #[test]
+    fn offline_note_needs_cargos_own_error_and_no_compile_error() {
+        use super::looks_like_ambient_offline_failure as offline;
+        for line in [
+            "error: failed to download `serde v1.0.0`",
+            "error: no matching package named `serde` found",
+            "error: failed to get `serde` as a dependency of package `x`",
+            "caused by: attempting to make an HTTP request, but --offline was specified",
+        ] {
+            assert!(offline(line, ""), "{line}");
+        }
+        // A compile error that mentions "offline" is not a missing
+        // dependency, wherever the word appears.
+        let compile_error = r#"{"reason":"compiler-message","message":{"level":"error","rendered":"error[E0425]: cannot find value `offline_mode`"}}"#;
+        assert!(!offline(
+            "error: could not compile `consumer` (lib)\nerror[E0425]: cannot find value \
+             `offline_mode` in this scope",
+            compile_error
+        ));
+        assert!(!offline("error: failed to download `x`", compile_error));
+        assert!(!offline("warning: offline mode is noted in a comment", ""));
+        // Rendered to stderr: a compile error whose message looks like one
+        // of Cargo's lines, followed by Cargo's compile-failure line.
+        assert!(!offline(
+            "error: failed to get the configuration\n --> src/lib.rs:1:1\nerror: could not \
+             compile `consumer` (lib) due to 1 previous error",
+            r#"{"reason":"build-finished","success":false}"#
+        ));
+        let warning_only = r#"{"reason":"compiler-message","message":{"level":"warning"}}"#;
+        assert!(offline("error: failed to download `x`", warning_only));
+    }
+
+    #[test]
     fn offline_failure_note_mentions_staged_lockfile_and_remedies() {
         let tmp = TempDir::new().expect("tempdir");
         let root_manifest = tmp.path().join("lihaaf-suite-workspace/Cargo.toml");
@@ -2308,7 +2375,7 @@ helper = "1"
         let mut stderr =
             "error: no matching package named `serde` found in offline mode".to_string();
 
-        super::append_offline_lockfile_note(&mut stderr, &plan);
+        super::append_offline_lockfile_note(&mut stderr, "", &plan);
 
         assert!(stderr.contains("copied the workspace Cargo.lock"));
         assert!(stderr.contains(source_lock.to_str().expect("utf8 path")));
