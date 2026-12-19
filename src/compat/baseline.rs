@@ -691,7 +691,7 @@ fn spawn_and_capture(argv: &[String], cwd: &Path) -> Result<SpawnCapture, Error>
 /// - [`Error::Cli`] when `argv` is empty. The diagnostic names the
 ///   `--compat-cargo-test-argv` flag so the adopter knows which input
 ///   was malformed even when this function is called through the
-///   default `["cargo", "test"]` path.
+///   default argv (the session's Cargo program followed by `test`).
 /// - [`Error::SubprocessSpawn`] when the OS refuses to spawn the
 ///   program (binary not found, permission denied, …). Distinct from
 ///   a non-zero exit, which is a normal session outcome captured in
