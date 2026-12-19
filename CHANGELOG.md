@@ -134,6 +134,21 @@ existing setup.
   `$WORKSPACE/<package>/src/lib.rs`), and its snapshots need one re-bless.
   A manifest Cargo cannot load now stops a staged suite with Cargo's own
   error (`cargo metadata` failed, exit 65) before lihaaf's checks.
+- **Standard-library paths no longer depend on `rust-src` or the
+  toolchain's commit hash.** Without the `rust-src` component, rustc
+  names standard-library sources `/rustc/<commit-hash>/library/...`,
+  and snapshots recorded that hash, which changes with every toolchain.
+  lihaaf now rewrites that prefix — for the commit hash `rustc -vV`
+  reports — to `$RUST/lib/rustlib/src/rust/`, the form the same file
+  takes when the component is installed; the pointer then loses its
+  `:LINE:COL` and its body like any other `$RUST` span. Snapshots
+  recorded without `rust-src` that contain `/rustc/<hash>/` paths need one
+  re-bless; snapshots recorded with it are unchanged. rustc still lays out
+  such diagnostics differently without the source (no quoted body, other
+  spans and labels, a narrower gutter), which no normalization can undo,
+  so a run without `rust-src` that compares or blesses a snapshot pointing
+  into the standard library now prints a `lihaaf: warning:` line naming
+  those fixtures. Install `rust-src` wherever lihaaf runs.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
   declarations (`cargo metadata --no-deps`, run when a suite requests crates
   beyond the dylib) can fail; the session now ends with

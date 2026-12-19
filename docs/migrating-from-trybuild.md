@@ -279,10 +279,16 @@ makes the install deterministic across runs (uses lihaaf's published `Cargo.lock
 When you upgrade lihaaf, bump the pin and re-bless snapshots in the same commit.
 
 **`rust-src` component** — keep it if any committed `.stderr` snapshot contains
-`$RUST/` (a stdlib span reference), because lihaaf needs the sysroot sources to
-resolve those paths. Drop it if no snapshot references `$RUST/`. The sassi
-conversion dropped `rust-src` (its fixtures don't reference stdlib internals);
-djogi and the anyhow conversion kept it (their snapshots reference `$RUST/core/...`).
+`$RUST/` (a stdlib span reference). rustc renders a diagnostic that points into
+the standard library differently when the component is missing: it quotes no
+source, may pick other spans or labels, and narrows the line-number gutter.
+lihaaf normalizes the path either way (the `/rustc/<commit-hash>/` path rustc
+prints without the component becomes the same `$RUST/lib/rustlib/src/rust/...`),
+but not the layout, so such snapshots match only where the component is
+installed the same way they were recorded. Drop it if no snapshot references
+`$RUST/`. The sassi conversion dropped `rust-src` (its fixtures don't reference
+stdlib internals); djogi and the anyhow conversion kept it (their snapshots
+reference `$RUST/core/...`).
 
 ```diff
        - uses: dtolnay/rust-toolchain@master
@@ -564,8 +570,11 @@ Keep the `rust-src` component in your CI toolchain install if any committed
 grep -r '\$RUST' tests/compile_fail/ tests/compile_pass/
 ```
 
-If the grep is empty, drop `rust-src`. If it returns hits, keep it — lihaaf
-needs the sysroot sources to normalize those paths at bless time.
+If the grep is empty, drop `rust-src`. If it returns hits, keep it, and install it
+on every machine that runs or blesses those fixtures: rustc lays out
+standard-library spans differently without it, so snapshots recorded with and
+without the component differ. A run without `rust-src` that compares or blesses
+such a snapshot says so in a `lihaaf: warning:` line.
 
 ### `dev_deps` resolution
 

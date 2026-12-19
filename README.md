@@ -406,6 +406,18 @@ felt easiest to keep stable and debuggable in day-to-day use:
   to lihaaf's builds — set `RUSTC`. `RUSTC_WRAPPER` (say, sccache)
   applies to the dylib build only; fixtures run the compiler directly.
 
+- **Standard-library spans need one `rust-src` state**: without the
+  `rust-src` component rustc prints a standard-library path as
+  `/rustc/<commit-hash>/library/...`; lihaaf rewrites it to the
+  `$RUST/lib/rustlib/src/rust/library/...` form the installed component
+  gives, so the hash never reaches a snapshot. rustc also lays such a
+  diagnostic out differently without the source (no quoted body, other
+  spans and labels, a narrower line-number gutter), and that cannot be
+  normalized away: snapshots that point into the standard library match
+  only where `rust-src` is installed the same way. Install it everywhere
+  lihaaf runs; a run without it that compares or blesses such a snapshot
+  prints a warning naming the fixtures.
+
 - **File copy primitive**: `std::fs::copy` for the managed dylib, hard
   links for the other libraries in the fixture dependency directory. It's
   plain and predictable: POSIX semantics on Linux/macOS, `CopyFileW` on

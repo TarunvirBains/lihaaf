@@ -24,7 +24,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          components: clippy, rustfmt
+          # rust-src lets `tests/rust_src_normalization.rs` compare the
+          # standard-library paths rustc prints with the component against
+          # those it prints without it (the test hides it with a sysroot
+          # of its own).
+          components: clippy, rustfmt, rust-src
 
       - name: Cache cargo registry and build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5

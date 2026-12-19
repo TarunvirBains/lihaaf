@@ -26,6 +26,7 @@ fn ctx_compat() -> NormalizationContext {
     NormalizationContext {
         workspace_root: PathBuf::from("/p"),
         sysroot: PathBuf::from("/sysroot"),
+        std_source_prefix: None,
         cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
         compat_short_cargo: true,
         extra_substitutions: Vec::new(),
@@ -41,6 +42,7 @@ fn ctx_non_compat() -> NormalizationContext {
     NormalizationContext {
         workspace_root: PathBuf::from("/p"),
         sysroot: PathBuf::from("/sysroot"),
+        std_source_prefix: None,
         cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
         compat_short_cargo: false,
         extra_substitutions: Vec::new(),

@@ -66,6 +66,15 @@ pub struct Substitution {
     pub to: String,
 }
 
+/// The virtual directory rustc records standard-library sources under,
+/// followed by the compiler's commit hash.
+const STD_SOURCE_ROOT: &str = "/rustc/";
+
+/// What `<sysroot>/lib/rustlib/src/rust/` — where the `rust-src` component
+/// puts the standard library's sources — becomes under the `$RUST`
+/// substitution.
+pub(crate) const STD_SOURCE_PLACEHOLDER: &str = "$RUST/lib/rustlib/src/rust/";
+
 /// Which foreign tree a `-->`/`:::` pointer resolved to. Selects the
 /// kind-matched placeholder token emitted for a suppressed body.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -112,6 +121,12 @@ pub struct NormalizationContext {
     /// rustc sysroot (from `rustc --print sysroot`). Rewritten to
     /// `$RUST`.
     pub sysroot: PathBuf,
+    /// The prefix under which rustc names standard-library sources it
+    /// cannot read, `/rustc/<commit-hash>/`, or `None` when the compiler
+    /// reports no commit hash. Rewritten to `$RUST/lib/rustlib/src/rust/`,
+    /// the form the same file takes when the `rust-src` component is
+    /// installed (see [`Self::with_rust_commit_hash`]).
+    pub std_source_prefix: Option<String>,
     /// `<CARGO_HOME>/registry/`. Rewritten to `$CARGO/registry/`.
     pub cargo_registry: Option<PathBuf>,
     /// Compat-mode flag (§3.2.2). When `true`, the normalizer emits
@@ -190,6 +205,7 @@ impl NormalizationContext {
         Self {
             workspace_root,
             sysroot,
+            std_source_prefix: None,
             cargo_registry,
             compat_short_cargo: false,
             extra_substitutions: Vec::new(),
@@ -197,6 +213,29 @@ impl NormalizationContext {
             strip_line_prefixes: Vec::new(),
             keep_foreign_span_bodies: false,
         }
+    }
+
+    /// Name the compiler's commit hash, so that standard-library paths
+    /// rustc prints without the `rust-src` component normalize like the
+    /// paths it prints with it.
+    ///
+    /// Official toolchains record their standard library's sources under
+    /// the virtual prefix `/rustc/<commit-hash>/`. With `rust-src`
+    /// installed, rustc maps that prefix back to
+    /// `<sysroot>/lib/rustlib/src/rust/` — which the `$RUST` substitution
+    /// turns into `$RUST/lib/rustlib/src/rust/` — and quotes the source;
+    /// without it, rustc prints the virtual path. Rewriting the virtual
+    /// prefix to the same `$RUST/lib/rustlib/src/rust/` keeps the hash,
+    /// which changes with every toolchain, out of snapshots, and makes the
+    /// pointer of such a span identical either way. Only the path: rustc
+    /// also lays out the rest of a diagnostic differently when it cannot
+    /// read a source (no quoted body, other spans and labels, a narrower
+    /// line-number gutter), which no normalization can undo. An empty hash
+    /// (custom builds) leaves the context unchanged.
+    pub fn with_rust_commit_hash(mut self, commit_hash: &str) -> Self {
+        self.std_source_prefix =
+            (!commit_hash.is_empty()).then(|| format!("{STD_SOURCE_ROOT}{commit_hash}/"));
+        self
     }
 
     /// Builder-style mutator to set [`Self::compat_short_cargo`].
@@ -294,6 +333,9 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
     push_path(&mut substitutions, fixture_dir, "$DIR");
     push_path(&mut substitutions, &ctx.workspace_root, "$WORKSPACE");
     push_path(&mut substitutions, &ctx.sysroot, "$RUST");
+    if let Some(prefix) = &ctx.std_source_prefix {
+        substitutions.push((prefix.clone(), STD_SOURCE_PLACEHOLDER));
+    }
     // The `$CARGO/registry` literal substitution is only pushed in the
     // normal (non-compat) mode. In compat mode (§3.2.2) the registry rewrite runs as
     // a structural post-pass — see `rewrite_cargo_short` below — because
@@ -892,6 +934,7 @@ mod tests {
         NormalizationContext {
             workspace_root: PathBuf::from(workspace),
             sysroot: PathBuf::from(sysroot),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: Vec::new(),
@@ -939,6 +982,59 @@ mod tests {
         let out = normalize(input, &c, &dir);
         let expected = "  --> $DIR/foo.rs:3:1\n  ::: $WORKSPACE/src/lib.rs";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn std_source_paths_normalize_alike_with_and_without_rust_src() {
+        // Captured from one rustc 1.100.1 for `vec![NotOrd].sort()`, run
+        // from a toolchain with the rust-src component and from one
+        // without it.
+        let hash = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf";
+        let sysroot = "/home/u/.rustup/toolchains/stable-x86_64-unknown-linux-gnu";
+        let c = NormalizationContext::new(PathBuf::from("/p"), PathBuf::from(sysroot))
+            .with_rust_commit_hash(hash);
+        let dir = PathBuf::from("/p/tests/lihaaf/compile_fail");
+        let with_src = normalize(
+            &format!(
+                "note: required by a bound in `slice::<impl [T]>::sort`\n   --> \
+                 {sysroot}/lib/rustlib/src/rust/library/alloc/src/slice.rs:133:12\n    |\n \
+                 69 | impl<T> [T] {{\n...\n133 |         T: Ord,\n    |            ^^^ \
+                 required by this bound in `slice::<impl [T]>::sort`\n"
+            ),
+            &c,
+            &dir,
+        );
+        let without_src = normalize(
+            &format!(
+                "note: required by a bound in `slice::<impl [T]>::sort`\n --> \
+                 /rustc/{hash}/library/alloc/src/slice.rs:131:4\n"
+            ),
+            &c,
+            &dir,
+        );
+        let pointer = |out: &str| {
+            out.lines()
+                .find(|line| line.contains("-->"))
+                .map(|line| line.trim_start().to_string())
+        };
+        assert_eq!(
+            pointer(&with_src).as_deref(),
+            Some("--> $RUST/lib/rustlib/src/rust/library/alloc/src/slice.rs")
+        );
+        assert_eq!(pointer(&without_src), pointer(&with_src));
+        assert!(!without_src.contains(hash), "{without_src}");
+        // Only the compiler's own hash is rewritten: another toolchain's
+        // sources are not this sysroot's.
+        let other = normalize(
+            " --> /rustc/0000000000000000000000000000000000000000/library/core/src/lib.rs:1:1\n",
+            &c,
+            &dir,
+        );
+        assert!(other.contains("/rustc/0000"), "{other}");
+        // Without a commit hash (a custom build) nothing changes.
+        let custom = NormalizationContext::new(PathBuf::from("/p"), PathBuf::from(sysroot))
+            .with_rust_commit_hash("");
+        assert_eq!(custom.std_source_prefix, None);
     }
 
     #[test]
@@ -1318,6 +1414,7 @@ error: aborting due to 1 previous error
         NormalizationContext {
             workspace_root: PathBuf::from(workspace),
             sysroot: PathBuf::from(sysroot),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: true,
             extra_substitutions: Vec::new(),
@@ -1331,6 +1428,7 @@ error: aborting due to 1 previous error
         NormalizationContext {
             workspace_root: PathBuf::from(workspace),
             sysroot: PathBuf::from(sysroot),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: Vec::new(),
@@ -1411,6 +1509,7 @@ error: aborting due to 1 previous error
         NormalizationContext {
             workspace_root: PathBuf::from("/lihaaf_test_ws_root"),
             sysroot: PathBuf::from("/lihaaf_test_sysroot"),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/lihaaf_test_cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: extras,
@@ -1634,6 +1733,7 @@ error: aborting due to 1 previous error
         let c = NormalizationContext {
             workspace_root: PathBuf::from("/lihaaf_test_ws_root"),
             sysroot: PathBuf::from("/lihaaf_test_sysroot"),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: true,
             extra_substitutions: extras,
@@ -2204,6 +2304,7 @@ error: aborting due to 1 previous error
         let c = NormalizationContext {
             workspace_root: PathBuf::from("/lihaaf_test_ws_root"),
             sysroot: PathBuf::from("/lihaaf_test_sysroot"),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: extras,

@@ -339,6 +339,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
                 let wall_ms = total_dispatch_start.elapsed().as_millis() as u64;
                 let cleanup_residue = all_results.iter().any(|r| r.cleanup_failure.is_some());
                 print_aggregate(&all_results, wall_ms, cleanup_residue);
+                print_std_source_warning(&all_results, &toolchain);
                 print_interruption(&suite_name, &suites_run, &all_results, not_run);
                 keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
                 return Err(Error::Interrupted {
@@ -361,6 +362,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // scripts that grep the `lihaaf: N ok, N failed, N timeout,
     // N memory_exhausted` line keep working.
     print_aggregate(&all_results, wall_ms, cleanup_residue);
+    print_std_source_warning(&all_results, &toolchain);
     keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
 
     Ok(Report {
@@ -790,6 +792,7 @@ fn dispatch_suite(
     // snapshots per §3.2.2. Non-compat callers leave the flag at its
     // default `false`.
     let norm_ctx = NormalizationContext::new(built.normalization_root, toolchain.sysroot.clone())
+        .with_rust_commit_hash(&toolchain.commit_hash)
         .with_compat_short_cargo(cli.inner_compat_normalize);
     let worker_ctx = WorkerContext::new(
         crate_root.to_path_buf(),
@@ -992,6 +995,85 @@ fn check_fixture_selection(
             if selection.len() == 1 { "" } else { "s" },
         ),
     }))
+}
+
+/// Print [`std_source_warning`] for this run, if it applies.
+fn print_std_source_warning(results: &[FixtureResult], toolchain: &Toolchain) {
+    if let Some(warning) = std_source_warning(results, rust_src_installed(toolchain)) {
+        eprintln!("lihaaf: warning: {warning}");
+    }
+}
+
+/// Whether the toolchain has the `rust-src` component: the file rustc
+/// itself checks before it reads standard-library sources.
+fn rust_src_installed(toolchain: &Toolchain) -> bool {
+    toolchain
+        .sysroot
+        .join("lib/rustlib/src/rust/library/std/src/lib.rs")
+        .is_file()
+}
+
+/// The warning a run prints when, without the `rust-src` component, it
+/// compared or recorded snapshots of diagnostics that point into the
+/// standard library; `None` otherwise.
+///
+/// rustc renders a standard-library span differently when it cannot read
+/// the source: it quotes nothing, may pick another span or drop a label,
+/// and sizes the line-number gutter without that file. lihaaf normalizes
+/// the path (see [`NormalizationContext::with_rust_commit_hash`]), but not
+/// the layout, so a snapshot recorded with `rust-src` installed differs
+/// from a run without it, and the reverse. Only fixtures whose snapshot
+/// bytes were at stake (a diff, a missing or blessed snapshot) are named;
+/// a passing comparison means the snapshot was recorded the same way.
+fn std_source_warning(results: &[FixtureResult], rust_src_installed: bool) -> Option<String> {
+    use crate::normalize::STD_SOURCE_PLACEHOLDER;
+    use crate::verdict::Verdict;
+    if rust_src_installed {
+        return None;
+    }
+    let affected: Vec<&str> = results
+        .iter()
+        .filter(|r| match &r.verdict {
+            Verdict::SnapshotDiff { diff } => diff.contains(STD_SOURCE_PLACEHOLDER),
+            Verdict::SnapshotMissing { actual } => actual.contains(STD_SOURCE_PLACEHOLDER),
+            Verdict::SnapshotDiffTooLarge {
+                actual_head,
+                expected_head,
+                ..
+            } => {
+                actual_head.contains(STD_SOURCE_PLACEHOLDER)
+                    || expected_head.contains(STD_SOURCE_PLACEHOLDER)
+            }
+            Verdict::Blessed { snapshot_path } => std::fs::read_to_string(snapshot_path)
+                .is_ok_and(|snapshot| snapshot.contains(STD_SOURCE_PLACEHOLDER)),
+            _ => false,
+        })
+        .map(|r| r.relative_path.as_str())
+        .collect();
+    if affected.is_empty() {
+        return None;
+    }
+    const SHOWN: usize = 5;
+    let mut named = affected
+        .iter()
+        .take(SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if affected.len() > SHOWN {
+        named.push_str(&format!(", and {} more", affected.len() - SHOWN));
+    }
+    Some(format!(
+        "{} fixture snapshot{} pointing into the standard library {} compared or blessed without \
+         the toolchain's rust-src component ({named}). Without the standard library's source, \
+         rustc quotes no source for such spans and may choose other spans, labels, and \
+         line-number widths, so a snapshot recorded with rust-src installed differs from this \
+         run, and the reverse. Run lihaaf with rust-src installed everywhere (`rustup component \
+         add rust-src`), or nowhere.",
+        affected.len(),
+        if affected.len() == 1 { "" } else { "s" },
+        if affected.len() == 1 { "was" } else { "were" },
+    ))
 }
 
 fn print_aggregate(results: &[FixtureResult], wall_ms: u64, cleanup_residue: bool) {
@@ -1373,6 +1455,63 @@ mod tests {
         // Even with an absurd per-fixture cap, the result must not be 0.
         let p = compute_parallelism(&cli, &suite(DEFAULT_SUITE_NAME, u32::MAX / 2));
         assert!(p >= 1);
+    }
+
+    #[test]
+    fn std_source_warning_names_snapshots_at_stake_without_rust_src() {
+        use crate::verdict::{FixtureResult, Verdict};
+        let result = |path: &str, verdict| FixtureResult {
+            relative_path: path.into(),
+            verdict,
+            cleanup_failure: None,
+            wall_ms: 0,
+            warning: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let blessed = tmp.path().join("blessed.stderr");
+        std::fs::write(
+            &blessed,
+            "note: x\n --> $RUST/lib/rustlib/src/rust/library/alloc/src/slice.rs\n",
+        )
+        .unwrap();
+        let std_diff = "-   --> $RUST/lib/rustlib/src/rust/library/core/src/option.rs\n";
+        let results = vec![
+            result(
+                "a.rs",
+                Verdict::SnapshotDiff {
+                    diff: std_diff.into(),
+                },
+            ),
+            result(
+                "b.rs",
+                Verdict::Blessed {
+                    snapshot_path: blessed,
+                },
+            ),
+            result(
+                "c.rs",
+                Verdict::SnapshotDiff {
+                    diff: "- error: x\n".into(),
+                },
+            ),
+            result("d.rs", Verdict::Ok),
+        ];
+        let warning = std_source_warning(&results, false).unwrap();
+        assert!(
+            warning.starts_with(
+                "2 fixture snapshots pointing into the standard library were compared or \
+                 blessed without the toolchain's rust-src component (a.rs, b.rs)."
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("rustup component add rust-src"),
+            "{warning}"
+        );
+        // With rust-src installed, or with no standard-library span at
+        // stake, there is nothing to say.
+        assert_eq!(std_source_warning(&results, true), None);
+        assert_eq!(std_source_warning(&results[2..], false), None);
     }
 
     #[test]

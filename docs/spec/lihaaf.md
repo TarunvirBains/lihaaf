@@ -1440,6 +1440,17 @@ The categories the harness normalizes:
   manifest with a `[workspace]` table would not.
 - **rustc sysroot paths** → `$RUST`. Any path prefix matching the
   captured sysroot (Section 4.1 stage 2).
+- **Standard-library sources rustc cannot read** →
+  `$RUST/lib/rustlib/src/rust/`. Official toolchains record their
+  standard library's source paths under the virtual prefix
+  `/rustc/<commit-hash>/`; rustc maps it to
+  `<sysroot>/lib/rustlib/src/rust/` only when the `rust-src` component is
+  installed. The virtual prefix — with exactly the commit hash
+  `rustc -vV` reports, so another toolchain's paths are left alone — is
+  rewritten to the form the installed path takes under the `$RUST` rule,
+  so a pointer into the standard library reads the same either way and
+  the commit hash, which changes with every toolchain, never reaches a
+  snapshot. A toolchain without a commit hash gets no such rule.
 - **Cargo registry paths** → `$CARGO/registry/`. Any path prefix
   matching `<CARGO_HOME>/registry/`. The volatile registry index hash
   segment (`<host>-<16hex>`) that follows the prefix is collapsed to the
@@ -1541,6 +1552,20 @@ resolved `Suite` (per-suite REPLACE semantics — see §3.6 and §6.6); two
 adopters with identical override TOML (and the same `keep_foreign_span_bodies`
 setting) produce identical normalized output for the same fixture, dylib,
 and toolchain.
+
+The `rust-src` component is part of the toolchain in this tuple. rustc
+lays out a diagnostic that points into the standard library differently
+when it cannot read that source: it quotes no source for the span, may
+choose another span or omit a label (a "doesn't satisfy" note on a
+standard-library type disappears), and sizes the line-number gutter —
+and so the indentation of the whole diagnostic, the fixture's own lines
+included — without that file. Section 6.2 makes the path agree; the
+layout cannot be normalized without discarding what existing snapshots
+record. Snapshots of such diagnostics therefore match only between runs
+with the same `rust-src` state; install the component everywhere lihaaf
+runs (or nowhere). When a run without `rust-src` compares or blesses a
+snapshot that points into the standard library, lihaaf prints one
+`lihaaf: warning:` line naming those fixtures.
 
 The OS qualifier is honest: rustc messages can mention `\\` inside
 strings (a fixture containing `\\` in source) and the normalizer

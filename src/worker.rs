@@ -2314,6 +2314,7 @@ plain text line
             norm_ctx: NormalizationContext {
                 workspace_root: PathBuf::from("/p"),
                 sysroot: PathBuf::from("/r"),
+                std_source_prefix: None,
                 cargo_registry: None,
                 compat_short_cargo: false,
                 extra_substitutions: Vec::new(),
