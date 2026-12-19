@@ -30,10 +30,10 @@
 //!   `build.target`. See [`BuildLayout`].
 //!
 //! - **File copy primitive** (the policy — "implementer chooses the file-copy
-//!   primitive"): `std::fs::copy`. POSIX semantics on Linux/macOS,
-//!   `CopyFileW` on Windows. The cost (~few hundred ms on a warm cache
-//!   is acceptable; the v0.2 reflink optimization is
-//!   anchored deferral.
+//!   primitive"): `std::fs::copy` for the managed dylib. POSIX semantics
+//!   on Linux/macOS, `CopyFileW` on Windows. The cost (a few hundred ms
+//!   on a warm cache) is acceptable; copy-on-write clones (reflinks) are
+//!   not used.
 //!
 //! - **Fixture dependency directory**: fixtures never see Cargo's own
 //!   directories. Each suite gets one lihaaf-owned directory,

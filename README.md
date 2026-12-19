@@ -135,7 +135,7 @@ laptop).
 | `-j <n>` / `--jobs <n>` | Override worker parallelism. The harness still applies the RAM cap on top. |
 | `--suite <NAME>` | Limit the run to the named suite(s) (repeatable). Without `--suite`, every defined suite runs in declared metadata order. See "Multi-suite". |
 | `--list` | Print the fixtures that would run and exit, without building the dylib. Composable with `--filter`; for CI sharding. |
-| `--no-cache` | Force a fresh dylib build, ignoring any existing manifest (across every suite). |
+| `--no-cache` | Force a fresh build: remove every suite's manifest, build directory (`target/lihaaf-build[-<suite>]`), and fixture dependency directory (`target/lihaaf/deps[-<suite>]`) first. |
 | `--manifest-path <path>` | Override the consumer `Cargo.toml` location. |
 | `--quiet` / `-q` | Suppress per-fixture progress; only show non-OK verdicts, warnings, and the summary. |
 | `--verbose` / `-v` | Print each fixture's `rustc` command + captured stderr. |
@@ -381,9 +381,10 @@ felt easiest to keep stable and debuggable in day-to-day use:
   (proc macros and build scripts are built without them; a session with
   such flags set says so once), and do not support `-Zbuild-std`.
 
-- **File copy primitive**: `std::fs::copy`. It's plain and predictable:
-  POSIX semantics on Linux/macOS, `CopyFileW` on Windows. Reflink is
-  still deferred for v0.2.
+- **File copy primitive**: `std::fs::copy` for the managed dylib, hard
+  links for the other libraries in the fixture dependency directory. It's
+  plain and predictable: POSIX semantics on Linux/macOS, `CopyFileW` on
+  Windows. Copy-on-write clones (reflinks) are not used.
 
 - **Per-platform RSS sampling**:
   - Linux: `/proc/<pid>/statm` (2nd field × `sysconf(_SC_PAGESIZE)`).
@@ -406,6 +407,14 @@ felt easiest to keep stable and debuggable in day-to-day use:
   1986). Worst-case O((N+M)·D) where D is the edit-script length; for
   proc-macro stderr (10s–100s of lines, low edit distance when
   something changed) this is microseconds.
+
+## Platform support
+
+lihaaf is developed and tested on Linux (x86_64): its CI, its test suite,
+and the adopter runs above all use it. The macOS and Windows code paths
+(RSS sampling, the session lock, dynamic-library names and search paths)
+compile, but no test exercises them, so treat those platforms as
+unverified.
 
 ## Dependencies
 

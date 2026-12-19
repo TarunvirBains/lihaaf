@@ -10,8 +10,10 @@
 //!
 //! - `0` — all OK or BLESSED.
 //! - `1–8` — fixture-level failures (least to most severe).
-//! - `64+` — `<sysexits.h>`-styled session-level "couldn't even start"
-//!   failures.
+//! - `64+` — `<sysexits.h>`-styled session-level failures. `64`–`66` stop
+//!   the session before any fixture runs; `67` and `68` can also stop it
+//!   while fixtures run, after some verdicts — and, with `--bless`, some
+//!   snapshots — already exist.
 //!
 //! `CleanupResidue` (8) sits between fixture failures and session-level
 //! outcomes — disk hygiene is worse than a normal fixture failure but
@@ -50,14 +52,22 @@ pub enum ExitCode {
     /// The dylib build returned non-zero, or `cargo metadata` failed while
     /// lihaaf read the suite's dependency declarations.
     DylibBuildFailed = 65,
-    /// cargo succeeded but no `compiler-artifact` named the dylib.
+    /// cargo succeeded but no `compiler-artifact` named the dylib, or
+    /// several did, so lihaaf cannot tell which one fixtures should link
+    /// ([`crate::Outcome::DylibAmbiguous`]).
     DylibNotFound = 66,
-    /// rustc release drifted between dylib build and fixture dispatch.
+    /// The rustc toolchain, or the managed dylib copy, changed between the
+    /// suite build and fixture dispatch. Checked before each suite's
+    /// fixtures and before each fixture, so it can stop a session midway.
     ToolchainDrift = 67,
-    /// A fixture's rustc could not load a crate lihaaf supplies (the
-    /// dylib crate, an `extern_crates` / `dev_deps` entry, one of their
-    /// dependencies, or a sysroot crate). The fixture environment is
-    /// broken, so dispatch stopped and nothing was compared or blessed.
+    /// A fixture's rustc showed that the fixture environment is unusable:
+    /// it could not load a crate lihaaf supplies (the dylib crate, a crate
+    /// an `extern_crates` / `dev_deps` entry resolved to, one of their
+    /// dependencies, or a sysroot crate), it saw two different builds of
+    /// one crate, or it failed without reporting any diagnostic. Detected
+    /// while fixtures run: dispatch stops, and that fixture's output is
+    /// neither compared nor blessed (earlier fixtures keep their
+    /// verdicts).
     CrateLoadFailed = 68,
 }
 

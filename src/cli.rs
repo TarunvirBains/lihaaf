@@ -65,7 +65,8 @@ pub struct Cli {
     pub jobs: Option<u32>,
     /// `--suite`: restrict the run to these suites (empty runs all).
     pub suite: Vec<String>,
-    /// `--no-cache`: discard cached suite builds before running.
+    /// `--no-cache`: remove every suite's manifest, build directory, and
+    /// fixture dependency directory before building.
     pub no_cache: bool,
     /// `--manifest-path`: the consumer `Cargo.toml`; `None` searches the
     /// current directory and its parents.
@@ -254,9 +255,11 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     suite: Vec<String>,
 
-    /// Force a fresh dylib build, ignoring any existing manifest.
-    /// Equivalent to deleting `target/lihaaf/manifest.json` before
-    /// invocation.
+    /// Force a fresh build of every suite. Before building, removes each
+    /// configured suite's manifest (`target/lihaaf/manifest[-<suite>].json`),
+    /// lihaaf build directory (`target/lihaaf-build[-<suite>]`), and
+    /// fixture dependency directory (`target/lihaaf/deps[-<suite>]`) — for
+    /// every suite in the configuration, not only the selected ones.
     #[arg(long)]
     no_cache: bool,
 

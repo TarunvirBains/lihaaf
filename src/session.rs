@@ -236,7 +236,9 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
             let n = config.suites.len();
             let plural = if n == 1 { "" } else { "s" };
             eprintln!(
-                "lihaaf: --no-cache: removed any prior manifest + lihaaf-build dir across {n} suite{plural}"
+                "lihaaf: --no-cache: removed any prior manifest, build directory \
+                 (target/lihaaf-build[-<suite>]), and fixture dependency directory \
+                 (target/lihaaf/deps[-<suite>]) across {n} suite{plural}"
             );
         }
     }

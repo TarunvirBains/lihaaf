@@ -1,16 +1,18 @@
-# lihaaf v0.2 — design specification
+# lihaaf — design specification
 
 > **lihaaf** ("quilt", Urdu) — a Rust test harness purpose-built for fast,
 > parallel, non-flaky compile-fail and compile-pass testing of proc-macros
 > and macro-emitted code. Named after Ismat Chughtai's 1942 short story.
 
-Status: v0.2.0 implementation and release-gate spec. Target: a
-single-binary `cargo lihaaf` subcommand publishable to crates.io from
-v0.2.
+Status: the design specification of the current release line, shipped
+as a single-binary `cargo lihaaf` subcommand on crates.io; the changelog
+records what changed in each release. lihaaf is developed and tested on
+Linux (x86_64); its macOS and Windows code paths are not exercised by
+its tests.
 
 This document stands alone. It does not require any prior conversation or
 internal note to be understood, and it is the authoritative design source
-for the v0.1 implementation.
+for the implementation.
 
 ---
 
@@ -1930,8 +1932,12 @@ headroom should raise `per_fixture_memory_mb`, which lifts the cap.
 
 #### `--no-cache`
 
-Force a fresh dylib build, ignoring any existing manifest. Equivalent
-to deleting `target/lihaaf/manifest.json` before invocation.
+Force a fresh build of every suite. Before any build, lihaaf removes, for
+every suite in the configuration (not only the selected ones), the
+manifest (`target/lihaaf/manifest[-<suite>].json`), the lihaaf build
+directory (`target/lihaaf-build[-<suite>]`, which holds Cargo's
+incremental state for the suite), and the fixture dependency directory
+(`target/lihaaf/deps[-<suite>]`).
 
 #### `-p <package>`, `--package <package>` (compat mode only)
 
@@ -2235,8 +2241,8 @@ The outcome's exit code applies either way.
 |---|---|
 | `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid (Section 3.4). |
 | `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or the `cargo metadata --no-deps` run that reads the suite's dependency declarations (Section 5.3) failed. lihaaf prints which of the two failed, the cargo invocation, and the captured stderr verbatim. |
-| `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib. |
-| `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build (Section 4.6). |
+| `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
+| `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |
 | `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
 | `MANIFEST_CORRUPT` | `target/lihaaf/manifest.json` is unreadable or schema-invalid. lihaaf treats this as a stale-cache event and rebuilds the dylib without further error. |
 | `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. |

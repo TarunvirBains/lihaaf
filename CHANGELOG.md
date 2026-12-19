@@ -269,7 +269,8 @@ existing setup.
   command line stays short however large the dependency graph is: the rustc
   invocation `--verbose` prints shows this directory as its one
   `-L dependency=` argument, where 0.2 showed Cargo's `deps` directory.
-  `--no-cache` removes these directories too.
+  `--no-cache` removes these directories too; its `--help` text and its
+  progress line now name everything it removes.
 
 ## [0.2.0] — 2026-06-17
 

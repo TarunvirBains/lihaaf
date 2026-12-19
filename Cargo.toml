@@ -31,11 +31,8 @@ readme = "README.md"
 # release-gate signal.
 exclude = ["tests/integration_corpus/"]
 
-# Pre-release alpha — adopters must pin the exact version
-# (`cargo install lihaaf` without a version selector will not pick up
-# pre-release tags by design). The `publish = true` flag activates
-# crates.io upload; do not set unless v0.1.0-alpha.1 (or later) is the
-# intended release.
+# Published to crates.io. Releases follow the stability policy in the
+# README: before 1.0, the minor version is the compatibility boundary.
 publish = true
 
 # Cargo subcommand convention — `cargo-<subcommand>` binary on PATH is
