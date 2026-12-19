@@ -2904,7 +2904,7 @@ mod tests {
     }
 
     #[test]
-    fn is_path_like_rejects_round2_block1_surface() {
+    fn is_path_like_rejects_diagnostic_body_text() {
         // Class B.
         for s in &[
             "  |",
@@ -2916,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    fn is_path_like_rejects_round2_block2_surface() {
+    fn is_path_like_rejects_diagnostic_header_prefixes() {
         // Class C.
         for s in &["error[", "warning[", "error: aborting due to"] {
             assert!(!is_path_like(s), "Class-C surface {s:?} must be rejected");
