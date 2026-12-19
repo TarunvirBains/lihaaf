@@ -86,7 +86,7 @@ dev_deps = ["serde", "serde_json"]
 build_targets = ["tests"]
 edition = "2021"
 # Suppress rustc lints on each per-fixture invocation (forwarded as `-A <lint>`).
-# Common entries under v0.1: unused_imports and dead_code, which fire under
+# Common entries: unused_imports and dead_code, which fire under
 # lihaaf's bare-rustc invocation when fixtures share scaffolding with the
 # main crate. Other entries (e.g. unexpected_cfgs) become active when
 # rustc is invoked with --check-cfg; today lihaaf does not pass --check-cfg.
@@ -313,7 +313,7 @@ Constraints (validated at config parse time):
 
 See `docs/spec/lihaaf-v0.2.md` §3.6 for the full design.
 
-Flag behavior aligns with the v0.1 contract documented in the spec companion.
+The spec companion documents every flag's behavior.
 
 ## Verdicts and exit codes
 
@@ -412,15 +412,31 @@ felt easiest to keep stable and debuggable in day-to-day use:
 
 ## Stability
 
-The CLI surface, exit codes, and snapshot byte format are part of the
-v0.1 stable contract.
-Adding new flags / verdicts / normalization rules is non-breaking
-across minor versions; removals or semantics changes are reserved for
-v1.0.
+lihaaf follows [Cargo's semver rules](https://doc.rust-lang.org/cargo/reference/semver.html).
+Before 1.0 the minor version is the compatibility boundary: every `0.3.x`
+release is compatible with `0.3.0`, and a release that breaks compatibility
+bumps the minor version (`0.3` → `0.4`) and lists the break under
+**Breaking changes** in the [CHANGELOG](CHANGELOG.md).
 
-The library API (`pub` items in this crate) is pre-1.0 and may evolve
-before v1.0. Adopters who want to drive lihaaf from Rust today should
-subprocess-spawn `cargo lihaaf`.
+The covered surface is:
+
+- the `cargo lihaaf` command line — flags and their meanings;
+- exit codes and the verdict and session-outcome names lihaaf prints;
+- the `[package.metadata.lihaaf]` schema;
+- the bytes of `.stderr` snapshots produced by the default normalization
+  rules — a change that would alter them needs a re-bless, so it ships in a
+  new minor version;
+- the public Rust API: the crate-root re-exports (`run`, `Cli`, `Config`,
+  `Report`, `Verdict`, `ExitCode`, `Error`, `Outcome`) and the `cli`,
+  `config`, `exit`, and `verdict` modules. Items marked
+  `#[doc(hidden)]` (compat-mode plumbing) are not covered.
+
+Releases within a minor series may add flags, configuration keys, verdicts,
+exit codes, enum variants, and struct fields. The public enums and structs
+are `#[non_exhaustive]`, so such additions do not break Rust callers: a
+`match` on a lihaaf enum needs a wildcard arm, and lihaaf structs come from
+`cli::parse_from`, `config::parse` / `config::load`, deserialization, or
+`run` rather than from struct literals.
 
 ## License
 

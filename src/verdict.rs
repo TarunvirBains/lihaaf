@@ -14,7 +14,11 @@ use std::path::PathBuf;
 use crate::exit::ExitCode;
 
 /// Per-fixture verdicts.
+///
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm;
+/// [`Verdict::exit_code`] and [`Verdict::label`] cover every variant.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Verdict {
     /// Fixture matched expectation. Compile_pass: rustc exited 0.
     /// Compile_fail: normalized stderr equals snapshot.
@@ -81,8 +85,9 @@ pub enum Verdict {
     },
 }
 
-/// Where the malformed diagnostic was detected.
+/// Where the malformed diagnostic was detected. `#[non_exhaustive]`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum MalformedSource {
     /// Rustc's JSON output `rendered` field.
     RustcRendered,
@@ -135,7 +140,11 @@ impl Verdict {
 
 /// One fixture's complete result, including any cleanup-failure
 /// diagnostic appended after the fact.
+///
+/// Produced by [`crate::run`]; `#[non_exhaustive]` so fields can be added
+/// in a compatible release.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FixtureResult {
     /// Path of the fixture relative to the crate root, in
     /// forward-slash form (deterministic across OS).
@@ -160,6 +169,7 @@ pub struct FixtureResult {
 /// `LARGE_SNAPSHOT` fixture can still pass; the warning surfaces for
 /// user visibility without touching the exit-code aggregation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum FixtureWarning {
     /// The fixture's diff input exceeded the warning soft ceiling
     /// (10K lines) but stayed under the hard ceiling (100K lines). The
@@ -173,8 +183,10 @@ pub enum FixtureWarning {
     },
 }
 
-/// One fixture's cleanup error detail.
+/// One fixture's cleanup error detail. Produced by [`crate::run`];
+/// `#[non_exhaustive]`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CleanupFailure {
     /// The workdir path that could not be removed.
     pub path: PathBuf,

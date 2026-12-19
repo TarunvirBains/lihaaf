@@ -64,7 +64,11 @@ use crate::verdict::FixtureResult;
 use crate::worker::{self, WorkerContext};
 
 /// Aggregate result of a session run.
+///
+/// Produced by [`run`]; `#[non_exhaustive]` so fields can be added in a
+/// compatible release.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Report {
     /// Per-fixture results across every suite that ran. Ordered by
     /// suite-execution order, then lexicographically within each suite.
@@ -105,9 +109,9 @@ impl Report {
 /// [`Error::Session`].
 pub fn run(cli: Cli) -> Result<Report, Error> {
     // Mode-consistency validation. This is also enforced in
-    // `cli::parse_from`, but a Rust caller that builds `Cli` via
-    // direct field initialization (or via `Cli::try_parse_from`) would
-    // otherwise bypass it — `--compat-root` without `--compat` is a
+    // `cli::parse_from`, but a Rust caller can adjust the public fields
+    // of a parsed `Cli` (and the compat driver builds one directly), which
+    // would otherwise bypass it — `--compat-root` without `--compat` is a
     // silent no-op in the non-compat session path, which is exactly
     // the shape the validator exists to reject. Calling here closes
     // the gap on both entry points. Idempotent: a second invocation

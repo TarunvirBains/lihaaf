@@ -21,18 +21,34 @@
 //! - Verdict catalog (see [`verdict::Verdict`]) and exit codes
 //!   (see [`exit::ExitCode`]).
 //! - A small set of crate-root re-exports for adopters who do want to
-//!   drive lihaaf from Rust: [`Cli`], [`Config`], [`Verdict`],
-//!   [`ExitCode`], [`Error`], [`Outcome`], [`run`], [`Report`].
+//!   drive lihaaf from Rust: [`Cli`] (built with [`cli::parse_from`]),
+//!   [`Config`], [`Verdict`], [`ExitCode`], [`Error`], [`Outcome`],
+//!   [`run`], [`Report`].
 //! - **Compat mode** (`cargo lihaaf --compat`): a migration workflow for
 //!   trybuild fixture corpora that generates a deterministic JSON comparison
 //!   envelope. The compat mode Rust API surface is intentionally
 //!   `#[doc(hidden)]`; the supported entry is always the CLI.
 //!
-//! All other modules are `pub(crate)` and may evolve freely across
-//! v0.1.x point releases. Adopters who want to drive lihaaf from Rust
-//! today should prefer the crate-root re-exports above (or
-//! subprocess-spawn `cargo lihaaf`); the internal module paths are not
-//! part of any v0.1 stability contract.
+//! All other modules are `pub(crate)` implementation detail.
+//!
+//! ## Stability
+//!
+//! lihaaf follows Cargo's semver rules. Before 1.0 the minor version is
+//! the compatibility boundary: every `0.3.x` release is compatible with
+//! `0.3.0`, and a release that breaks compatibility bumps the minor
+//! version and lists the break in the changelog. The covered surface is
+//! the command line (flags and their meanings), exit codes and verdict
+//! names, the `[package.metadata.lihaaf]` schema, the bytes of `.stderr`
+//! snapshots produced by the default normalization rules, and the public
+//! Rust API above. `#[doc(hidden)]` items are not covered.
+//!
+//! Releases within a minor series may add flags, configuration keys,
+//! verdicts, exit codes, enum variants, and struct fields. The public
+//! enums and structs are `#[non_exhaustive]` so such additions do not
+//! break callers: a `match` on a lihaaf enum needs a wildcard arm, and
+//! lihaaf structs come from [`cli::parse_from`], [`config::parse`] /
+//! [`config::load`], deserialization, or [`run`] rather than from struct
+//! literals.
 //!
 //! ## What lives where
 //!
@@ -83,7 +99,8 @@ pub(crate) mod util;
 pub mod verdict;
 pub(crate) mod worker;
 
-// Crate-root re-exports — the v0.1 stable Rust callable surface.
+// Crate-root re-exports — the public Rust API (see "Stability" in the
+// crate docs).
 //
 // `Outcome` is re-exported alongside `Error` because `Error::Session(Outcome)`
 // is a public variant of `Error`; Rust requires every type appearing in a
@@ -102,14 +119,14 @@ pub use verdict::Verdict;
 // drive compat mode from Rust; the supported entry is `cargo lihaaf
 // --compat`. The Rust surface here exists for the binary and for
 // future integration tests; the path and signature are not part of
-// any v0.1 stability contract.
+// the semver-covered surface.
 #[doc(hidden)]
 pub use compat::cli::CompatArgs;
 #[doc(hidden)]
 pub use compat::run as run_compat;
 
 // Compat-mode overlay helper for integration tests. Hidden re-export;
-// not part of the supported v0.1 Rust API.
+// not part of the semver-covered Rust API.
 //
 // Only `materialize_overlay` is re-exported because that is what the
 // integration tests exercise; the canonicalizer, key-order helper, and
@@ -130,7 +147,7 @@ pub use compat::overlay::materialize_overlay_with_metadata_and_workspace_member_
 pub use compat::overlay::resolve_workspace_member_manifest as compat_resolve_workspace_member_manifest;
 
 // Compat-mode baseline runner for integration tests. Hidden re-export;
-// not part of the supported v0.1 Rust API.
+// not part of the semver-covered Rust API.
 #[doc(hidden)]
 pub use compat::baseline::BaselineResult as CompatBaselineResult;
 #[doc(hidden)]
@@ -156,8 +173,8 @@ pub use compat::baseline::run_baseline_with_recognized_fixtures as compat_baseli
 // compatibility plan). Re-exported for the same reason as the overlay
 // above — `tests/compat/discovery_syn.rs` lives in a separate test
 // crate and reaches the discovery types through these `#[doc(hidden)]`
-// re-exports. The stability contract is the same: NOT part of any
-// v0.1 surface; the supported entry to compat mode is `cargo lihaaf
+// re-exports. The stability contract is the same: NOT part of the
+// semver-covered surface; the supported entry to compat mode is `cargo lihaaf
 // --compat`. `compat::run` consumes `discover` directly via the
 // in-crate path; the re-exports exist for the integration test crate.
 #[doc(hidden)]
@@ -177,7 +194,7 @@ pub use compat::discovery::discover as compat_discover;
 // as the overlay above — `tests/compat/cleanup_dirty_worktree.rs` lives
 // in a separate test crate and reaches the cleanup types through these
 // `#[doc(hidden)]` re-exports. The stability contract is the same: NOT
-// part of any v0.1 surface; the supported entry to compat mode is
+// part of the semver-covered surface; the supported entry to compat mode is
 // `cargo lihaaf --compat`.
 //
 // `install_panic_hook` is re-exported alongside the guard types
@@ -198,7 +215,7 @@ pub use compat::cleanup::install_panic_hook as compat_install_panic_hook;
 // above — `tests/compat/normalizer_compat_cargo.rs` lives in a
 // separate test crate and reaches the public `NormalizationContext` /
 // `normalize` entry points through these `#[doc(hidden)]` re-exports.
-// The stability contract is the same: NOT part of any v0.1 surface;
+// The stability contract is the same: NOT part of the semver-covered surface;
 // the supported entry to compat mode is `cargo lihaaf --compat`.
 #[doc(hidden)]
 pub use normalize::{NormalizationContext, normalize};
@@ -208,7 +225,7 @@ pub use normalize::{NormalizationContext, normalize};
 // `tests/compat/report_determinism.rs` lives in a separate test crate
 // and reaches the envelope struct + writer through these
 // `#[doc(hidden)]` re-exports. The stability contract is the same:
-// NOT part of any v0.1 surface; the supported entry to compat mode
+// NOT part of the semver-covered surface; the supported entry to compat mode
 // is `cargo lihaaf --compat`. `compat::run` consumes `write_envelope`
 // directly via the in-crate path; the re-exports exist for the
 // integration test crate and out-of-tree CI runners.
@@ -243,7 +260,7 @@ pub use compat::report::write_envelope as compat_write_envelope;
 
 // Compat-mode §5 pilot gate. Re-exported for the gate_smoke integration
 // test crate and for the (future) CI runner that invokes the gate
-// against an envelope artifact. Not part of any v0.1 stability contract.
+// against an envelope artifact. Not part of the semver-covered surface.
 #[doc(hidden)]
 pub use compat::gate::Ceiling as CompatGateCeiling;
 #[doc(hidden)]
@@ -260,7 +277,7 @@ pub use compat::gate::parse_baseline as compat_parse_baseline;
 // `tests/compat/toolchain_resolution.rs` lives in a separate test crate
 // and reaches the capture entry point + its internal "swap the program
 // name" variant through these `#[doc(hidden)]` re-exports. The
-// stability contract is the same: NOT part of any v0.1 surface; the
+// stability contract is the same: NOT part of the semver-covered surface; the
 // supported entry to compat mode is `cargo lihaaf --compat`.
 // `compat::run` calls `capture_active_toolchain` directly through
 // `crate::compat::rustup::*`, not through this re-export.

@@ -28,7 +28,11 @@ use std::path::PathBuf;
 /// `Session(_)` is the session-level path. Everything else is an internal
 /// failure that bubbles up through `?` and is rendered to stderr by
 /// `main` before exiting.
+///
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm. [`Error::exit_code`]
+/// maps every variant, including ones added later, to the process exit code.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// A session-level outcome. The binary's exit code is
     /// derived from the wrapped `Outcome::exit_code()`; the diagnostic
@@ -145,10 +149,17 @@ pub enum Error {
     },
 }
 
-/// Session outcomes reported before fixture verdicts can run.
+/// Session-level outcomes: failures that end a session instead of
+/// producing a per-fixture verdict.
 ///
-/// These cover startup/setup failures plus the post-session cleanup residue flag.
+/// Most stop the session before any fixture runs (configuration, build,
+/// dylib discovery). `ToolchainDrift`, `FreshnessDrift`, and
+/// `CrateLoadFailed` are detected while fixtures run.
+///
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm;
+/// [`Outcome::exit_code`] covers every variant.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Outcome {
     /// `[package.metadata.lihaaf]` missing or invalid.
     ConfigInvalid {

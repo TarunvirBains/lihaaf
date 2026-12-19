@@ -22,8 +22,8 @@
 //! The two pass-through happy-path tests
 //! (`compat_run_accepts_pass_through_flags`,
 //! `compat_run_accepts_omitted_cargo_test_argv`) are asserted at the
-//! Rust API layer via `Cli::try_parse_from(...)` +
-//! `cli.validate_mode_consistency()`. Originally these spawned the
+//! Rust API layer via `lihaaf::cli::parse_from(...)`, which runs clap
+//! and the mode-consistency validator. Originally these spawned the
 //! binary against `--compat-root "."` (the lihaaf repo itself); the
 //! stub `run_compat` is now a full end-to-end driver, so the spawn
 //! would run `cargo test` → `rustc` against lihaaf's own tree (because
@@ -216,29 +216,12 @@ fn compat_run_accepts_pass_through_flags() {
     // originally cared about; the full-driver integration belongs in
     // a hermetic harness that knows how to stand up a synthetic
     // compat-root.
-    use clap::Parser;
-    let cli = lihaaf::Cli::try_parse_from([
-        "cargo-lihaaf",
-        "--compat",
-        "--compat-root",
-        ".",
-        "--compat-report",
-        "/tmp/lihaaf-compat-report-pass-through.json",
-        "--bless",
-        "--no-cache",
-        "--jobs",
-        "4",
-        "-v",
-    ])
-    .expect("clap must accept the fully-formed compat invocation with pass-through flags");
-    // Validator must accept the combination (compat: true; both
-    // required compat flags present; no shadowed v0.1 flags). The
-    // method is `pub(crate)` for direct callers but observable via
-    // `lihaaf::run(cli)` — passing a Cli that passes the validator
-    // never returns Error::Cli with a mode-error message. To assert
-    // at this layer without invoking the full session, drive the
-    // public `lihaaf::cli::parse_from` entry the binary uses; it
-    // calls the validator internally and surfaces any mode error as
+    //
+    // The validator must accept the combination (compat: true; both
+    // required compat flags present; no shadowed flags). To assert at
+    // this layer without invoking the full session, drive the public
+    // `lihaaf::cli::parse_from` entry the binary uses; it runs clap and
+    // the validator and surfaces any rejection as
     // `Error::Cli { clap_exit_code: 2, message }`.
     let argv: Vec<String> = [
         "cargo-lihaaf",
@@ -256,7 +239,7 @@ fn compat_run_accepts_pass_through_flags() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    lihaaf::cli::parse_from(argv).expect(
+    let cli = lihaaf::cli::parse_from(argv).expect(
         "cli::parse_from must accept the fully-formed compat invocation: clap parse + \
          mode-consistency validator both green",
     );
@@ -321,33 +304,28 @@ fn compat_run_accepts_omitted_cargo_test_argv() {
 
 // --- Rust API also enforces mode-consistency. ---
 
-/// A Rust caller that constructs `Cli` via direct field initialization
-/// (or via `Cli::try_parse_from`) bypasses `cli::parse_from`, so the
-/// validator must ALSO run at the top of `lihaaf::run`. Without this,
-/// a Rust adopter could pass `--compat-root` without `--compat` and
-/// the harness would silently ignore the compat-only flag — exactly
-/// the shape the §3.1 mode-error matrix exists to reject.
+/// A Rust caller can adjust the public fields of a parsed `Cli` after
+/// `cli::parse_from` validated it, so the validator must ALSO run at
+/// the top of `lihaaf::run`. Without this, a Rust adopter could set
+/// `compat_root` without `compat` and the harness would silently ignore
+/// the compat-only flag — exactly the shape the §3.1 mode-error matrix
+/// exists to reject.
 ///
-/// This test constructs a `Cli` with `compat: false` and
+/// This test adjusts a parsed `Cli` to `compat: false` with
 /// `compat_root: Some(...)`, calls `lihaaf::run(cli)`, and asserts the
 /// returned error is the mode-consistency diagnostic (clap_exit_code
 /// 2, message names the offending flag and `--compat`).
 #[test]
 fn rust_api_run_enforces_mode_consistency() {
-    // Construct the Cli via clap's `try_parse_from` (the same path
-    // `cli::parse_from` takes minus the validator call). This gives us
-    // a Cli with `compat: false` and `compat_root: Some(...)` —
-    // exactly the inconsistent shape the validator must reject — while
-    // leaving the harness-private `inner_compat_normalize` field at its
-    // clap-derive default. Then call `lihaaf::run` and assert the
-    // validator (invoked from inside `run`) fires.
-    use clap::Parser;
-    let cli = lihaaf::Cli::try_parse_from([
-        "cargo-lihaaf",
-        "--compat-root",
+    // `cli::parse_from` only returns valid combinations, but `Cli`'s
+    // fields are public, so a Rust caller can adjust a parsed value into
+    // the inconsistent shape the validator must reject: `compat: false`
+    // with `compat_root: Some(...)`. `lihaaf::run` must re-validate.
+    let mut cli = lihaaf::cli::parse_from(vec!["cargo-lihaaf".to_string()])
+        .expect("an empty argv parses to the default posture");
+    cli.compat_root = Some(std::path::PathBuf::from(
         "/tmp/lihaaf-rust-api-validator-test",
-    ])
-    .expect("clap parse should succeed; validation runs inside lihaaf::run");
+    ));
     let err = lihaaf::run(cli).expect_err("validator must fire on the Rust API path");
     match err {
         lihaaf::Error::Cli {

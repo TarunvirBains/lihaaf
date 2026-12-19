@@ -31,28 +31,30 @@ use crate::util;
 
 /// One adopter-defined `extra_substitutions` entry.
 ///
-/// `from` is the literal-substring needle (gated by `is_path_like`
-/// at config-parse time — see [`crate::config`] §3.3); `to` is the
-/// replacement (subject only to the no-newline rule — adopters
-/// legitimately need `to = ""` (strip-via-substitute), `to = "$RUST"`,
-/// and compound paths). The needle is
-/// matched left-to-right, advancing past each match so already-
-/// rewritten bytes do not re-match (same `replace_advancing` shape as
-/// the built-in path substitutions).
+/// `from` is the literal-substring needle, required to be path-shaped
+/// at config-parse time (spec §6.6); `to` is the replacement (subject
+/// only to the no-newline rule — adopters legitimately need `to = ""`
+/// (strip-via-substitute), `to = "$RUST"`, and compound paths). The
+/// needle is matched left-to-right, advancing past each match so
+/// already-rewritten bytes do not re-match (the same advancing replace
+/// as the built-in path substitutions).
 ///
-/// Validation rules are in [`crate::config`]; this struct is the
+/// Validation rules live in [`crate::config`]; this struct is the
 /// validated typed shape passed into the normalizer.
 ///
 /// # Serde validation
 ///
-/// Deserialization routes through [`crate::config::RawSubstitution`]
-/// via `#[serde(try_from = "RawSubstitution")]`. The `TryFrom` impl
-/// (in `crate::config`) enforces the `is_path_like` + no-newline rules
-/// identically to the TOML parse path, so any external format
-/// (JSON, TOML, etc.) that constructs a `Substitution` cannot bypass
-/// validation.
+/// Deserialization runs the same checks as the TOML parse path (a
+/// non-empty, path-shaped `from`; a single-line `to`), so any external
+/// format (JSON, TOML, etc.) that produces a `Substitution` cannot
+/// bypass validation. The struct is `#[non_exhaustive]` for the same
+/// reason: outside this crate a value comes only from deserialization,
+/// never from a struct literal that skips the checks.
+///
+/// Public path: `lihaaf::config::Substitution`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSubstitution")]
+#[non_exhaustive]
 pub struct Substitution {
     /// Literal-substring needle. Allowlist-gated to be path-shaped
     /// (`is_path_like`) at config-parse time so `from` cannot rewrite

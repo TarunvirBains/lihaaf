@@ -4,11 +4,36 @@ All notable changes to lihaaf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] — Unreleased
 
 Fixture dependency resolution works with the Cargo artifact layout shipped in
 Rust 1.100, and a broken fixture environment can no longer pass, or be blessed,
-as fixture output.
+as fixture output. This is a breaking release; the upgrade notes below list
+every change that can affect an existing setup.
+
+### Breaking changes and upgrade notes
+
+- **Public enums are `#[non_exhaustive]`.** `Error`, `Outcome`, `ExitCode`,
+  `Verdict`, `FixtureWarning`, and `MalformedSource` gain variants in this
+  release and may gain more within the 0.3 series, so a `match` on one of them
+  needs a wildcard arm. `ExitCode` values still convert with `code as u8`.
+- **Public structs are `#[non_exhaustive]`.** `Cli`, `Config`, `Suite`,
+  `Report`, `FixtureResult`, and `CleanupFailure` can no longer be built with a
+  struct literal outside lihaaf. Build a `Cli` with `lihaaf::cli::parse_from`
+  (its fields stay public and can be adjusted before `run`, which re-validates
+  them); `Config` and `Suite` come from `config::parse` / `config::load` or
+  deserialization; the rest come from `run`.
+- **`Cli` no longer implements clap's traits.** Replace `Cli::parse_from`,
+  `Cli::try_parse_from`, and `Cli::command` with `lihaaf::cli::parse_from`. The
+  public API no longer depends on clap's version.
+- **`Config::raw_metadata` is no longer public.** It exposed a `toml::Value`;
+  read the typed `Config` and `Suite` fields instead.
+- **`Substitution` is nameable** as `lihaaf::config::Substitution`, the element
+  type of `Suite::extra_substitutions`. It is `#[non_exhaustive]`, so values
+  come only from deserialization, which validates them.
+- **Stability policy.** The README, crate documentation, and spec now state
+  one policy: lihaaf follows Cargo's semver rules, and before 1.0 the minor
+  version is the compatibility boundary.
 
 ### Fixed
 

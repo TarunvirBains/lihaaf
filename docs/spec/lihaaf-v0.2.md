@@ -1728,16 +1728,14 @@ cargo passes `lihaaf` as the first argument; the binary strips it).
 cargo lihaaf [OPTIONS]
 ```
 
-There are no subcommands in v0.1. Every operation is a flag on the
-single top-level invocation. This keeps the surface small and the
-semver story simple: a flag may be added across minor versions; a
-flag may be deprecated (with warning) but not removed across minor
-versions; semantics of a flag may change only across major versions.
+There are no subcommands. Every operation is a flag on the single
+top-level invocation. This keeps the surface small and the semver story
+simple (Section 8.5): a flag may be added in any release, and removing a
+flag or changing its meaning requires a minor-version bump before 1.0.
 
 ### 8.2 Flags
 
-Each flag below is part of the v0.1 stable surface and follows the
-semver discipline above.
+Each flag below is part of the semver-covered surface (Section 8.5).
 
 #### `--bless`
 
@@ -1893,22 +1891,30 @@ These are conscious omissions, not oversights:
 
 ### 8.5 Semver commitment
 
-For v0.1.x, lihaaf commits to:
+lihaaf follows Cargo's semver rules. Before 1.0 the minor version is the
+compatibility boundary: every `0.N.x` release is compatible with `0.N.0`,
+and a release that breaks compatibility bumps the minor version and lists
+the break in the changelog. Within a minor series lihaaf commits to:
 
 - **Flag stability.** No flag listed in 8.2 disappears or changes
-  semantics across patches or minor versions.
-- **Exit-code stability.** The codes in Section 10 are part of the
-  stable surface. Adding a new failure mode produces a new code; an
-  existing code's meaning does not change.
+  semantics.
+- **Exit-code stability.** The codes in Section 10 keep their meaning.
+  Adding a new failure mode produces a new code.
+- **Configuration stability.** Every accepted `[package.metadata.lihaaf]`
+  key keeps its meaning; new keys may appear.
 - **Snapshot format stability.** Normalized `.stderr` snapshot bytes
-  produced by lihaaf 0.1.x are also acceptable to lihaaf 0.1.y for
-  any y ≥ x, modulo new normalization rules added in y that an
-  adopter explicitly opts into. (The default normalization set is
-  fixed across minor versions.)
+  produced by lihaaf `0.N.x` are also produced by lihaaf `0.N.y` for any
+  `y ≥ x`, modulo normalization rules an adopter explicitly opts into.
+  A change to the default normalization set changes snapshot bytes, so it
+  ships in a new minor version.
+- **Rust API stability.** The crate-root re-exports and the `cli`,
+  `config`, `exit`, and `verdict` modules follow the same rules.
+  `#[doc(hidden)]` items are excluded. Public enums and structs are
+  `#[non_exhaustive]`, so added variants and fields are compatible
+  changes.
 
-A v0.2 release may add flags, add normalization rules, and add
-verdicts/exit codes. It MUST NOT remove flags or change existing exit
-codes; that requires a v1.0.
+A minor-version bump may remove or change any of the above; the changelog
+entry for that release lists each such change with upgrade guidance.
 
 ---
 

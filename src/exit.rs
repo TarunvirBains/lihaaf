@@ -1,8 +1,10 @@
-//! Exit codes for the v0.1 stable contract.
+//! Process exit codes.
 //!
-//! Adding a new failure mode produces a new code; existing codes keep
-//! their meaning. Multiple verdicts in one run map to the maximum
-//! severity exit code — see [`ExitCode::merge`].
+//! The codes and their meanings are part of the semver-covered surface
+//! (see "Stability" in the crate docs): a new failure mode gets a new
+//! code, and an existing code never changes meaning within a minor
+//! series. Multiple verdicts in one run map to the maximum severity exit
+//! code — see [`ExitCode::merge`].
 //!
 //! ## Numbering
 //!
@@ -15,9 +17,14 @@
 //! outcomes — disk hygiene is worse than a normal fixture failure but
 //! does not invalidate the verdict signal.
 
-/// Exit codes exposed by the process. `repr(u8)` is the public wire shape.
+/// Exit codes exposed by the process. `repr(u8)` is the public wire shape:
+/// `code as u8` is the process exit status.
+///
+/// `#[non_exhaustive]`: a later release may add a code for a new failure
+/// mode, so a `match` needs a wildcard arm. The numeric casts keep working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum ExitCode {
     /// All fixtures `OK` or `BLESSED`.
     Ok = 0,

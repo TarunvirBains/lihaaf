@@ -38,7 +38,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Outcome};
-use crate::normalize::Substitution;
+/// The validated `extra_substitutions` entry type of [`Suite`]. Defined
+/// beside the normalizer that applies it; re-exported here so the type of
+/// the public [`Suite::extra_substitutions`] field is nameable.
+pub use crate::normalize::Substitution;
 
 /// Default value for `fixture_dirs` when omitted. Callers with custom
 /// layouts should override this key.
@@ -75,7 +78,12 @@ pub const DEFAULT_SUITE_NAME: &str = "default";
 /// stored order; index 0 is always the implicit "default" suite built
 /// from the top-level table, and indices 1.. are named
 /// `[[package.metadata.lihaaf.suite]]` entries in source order.
+///
+/// Build one with [`parse`] or [`load`] (or deserialize one, which runs the
+/// same validation). `#[non_exhaustive]` so keys can be added in a
+/// compatible release.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct Config {
     /// Required workspace member crate to build as the dylib. One per
     /// session — `dylib_crate` is NOT overridable per-suite because the
@@ -86,8 +94,12 @@ pub struct Config {
     /// the manifest snapshot. Always populated by [`parse`]; `default`
     /// keeps serde round-tripping possible for tests that synthesize
     /// a `Config` without parsing text first.
+    ///
+    /// Crate-private so the public API does not expose a `toml` type: the
+    /// typed fields are the interface, and the raw table only feeds the
+    /// manifest's `metadata_snapshot`.
     #[serde(default = "empty_toml_table")]
-    pub raw_metadata: toml::Value,
+    pub(crate) raw_metadata: toml::Value,
 
     /// All suites in declared run order. `suites[0]` is always the
     /// implicit "default" suite (built from the top-level table);
@@ -127,7 +139,11 @@ impl<'de> Deserialize<'de> for Config {
 /// when omitted from a named suite. Replacement keys such as `features` and
 /// `build_targets` resolve to their own defaults instead. The resolved values
 /// are baked in here so downstream modules never re-resolve inheritance.
+///
+/// Part of a [`Config`]; `#[non_exhaustive]` so keys can be added in a
+/// compatible release.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Suite {
     /// Suite name. The default suite is named [`DEFAULT_SUITE_NAME`].
     /// Named-suite names must be non-empty,
