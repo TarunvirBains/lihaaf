@@ -233,28 +233,65 @@ fixture_dirs = ["fixtures/compile_fail"]
     );
 }
 
-/// When rustc cannot load a crate lihaaf supplies, the session stops
-/// with CRATE_LOAD_FAILED (exit 68) — in check mode even when the
-/// committed snapshot recorded that very failure, and in bless mode
-/// without touching any snapshot.
-///
-/// A broken environment is simulated with a `rustc` wrapper placed
-/// first on `PATH`: it answers every fixture compile (the only rustc
-/// invocations with `--crate-type=bin`) with an E0463 for the dylib
-/// crate, and hands everything else (toolchain capture, freshness
-/// checks) to the real rustc. Cargo's own build uses the real rustc
-/// through `RUSTC`.
+/// The real rustc of the active toolchain (absolute path).
 #[cfg(unix)]
-#[test]
-fn crate_load_failures_stop_the_session_and_are_never_blessed() {
+fn real_rustc() -> PathBuf {
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(sysroot.status.success());
+    let rustc = PathBuf::from(String::from_utf8(sysroot.stdout).unwrap().trim()).join("bin/rustc");
+    assert!(rustc.is_file(), "{}", rustc.display());
+    rustc
+}
+
+/// Install a `rustc` wrapper at `root/fake-bin/rustc` and return the
+/// environment that puts it first on `PATH`.
+///
+/// The wrapper runs `fixture_script` (POSIX shell) for every fixture
+/// compile — the only rustc invocations with `--crate-type=bin` — and
+/// hands everything else (toolchain capture, freshness checks) to the
+/// real rustc. Cargo's own build uses the real rustc through `RUSTC`.
+#[cfg(unix)]
+fn fake_rustc_env(root: &Path, fixture_script: &str) -> Vec<(&'static str, std::ffi::OsString)> {
     use std::os::unix::fs::PermissionsExt;
 
-    if !cargo_build_tests_enabled() {
-        return;
-    }
+    let real = real_rustc();
+    let bin = root.join("fake-bin");
+    write(
+        root,
+        "fake-bin/rustc",
+        &format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--crate-type=bin\" ]; then\n\
+                 {fixture_script}\n\
+               fi\n\
+             done\n\
+             exec '{real}' \"$@\"\n",
+            real = real.display(),
+        ),
+    );
+    fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    vec![("PATH", path), ("RUSTC", real.into_os_string())]
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+/// `fake_rustc_env` in the borrowed shape `run_lihaaf` takes.
+#[cfg(unix)]
+fn env_refs<'a>(
+    env: &'a [(&'static str, std::ffi::OsString)],
+) -> Vec<(&'static str, &'a std::ffi::OsStr)> {
+    env.iter().map(|(k, v)| (*k, v.as_os_str())).collect()
+}
+
+/// A single-crate consumer whose default suite holds the compile_fail
+/// fixtures named in `fixtures` (each `fn main() { let _ = consumer::Marker; }`).
+#[cfg(unix)]
+fn write_single_crate_consumer(root: &Path, fixtures: &[&str]) {
     write(
         root,
         "Cargo.toml",
@@ -270,29 +307,34 @@ fixture_dirs = ["fixtures/compile_fail"]
 "#,
     );
     write(root, "src/lib.rs", "pub struct Marker;");
+    for name in fixtures {
+        write(
+            root,
+            &format!("fixtures/compile_fail/{name}.rs"),
+            "fn main() { let _ = consumer::Marker; }",
+        );
+    }
+}
+
+/// When rustc cannot load a crate lihaaf supplies, the session stops
+/// with CRATE_LOAD_FAILED (exit 68) — in check mode even when the
+/// committed snapshot recorded that very failure, and in bless mode
+/// without touching any snapshot.
+///
+/// The broken environment is simulated by a `rustc` wrapper that answers
+/// every fixture compile with an E0463 for the dylib crate.
+#[cfg(unix)]
+#[test]
+fn crate_load_failures_stop_the_session_and_are_never_blessed() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_single_crate_consumer(root, &["a_recorded", "b_unrecorded"]);
     let recorded = "error[E0463]: can't find crate for `consumer`\n";
-    write(
-        root,
-        "fixtures/compile_fail/a_recorded.rs",
-        "fn main() { let _ = consumer::Marker; }",
-    );
     write(root, "fixtures/compile_fail/a_recorded.stderr", recorded);
-    write(
-        root,
-        "fixtures/compile_fail/b_unrecorded.rs",
-        "fn main() { let _ = consumer::Marker; }",
-    );
-
-    let sysroot = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .unwrap();
-    assert!(sysroot.status.success());
-    let real_rustc =
-        PathBuf::from(String::from_utf8(sysroot.stdout).unwrap().trim()).join("bin/rustc");
-    assert!(real_rustc.is_file(), "{}", real_rustc.display());
-
-    let bin = root.join("fake-bin");
     write(
         root,
         "fake-bin/e0463.json",
@@ -303,36 +345,23 @@ fixture_dirs = ["fixtures/compile_fail"]
             "\n",
         ),
     );
-    write(
+    let env = fake_rustc_env(
         root,
-        "fake-bin/rustc",
         &format!(
-            "#!/bin/sh\n\
-             for arg in \"$@\"; do\n\
-               if [ \"$arg\" = \"--crate-type=bin\" ]; then\n\
-                 cat '{payload}' >&2\n\
-                 exit 1\n\
-               fi\n\
-             done\n\
-             exec '{real}' \"$@\"\n",
-            payload = bin.join("e0463.json").display(),
-            real = real_rustc.display(),
+            "cat '{}' >&2; exit 1",
+            root.join("fake-bin/e0463.json").display()
         ),
     );
-    fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut path = std::ffi::OsString::from(&bin);
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-    let env = [
-        ("PATH", path.as_os_str()),
-        ("RUSTC", real_rustc.as_os_str()),
-    ];
 
     for args in [&["-j", "1"][..], &["-j", "1", "--bless"][..]] {
-        let output = run_lihaaf(root, args, &env);
+        let output = run_lihaaf(root, args, &env_refs(&env));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(68), "{args:?}: {stderr}");
         assert!(stderr.contains("CRATE_LOAD_FAILED"), "{stderr}");
+        assert!(
+            stderr.contains("rustc could not find a crate lihaaf supplies"),
+            "{stderr}"
+        );
         assert!(
             stderr.contains("fixture fixtures/compile_fail/a_recorded.rs"),
             "{stderr}"
@@ -348,4 +377,83 @@ fixture_dirs = ["fixtures/compile_fail"]
                 .exists()
         );
     }
+}
+
+/// A rustc run that fails without reporting any error diagnostic (here:
+/// plain text about an unreadable argument, as rustc prints before its
+/// JSON emitter is up) is an environment failure: exit 68, nothing
+/// blessed, instead of a snapshot holding rustc's complaint.
+#[cfg(unix)]
+#[test]
+fn rustc_failing_without_a_diagnostic_stops_the_session() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_single_crate_consumer(root, &["unrecorded"]);
+    let env = fake_rustc_env(
+        root,
+        "echo 'error: Failed to load argument file: IO Error: missing' >&2; exit 1",
+    );
+
+    let output = run_lihaaf(root, &["-j", "1", "--bless"], &env_refs(&env));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(68), "{stderr}");
+    assert!(
+        stderr.contains("rustc failed without reporting a compiler diagnostic"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Failed to load argument file"),
+        "rustc's own output is shown: {stderr}"
+    );
+    assert!(
+        !root
+            .join("fixtures/compile_fail/unrecorded.stderr")
+            .exists(),
+        "{stderr}"
+    );
+}
+
+/// `--bless` records the output of the rustc run that was classified and
+/// never runs rustc a second time. The wrapper numbers its fixture runs,
+/// so a second run would show up both in the snapshot and in the count.
+#[cfg(unix)]
+#[test]
+fn bless_records_the_classified_run_without_rerunning_rustc() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_single_crate_consumer(root, &["drifted"]);
+    write(
+        root,
+        "fixtures/compile_fail/drifted.stderr",
+        "error: stale\n",
+    );
+    let counter = root.join("fake-bin/runs");
+    let env = fake_rustc_env(
+        root,
+        &format!(
+            "n=$(cat '{counter}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{counter}'; \
+             printf '{{\"$message_type\":\"diagnostic\",\"message\":\"run %s\",\"code\":null,\
+             \"level\":\"error\",\"spans\":[],\"children\":[],\"rendered\":\"error: run %s\\\\n\"}}\\n' \
+             $n $n >&2; exit 1",
+            counter = counter.display(),
+        ),
+    );
+
+    let output = run_lihaaf(root, &["-j", "1", "--bless"], &env_refs(&env));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("BLESSED"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(root.join("fixtures/compile_fail/drifted.stderr")).unwrap(),
+        "error: run 1\n"
+    );
+    assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "1");
 }

@@ -23,7 +23,7 @@
 //! - A small set of crate-root re-exports for adopters who do want to
 //!   drive lihaaf from Rust: [`Cli`] (built with [`cli::parse_from`]),
 //!   [`Config`], [`Verdict`], [`ExitCode`], [`Error`], [`Outcome`],
-//!   [`run`], [`Report`].
+//!   [`CrateLoadCause`], [`run`], [`Report`].
 //! - **Compat mode** (`cargo lihaaf --compat`): a migration workflow for
 //!   trybuild fixture corpora that generates a deterministic JSON comparison
 //!   envelope. The compat mode Rust API surface is intentionally
@@ -108,7 +108,7 @@ pub(crate) mod worker;
 // (E0446). Re-exporting `Outcome` ratifies that surface explicitly.
 pub use cli::Cli;
 pub use config::Config;
-pub use error::{Error, Outcome};
+pub use error::{CrateLoadCause, Error, Outcome};
 pub use exit::ExitCode;
 pub use session::{Report, run};
 pub use verdict::Verdict;

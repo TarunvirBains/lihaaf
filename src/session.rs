@@ -521,6 +521,7 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
         return Err(Error::Session(Outcome::CrateLoadFailed {
             suite: suite.name.clone(),
             fixture: failure.fixture,
+            cause: failure.cause,
             diagnostics: failure.diagnostics,
         }));
     }

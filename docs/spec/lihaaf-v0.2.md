@@ -1002,17 +1002,32 @@ Where:
   `dylib`s, and the sysroot's target library directory. rlib and
   proc-macro directories are not added: rlibs are static archives and
   rustc opens proc macros by absolute path.
-- **Crate-load failures are environment failures.** If rustc reports
-  that it cannot load a crate lihaaf supplies — E0463 for the dylib
-  crate, an `extern_crates` / `dev_deps` entry, a transitive dependency,
-  or a sysroot crate; any other crate-locator error (E0460, E0461,
-  E0462, E0464, E0514, E0519, E0523, E0786); or a missing `--extern`
-  file — the fixture's output describes the broken environment rather
-  than the code under test. lihaaf never compares that output with a
-  snapshot or blesses it, stops dispatching new fixtures, and ends the
-  session with `CRATE_LOAD_FAILED` (Section 10.2). An E0463 for a crate
-  lihaaf does not supply stays an ordinary diagnostic: that is what a
-  fixture's own `extern crate missing;` produces.
+- **Environment failures are not fixture diagnostics.** lihaaf supplies
+  every crate a fixture can see. When a failed rustc run shows that
+  this environment is unusable, the fixture's output describes the
+  environment rather than the code under test: lihaaf never compares
+  that output with a snapshot or blesses it, stops dispatching new
+  fixtures, and ends the session with `CRATE_LOAD_FAILED` (Section 10.2).
+  The cases, each with its own cause and advice in the message:
+  - rustc cannot load a crate lihaaf supplies: E0463 naming the dylib
+    crate, an `extern_crates` / `dev_deps` entry, or a standard-library
+    crate, or naming two crates (rustc's form for a missing dependency
+    of a supplied crate; reached through a `use` import, the same
+    missing dependency is reported against the supplied crate itself);
+    any other crate-locator error (E0460, E0461, E0462, E0464, E0514,
+    E0519, E0523, E0786); or a missing `--extern` file;
+  - an error carries rustc's note that two different builds of one
+    crate met ("there are multiple different versions of crate `x` in
+    the dependency graph"), whatever its error code;
+  - rustc exits with an error status without reporting any error-level
+    diagnostic: it failed before compiling the fixture.
+
+  An E0463 for a crate lihaaf does not supply stays an ordinary
+  diagnostic: that is what a fixture's own `extern crate missing;`
+  produces.
+- **`--bless` writes the classified run.** The snapshot written for a
+  `SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` fixture is the normalized output
+  of the run that produced the verdict; rustc is not run a second time.
 - `-A <lint>`: one flag pair per entry in the suite's `allow_lints`;
   omitted when the list is empty; forwarded verbatim to rustc with no
   shell expansion (lihaaf uses `Command::arg`, not a shell string).
@@ -2057,7 +2072,7 @@ no per-fixture verdicts are reported.
 | `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero. lihaaf prints the cargo invocation and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib. |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build (Section 4.6). |
-| `CRATE_LOAD_FAILED` | A fixture's rustc could not load a crate lihaaf supplies — the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a sysroot crate (Section 5.3). The fixture environment is broken: dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, and the rustc diagnostics. |
+| `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
 | `MANIFEST_CORRUPT` | `target/lihaaf/manifest.json` is unreadable or schema-invalid. lihaaf treats this as a stale-cache event and rebuilds the dylib without further error. |
 | `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. |
 

@@ -584,11 +584,14 @@ dev-dep collector builds it. Named suites inherit `dev_deps` when they omit it,
 but they do not inherit `build_targets`, so add the opt-in to each named suite
 that needs the staged dev-dep collector.
 
-If a run ends with `CRATE_LOAD_FAILED` (exit code 68), rustc could not load one of
-the crates lihaaf supplies to fixtures. That is a broken build environment, not a
-fixture result: nothing was compared or blessed. Re-run with `--verbose` to see the
-rustc invocation (its `@...args` file lists the dependency search paths), or with
-`--no-cache` to rebuild the suite from scratch.
+If a run ends with `CRATE_LOAD_FAILED` (exit code 68), a fixture's rustc showed
+that the environment lihaaf built is unusable: it could not load a crate lihaaf
+supplies, saw two different builds of one crate, or failed before reporting any
+diagnostic. That is a broken build environment, not a fixture result: that
+fixture's output was neither compared nor blessed. The message names the cause
+and what to do; `--verbose` prints the rustc invocation (its `@...args` file
+lists the dependency search paths), and `--no-cache` rebuilds the suite from
+scratch.
 
 ## Troubleshooting and Debugging with `--keep-output`
 

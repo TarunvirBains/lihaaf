@@ -7,9 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.3.0] — Unreleased
 
 Fixture dependency resolution works with the Cargo artifact layout shipped in
-Rust 1.100, and a broken fixture environment can no longer pass, or be blessed,
-as fixture output. This is a breaking release; the upgrade notes below list
-every change that can affect an existing setup.
+Rust 1.100. The fixture-environment failures lihaaf can recognize — rustc
+unable to load a crate lihaaf supplies, two builds of one crate meeting in a
+fixture, rustc failing before it reports any diagnostic — now stop the session
+instead of being compared against, or recorded into, snapshots. This is a
+breaking release; the upgrade notes below list every change that can affect an
+existing setup.
 
 ### Breaking changes and upgrade notes
 
@@ -34,9 +37,23 @@ every change that can affect an existing setup.
 - **Stability policy.** The README, crate documentation, and spec now state
   one policy: lihaaf follows Cargo's semver rules, and before 1.0 the minor
   version is the compatibility boundary.
+- **New exit code 68, `CRATE_LOAD_FAILED`.** A run that hits an unusable
+  fixture environment ends with 68 instead of comparing the output against a
+  snapshot (see Added). CI scripts that map exit codes should handle it;
+  `--bless` never records such output.
 
 ### Fixed
 
+- **`--bless` records the classified run.** A drifted snapshot used to be
+  blessed from a second rustc run, whose output nobody had classified; if that
+  run saw a different environment its output was written anyway. The snapshot
+  now holds exactly the normalized output of the run that produced the
+  `SNAPSHOT_DIFF`, and rustc runs once per fixture.
+- **Per-fixture work directories are distinct.** Work directory names were
+  built by replacing path separators with `_`, so `ui_x/f.rs` and `ui/x_f.rs`
+  shared one directory and parallel workers could delete each other's output.
+  Each work directory now mirrors the fixture's relative path under
+  `<session temp>/fixtures/`.
 - **Rust 1.100 build-dir layout.** Cargo 1.100 gives every compilation unit its
   own `<profile>/build/<package>/<hash>/out/` directory instead of a shared
   `<profile>/deps/`, so fixtures failed with `error[E0463]: can't find crate for
@@ -53,12 +70,24 @@ every change that can affect an existing setup.
 
 ### Added
 
-- **`CRATE_LOAD_FAILED` (exit code 68).** When a fixture's rustc cannot load a
-  crate lihaaf supplies — the dylib crate, an `extern_crates` / `dev_deps`
-  entry, one of their dependencies, or a sysroot crate — lihaaf stops
-  dispatching and reports the rustc diagnostics. That output is never compared
-  against a snapshot or blessed, so a snapshot recorded while the environment
-  was broken cannot produce a passing run.
+- **`CRATE_LOAD_FAILED` (exit code 68).** lihaaf supplies every crate a fixture
+  can see, so some rustc failures describe the fixture environment rather than
+  the code under test. When a fixture's rustc
+  - cannot load a crate lihaaf supplies — the dylib crate, an `extern_crates` /
+    `dev_deps` entry, one of their dependencies, or a standard-library crate
+    (E0463, the other crate-locator errors, or a missing `--extern` file),
+  - reports that two different builds of one crate met ("there are multiple
+    different versions of crate ..."), whatever the error code, or
+  - exits with an error status without reporting any error diagnostic (for
+    example when it could not read an argument),
+
+  lihaaf stops dispatching, prints the rustc output, and ends the session with
+  68. That output is never compared against a snapshot or blessed, so a
+  snapshot recorded while the environment was broken cannot produce a passing
+  run. The message names the cause (missing crate, missing standard library,
+  compiler or target mismatch, unusable library, duplicate crate, or no
+  diagnostic) with matching advice; Rust callers get it as
+  `Outcome::CrateLoadFailed { cause: CrateLoadCause, .. }`.
 
 ### Changed
 

@@ -217,11 +217,14 @@ pub enum Outcome {
         detail: String,
     },
 
-    /// A fixture's rustc could not load a crate lihaaf supplies to every
-    /// fixture: the dylib crate, an `extern_crates` / `dev_deps` entry,
-    /// one of their dependencies, or a sysroot crate.
+    /// The fixture environment lihaaf built is unusable: a fixture's
+    /// rustc could not load a crate lihaaf supplies to every fixture (the
+    /// dylib crate, an `extern_crates` / `dev_deps` entry, one of their
+    /// dependencies, or a standard-library crate), saw two different builds
+    /// of one crate, or failed before reporting any compiler diagnostic.
+    /// [`CrateLoadCause`] says which.
     ///
-    /// The search environment lihaaf built is broken, so the fixture's
+    /// lihaaf supplies every crate a fixture can see, so the fixture's
     /// output — and every later fixture's — would describe that breakage
     /// rather than the code under test. Dispatch stops at the first
     /// occurrence; the output is never compared against a snapshot and
@@ -232,9 +235,109 @@ pub enum Outcome {
         suite: String,
         /// Fixture path relative to the crate root.
         fixture: String,
-        /// The rendered rustc diagnostics that identified the failure.
+        /// What rustc reported, classified.
+        cause: CrateLoadCause,
+        /// The rendered rustc diagnostics that identified the failure (or
+        /// rustc's raw stderr, for [`CrateLoadCause::NoDiagnostic`]).
         diagnostics: String,
     },
+}
+
+/// Why a fixture's rustc run was classified as [`Outcome::CrateLoadFailed`].
+///
+/// Each cause maps to specific advice in the outcome's rendered message.
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CrateLoadCause {
+    /// rustc could not find a crate lihaaf supplies (E0463 naming the
+    /// dylib crate, an `extern_crates` / `dev_deps` entry, or one of their
+    /// dependencies), or an `--extern` file lihaaf passed does not exist.
+    MissingCrate,
+    /// rustc could not find a standard-library crate (`std`, `core`,
+    /// `alloc`, `proc_macro`, or `test`) for the host: the toolchain
+    /// installation is incomplete.
+    MissingStandardLibrary,
+    /// A supplied library was compiled by a different rustc, or against a
+    /// different build of one of its own dependencies (E0514, E0460).
+    CompilerMismatch,
+    /// A supplied library was compiled for a different target (E0461).
+    TargetMismatch,
+    /// A supplied library is unreadable, the wrong kind of library, or
+    /// indistinguishable from another one (E0462, E0464, E0519, E0523,
+    /// E0786).
+    InvalidLibrary,
+    /// rustc reported that two different builds of one crate met in the
+    /// fixture's dependency graph (its "multiple different versions of
+    /// crate" note).
+    DuplicateCrate {
+        /// The crate rustc named.
+        crate_name: String,
+    },
+    /// rustc exited with an error status without reporting any error
+    /// diagnostic: it failed before it could compile the fixture, for
+    /// example because an argument lihaaf passed was unusable.
+    NoDiagnostic,
+}
+
+impl CrateLoadCause {
+    /// One-line description used as the outcome's headline.
+    fn summary(&self) -> String {
+        match self {
+            Self::MissingCrate => "rustc could not find a crate lihaaf supplies to fixtures".into(),
+            Self::MissingStandardLibrary => {
+                "rustc could not find the standard library for the host".into()
+            }
+            Self::CompilerMismatch => "rustc found a supplied library built by a different \
+                 compiler, or against a different build of one of its dependencies"
+                .into(),
+            Self::TargetMismatch => {
+                "rustc found a supplied library built for a different target".into()
+            }
+            Self::InvalidLibrary => "rustc could not use a library lihaaf supplies (unreadable, \
+                 the wrong kind, or indistinguishable from another)"
+                .into(),
+            Self::DuplicateCrate { crate_name } => format!(
+                "rustc saw two different builds of crate `{crate_name}` in the fixture's \
+                 dependency graph"
+            ),
+            Self::NoDiagnostic => "rustc failed without reporting a compiler diagnostic".into(),
+        }
+    }
+
+    /// The cause-specific "what to do" line.
+    fn advice(&self) -> String {
+        match self {
+            Self::MissingCrate => "a library lihaaf supplies is missing — another process may \
+                 have removed a build artifact. Re-run with `--no-cache` to rebuild the suite \
+                 from scratch."
+                .into(),
+            Self::MissingStandardLibrary => "the active toolchain has no standard library for \
+                 the host target. Reinstall the toolchain, or run `rustup component add \
+                 rust-std`."
+                .into(),
+            Self::CompilerMismatch => "a library was compiled by a different rustc or is stale. \
+                 Make sure `cargo` and `rustc` resolve to the same toolchain (check `RUSTC`, \
+                 `RUSTUP_TOOLCHAIN`, and `rust-toolchain.toml`), then re-run with `--no-cache`."
+                .into(),
+            Self::TargetMismatch => "lihaaf builds for the host target that `rustc -vV` reports; \
+                 a library built for another target means Cargo used a different toolchain. \
+                 Make sure `cargo` and `rustc` resolve to the same toolchain, then re-run with \
+                 `--no-cache`."
+                .into(),
+            Self::InvalidLibrary => "a library is corrupt or two libraries cannot be told apart. \
+                 Re-run with `--no-cache` to rebuild the suite from scratch."
+                .into(),
+            Self::DuplicateCrate { crate_name } => format!(
+                "fixtures received one build of `{crate_name}` while a crate they use was \
+                 compiled against another. Re-run with `--no-cache`; if it persists, report \
+                 it with the `--verbose` output."
+            ),
+            Self::NoDiagnostic => "rustc could not start compiling the fixture. The invocation \
+                 and rustc's output above show which argument or file it rejected."
+                .into(),
+        }
+    }
 }
 
 impl Outcome {
@@ -303,16 +406,23 @@ impl fmt::Display for Outcome {
             Self::CrateLoadFailed {
                 suite,
                 fixture,
+                cause,
                 diagnostics,
             } => {
-                let indented = diagnostics
-                    .lines()
-                    .map(|l| format!("    {l}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let indented = if diagnostics.trim().is_empty() {
+                    "    (rustc wrote nothing to stderr)".to_string()
+                } else {
+                    diagnostics
+                        .lines()
+                        .map(|l| format!("    {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
                 write!(
                     f,
-                    "lihaaf: CRATE_LOAD_FAILED: rustc could not load a crate lihaaf supplies to fixtures (suite \"{suite}\", fixture {fixture}).\n  rustc reported:\n{indented}\nThis is a harness environment failure, not a fixture diagnostic: lihaaf stopped dispatching fixtures, and no snapshot was compared or written for this fixture.\nRe-run with `--verbose` to print the rustc invocation, including the argument file that lists the dependency search paths; `--no-cache` rebuilds the suite from scratch."
+                    "lihaaf: CRATE_LOAD_FAILED: {summary} (suite \"{suite}\", fixture {fixture}).\n  rustc reported:\n{indented}\nThis is a harness environment failure, not a fixture diagnostic: lihaaf stopped dispatching fixtures, and no snapshot was compared or written for this fixture.\nFix: {advice}\nRe-run with `--verbose` to print the rustc invocation.",
+                    summary = cause.summary(),
+                    advice = cause.advice(),
                 )
             }
         }
@@ -449,6 +559,7 @@ mod tests {
         let outcome = Outcome::CrateLoadFailed {
             suite: "spatial".into(),
             fixture: "tests/compile_fail/uses_consumer.rs".into(),
+            cause: CrateLoadCause::MissingCrate,
             diagnostics: "error[E0463]: can't find crate for `consumer`\n  --> $DIR/x.rs:1:5\n"
                 .into(),
         };
@@ -470,6 +581,85 @@ mod tests {
         );
         assert!(
             rendered.contains("no snapshot was compared or written"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("rustc could not find a crate lihaaf supplies"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\nFix: "), "{rendered}");
+    }
+
+    fn rendered_for(cause: CrateLoadCause) -> String {
+        Outcome::CrateLoadFailed {
+            suite: "default".into(),
+            fixture: "tests/compile_fail/x.rs".into(),
+            cause,
+            diagnostics: "error: something\n".into(),
+        }
+        .to_string()
+    }
+
+    /// Each cause renders its own headline and advice, so the operator is
+    /// pointed at the actual problem instead of a generic rebuild hint.
+    #[test]
+    fn crate_load_advice_is_specific_to_the_cause() {
+        let cases = [
+            (
+                CrateLoadCause::MissingStandardLibrary,
+                "standard library for the host",
+                "rustup component add rust-std",
+            ),
+            (
+                CrateLoadCause::CompilerMismatch,
+                "built by a different compiler",
+                "resolve to the same toolchain",
+            ),
+            (
+                CrateLoadCause::TargetMismatch,
+                "built for a different target",
+                "host target that `rustc -vV` reports",
+            ),
+            (
+                CrateLoadCause::InvalidLibrary,
+                "could not use a library",
+                "cannot be told apart",
+            ),
+            (
+                CrateLoadCause::DuplicateCrate {
+                    crate_name: "leaf".into(),
+                },
+                "two different builds of crate `leaf`",
+                "one build of `leaf`",
+            ),
+            (
+                CrateLoadCause::NoDiagnostic,
+                "without reporting a compiler diagnostic",
+                "could not start compiling the fixture",
+            ),
+        ];
+        for (cause, headline, advice) in cases {
+            let rendered = rendered_for(cause.clone());
+            assert!(
+                rendered.starts_with("lihaaf: CRATE_LOAD_FAILED: rustc "),
+                "{rendered}"
+            );
+            assert!(rendered.contains(headline), "{cause:?}: {rendered}");
+            assert!(rendered.contains(advice), "{cause:?}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn crate_load_failure_with_empty_stderr_says_so() {
+        let rendered = Outcome::CrateLoadFailed {
+            suite: "default".into(),
+            fixture: "tests/compile_fail/x.rs".into(),
+            cause: CrateLoadCause::NoDiagnostic,
+            diagnostics: String::new(),
+        }
+        .to_string();
+        assert!(
+            rendered.contains("(rustc wrote nothing to stderr)"),
             "{rendered}"
         );
     }

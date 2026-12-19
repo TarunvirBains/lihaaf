@@ -337,11 +337,15 @@ severe code from the fixture verdicts and session-level outcomes.
 | `TOOLCHAIN_DRIFT` | 67 |
 | `CRATE_LOAD_FAILED` | 68 |
 
-`CRATE_LOAD_FAILED` means a fixture's rustc could not load a crate lihaaf
-supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their
-dependencies, or a sysroot crate). That is a broken fixture environment, not a
-fixture diagnostic: lihaaf stops dispatching, and the output is never compared
-against a snapshot or blessed.
+`CRATE_LOAD_FAILED` means a fixture's rustc showed that the fixture
+environment lihaaf built is unusable: it could not load a crate lihaaf supplies
+(the dylib crate, an `extern_crates` / `dev_deps` entry, one of their
+dependencies, or a standard-library crate), it saw two different builds of one
+crate, or it exited with an error before reporting any diagnostic. lihaaf
+supplies every crate a fixture can see, so that output describes the
+environment, not the fixture: lihaaf stops dispatching, prints the cause with
+matching advice, and never compares the output against a snapshot or blesses
+it.
 
 ## What lihaaf is not
 
@@ -427,8 +431,8 @@ The covered surface is:
   rules — a change that would alter them needs a re-bless, so it ships in a
   new minor version;
 - the public Rust API: the crate-root re-exports (`run`, `Cli`, `Config`,
-  `Report`, `Verdict`, `ExitCode`, `Error`, `Outcome`) and the `cli`,
-  `config`, `exit`, and `verdict` modules. Items marked
+  `Report`, `Verdict`, `ExitCode`, `Error`, `Outcome`, `CrateLoadCause`) and
+  the `cli`, `config`, `exit`, and `verdict` modules. Items marked
   `#[doc(hidden)]` (compat-mode plumbing) are not covered.
 
 Releases within a minor series may add flags, configuration keys, verdicts,
