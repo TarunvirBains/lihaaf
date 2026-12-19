@@ -327,6 +327,13 @@ severe code from the fixture verdicts and session-level outcomes.
 | `TOOLCHAIN_DRIFT` | 67 |
 | `CRATE_LOAD_FAILED` | 68 |
 
+`DYLIB_BUILD_FAILED` (65) also covers a failing `cargo metadata --no-deps`.
+lihaaf runs it before the first build, to find the target directory Cargo
+uses for the package (`CARGO_TARGET_DIR`, `build.target-dir`, or the
+workspace root's `target/`, where lihaaf's `target/lihaaf*` directories
+live), and after each suite build, to read dependency declarations. The
+message names the failing invocation and Cargo's stderr; no fixture runs.
+
 `CONFIG_INVALID` also stops a run that would test less than the
 configuration says: a `fixture_dirs` entry that does not exist (only the
 default directories, used when `fixture_dirs` is omitted, may be

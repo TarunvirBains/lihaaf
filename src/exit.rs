@@ -50,7 +50,8 @@ pub enum ExitCode {
     /// `[package.metadata.lihaaf]` missing or invalid.
     ConfigInvalid = 64,
     /// The dylib build returned non-zero, or `cargo metadata` failed while
-    /// lihaaf read the suite's dependency declarations.
+    /// lihaaf read the package's workspace or the suite's dependency
+    /// declarations.
     DylibBuildFailed = 65,
     /// cargo succeeded but no `compiler-artifact` named the dylib, or
     /// several did, so lihaaf cannot tell which one fixtures should link

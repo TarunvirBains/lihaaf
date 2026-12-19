@@ -1490,6 +1490,47 @@ fn builds_land_in_the_target_directory_cargo_reports() {
     assert!(!root.join("consumer/target").exists(), "{stderr}");
 }
 
+/// A `cargo metadata` failure stops the session before any build, with
+/// exit 65 and Cargo's own message: here a workspace lists a member that
+/// does not exist, which lihaaf's configuration load (it reads only the
+/// package's manifest) cannot notice.
+#[test]
+fn a_cargo_metadata_failure_stops_the_session_before_any_build() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"fixtures\"]\n\n\
+         [workspace]\nmembers = [\"absent\"]\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "fixtures/uses.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["lihaaf", "--manifest-path", "Cargo.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(65), "{stderr}");
+    assert!(stderr.contains("`cargo metadata` failed"), "{stderr}");
+    assert!(stderr.contains("absent"), "{stderr}");
+    assert!(!root.join("target/lihaaf-build").exists(), "{stderr}");
+}
+
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]

@@ -674,7 +674,14 @@ target directory, so a run that would select no fixture stops first.
    `[package.metadata.lihaaf]` (Section 3).
 2. **Toolchain capture** — capture `rustc --version --verbose`:
    release string, host triple, sysroot path, commit hash. Persist
-   for cross-stage equality checks.
+   for cross-stage equality checks. Before the first build, lihaaf runs
+   `cargo metadata --no-deps` for the configuration package (from the
+   directory it runs in, as its builds do) and builds under the
+   `target_directory` Cargo
+   reports (`CARGO_TARGET_DIR`, `build.target-dir`, or the workspace
+   root's `target/`); every `target/` path in this specification is
+   relative to that directory. A failure stops the session with
+   `DYLIB_BUILD_FAILED` (exit 65) before any build.
 3. **Suite Cargo build** — build the consumer crate as a release-mode
    Rust dynamic library. Suites with empty `build_targets` use the
    default dylib-only Cargo path. Suites with
@@ -2369,7 +2376,7 @@ outcome's exit code applies either way.
 | Outcome | Meaning |
 |---|---|
 | `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid, or the run would test less than configured: a fixture directory that does not exist, a snapshot without its fixture, an empty suite, or a `--filter` that matches nothing (Section 3.4). |
-| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or the `cargo metadata --no-deps` run that reads the suite's dependency declarations (Section 5.3) failed. lihaaf prints which of the two failed, the cargo invocation, and the captured stderr verbatim. |
+| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or a `cargo metadata --no-deps` run failed: the one before the first build that finds the package's workspace and target directory (Section 4.1), or the one that reads the suite's dependency declarations (Section 5.3). lihaaf prints which of the two kinds failed, the cargo invocation, and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |
 | `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |

@@ -205,11 +205,13 @@ pub enum Outcome {
         stderr: String,
     },
 
-    /// `cargo metadata --no-deps`, which lihaaf runs after a suite build
-    /// to read the dependency declarations it resolves `extern_crates` /
-    /// `dev_deps` entries against, failed. Shares `DYLIB_BUILD_FAILED`
-    /// with [`Outcome::DylibBuildFailed`]: Cargo could not describe the
-    /// build, and no fixture ran.
+    /// `cargo metadata --no-deps` failed. lihaaf runs it before the first
+    /// build, to find the package's workspace and the target directory
+    /// Cargo uses, and after a suite build, to read the dependency
+    /// declarations it resolves `extern_crates` / `dev_deps` entries
+    /// against. Shares `DYLIB_BUILD_FAILED` with
+    /// [`Outcome::DylibBuildFailed`]: Cargo could not describe the build,
+    /// and no fixture ran.
     #[non_exhaustive]
     CargoMetadataFailed {
         /// The `cargo metadata` invocation as a single line, for repro.
@@ -503,9 +505,10 @@ impl fmt::Display for Outcome {
             Self::CargoMetadataFailed { invocation, stderr } => {
                 write!(
                     f,
-                    "lihaaf: `cargo metadata` failed, so lihaaf cannot read the dependency \
-                     declarations it resolves extern_crates / dev_deps entries against.\n  \
-                     invocation: {invocation}\n  cargo stderr:\n{stderr}"
+                    "lihaaf: `cargo metadata` failed, so lihaaf cannot read the package's \
+                     workspace (where Cargo builds it) or the dependency declarations it resolves \
+                     extern_crates / dev_deps entries against.\n  invocation: {invocation}\n  \
+                     cargo stderr:\n{stderr}"
                 )
             }
             Self::DylibNotFound {
