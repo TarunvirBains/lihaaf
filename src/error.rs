@@ -29,8 +29,10 @@ use std::path::PathBuf;
 /// failure that bubbles up through `?` and is rendered to stderr by
 /// `main` before exiting.
 ///
-/// `#[non_exhaustive]`: a `match` needs a wildcard arm. [`Error::exit_code`]
-/// maps every variant, including ones added later, to the process exit code.
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm. Its variants with
+/// fields are `#[non_exhaustive]` too, so a pattern naming their fields
+/// needs `..`. [`Error::exit_code`] maps every variant, including ones
+/// added later, to the process exit code.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -48,6 +50,7 @@ pub enum Error {
     /// fixtures of the interrupted suite that completed — including
     /// snapshots already blessed. The session prints that partial
     /// summary before returning; the exit code is the outcome's.
+    #[non_exhaustive]
     Interrupted {
         /// What stopped the session.
         outcome: Outcome,
@@ -57,6 +60,7 @@ pub enum Error {
 
     /// Filesystem / I/O failure. The path that was being touched is
     /// preserved so error messages name what failed.
+    #[non_exhaustive]
     Io {
         /// The OS error.
         source: io::Error,
@@ -69,6 +73,7 @@ pub enum Error {
     /// `Cargo.toml` could not be parsed as TOML. This is distinct from
     /// `Outcome::ConfigInvalid` because the latter assumes TOML parsing
     /// succeeded and points to a specific key-level issue.
+    #[non_exhaustive]
     TomlParse {
         /// The path that failed to parse.
         path: PathBuf,
@@ -79,6 +84,7 @@ pub enum Error {
     /// JSON decode failure (manifest reads, `cargo --message-format=json`
     /// stream, etc.). Treated as internal — the user typically did not
     /// produce the JSON.
+    #[non_exhaustive]
     JsonParse {
         /// What was being parsed.
         context: String,
@@ -89,6 +95,7 @@ pub enum Error {
     /// Subprocess (`cargo`, `rustc`) could not be spawned at all
     /// (binary not found, permission denied). Distinct from a non-zero
     /// exit, which is a normal session outcome.
+    #[non_exhaustive]
     SubprocessSpawn {
         /// The program name.
         program: String,
@@ -98,6 +105,7 @@ pub enum Error {
 
     /// CLI argument parsing failed. Carries clap's exit code so the
     /// binary can exit transparently.
+    #[non_exhaustive]
     Cli {
         /// `clap`'s recommended exit code (typically `2`).
         clap_exit_code: i32,
@@ -119,6 +127,7 @@ pub enum Error {
     ///
     /// See `src/compat/overlay.rs::apply_self_patch_policy` for the
     /// 4-rule decision tree.
+    #[non_exhaustive]
     CompatPatchOverrideConflict {
         /// The crate name (the upstream's `[package].name`) keying the
         /// rejected `[patch.crates-io.<crate_name>]` entry.
@@ -147,6 +156,7 @@ pub enum Error {
     /// See `src/compat/overlay.rs::mirror_upstream_into_overlay` and
     /// issues #40 / #47 for the build-script file-access failure shapes
     /// the mirror resolves.
+    #[non_exhaustive]
     OverlayMirrorFailed {
         /// The upstream entry path that was being mirrored (e.g.
         /// `/work/cxx/src` for `<upstream>/src`).
@@ -172,12 +182,14 @@ pub enum Error {
 /// dylib discovery). `ToolchainDrift`, `FreshnessDrift`, and
 /// `CrateLoadFailed` are detected while fixtures run.
 ///
-/// `#[non_exhaustive]`: a `match` needs a wildcard arm;
+/// `#[non_exhaustive]`, like each variant: a `match` needs a wildcard
+/// arm, and a pattern naming a variant's fields needs `..`;
 /// [`Outcome::exit_code`] covers every variant.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Outcome {
     /// `[package.metadata.lihaaf]` missing or invalid.
+    #[non_exhaustive]
     ConfigInvalid {
         /// Human-readable diagnostic naming the offending key + the
         /// allowed shape.
@@ -185,6 +197,7 @@ pub enum Outcome {
     },
 
     /// The dylib build returned non-zero.
+    #[non_exhaustive]
     DylibBuildFailed {
         /// The cargo invocation as a single line for the user to copy.
         invocation: String,
@@ -194,6 +207,7 @@ pub enum Outcome {
 
     /// cargo succeeded but no `compiler-artifact` message named the
     /// dylib package matching `dylib_crate`.
+    #[non_exhaustive]
     DylibNotFound {
         /// The cargo invocation, for repro.
         invocation: String,
@@ -205,6 +219,7 @@ pub enum Outcome {
     /// target for the package `dylib_crate`, so lihaaf cannot tell which
     /// one fixtures should link. Shares `DYLIB_NOT_FOUND` with
     /// [`Outcome::DylibNotFound`]: no single dylib was identified.
+    #[non_exhaustive]
     DylibAmbiguous {
         /// The cargo invocation, for repro.
         invocation: String,
@@ -222,6 +237,7 @@ pub enum Outcome {
     /// commit_hash / sysroot drift produces a diagnostic that names
     /// the differing dimension rather than echoing identical release
     /// lines.
+    #[non_exhaustive]
     ToolchainDrift {
         /// Rendered four-field key captured at startup.
         original: String,
@@ -238,6 +254,7 @@ pub enum Outcome {
     /// in stable form (`managed_dylib_path` / `dylib_mtime` /
     /// `dylib_sha256` / `rustc_release`); the `detail` is a
     /// pre-rendered diagnostic body.
+    #[non_exhaustive]
     FreshnessDrift {
         /// Stable identifier for the invariant that drifted.
         invariant: String,
@@ -259,6 +276,7 @@ pub enum Outcome {
     /// occurrence; the output is never compared against a snapshot and
     /// never blessed, so an environment failure cannot pass as `OK` or
     /// be recorded by `--bless`.
+    #[non_exhaustive]
     CrateLoadFailed {
         /// Name of the suite whose fixture failed.
         suite: String,
@@ -275,7 +293,8 @@ pub enum Outcome {
 /// Why a fixture's rustc run was classified as [`Outcome::CrateLoadFailed`].
 ///
 /// Each cause maps to specific advice in the outcome's rendered message.
-/// `#[non_exhaustive]`: a `match` needs a wildcard arm.
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm, and a pattern
+/// naming the fields of [`CrateLoadCause::DuplicateCrate`] needs `..`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CrateLoadCause {
@@ -299,6 +318,7 @@ pub enum CrateLoadCause {
     /// rustc reported that two different builds of one crate met in the
     /// fixture's dependency graph (its "multiple different versions of
     /// crate" note).
+    #[non_exhaustive]
     DuplicateCrate {
         /// The crate rustc named.
         crate_name: String,

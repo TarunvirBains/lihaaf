@@ -15,7 +15,8 @@ use crate::exit::ExitCode;
 
 /// Per-fixture verdicts.
 ///
-/// `#[non_exhaustive]`: a `match` needs a wildcard arm;
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm, and a pattern
+/// naming the fields of a variant that has them needs `..`;
 /// [`Verdict::exit_code`] and [`Verdict::label`] cover every variant.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -27,12 +28,14 @@ pub enum Verdict {
     ExpectedFailButPassed,
     /// compile_pass fixture, but rustc exited non-zero. Carries the
     /// captured stderr so the report can show what went wrong.
+    #[non_exhaustive]
     ExpectedPassButFailed {
         /// Captured rustc stderr (rendered, normalized).
         stderr: String,
     },
     /// compile_fail fixture, rustc failed as expected, normalized stderr
     /// differs from snapshot. Carries the unified diff.
+    #[non_exhaustive]
     SnapshotDiff {
         /// Unified diff (`--- expected\n+++ actual\n…`).
         diff: String,
@@ -40,6 +43,7 @@ pub enum Verdict {
     /// compile_fail fixture, rustc failed as expected, no `.stderr`
     /// file on disk. Carries the actual normalized stderr so the user
     /// sees what would be blessed.
+    #[non_exhaustive]
     SnapshotMissing {
         /// What rustc emitted (so user can paste into a `.stderr` if
         /// adopting manually).
@@ -47,6 +51,7 @@ pub enum Verdict {
     },
     /// `--bless` was set and the snapshot was overwritten. Treated as
     /// `Ok` for exit-code purposes.
+    #[non_exhaustive]
     Blessed {
         /// Path of the rewritten file, relative to crate root.
         snapshot_path: PathBuf,
@@ -58,6 +63,7 @@ pub enum Verdict {
     MemoryExhausted,
     /// Worker exited via signal or non-rustc exit code without
     /// lihaaf-initiated kill.
+    #[non_exhaustive]
     WorkerCrashed {
         /// Human-readable description: `signal: SIGSEGV (11)` or
         /// `exit code: 101`.
@@ -65,6 +71,7 @@ pub enum Verdict {
     },
     /// compile_fail fixture, normalized stderr or snapshot exceeds the
     /// 100,000-line hard ceiling.
+    #[non_exhaustive]
     SnapshotDiffTooLarge {
         /// Line count of the actual side.
         actual_lines: usize,
@@ -77,6 +84,7 @@ pub enum Verdict {
     },
     /// Non-UTF-8 bytes detected in rustc `--error-format=json` output's
     /// `rendered` field, or in the snapshot file.
+    #[non_exhaustive]
     MalformedDiagnostic {
         /// Byte offset where validation failed.
         byte_offset: usize,
@@ -168,6 +176,8 @@ pub struct FixtureResult {
 /// warnings ride alongside a verdict rather than replacing one — a
 /// `LARGE_SNAPSHOT` fixture can still pass; the warning surfaces for
 /// user visibility without touching the exit-code aggregation.
+/// `#[non_exhaustive]`, like its variant: a `match` needs a wildcard arm,
+/// and a pattern naming the variant's fields needs `..`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum FixtureWarning {
@@ -175,6 +185,7 @@ pub enum FixtureWarning {
     /// (10K lines) but stayed under the hard ceiling (100K lines). The
     /// session reporter renders this as
     /// `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`.
+    #[non_exhaustive]
     LargeSnapshot {
         /// Line count on the expected (snapshot) side.
         expected_lines: usize,

@@ -331,6 +331,7 @@ fn rust_api_run_enforces_mode_consistency() {
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(clap_exit_code, 2, "mode-consistency must use exit code 2");
             assert!(

@@ -70,6 +70,7 @@ fn main() -> ProcessExitCode {
             Err(Error::Cli {
                 clap_exit_code,
                 message,
+                ..
             }) => {
                 eprintln!("{message}");
                 return ProcessExitCode::from(clap_exit_code.clamp(0, 255) as u8);

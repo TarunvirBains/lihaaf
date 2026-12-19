@@ -43,10 +43,12 @@
 //! Rust API above. `#[doc(hidden)]` items are not covered.
 //!
 //! Releases within a minor series may add flags, configuration keys,
-//! verdicts, exit codes, enum variants, and struct fields. The public
-//! enums and structs are `#[non_exhaustive]` so such additions do not
-//! break callers: a `match` on a lihaaf enum needs a wildcard arm, and
-//! lihaaf structs come from [`cli::parse_from`], [`config::parse`] /
+//! verdicts, exit codes, enum variants, struct fields, and fields of enum
+//! variants. The public enums, their variants with fields, and the public
+//! structs are `#[non_exhaustive]` so such additions do not break
+//! callers: a `match` on a lihaaf enum needs a wildcard arm, a pattern
+//! that names a variant's fields needs `..`, and lihaaf's structs and
+//! variants come from [`cli::parse_from`], [`config::parse`] /
 //! [`config::load`], deserialization, or [`run`] rather than from struct
 //! literals.
 //!

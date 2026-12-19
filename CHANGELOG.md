@@ -23,6 +23,15 @@ existing setup.
   `Error::Interrupted`, `Outcome::CrateLoadFailed`, `Outcome::DylibAmbiguous`,
   `ExitCode::CrateLoadFailed`, the `CrateLoadCause` enum, and the
   `VersionSelection` struct it carries.
+- **Enum variants with fields are `#[non_exhaustive]`.** The struct-like
+  variants of `Error` (`Interrupted`, `Io`, `TomlParse`, `JsonParse`,
+  `SubprocessSpawn`, `Cli`, `CompatPatchOverrideConflict`,
+  `OverlayMirrorFailed`), every `Outcome` variant, the `Verdict` variants that
+  carry data, `FixtureWarning::LargeSnapshot`, and
+  `CrateLoadCause::DuplicateCrate` may gain fields within the 0.3 series. A
+  pattern that names their fields needs `..` (`Error::Cli { clap_exit_code,
+  .. }`), and they can no longer be built outside lihaaf. Matching on the
+  variant alone (`Outcome::ConfigInvalid { .. }`) is unchanged.
 - **Public structs are `#[non_exhaustive]`.** `Cli`, `Config`, `Suite`,
   `Report`, `FixtureResult`, and `CleanupFailure` can no longer be built with a
   struct literal outside lihaaf. Build a `Cli` with `lihaaf::cli::parse_from`

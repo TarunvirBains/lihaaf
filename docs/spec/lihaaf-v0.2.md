@@ -2082,9 +2082,10 @@ the break in the changelog. Within a minor series lihaaf commits to:
   ships in a new minor version.
 - **Rust API stability.** The crate-root re-exports and the `cli`,
   `config`, `exit`, and `verdict` modules follow the same rules.
-  `#[doc(hidden)]` items are excluded. Public enums and structs are
-  `#[non_exhaustive]`, so added variants and fields are compatible
-  changes.
+  `#[doc(hidden)]` items are excluded. Public enums, their variants
+  with fields, and public structs are `#[non_exhaustive]`, so added
+  variants and fields are compatible changes (a pattern naming a
+  variant's fields needs `..`).
 
 A minor-version bump may remove or change any of the above; the changelog
 entry for that release lists each such change with upgrade guidance.

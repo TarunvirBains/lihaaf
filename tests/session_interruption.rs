@@ -121,7 +121,10 @@ fixture_dirs = ["fixtures/second/compile_pass"]
     .unwrap();
     let error = lihaaf::run(cli).expect_err("the second suite cannot load its crates");
     assert_eq!(error.exit_code(), lihaaf::ExitCode::CrateLoadFailed);
-    let lihaaf::Error::Interrupted { outcome, report } = error else {
+    let lihaaf::Error::Interrupted {
+        outcome, report, ..
+    } = error
+    else {
         panic!("expected Error::Interrupted, got {error:?}");
     };
     assert!(

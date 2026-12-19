@@ -296,6 +296,7 @@ members = ["crate-a", "crate-b"]
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(clap_exit_code, 2, "exit code must be the clap usage code");
             assert!(
@@ -347,6 +348,7 @@ edition = "2021"
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(clap_exit_code, 2, "exit code must be the clap usage code");
             assert!(
@@ -1457,6 +1459,7 @@ serde = "1"
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(
                 clap_exit_code, 2,
@@ -1555,6 +1558,7 @@ foo = { workspace = true }
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(
                 clap_exit_code, 2,
@@ -1667,6 +1671,7 @@ serde = "1"
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(
                 clap_exit_code, 2,
@@ -2885,8 +2890,8 @@ foo = { path = "../my-fork" }
     match err {
         lihaaf::Error::CompatPatchOverrideConflict {
             crate_name,
-            upstream_entry: _,
             expected_resolution,
+            ..
         } => {
             assert_eq!(
                 crate_name, "foo",
