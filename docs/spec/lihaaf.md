@@ -1569,9 +1569,9 @@ when it cannot read that source: it quotes no source for the span, may
 choose another span or omit a label (a "doesn't satisfy" note on a
 standard-library type disappears), and sizes the line-number gutter —
 and so the indentation of the whole diagnostic, the fixture's own lines
-included — without that file. Section 6.2 makes the path agree; the
-layout cannot be normalized without discarding what existing snapshots
-record. Snapshots of such diagnostics therefore match only between runs
+included — without that file. Section 6.2 makes the path agree;
+lihaaf does not normalize the layout, which would mean rewriting what
+existing snapshots record. Snapshots of such diagnostics therefore match only between runs
 with the same `rust-src` state; install the component everywhere lihaaf
 runs (or nowhere). When a run without `rust-src` compares or blesses a
 snapshot that points into the standard library, lihaaf prints one

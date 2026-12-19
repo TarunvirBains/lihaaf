@@ -230,7 +230,8 @@ impl NormalizationContext {
     /// pointer of such a span identical either way. Only the path: rustc
     /// also lays out the rest of a diagnostic differently when it cannot
     /// read a source (no quoted body, other spans and labels, a narrower
-    /// line-number gutter), which no normalization can undo. An empty hash
+    /// line-number gutter), and lihaaf does not normalize the layout. An
+    /// empty hash
     /// (custom builds) leaves the context unchanged.
     pub fn with_rust_commit_hash(mut self, commit_hash: &str) -> Self {
         self.std_source_prefix =

@@ -401,8 +401,8 @@ felt easiest to keep stable and debuggable in day-to-day use:
   `$RUST/lib/rustlib/src/rust/library/...` form the installed component
   gives, so the hash never reaches a snapshot. rustc also lays such a
   diagnostic out differently without the source (no quoted body, other
-  spans and labels, a narrower line-number gutter), and that cannot be
-  normalized away: snapshots that point into the standard library match
+  spans and labels, a narrower line-number gutter), and lihaaf does not
+  normalize the layout: snapshots that point into the standard library match
   only where `rust-src` is installed the same way. Install it everywhere
   lihaaf runs; a run without it that compares or blesses such a snapshot
   prints a warning naming the fixtures.

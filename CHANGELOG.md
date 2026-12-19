@@ -162,8 +162,8 @@ existing setup.
   recorded without `rust-src` that contain `/rustc/<hash>/` paths need one
   re-bless; snapshots recorded with it are unchanged. rustc still lays out
   such diagnostics differently without the source (no quoted body, other
-  spans and labels, a narrower gutter), which no normalization can undo,
-  so a run without `rust-src` that compares or blesses a snapshot pointing
+  spans and labels, a narrower gutter), and lihaaf does not normalize the
+  layout, so a run without `rust-src` that compares or blesses a snapshot pointing
   into the standard library now prints a `lihaaf: warning:` line naming
   those fixtures. Install `rust-src` wherever lihaaf runs.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
