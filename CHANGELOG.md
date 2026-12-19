@@ -37,6 +37,30 @@ existing setup.
 - **Stability policy.** The README, crate documentation, and spec now state
   one policy: lihaaf follows Cargo's semver rules, and before 1.0 the minor
   version is the compatibility boundary.
+- **Suite builds target the host triple explicitly.** lihaaf now runs its
+  Cargo builds with `--target <host>` (the host `rustc -vV` reports) and its
+  own build directory, `target/lihaaf-build[-<suite>]/build`. The first run
+  after upgrading rebuilds each suite from scratch, and the dylib Cargo
+  produces moves under `target/lihaaf-build[-<suite>]/<host>/release/`.
+  lihaaf's builds ignore an adopter's `build.target` and `build.build-dir`
+  settings (the adopter's own builds are unaffected), Cargo applies
+  `RUSTFLAGS` only to the crates the dylib links — not to proc macros or
+  build scripts — and `-Zbuild-std` is not supported.
+- **Ambiguous `extern_crates` / `dev_deps` entries are rejected.** An entry
+  that matches several libraries — typically two semver-incompatible versions
+  of one crate — is `CONFIG_INVALID`, listing the versions. Name one with
+  `name@version` (for example `"rand_core@0.6"`). 0.2 picked one of the
+  copies by file timestamp.
+- **Crates built only for proc macros or build scripts are not fixture
+  dependencies.** An entry naming a crate that Cargo compiled only as a
+  build-time dependency (for example `syn` when only a proc macro uses it) is
+  `CONFIG_INVALID`: the dylib does not link it. Make it a dependency of the
+  dylib crate, or a `[dev-dependencies]` entry collected with
+  `build_targets = ["tests"]`.
+- **Entry syntax is validated up front.** An `extern_crates[1..]` or
+  `dev_deps` entry that is not a crate name (ASCII letters, digits, `-`, `_`)
+  with an optional `@<version>` is `CONFIG_INVALID` when the configuration
+  loads.
 - **New exit code 68, `CRATE_LOAD_FAILED`.** A run that hits an unusable
   fixture environment ends with 68 instead of comparing the output against a
   snapshot (see Added). CI scripts that map exit codes should handle it;
@@ -60,16 +84,31 @@ existing setup.
   <dylib_crate>`. Dependency search paths and `--extern` files now come from
   Cargo's `compiler-artifact` messages, which describe every unit under the
   shared, per-unit, and relocated (`build-dir`) layouts alike.
-- **Deterministic `--extern` selection.** When Cargo builds a crate twice — once
-  for the dylib and once, with the `build-override` profile, for a proc macro or
-  build script — fixtures now always receive the copy the dylib links. The
-  choice used to depend on file timestamps and could hand fixtures the other
-  copy, producing "multiple different versions of crate" type mismatches.
-  Remaining ties (for example two semver-incompatible versions) pick the
-  highest version and print a warning naming the alternatives.
+- **Fixtures receive the dylib's copy of a crate built twice.** When Cargo
+  compiles a crate both for the dylib and, as a build-time dependency, for a
+  proc macro or build script, fixtures now always receive the copy the dylib
+  links. The choice used to depend on file timestamps and could hand fixtures
+  the other copy, producing "multiple different versions of crate" type
+  mismatches. The copies are told apart by where Cargo puts them under the
+  explicit host `--target`, so per-package profile overrides (for example
+  `[profile.release.package.<name>] debug = 2`) cannot misdirect the choice.
+- **The dylib is identified by its exact package name.** A package whose
+  source directory or library merely carries the `dylib_crate` name is no
+  longer mistaken for it, and when Cargo reports several matching dylibs
+  the session stops with `DYLIB_NOT_FOUND` listing them instead of taking the
+  last one. The dylib's `--extern` uses its library name, so a package with a
+  `[lib] name` different from the package name works.
+- **The standard-library search path follows the reported host.** The
+  `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
+  `rustc -vV` reports instead of one guessed from the platform lihaaf was
+  compiled for.
 
 ### Added
 
+- **Version selectors in `extern_crates` and `dev_deps`.** `"name@version"`,
+  with a partial version (`MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
+  `MAJOR.MINOR.PATCH-PRE`) matched like a Cargo package id spec, picks one of
+  several versions of a crate in the suite's build graph.
 - **`CRATE_LOAD_FAILED` (exit code 68).** lihaaf supplies every crate a fixture
   can see, so some rustc failures describe the fixture environment rather than
   the code under test. When a fixture's rustc

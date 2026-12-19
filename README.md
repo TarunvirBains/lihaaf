@@ -364,12 +364,18 @@ felt easiest to keep stable and debuggable in day-to-day use:
 
 - **Cargo invocation for the dylib build**:
   `cargo rustc -p <crate> --lib --release --crate-type=dylib
-  --message-format=json-render-diagnostics --target-dir=<lihaaf-build>`
-  with `RUSTFLAGS="-C prefer-dynamic"` when `build_targets` is omitted.
-  With `build_targets = ["tests"]`, lihaaf instead runs `cargo build`
-  against the staged suite workspace described above, still using a
-  dedicated suite target dir. The default path remains byte-stable for
-  adopters that do not opt in.
+  --target <host> --message-format=json-render-diagnostics
+  --target-dir=<lihaaf-build>` with `RUSTFLAGS="-C prefer-dynamic"` and
+  `CARGO_BUILD_BUILD_DIR=<lihaaf-build>/build` when `build_targets` is
+  omitted. With `build_targets = ["tests"]`, lihaaf instead runs
+  `cargo build` against the staged suite workspace described above, with
+  the same target and build directory. The explicit host `--target`
+  makes Cargo compile the crates the dylib links apart from build-time
+  crates (proc macros, build scripts, and their dependencies), so when
+  one crate is compiled for both, fixtures receive the dylib's copy. It
+  also means lihaaf's own builds ignore an adopter's `build.target` and
+  `build.build-dir` settings, apply `RUSTFLAGS` only to target crates,
+  and do not support `-Zbuild-std`.
 
 - **File copy primitive**: `std::fs::copy`. It's plain and predictable:
   POSIX semantics on Linux/macOS, `CopyFileW` on Windows. Reflink is

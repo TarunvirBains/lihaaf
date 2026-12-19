@@ -3,19 +3,30 @@
 //!
 //! ## Implementer choices recorded here
 //!
-//! Three implementation decisions live in this module. Each is explained
-//! inline with its rationale anchored to the checks here.
-//! the choice:
-//!
 //! - **Cargo invocation** (the policy — "implementer chooses the specific
 //!   cargo subcommand"): `cargo rustc -p <crate> --lib --release
-//!   --crate-type=dylib --message-format=json` with
+//!   --crate-type=dylib --target <host> --message-format=json` with
 //!   `RUSTFLAGS="-C prefer-dynamic"`. Validated end-to-end by the
 //!   inventory-on-dylib spike (verdict `GO_NATIVE`; the policy).
 //!   `cargo rustc` is the only subcommand whose `--crate-type=dylib`
 //!   flag overrides the consumer's `[lib]` declaration without
 //!   modifying its `Cargo.toml`. The `prefer-dynamic` flag is required
 //!   for compile-time-link consumers per the spike's findings.
+//!
+//! - **Explicit host target and private build directory**: every suite
+//!   build passes `--target <host triple>` (the host `rustc -vV`
+//!   reports) and pins Cargo's build directory to `<suite target>/build`.
+//!   With `--target`, Cargo compiles the units the dylib links into
+//!   `<triple>/` subdirectories and the build-time units — proc macros,
+//!   build scripts, and their dependencies — outside them, so a
+//!   dependency built twice (once for the dylib, once for a proc macro)
+//!   has one copy on each side and lihaaf can tell them apart by path
+//!   alone. Comparing Cargo's `profile` objects cannot do that reliably:
+//!   per-package profile overrides give both copies profiles that differ
+//!   from the dylib's. Pinning the build directory keeps the layout under
+//!   lihaaf's control even when the adopter configures `build.build-dir`;
+//!   the explicit `--target` likewise overrides an adopter's
+//!   `build.target`. See [`BuildLayout`].
 //!
 //! - **File copy primitive** (the policy — "implementer chooses the file-copy
 //!   primitive"): `std::fs::copy`. POSIX semantics on Linux/macOS,
@@ -46,7 +57,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::config::Suite;
+use crate::config::{CrateSpec, Suite};
 use crate::error::{Error, Outcome};
 use crate::toolchain::Toolchain;
 
@@ -55,9 +66,106 @@ use crate::toolchain::Toolchain;
 pub struct BuildOutput {
     /// The primary dylib reported by Cargo.
     pub cargo_dylib_path: PathBuf,
+    /// The primary dylib's library name in rustc's spelling — the name
+    /// fixtures write (`use consumer::...`) and the name its `--extern`
+    /// carries. It differs from `dylib_crate` when the package renames its
+    /// `[lib]` target or uses `-` in its name.
+    pub dylib_lib_name: String,
     /// The Rust libraries Cargo reported for the same build, including
     /// units that were already fresh.
     pub dependencies: DependencyArtifacts,
+}
+
+/// Which side of the build a compilation unit belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// Compiled for the target: the dylib and every library it links.
+    Target,
+    /// Compiled for the host as a build-time dependency: proc macros,
+    /// build scripts, and their dependencies.
+    Host,
+}
+
+/// Where a suite build puts its compilation units, so a unit's side can be
+/// read off its path.
+///
+/// lihaaf builds every suite with `--target <host triple>` into a target
+/// directory it owns and pins Cargo's build directory to
+/// `<target dir>/build`. Under that shape Cargo places every unit compiled
+/// for the target below `<dir>/<triple>/` (for `<dir>` the target or the
+/// build directory) and every unit compiled for the host — proc macros,
+/// build scripts, and their dependencies — below `<dir>/` but outside
+/// `<triple>/`. This holds for the shared `<profile>/deps/` layout, for
+/// Cargo 1.100's per-unit `<profile>/build/<package>/<hash>/out/` layout,
+/// and for Cargo releases that ignore the build-directory setting (they
+/// keep every unit in the target directory). A file outside both
+/// directories is not a unit of this build.
+#[derive(Debug, Clone)]
+pub struct BuildLayout {
+    target_dir: PathBuf,
+    build_dir: PathBuf,
+    triple: String,
+}
+
+impl BuildLayout {
+    /// The layout of a build into `target_dir` for the host `triple`.
+    pub fn new(target_dir: &Path, triple: &str) -> Self {
+        Self {
+            target_dir: target_dir.to_path_buf(),
+            build_dir: target_dir.join("build"),
+            triple: triple.to_string(),
+        }
+    }
+
+    /// The directory Cargo is told to keep intermediate artifacts in.
+    pub fn build_dir(&self) -> &Path {
+        &self.build_dir
+    }
+
+    /// The host triple passed as `--target`.
+    pub fn triple(&self) -> &str {
+        &self.triple
+    }
+
+    /// The directory roots, each in the form it was configured and,
+    /// when it exists, canonicalized: Cargo reports paths under the
+    /// configured form, while lihaaf canonicalizes the library files it
+    /// records.
+    fn roots(&self) -> LayoutRoots {
+        let mut roots = LayoutRoots::default();
+        for dir in [&self.target_dir, &self.build_dir] {
+            let mut forms = vec![dir.clone()];
+            if let Ok(canonical) = dir.canonicalize()
+                && canonical != *dir
+            {
+                forms.push(canonical);
+            }
+            for form in forms {
+                roots.target.push(form.join(&self.triple));
+                roots.host.push(form);
+            }
+        }
+        roots
+    }
+}
+
+/// Precomputed [`BuildLayout`] roots for classifying many files.
+#[derive(Debug, Default)]
+struct LayoutRoots {
+    target: Vec<PathBuf>,
+    host: Vec<PathBuf>,
+}
+
+impl LayoutRoots {
+    fn side_of(&self, file: &Path) -> Option<Side> {
+        if self.target.iter().any(|root| file.starts_with(root)) {
+            Some(Side::Target)
+        } else if self.host.iter().any(|root| file.starts_with(root)) {
+            Some(Side::Host)
+        } else {
+            None
+        }
+    }
 }
 
 /// The Rust libraries one suite build produced, as Cargo reported them.
@@ -65,12 +173,12 @@ pub struct BuildOutput {
 /// Cargo's artifact layout is not a stable interface. Toolchains before
 /// Rust 1.100 share one `<profile>/deps/` directory across the whole
 /// graph; Cargo 1.100's build-dir layout gives every compilation unit
-/// its own `<profile>/build/<package>/<hash>/out/` directory, and a
-/// configured `build-dir` can move units outside the target directory
-/// altogether. Cargo's `compiler-artifact` messages name the files of
-/// every unit in the graph — fresh units included — so this record is
-/// built from those messages (see [`parse_build_output`]) and works the
-/// same under every layout.
+/// its own `<profile>/build/<package>/<hash>/out/` directory. Cargo's
+/// `compiler-artifact` messages name the files of every unit in the
+/// graph — fresh units included — so this record is built from those
+/// messages (see [`parse_build_output`]) and works the same under every
+/// layout. Each unit's side (target or host) comes from its path under
+/// the [`BuildLayout`].
 ///
 /// Turn the record into per-fixture rustc inputs with
 /// [`Self::fixture_dependencies`].
@@ -90,10 +198,9 @@ pub struct DependencyArtifacts {
     libraries: Vec<LibraryArtifact>,
     /// Library files Cargo reported that lihaaf refused to use.
     rejected: Vec<RejectedArtifact>,
-    /// Cargo's `profile` object for the primary dylib. Dependencies the
-    /// dylib links share it; copies Cargo builds for proc macros and
-    /// build scripts use the `build-override` profile instead.
-    primary_profile: Option<serde_json::Value>,
+    /// The primary dylib's package name and library name, for skipping
+    /// entries that name the dylib crate itself.
+    primary_names: Vec<String>,
 }
 
 /// One linkable library unit (rlib, Rust dylib, or proc macro).
@@ -103,11 +210,32 @@ struct LibraryArtifact {
     crate_name: String,
     /// Cargo package id, when Cargo reported one.
     package_id: Option<String>,
-    /// Cargo's `profile` object for the unit.
-    profile: Option<serde_json::Value>,
+    /// Whether the unit was compiled for the target or for the host.
+    side: Side,
+    /// True for a proc-macro crate. Proc macros only exist on the host
+    /// side; every other library is usable by fixtures only on the target
+    /// side.
+    is_proc_macro: bool,
     /// The file `--extern` points at: the unit's `.rlib` when it has
     /// one, otherwise its proc-macro or Rust dylib file.
     path: PathBuf,
+}
+
+impl LibraryArtifact {
+    /// Whether a fixture may receive this library as an `--extern`: proc
+    /// macros (compiled for the host by definition) and libraries
+    /// compiled for the target. A host-side rlib is a build-time
+    /// dependency the dylib does not link.
+    fn usable_by_fixtures(&self) -> bool {
+        self.is_proc_macro || self.side == Side::Target
+    }
+
+    /// `(name, version)` from the package id, when it parses.
+    fn package(&self) -> Option<(&str, &str)> {
+        self.package_id
+            .as_deref()
+            .and_then(package_name_and_version)
+    }
 }
 
 /// A library file Cargo reported that lihaaf did not record, kept so
@@ -169,24 +297,23 @@ pub struct FixtureDependencies {
 pub struct ResolvedDependencies {
     /// What each fixture's rustc invocation receives.
     pub fixture: FixtureDependencies,
-    /// Human-readable warnings (ambiguous crate names, artifacts lihaaf
-    /// refused to use). The session prints each one; none of them stops
-    /// the run.
+    /// Human-readable warnings (artifacts lihaaf refused to use). The
+    /// session prints each one; none of them stops the run.
     pub warnings: Vec<String>,
 }
 
-/// Outcome of matching one requested crate name against the graph.
-enum Selection<'a> {
-    /// Exactly one library fits.
-    Unique(&'a LibraryArtifact),
-    /// Several libraries share the name and the profile rule could not
-    /// separate them; `chosen` is the deterministic pick.
-    Ambiguous {
-        chosen: &'a LibraryArtifact,
-        others: Vec<&'a LibraryArtifact>,
-    },
-    /// No library carries the name.
-    Missing,
+/// Why one requested crate did not resolve to exactly one library.
+enum SelectionError<'a> {
+    /// No library usable by fixtures carries the name. `host_only` lists
+    /// host-side libraries that do: built-time dependencies the dylib
+    /// does not link.
+    Missing { host_only: Vec<&'a LibraryArtifact> },
+    /// Several distinct libraries carry the name and the entry names no
+    /// version (or a version several of them match).
+    Ambiguous(Vec<&'a LibraryArtifact>),
+    /// Libraries carry the name, but none has the version the entry
+    /// names.
+    NoVersionMatch(Vec<&'a LibraryArtifact>),
 }
 
 impl DependencyArtifacts {
@@ -197,7 +324,7 @@ impl DependencyArtifacts {
     /// and `proc-macro` crate types. Build scripts, binaries, `.rmeta`
     /// files, and `cdylib` / `staticlib` outputs carry no metadata a
     /// fixture could link against and are skipped.
-    fn record_unit(&mut self, artifact: CompilerArtifact) {
+    fn record_unit(&mut self, artifact: CompilerArtifact, roots: &LayoutRoots) {
         let target = &artifact.target;
         let crate_types = if target.crate_types.is_empty() {
             &target.kind
@@ -214,6 +341,7 @@ impl DependencyArtifacts {
         let crate_name = target.name.replace('-', "_");
         let mut rlib = None;
         let mut dynamic = None;
+        let mut side = None;
         for file in &artifact.filenames {
             let Some(ext) = file.extension().and_then(|ext| ext.to_str()) else {
                 continue;
@@ -227,8 +355,17 @@ impl DependencyArtifacts {
             } else {
                 continue;
             };
-            let path = match validate_library_file(file) {
-                Ok(path) => path,
+            let classified = validate_library_file(file).and_then(|path| {
+                roots
+                    .side_of(&path)
+                    .map(|file_side| (path, file_side))
+                    .ok_or_else(|| {
+                        "it is outside the target and build directories lihaaf gave Cargo"
+                            .to_string()
+                    })
+            });
+            let (path, file_side) = match classified {
+                Ok(classified) => classified,
                 Err(reason) => {
                     self.rejected.push(RejectedArtifact {
                         crate_name: crate_name.clone(),
@@ -238,7 +375,8 @@ impl DependencyArtifacts {
                     continue;
                 }
             };
-            if let Some(dir) = file.parent() {
+            side = Some(file_side);
+            if let Some(dir) = path.parent() {
                 self.search_dirs.insert(dir.to_path_buf());
                 if kind == LibraryFile::RustDylib {
                     self.loader_dirs.insert(dir.to_path_buf());
@@ -249,11 +387,12 @@ impl DependencyArtifacts {
                 LibraryFile::ProcMacro | LibraryFile::RustDylib => dynamic = Some(path),
             }
         }
-        if let Some(path) = rlib.or(dynamic) {
+        if let (Some(path), Some(side)) = (rlib.or(dynamic), side) {
             self.libraries.push(LibraryArtifact {
                 crate_name,
                 package_id: artifact.package_id,
-                profile: artifact.profile,
+                side,
+                is_proc_macro,
                 path,
             });
         }
@@ -263,29 +402,31 @@ impl DependencyArtifacts {
     /// build graph and write the search-path argument file to
     /// `args_file`.
     ///
-    /// Resolution is deterministic and never depends on file timestamps:
+    /// Resolution is deterministic and depends only on the graph:
     ///
-    /// 1. A crate name with one library in the graph resolves to it.
-    /// 2. When several libraries share the name — typically the same
-    ///    package built twice, once for the dylib and once (with the
-    ///    `build-override` profile) for a proc macro or build script —
-    ///    the library built with the primary dylib's profile wins, because
-    ///    that is the copy the dylib links. Handing a fixture the other
-    ///    copy makes every type that crosses into the dylib a mismatch.
-    /// 3. If that still leaves several (for example two semver-incompatible
-    ///    versions), the highest version wins, then the lexicographically
-    ///    greatest package id and path. The choice is reported as a
-    ///    warning because lihaaf cannot tell which copy the fixtures mean.
+    /// 1. An entry matches the libraries whose name equals it (`-` and `_`
+    ///    are interchangeable) and that fixtures can use: proc macros, and
+    ///    libraries compiled for the target. A library compiled only for
+    ///    the host is a build-time dependency of a proc macro or build
+    ///    script that the dylib does not link, so it never matches.
+    /// 2. `name@version` keeps only the libraries whose package version
+    ///    matches the partial version.
+    /// 3. Exactly one library must remain. Several distinct libraries
+    ///    (for example two semver-incompatible versions of one crate) are
+    ///    `CONFIG_INVALID`, listing the versions so the entry can name
+    ///    one; lihaaf never guesses.
     ///
     /// Entries naming the dylib crate are skipped (the managed dylib is
-    /// always passed), and duplicate entries collapse to one `--extern`.
+    /// always passed), and entries resolving to the same library collapse
+    /// to one `--extern`.
     ///
     /// # Errors
     ///
-    /// - [`Outcome::ConfigInvalid`] when an entry names no library in the
-    ///   graph. Proceeding would make every fixture that uses the crate
-    ///   fail with a crate-resolution error that `--bless` could record
-    ///   as a snapshot.
+    /// - [`Outcome::ConfigInvalid`] when an entry resolves to no library,
+    ///   to several, or names a version the graph does not hold.
+    ///   Proceeding would make every fixture that uses the crate fail
+    ///   with crate-resolution or type errors that `--bless` could record
+    ///   as snapshots.
     /// - [`Error::Io`] when the argument file cannot be written or a
     ///   directory path cannot be represented in it (non-UTF-8, or
     ///   containing a line break).
@@ -295,7 +436,7 @@ impl DependencyArtifacts {
         suite: &Suite,
         args_file: &Path,
     ) -> Result<ResolvedDependencies, Error> {
-        let mut warnings: Vec<String> = self
+        let warnings: Vec<String> = self
             .rejected
             .iter()
             .map(|r| {
@@ -309,41 +450,50 @@ impl DependencyArtifacts {
             })
             .collect();
 
-        let dylib_name = dylib_crate.replace('-', "_");
         let requests = suite
             .extern_crates
             .iter()
             .skip(1)
-            .map(|name| ("extern_crates", name))
-            .chain(suite.dev_deps.iter().map(|name| ("dev_deps", name)));
-        let mut seen = BTreeSet::new();
-        let mut externs = Vec::new();
-        for (key, requested) in requests {
-            let crate_name = requested.replace('-', "_");
-            if crate_name == dylib_name || !seen.insert(crate_name.clone()) {
+            .map(|entry| ("extern_crates", entry))
+            .chain(suite.dev_deps.iter().map(|entry| ("dev_deps", entry)));
+        let mut externs: Vec<ResolvedExtern> = Vec::new();
+        for (key, entry) in requests {
+            let spec = CrateSpec::parse(entry).map_err(|reason| {
+                config_invalid(format!(
+                    "suite \"{}\": {key} entry \"{entry}\" is not a crate name with an optional \
+                     `@<version>`: {reason}.",
+                    suite.name
+                ))
+            })?;
+            let crate_name = spec.crate_name();
+            if self.primary_names.contains(&crate_name)
+                || crate_name == dylib_crate.replace('-', "_")
+            {
                 continue;
             }
-            let chosen = match self.select_library(&crate_name) {
-                Selection::Unique(library) => library,
-                Selection::Ambiguous { chosen, others } => {
-                    warnings.push(ambiguity_warning(
-                        &suite.name,
-                        key,
-                        requested,
-                        dylib_crate,
-                        chosen,
-                        &others,
-                    ));
-                    chosen
+            let chosen = self.select_library(&spec).map_err(|error| {
+                self.selection_error(suite, key, entry, dylib_crate, &spec, error)
+            })?;
+            match externs.iter().find(|e| e.name == crate_name) {
+                Some(existing) if existing.path == chosen.path => {}
+                Some(existing) => {
+                    return Err(config_invalid(format!(
+                        "suite \"{suite_name}\": {key} entry \"{entry}\" resolves to {chosen}, but \
+                         another entry already passes {existing} as `{crate_name}`.\n\
+                         Why this matters: a fixture sees one crate per name; passing two \
+                         libraries as `--extern {crate_name}` would make rustc pick one \
+                         arbitrarily.\n\
+                         Fix: keep one entry for `{crate_name}`.",
+                        suite_name = suite.name,
+                        chosen = describe_library(chosen),
+                        existing = existing.path.display(),
+                    )));
                 }
-                Selection::Missing => {
-                    return Err(self.missing_extern_error(suite, key, requested, dylib_crate));
-                }
-            };
-            externs.push(ResolvedExtern {
-                name: crate_name,
-                path: chosen.path.clone(),
-            });
+                None => externs.push(ResolvedExtern {
+                    name: crate_name,
+                    path: chosen.path.clone(),
+                }),
+            }
         }
 
         let search_path_args_file = if self.search_dirs.is_empty() {
@@ -364,54 +514,138 @@ impl DependencyArtifacts {
     }
 
     /// Apply the selection rules documented on
-    /// [`Self::fixture_dependencies`] to one crate name.
-    fn select_library(&self, crate_name: &str) -> Selection<'_> {
-        let candidates: Vec<&LibraryArtifact> = self
+    /// [`Self::fixture_dependencies`] to one entry.
+    fn select_library(&self, spec: &CrateSpec) -> Result<&LibraryArtifact, SelectionError<'_>> {
+        let crate_name = spec.crate_name();
+        let named: Vec<&LibraryArtifact> = self
             .libraries
             .iter()
             .filter(|library| library.crate_name == crate_name)
             .collect();
-        match candidates.len() {
-            0 => return Selection::Missing,
-            1 => return Selection::Unique(candidates[0]),
-            _ => {}
-        }
-
-        let same_profile: Vec<&LibraryArtifact> = candidates
+        let usable: Vec<&LibraryArtifact> = named
             .iter()
             .copied()
-            .filter(|library| library.profile.is_some() && library.profile == self.primary_profile)
+            .filter(|library| library.usable_by_fixtures())
             .collect();
-        let mut pool = if same_profile.is_empty() {
-            candidates
-        } else {
-            same_profile
-        };
-        if pool.len() == 1 {
-            return Selection::Unique(pool[0]);
+        if usable.is_empty() {
+            return Err(SelectionError::Missing { host_only: named });
         }
-
-        pool.sort_by(|a, b| selection_key(a).cmp(&selection_key(b)));
-        let Some(chosen) = pool.pop() else {
-            return Selection::Missing;
+        let mut matching: Vec<&LibraryArtifact> = match &spec.version {
+            Some(selector) => usable
+                .iter()
+                .copied()
+                .filter(|library| {
+                    library
+                        .package()
+                        .is_some_and(|(_, version)| selector.matches(version))
+                })
+                .collect(),
+            None => usable.clone(),
         };
-        // Report the runners-up from the closest to the farthest.
-        pool.reverse();
-        Selection::Ambiguous {
-            chosen,
-            others: pool,
+        // One unit reported twice (identical package and file) is one
+        // library.
+        matching.dedup_by(|a, b| a.path == b.path && a.package_id == b.package_id);
+        match matching.len() {
+            1 => Ok(matching[0]),
+            0 => Err(SelectionError::NoVersionMatch(usable)),
+            _ => Err(SelectionError::Ambiguous(matching)),
         }
     }
 
-    /// Build the `CONFIG_INVALID` error for an entry with no library.
-    fn missing_extern_error(
+    /// Build the `CONFIG_INVALID` error for an entry that did not resolve
+    /// to exactly one library.
+    fn selection_error(
+        &self,
+        suite: &Suite,
+        key: &str,
+        entry: &str,
+        dylib_crate: &str,
+        spec: &CrateSpec,
+        error: SelectionError<'_>,
+    ) -> Error {
+        let suite_name = &suite.name;
+        let crate_name = spec.crate_name();
+        let why = format!(
+            "Why this matters: lihaaf passes every extern_crates / dev_deps entry to each fixture \
+             as an `--extern` flag. Without exactly one library to point at, fixtures that use \
+             `{crate_name}` would fail with crate-resolution or type errors instead of exercising \
+             `{dylib_crate}`, and `--bless` would record those errors as snapshots."
+        );
+        let mut message = match error {
+            SelectionError::Missing { host_only } if !host_only.is_empty() => format!(
+                "suite \"{suite_name}\": {key} entry \"{entry}\" names a crate Cargo built only \
+                 for the host, as a build-time dependency of a proc macro or build script \
+                 ({libraries}); `{dylib_crate}` does not link it, so there is no build of it \
+                 fixtures could use.\n{why}\n\
+                 Fix: make `{name}` a dependency of `{dylib_crate}`, or remove the entry.",
+                libraries = host_only
+                    .iter()
+                    .map(|library| describe_library(library))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                name = spec.name,
+            ),
+            SelectionError::Missing { .. } => {
+                self.missing_message(suite, key, entry, dylib_crate, &why)
+            }
+            SelectionError::Ambiguous(libraries) => format!(
+                "suite \"{suite_name}\": {key} entry \"{entry}\" matches {count} different \
+                 libraries in the dependency graph Cargo built for `{dylib_crate}`: \
+                 {libraries}.\n{why}\n\
+                 Fix: name the version you mean, for example {examples}.",
+                count = libraries.len(),
+                libraries = libraries
+                    .iter()
+                    .map(|library| describe_library(library))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                examples = version_examples(&spec.name, &libraries),
+            ),
+            SelectionError::NoVersionMatch(libraries) => format!(
+                "suite \"{suite_name}\": {key} entry \"{entry}\" names version {version}, but the \
+                 dependency graph Cargo built for `{dylib_crate}` holds only {libraries}.\n{why}\n\
+                 Fix: name one of those versions, for example {examples}.",
+                version = spec
+                    .version
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                libraries = libraries
+                    .iter()
+                    .map(|library| describe_library(library))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                examples = version_examples(&spec.name, &libraries),
+            ),
+        };
+
+        // `write!` into a `String` cannot fail (`fmt::Write for String` is
+        // infallible), so the `fmt::Result`s below are discarded.
+        for rejected in self.rejected.iter().filter(|r| r.crate_name == crate_name) {
+            let _ = write!(
+                message,
+                "\nNote: Cargo reported {} for `{crate_name}`, but lihaaf could not use it: {}.",
+                rejected.path.display(),
+                rejected.reason
+            );
+        }
+        config_invalid(message)
+    }
+
+    /// Message for an entry no library carries.
+    fn missing_message(
         &self,
         suite: &Suite,
         key: &str,
         requested: &str,
         dylib_crate: &str,
-    ) -> Error {
-        let crate_name = requested.replace('-', "_");
+        why: &str,
+    ) -> String {
+        let crate_name = requested
+            .split('@')
+            .next()
+            .unwrap_or(requested)
+            .replace('-', "_");
         let fix = if key == "extern_crates" {
             format!(
                 "Fix: make `{requested}` a dependency of `{dylib_crate}`, or remove the entry. \
@@ -431,25 +665,12 @@ impl DependencyArtifacts {
         };
         let mut message = format!(
             "suite \"{suite_name}\": {key} entry \"{requested}\" matches no library in the \
-             dependency graph Cargo built for `{dylib_crate}`.\n\
-             Why this matters: lihaaf passes every extern_crates / dev_deps entry to each fixture \
-             as an `--extern` flag. Without a library to point at, fixtures that use \
-             `{crate_name}` would fail with crate-resolution errors instead of exercising \
-             `{dylib_crate}`, and `--bless` would record those errors as snapshots.\n\
-             {fix}",
+             dependency graph Cargo built for `{dylib_crate}`.\n{why}\n{fix}",
             suite_name = suite.name,
         );
-
-        // `write!` into a `String` cannot fail (`fmt::Write for String` is
-        // infallible), so the `fmt::Result`s below are discarded.
         let mut hinted = BTreeSet::new();
         for library in &self.libraries {
-            let Some(package) = library
-                .package_id
-                .as_deref()
-                .and_then(package_name_and_version)
-                .map(|(name, _)| name)
-            else {
+            let Some((package, _)) = library.package() else {
                 continue;
             };
             if package.replace('-', "_") == crate_name
@@ -463,16 +684,52 @@ impl DependencyArtifacts {
                 );
             }
         }
-        for rejected in self.rejected.iter().filter(|r| r.crate_name == crate_name) {
-            let _ = write!(
-                message,
-                "\nNote: Cargo reported {} for `{crate_name}`, but lihaaf could not use it: {}.",
-                rejected.path.display(),
-                rejected.reason
-            );
-        }
-        Error::Session(Outcome::ConfigInvalid { message })
+        message
     }
+}
+
+/// `"name@x.y", "name@z.w"` — one example selector per listed library,
+/// at the precision that tells them apart.
+fn version_examples(name: &str, libraries: &[&LibraryArtifact]) -> String {
+    let versions: Vec<&str> = libraries
+        .iter()
+        .filter_map(|library| library.package().map(|(_, version)| version))
+        .collect();
+    if versions.is_empty() {
+        return format!("\"{name}@<version>\"");
+    }
+    let mut examples: Vec<String> = Vec::new();
+    for version in &versions {
+        let core = version.split(['-', '+']).next().unwrap_or(version);
+        let parts: Vec<&str> = core.split('.').collect();
+        // The shortest prefix (MAJOR, then MAJOR.MINOR, ...) that no other
+        // listed version shares.
+        let mut chosen = (*version).to_string();
+        for len in 1..=parts.len() {
+            let prefix = parts[..len].join(".");
+            let unique = versions
+                .iter()
+                .filter(|other| other != &version)
+                .all(|other| {
+                    let other_core = other.split(['-', '+']).next().unwrap_or(other);
+                    let other_parts: Vec<&str> = other_core.split('.').collect();
+                    other_parts.len() < len || other_parts[..len].join(".") != prefix
+                });
+            if unique && !version.contains('-') {
+                chosen = prefix;
+                break;
+            }
+        }
+        let example = format!("\"{name}@{chosen}\"");
+        if !examples.contains(&example) {
+            examples.push(example);
+        }
+    }
+    examples.join(" or ")
+}
+
+fn config_invalid(message: String) -> Error {
+    Error::Session(Outcome::ConfigInvalid { message })
 }
 
 /// Accept a Cargo-reported library file only when it is a regular file
@@ -494,63 +751,13 @@ fn validate_library_file(file: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("it cannot be canonicalized ({e})"))
 }
 
-/// Sort key for the last selection step: version, then package id, then
-/// path. Larger sorts later; the largest wins.
-fn selection_key(library: &LibraryArtifact) -> (Option<VersionKey>, Option<&str>, &Path) {
-    let version = library
-        .package_id
-        .as_deref()
-        .and_then(package_name_and_version)
-        .and_then(|(_, version)| version_key(version));
-    (
-        version,
-        library.package_id.as_deref(),
-        library.path.as_path(),
-    )
-}
-
-/// Render the warning for an ambiguous crate name.
-fn ambiguity_warning(
-    suite: &str,
-    key: &str,
-    requested: &str,
-    dylib_crate: &str,
-    chosen: &LibraryArtifact,
-    others: &[&LibraryArtifact],
-) -> String {
-    let mut warning = format!(
-        "suite \"{suite}\": {key} entry \"{requested}\" matches {} libraries in the dependency \
-         graph Cargo built for `{dylib_crate}`; passing {}",
-        others.len() + 1,
-        describe_library(chosen)
-    );
-    // `write!` into a `String` cannot fail, so the results are discarded.
-    for other in others {
-        let _ = write!(warning, "; not passing {}", describe_library(other));
-    }
-    let _ = write!(
-        warning,
-        ". lihaaf cannot tell which copy fixtures mean, so values of this crate that cross into \
-         `{dylib_crate}` may not type-check."
-    );
-    warning
-}
-
 /// `name@version (path)` when the package id parses, else `path`.
 fn describe_library(library: &LibraryArtifact) -> String {
-    match library
-        .package_id
-        .as_deref()
-        .and_then(package_name_and_version)
-    {
+    match library.package() {
         Some((name, version)) => format!("{name}@{version} ({})", library.path.display()),
         None => library.path.display().to_string(),
     }
 }
-
-/// `(major, minor, patch, is_release)` — a release sorts above any
-/// pre-release of the same version, as in semver precedence.
-type VersionKey = (u64, u64, u64, bool);
 
 /// Split a Cargo package id into package name and version.
 ///
@@ -569,23 +776,6 @@ fn package_name_and_version(package_id: &str) -> Option<(&str, &str)> {
     }
     let mut parts = package_id.split_whitespace();
     Some((parts.next()?, parts.next()?))
-}
-
-/// Parse `MAJOR.MINOR.PATCH[-PRE][+BUILD]` into a [`VersionKey`].
-fn version_key(version: &str) -> Option<VersionKey> {
-    let core = version.split('+').next()?;
-    let (core, is_release) = match core.split_once('-') {
-        Some((core, _pre)) => (core, false),
-        None => (core, true),
-    };
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let major = parts.next()??;
-    let minor = parts.next()??;
-    let patch = parts.next()??;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, is_release))
 }
 
 /// Write the rustc argument file holding one `-L dependency=<dir>` pair
@@ -643,9 +833,36 @@ pub struct BuildParams<'a> {
     /// Where to put the lihaaf-private target directory. Caller chooses;
     /// session uses `<workspace_target>/lihaaf-build`.
     pub target_dir: &'a Path,
-    /// Captured rustc identity, for the diagnostic if cargo can't find
-    /// rustc.
+    /// Captured rustc identity: its host triple is the `--target` of the
+    /// build.
     pub toolchain: &'a Toolchain,
+}
+
+/// `RUSTFLAGS` for a suite build: the caller's value plus
+/// `-C prefer-dynamic`.
+///
+/// With an explicit `--target`, Cargo applies `RUSTFLAGS` only to units
+/// compiled for the target; proc macros and build scripts are built
+/// without it.
+pub(crate) fn suite_rustflags() -> String {
+    let prior = std::env::var("RUSTFLAGS").unwrap_or_default();
+    if prior.is_empty() {
+        "-C prefer-dynamic".to_string()
+    } else {
+        format!("{prior} -C prefer-dynamic")
+    }
+}
+
+/// Point `cmd` (a Cargo build command) at `layout`: the host triple as
+/// `--target` and the pinned build directory. Returns the matching
+/// fragments for the copy-pasteable invocation line.
+pub(crate) fn apply_layout(cmd: &mut Command, layout: &BuildLayout) -> (String, String) {
+    cmd.arg("--target").arg(layout.triple());
+    cmd.env("CARGO_BUILD_BUILD_DIR", layout.build_dir());
+    (
+        format!("CARGO_BUILD_BUILD_DIR={:?}", layout.build_dir()),
+        format!("--target {}", layout.triple()),
+    )
 }
 
 /// Build the consumer crate as a release-mode dylib.
@@ -661,6 +878,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
             Some(params.target_dir.to_path_buf()),
         )
     })?;
+    let layout = BuildLayout::new(params.target_dir, &params.toolchain.host);
 
     // Compose the cargo invocation. `cargo rustc` is the subcommand
     // because it's the only one whose `--crate-type=dylib` overrides
@@ -678,6 +896,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         .arg(params.manifest_path)
         .arg("--target-dir")
         .arg(params.target_dir);
+    let (build_dir_env, target_arg) = apply_layout(&mut cmd, &layout);
 
     for f in params.features {
         cmd.arg("--features").arg(f);
@@ -687,21 +906,17 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     // (per the spike's findings). RUSTFLAGS is part of cargo's
     // fingerprint hash; a dedicated target dir avoids thrashing the
     // adopter's normal `cargo build` cache.
-    let prior_rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let new_rustflags = if prior_rustflags.is_empty() {
-        "-C prefer-dynamic".to_string()
-    } else {
-        format!("{prior_rustflags} -C prefer-dynamic")
-    };
-    cmd.env("RUSTFLAGS", &new_rustflags);
+    let rustflags = suite_rustflags();
+    cmd.env("RUSTFLAGS", &rustflags);
 
     // Format the invocation for diagnostics. The Command's
-    // shape (program + args + RUSTFLAGS env) is mirrored so the adopter
+    // shape (program + args + env) is mirrored so the adopter
     // can paste it into a shell verbatim.
     let invocation = format!(
-        "RUSTFLAGS={:?} cargo rustc -p {} --lib --release --crate-type=dylib \
-         --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?}{}",
-        new_rustflags,
+        "RUSTFLAGS={:?} {build_dir_env} cargo rustc -p {} --lib --release --crate-type=dylib \
+         --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
+         {target_arg}{}",
+        rustflags,
         params.crate_name,
         params.manifest_path,
         params.target_dir,
@@ -724,11 +939,11 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         }));
     }
 
-    let _ = params.toolchain;
     parse_build_output(
         &String::from_utf8_lossy(&output.stdout),
         params.crate_name,
         invocation,
+        &layout,
     )
 }
 
@@ -742,11 +957,6 @@ struct CompilerArtifact {
     #[serde(default)]
     package_id: Option<String>,
     target: ArtifactTarget,
-    /// Kept as an opaque value: the field set (and the type of
-    /// `debuginfo`) varies across Cargo releases, and lihaaf only ever
-    /// compares two profiles for equality.
-    #[serde(default)]
-    profile: Option<serde_json::Value>,
     filenames: Vec<PathBuf>,
 }
 
@@ -764,22 +974,28 @@ struct ArtifactTarget {
 /// other library in the graph.
 ///
 /// Used by both the default dylib build and the staged suite-workspace
-/// build. The last matching primary message wins. Messages for fresh
-/// units are recorded like any other: rustc still needs those libraries.
-/// The primary's own directory joins the search paths, which keeps
-/// parity with the shared `deps/` layout (where the dylib sat beside its
-/// dependencies) for dependencies that link the dylib crate in turn.
+/// build. The primary is the one target-side `compiler-artifact` message
+/// whose package name equals `crate_name` exactly and whose crate types
+/// include `dylib`. Messages for fresh units are recorded like any other:
+/// rustc still needs those libraries. The primary's own directory joins
+/// the search paths, which keeps parity with the shared `deps/` layout
+/// (where the dylib sat beside its dependencies) for dependencies that
+/// link the dylib crate in turn.
 ///
 /// # Errors
 ///
-/// [`Outcome::DylibNotFound`] when no `compiler-artifact` message names a
-/// `dylib` artifact for `crate_name`.
+/// - [`Outcome::DylibNotFound`] when no target-side message names a
+///   `dylib` artifact of package `crate_name`.
+/// - [`Outcome::DylibAmbiguous`] when several do: lihaaf cannot tell
+///   which one fixtures should link.
 pub fn parse_build_output(
     stdout: &str,
     crate_name: &str,
     invocation: String,
+    layout: &BuildLayout,
 ) -> Result<BuildOutput, Error> {
-    let mut primary: Option<(PathBuf, CompilerArtifact)> = None;
+    let roots = layout.roots();
+    let mut primaries: Vec<(PathBuf, CompilerArtifact)> = Vec::new();
     let mut dependencies = DependencyArtifacts::default();
     for line in stdout.lines() {
         let Ok(artifact) = serde_json::from_str::<CompilerArtifact>(line) else {
@@ -788,20 +1004,37 @@ pub fn parse_build_output(
         if artifact.reason != "compiler-artifact" {
             continue;
         }
-        if artifact_matches_crate(&artifact, crate_name) && artifact_is_dylib(&artifact.target) {
-            let dylib = artifact.filenames.iter().find(|path| {
-                path.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| dylib_extensions().contains(&ext))
-            });
-            if let Some(path) = dylib.cloned() {
-                primary = Some((path, artifact));
+        if artifact_is_package(&artifact, crate_name)
+            && artifact_is_dylib(&artifact.target)
+            && let Some(path) = artifact
+                .filenames
+                .iter()
+                .find(|path| {
+                    path.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| dylib_extensions().contains(&ext))
+                })
+                .cloned()
+        {
+            // A host-side build of the dylib package (a build script or
+            // proc macro depending on it) is not what fixtures link; it
+            // is recorded like any other unit.
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if roots.side_of(&canonical) == Some(Side::Target) {
+                primaries.push((canonical, artifact));
+                continue;
             }
-            continue;
         }
-        dependencies.record_unit(artifact);
+        dependencies.record_unit(artifact, &roots);
     }
-    let Some((cargo_dylib_path, primary)) = primary else {
+    if primaries.len() > 1 {
+        return Err(Error::Session(Outcome::DylibAmbiguous {
+            invocation,
+            crate_name: crate_name.to_string(),
+            artifacts: primaries.into_iter().map(|(path, _)| path).collect(),
+        }));
+    }
+    let Some((cargo_dylib_path, primary)) = primaries.pop() else {
         return Err(Error::Session(Outcome::DylibNotFound {
             invocation,
             crate_name: crate_name.to_string(),
@@ -812,19 +1045,25 @@ pub fn parse_build_output(
             dependencies.search_dirs.insert(dir.to_path_buf());
         }
     }
-    dependencies.primary_profile = primary.profile;
+    let dylib_lib_name = primary.target.name.replace('-', "_");
+    dependencies.primary_names = vec![dylib_lib_name.clone(), crate_name.replace('-', "_")];
     Ok(BuildOutput {
         cargo_dylib_path,
+        dylib_lib_name,
         dependencies,
     })
 }
 
-fn artifact_matches_crate(artifact: &CompilerArtifact, crate_name: &str) -> bool {
-    if let Some(package_id) = artifact.package_id.as_deref() {
-        return package_id_matches_crate(package_id, crate_name);
+/// True when `artifact` belongs to the package named exactly
+/// `package_name`. Without a package id (synthetic message streams only;
+/// Cargo always reports one), the library target name stands in.
+fn artifact_is_package(artifact: &CompilerArtifact, package_name: &str) -> bool {
+    match artifact.package_id.as_deref() {
+        Some(package_id) => {
+            package_name_and_version(package_id).is_some_and(|(name, _)| name == package_name)
+        }
+        None => artifact.target.name == package_name.replace('-', "_"),
     }
-
-    artifact.target.name == crate_name
 }
 
 fn artifact_is_dylib(target: &ArtifactTarget) -> bool {
@@ -833,30 +1072,6 @@ fn artifact_is_dylib(target: &ArtifactTarget) -> bool {
     }
 
     target.kind.iter().any(|k| k == "dylib")
-}
-
-fn package_id_matches_crate(package_id: &str, crate_name: &str) -> bool {
-    let Some((source, suffix)) = package_id.rsplit_once('#') else {
-        return false;
-    };
-    if package_fragment_matches_crate(suffix, crate_name) {
-        return true;
-    }
-
-    let source_tail = source
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    package_fragment_matches_crate(source_tail, crate_name)
-}
-
-fn package_fragment_matches_crate(fragment: &str, crate_name: &str) -> bool {
-    fragment == crate_name
-        || fragment.replace('-', "_") == crate_name
-        || fragment
-            .strip_prefix(crate_name)
-            .is_some_and(|rest| rest.starts_with('@'))
 }
 
 /// Per-platform dynamic library extensions (no leading dot).
@@ -1016,47 +1231,30 @@ pub fn build_dir_for_suite(workspace_target: &Path, suite_name: &str) -> PathBuf
     }
 }
 
-/// True when the build params look usable. Cheap pre-flight check.
-#[allow(dead_code)]
-pub fn validate_params(_params: &BuildParams<'_>, _suite: &Suite) -> Result<(), Error> {
-    // Reserved for future invariants (e.g., dylib_crate is in the
-    // workspace's metadata). v0.1 leaves this as a no-op; cargo itself
-    // rejects unknown -p targets clearly.
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    /// `profile` as Cargo reports it for units of a `--release` build that
-    /// the dylib links.
-    fn release_profile() -> serde_json::Value {
-        json!({"opt_level": "3", "debuginfo": 0, "debug_assertions": false,
-               "overflow_checks": false, "test": false})
-    }
+    /// The host triple the synthetic layouts below use.
+    const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 
-    /// `profile` for the copies Cargo builds for proc macros and build
-    /// scripts (`build-override`, opt-level 0 by default).
-    fn build_override_profile() -> serde_json::Value {
-        json!({"opt_level": "0", "debuginfo": 0, "debug_assertions": false,
-               "overflow_checks": false, "test": false})
-    }
-
-    /// One `compiler-artifact` line in Cargo's shape.
+    /// One `compiler-artifact` line in Cargo's shape. Cargo also reports
+    /// a `profile` object; lihaaf ignores it, so the lines carry one that
+    /// would be misleading if it were read (every unit claims the
+    /// dylib's profile).
     fn artifact_line(
         package_id: &str,
         name: &str,
         crate_types: &[&str],
-        profile: serde_json::Value,
         files: &[PathBuf],
     ) -> String {
         json!({
             "reason": "compiler-artifact",
             "package_id": package_id,
             "target": {"kind": crate_types, "crate_types": crate_types, "name": name},
-            "profile": profile,
+            "profile": {"opt_level": "3", "debuginfo": 0, "debug_assertions": false,
+                        "overflow_checks": false, "test": false},
             "features": [],
             "filenames": files,
             "executable": null,
@@ -1106,10 +1304,13 @@ mod tests {
         }
     }
 
+    /// Where a unit of the probe graph lands, given its side and package.
+    type UnitDir<'a> = &'a dyn Fn(Side, &str, &str) -> PathBuf;
+
     /// Files of the probe graph `consumer` (dylib) → `leaf` (lib) +
     /// `macros` (proc-macro) → `leaf`, which is the shape that makes
-    /// Cargo build `leaf` twice: once for the dylib and once, with the
-    /// `build-override` profile, for the proc macro.
+    /// Cargo build `leaf` twice: once for the dylib (target side) and once
+    /// for the proc macro (host side).
     struct ProbeGraph {
         stream: String,
         target_leaf: PathBuf,
@@ -1118,53 +1319,49 @@ mod tests {
         primary: PathBuf,
     }
 
-    /// Lay the probe graph out the way a given Cargo release does.
-    /// `unit_dir(package, hash)` names the directory a unit's outputs
-    /// land in.
-    fn probe_graph(root: &Path, unit_dir: impl Fn(&str, &str) -> PathBuf) -> ProbeGraph {
+    /// Lay the probe graph out the way a given Cargo release does under
+    /// `layout`. The host copy of `leaf` is reported first, is newer, and
+    /// its path sorts after the target copy's: no message-order, mtime,
+    /// or path rule may pick it.
+    fn probe_graph(layout: &BuildLayout, unit_dir: UnitDir<'_>) -> ProbeGraph {
         let ext = dylib_extensions()[0];
-        // Hashes chosen so the host copy's path sorts AFTER the target
-        // copy's: a path-order tie-break would pick the wrong copy.
         let (target_hash, host_hash) = ("62a5dd789d0d96db", "d045c74b1e14c48f");
-        let leaf_files = |hash: &str| {
-            let dir = unit_dir("leaf", hash);
+        let leaf_files = |side: Side, hash: &str| {
+            let dir = unit_dir(side, "leaf", hash);
             vec![
                 touch(dir.join(format!("libleaf-{hash}.rlib"))),
                 touch(dir.join(format!("libleaf-{hash}.rmeta"))),
             ]
         };
-        let host_files = leaf_files(host_hash);
-        let target_files = leaf_files(target_hash);
-        // The host copy is also NEWER: an mtime rule would pick it too.
+        let host_files = leaf_files(Side::Host, host_hash);
+        let target_files = leaf_files(Side::Target, target_hash);
         set_mtime(&target_files[0], 1_000);
         set_mtime(&host_files[0], 2_000);
         let macros = touch(
-            unit_dir("macros", "55e0da91633a19d2")
+            unit_dir(Side::Host, "macros", "55e0da91633a19d2")
                 .join(format!("libmacros-55e0da91633a19d2.{ext}")),
         );
-        let primary = touch(root.join("release").join(format!("libconsumer.{ext}")));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join("release")
+                .join(format!("libconsumer.{ext}")),
+        );
         let leaf_id = "path+file:///work/leaf#0.3.1";
         let stream = [
-            artifact_line(
-                leaf_id,
-                "leaf",
-                &["lib"],
-                build_override_profile(),
-                &host_files,
-            ),
-            artifact_line(leaf_id, "leaf", &["lib"], release_profile(), &target_files),
+            artifact_line(leaf_id, "leaf", &["lib"], &host_files),
+            artifact_line(leaf_id, "leaf", &["lib"], &target_files),
             artifact_line(
                 "path+file:///work/macros#0.2.0",
                 "macros",
                 &["proc-macro"],
-                build_override_profile(),
                 std::slice::from_ref(&macros),
             ),
             artifact_line(
                 "path+file:///work/consumer#0.1.0",
                 "consumer",
                 &["dylib"],
-                release_profile(),
                 std::slice::from_ref(&primary),
             ),
             // Non-artifact messages share the stream and are skipped.
@@ -1183,10 +1380,13 @@ mod tests {
     /// Resolve `extern_crates = ["consumer", "macros"]`,
     /// `dev_deps = ["leaf"]` against `graph` and check the result is
     /// independent of the on-disk layout.
-    fn assert_probe_resolution(graph: &ProbeGraph, expected_dirs: BTreeSet<PathBuf>) {
-        let output = parse_build_output(&graph.stream, "consumer", String::new()).unwrap();
-        assert_eq!(output.cargo_dylib_path, graph.primary);
-        assert_eq!(output.dependencies.search_dirs, expected_dirs);
+    fn assert_probe_resolution(graph: &ProbeGraph, layout: &BuildLayout) {
+        let output = parse_build_output(&graph.stream, "consumer", String::new(), layout).unwrap();
+        assert_eq!(
+            output.cargo_dylib_path,
+            graph.primary.canonicalize().unwrap()
+        );
+        assert_eq!(output.dylib_lib_name, "consumer");
 
         let args = tempfile::tempdir().unwrap();
         let args_file = args.path().join("lihaaf/rustc-dependency-paths.args");
@@ -1211,7 +1411,7 @@ mod tests {
                     path: graph.target_leaf.canonicalize().unwrap(),
                 },
             ],
-            "the dylib's own copy of `leaf` must win over the newer host copy at {}",
+            "the target copy of `leaf` must win over the host copy at {}",
             graph.host_leaf.display()
         );
         assert!(resolved.fixture.loader_dirs.is_empty());
@@ -1219,128 +1419,232 @@ mod tests {
             resolved.fixture.search_path_args_file.as_deref(),
             Some(args_file.as_path())
         );
-        let expected_args: String = expected_dirs
-            .iter()
-            .map(|dir| format!("-L\ndependency={}\n", dir.display()))
-            .collect();
-        assert_eq!(std::fs::read_to_string(&args_file).unwrap(), expected_args);
     }
 
     #[test]
-    fn per_unit_layout_resolves_from_artifact_messages() {
-        // Cargo 1.100+: every unit gets `<profile>/build/<pkg>/<hash>/out/`.
+    fn per_unit_layout_selects_the_target_copy_by_path() {
+        // Cargo 1.100+: every unit gets `<profile>/build/<pkg>/<hash>/out/`
+        // below the build directory; target units below `<triple>/`.
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        let unit_dir = |package: &str, hash: &str| {
-            root.join("release/build")
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let build_dir = layout.build_dir().to_path_buf();
+        let unit_dir = move |side: Side, package: &str, hash: &str| {
+            let base = match side {
+                Side::Target => build_dir.join(TRIPLE),
+                Side::Host => build_dir.clone(),
+            };
+            base.join("release/build")
                 .join(package)
                 .join(hash)
                 .join("out")
         };
-        let graph = probe_graph(&root, unit_dir);
-        assert_probe_resolution(
-            &graph,
-            BTreeSet::from([
-                root.join("release"),
-                unit_dir("leaf", "62a5dd789d0d96db"),
-                unit_dir("leaf", "d045c74b1e14c48f"),
-                unit_dir("macros", "55e0da91633a19d2"),
-            ]),
-        );
+        let graph = probe_graph(&layout, &unit_dir);
+        assert_probe_resolution(&graph, &layout);
     }
 
     #[test]
-    fn shared_deps_layout_resolves_from_artifact_messages() {
-        // Cargo before 1.100: every unit shares `<profile>/deps/`, and the
-        // dylib is uplifted into `<profile>/`.
+    fn shared_deps_layout_selects_the_target_copy_by_path() {
+        // Cargo before 1.100: every unit of one side shares
+        // `<profile>/deps/`; with `--target`, the target side's lives
+        // below `<triple>/`.
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        let deps = root.join("release/deps");
-        let graph = probe_graph(&root, |_, _| deps.clone());
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let build_dir = layout.build_dir().to_path_buf();
+        let unit_dir = move |side: Side, _: &str, _: &str| match side {
+            Side::Target => build_dir.join(TRIPLE).join("release/deps"),
+            Side::Host => build_dir.join("release/deps"),
+        };
+        let graph = probe_graph(&layout, &unit_dir);
         // A leftover from an earlier build (another feature set or
         // toolchain) shares the directory, is newer, and sorts last. It is
         // not in this build's messages, so it must never be chosen.
-        let stale = touch(deps.join("libleaf-ffffffffffffffff.rlib"));
+        let stale = touch(
+            layout
+                .build_dir()
+                .join(TRIPLE)
+                .join("release/deps/libleaf-ffffffffffffffff.rlib"),
+        );
         set_mtime(&stale, 3_000);
-        assert_probe_resolution(&graph, BTreeSet::from([root.join("release"), deps.clone()]));
+        assert_probe_resolution(&graph, &layout);
     }
 
     #[test]
-    fn relocated_build_dir_resolves_outside_the_target_dir() {
-        // A configured `build-dir` puts units outside the target directory
-        // while the dylib is still uplifted into it.
+    fn units_in_the_target_directory_are_classified_too() {
+        // A Cargo release that ignores the build-directory setting keeps
+        // every unit in the target directory.
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("target");
-        let build_dir = tmp.path().join("build cache");
-        let unit_dir = |package: &str, hash: &str| {
-            build_dir
-                .join("release/build")
-                .join(package)
-                .join(hash)
-                .join("out")
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let target_dir = layout.target_dir.clone();
+        let unit_dir = move |side: Side, _: &str, _: &str| match side {
+            Side::Target => target_dir.join(TRIPLE).join("release/deps"),
+            Side::Host => target_dir.join("release/deps"),
         };
-        let graph = probe_graph(&root, unit_dir);
-        assert_probe_resolution(
-            &graph,
-            BTreeSet::from([
-                root.join("release"),
-                unit_dir("leaf", "62a5dd789d0d96db"),
-                unit_dir("leaf", "d045c74b1e14c48f"),
-                unit_dir("macros", "55e0da91633a19d2"),
-            ]),
+        let graph = probe_graph(&layout, &unit_dir);
+        assert_probe_resolution(&graph, &layout);
+    }
+
+    #[test]
+    fn units_outside_the_layout_are_reported_not_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let elsewhere = touch(tmp.path().join("elsewhere/libstray-1.rlib"));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
         );
+        let stream = [
+            artifact_line(
+                "path+file:///w/stray#0.1.0",
+                "stray",
+                &["lib"],
+                &[elsewhere],
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary],
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        assert!(deps.libraries.is_empty());
+        let message = config_invalid_message(
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &["stray"]),
+                &tmp.path().join("args"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("outside the target and build directories"),
+            "{message}"
+        );
+    }
+
+    /// A crate only a proc macro depends on is compiled for the host only;
+    /// the dylib does not link it, so there is no build fixtures can use.
+    #[test]
+    fn host_only_library_is_config_invalid_with_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let build_dir = layout.build_dir().to_path_buf();
+        let unit_dir = move |side: Side, package: &str, _: &str| match side {
+            Side::Target => build_dir.join(TRIPLE).join("release/build").join(package),
+            Side::Host => build_dir.join("release/build").join(package),
+        };
+        let ext = dylib_extensions()[0];
+        let syn = touch(unit_dir(Side::Host, "syn", "1").join("libsyn-1.rlib"));
+        let macros = touch(unit_dir(Side::Host, "macros", "2").join(format!("libmacros-2.{ext}")));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let stream = [
+            artifact_line(
+                "registry+https://github.com/rust-lang/crates.io-index#syn@2.0.100",
+                "syn",
+                &["lib"],
+                &[syn],
+            ),
+            artifact_line(
+                "path+file:///w/macros#0.1.0",
+                "macros",
+                &["proc-macro"],
+                std::slice::from_ref(&macros),
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary],
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+
+        // The proc macro itself is host-side by definition and resolves.
+        let resolved = deps
+            .fixture_dependencies(
+                "consumer",
+                &suite(&["consumer", "macros"], &[]),
+                &tmp.path().join("args"),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved.fixture.externs[0].path,
+            macros.canonicalize().unwrap()
+        );
+
+        let message = config_invalid_message(
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &["syn"]),
+                &tmp.path().join("args"),
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("only for the host"), "{message}");
+        assert!(message.contains("syn@2.0.100"), "{message}");
+        assert!(message.contains("`consumer` does not link it"), "{message}");
     }
 
     #[test]
     fn only_linkable_rust_libraries_are_recorded() {
         let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
         let ext = dylib_extensions()[0];
-        let unit = |name: &str| tmp.path().join("build").join(name);
+        let unit = |name: &str| layout.build_dir().join(TRIPLE).join("build").join(name);
         let wasm_rlib = touch(unit("wasm").join("libwasm.rlib"));
         let wasm_cdylib = touch(unit("wasm").join(format!("libwasm.{ext}")));
         let rust_dylib = touch(unit("shared").join(format!("libshared.{ext}")));
         let build_script = touch(unit("script").join("build_script_build"));
         let rmeta_only = touch(unit("meta").join("libmeta.rmeta"));
-        let primary = touch(tmp.path().join(format!("libconsumer.{ext}")));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
         let stream = [
             artifact_line(
                 "path+file:///w/wasm#0.1.0",
                 "wasm",
                 &["rlib", "cdylib"],
-                release_profile(),
                 &[wasm_rlib.clone(), wasm_cdylib],
             ),
             artifact_line(
                 "path+file:///w/shared#0.1.0",
                 "shared",
                 &["dylib"],
-                release_profile(),
                 &[rust_dylib],
             ),
             artifact_line(
                 "path+file:///w/script#0.1.0",
                 "build-script-build",
                 &["custom-build"],
-                release_profile(),
                 &[build_script],
             ),
-            artifact_line(
-                "path+file:///w/meta#0.1.0",
-                "meta",
-                &["lib"],
-                release_profile(),
-                &[rmeta_only],
-            ),
+            artifact_line("path+file:///w/meta#0.1.0", "meta", &["lib"], &[rmeta_only]),
             artifact_line(
                 "path+file:///w/consumer#0.1.0",
                 "consumer",
                 &["dylib"],
-                release_profile(),
-                &[primary],
+                std::slice::from_ref(&primary),
             ),
         ]
         .join("\n");
-        let deps = parse_build_output(&stream, "consumer", String::new())
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
         let names: Vec<_> = deps
@@ -1352,20 +1656,175 @@ mod tests {
         // The cdylib `.so` is not a Rust library; the rlib is what links.
         assert_eq!(deps.libraries[0].path, wasm_rlib.canonicalize().unwrap());
         // Only Rust dylib dependencies need the dynamic linker's help.
-        assert_eq!(deps.loader_dirs, BTreeSet::from([unit("shared")]));
+        let canonical_unit = |name: &str| unit(name).canonicalize().unwrap();
+        assert_eq!(deps.loader_dirs, BTreeSet::from([canonical_unit("shared")]));
         assert_eq!(
             deps.search_dirs,
-            BTreeSet::from([tmp.path().to_path_buf(), unit("wasm"), unit("shared")])
+            BTreeSet::from([
+                primary.parent().unwrap().canonicalize().unwrap(),
+                canonical_unit("wasm"),
+                canonical_unit("shared")
+            ])
+        );
+    }
+
+    /// A probe graph with two target-side versions of `rand_core`.
+    fn two_versions(tmp: &Path) -> (BuildLayout, DependencyArtifacts, PathBuf, PathBuf) {
+        let layout = BuildLayout::new(&tmp.join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let dir = layout.build_dir().join(TRIPLE).join("release/deps");
+        let old = touch(dir.join("librand_core-a.rlib"));
+        let new = touch(dir.join("librand_core-b.rlib"));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let registry = "registry+https://github.com/rust-lang/crates.io-index";
+        let stream = [
+            artifact_line(
+                &format!("{registry}#rand_core@0.10.1"),
+                "rand_core",
+                &["lib"],
+                std::slice::from_ref(&new),
+            ),
+            artifact_line(
+                &format!("{registry}#rand_core@0.6.4"),
+                "rand_core",
+                &["lib"],
+                std::slice::from_ref(&old),
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary],
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        (layout, deps, old, new)
+    }
+
+    /// Two versions of one crate on the target side are ambiguous: lihaaf
+    /// names them instead of guessing, and a `name@version` entry picks.
+    #[test]
+    fn several_versions_need_a_version_selector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, deps, old, new) = two_versions(tmp.path());
+        let args = tmp.path().join("args");
+
+        let message = config_invalid_message(
+            deps.fixture_dependencies("consumer", &suite(&["consumer"], &["rand_core"]), &args)
+                .unwrap_err(),
+        );
+        assert!(
+            message.contains("dev_deps entry \"rand_core\" matches 2 different libraries"),
+            "{message}"
+        );
+        assert!(message.contains("rand_core@0.10.1"), "{message}");
+        assert!(message.contains("rand_core@0.6.4"), "{message}");
+        assert!(
+            message.contains("\"rand_core@0.10\" or \"rand_core@0.6\""),
+            "{message}"
+        );
+        assert!(!args.exists(), "nothing is written for a failed resolution");
+
+        for (entry, expected) in [
+            ("rand_core@0.6", &old),
+            ("rand_core@0.6.4", &old),
+            ("rand_core@0.10", &new),
+            ("rand-core@0.10.1", &new),
+        ] {
+            let resolved = deps
+                .fixture_dependencies("consumer", &suite(&["consumer"], &[entry]), &args)
+                .unwrap();
+            assert_eq!(
+                resolved.fixture.externs,
+                vec![ResolvedExtern {
+                    name: "rand_core".into(),
+                    path: expected.canonicalize().unwrap(),
+                }],
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_no_library_has_lists_the_available_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, deps, _, _) = two_versions(tmp.path());
+        let message = config_invalid_message(
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &["rand_core@0.7"]),
+                &tmp.path().join("args"),
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("names version 0.7"), "{message}");
+        assert!(message.contains("rand_core@0.6.4"), "{message}");
+        assert!(message.contains("rand_core@0.10.1"), "{message}");
+    }
+
+    /// Two entries cannot hand fixtures two different libraries under one
+    /// crate name.
+    #[test]
+    fn conflicting_entries_for_one_crate_name_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, deps, _, _) = two_versions(tmp.path());
+        let message = config_invalid_message(
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer", "rand_core@0.6"], &["rand_core@0.10"]),
+                &tmp.path().join("args"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("keep one entry for `rand_core`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn version_examples_use_the_shortest_distinguishing_prefix() {
+        let library = |id: &str| LibraryArtifact {
+            crate_name: "x".into(),
+            package_id: Some(id.into()),
+            side: Side::Target,
+            is_proc_macro: false,
+            path: PathBuf::from(format!("/x/{id}")),
+        };
+        let a = library("r#x@1.2.3");
+        let b = library("r#x@1.4.0");
+        let c = library("r#x@2.0.0");
+        assert_eq!(
+            version_examples("x", &[&a, &b, &c]),
+            "\"x@1.2\" or \"x@1.4\" or \"x@2\""
+        );
+        let pre = library("r#x@1.0.0-rc.1");
+        let release = library("r#x@1.0.0");
+        assert_eq!(
+            version_examples("x", &[&pre, &release]),
+            "\"x@1.0.0-rc.1\" or \"x@1.0.0\""
         );
     }
 
     #[test]
     fn missing_dev_dep_fails_loudly_with_fix_guidance() {
         let tmp = tempfile::tempdir().unwrap();
-        let graph = probe_graph(tmp.path(), |package, hash| {
-            tmp.path().join("build").join(package).join(hash)
-        });
-        let deps = parse_build_output(&graph.stream, "consumer", String::new())
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let build_dir = layout.build_dir().to_path_buf();
+        let unit_dir = move |side: Side, package: &str, hash: &str| match side {
+            Side::Target => build_dir.join(TRIPLE).join(package).join(hash),
+            Side::Host => build_dir.join(package).join(hash),
+        };
+        let graph = probe_graph(&layout, &unit_dir);
+        let deps = parse_build_output(&graph.stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
         let args_file = tmp.path().join("args");
@@ -1393,10 +1852,14 @@ mod tests {
     #[test]
     fn missing_extern_crate_says_extern_crates_are_not_collected() {
         let tmp = tempfile::tempdir().unwrap();
-        let graph = probe_graph(tmp.path(), |package, hash| {
-            tmp.path().join("build").join(package).join(hash)
-        });
-        let deps = parse_build_output(&graph.stream, "consumer", String::new())
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let build_dir = layout.build_dir().to_path_buf();
+        let unit_dir = move |side: Side, package: &str, hash: &str| match side {
+            Side::Target => build_dir.join(TRIPLE).join(package).join(hash),
+            Side::Host => build_dir.join(package).join(hash),
+        };
+        let graph = probe_graph(&layout, &unit_dir);
+        let deps = parse_build_output(&graph.stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
         let err = deps
@@ -1420,27 +1883,36 @@ mod tests {
     #[test]
     fn missing_entry_names_the_library_a_package_actually_provides() {
         let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
         let ext = dylib_extensions()[0];
-        let md5 = touch(tmp.path().join("build/md5/libmd5-1.rlib"));
-        let primary = touch(tmp.path().join(format!("libconsumer.{ext}")));
+        let md5 = touch(
+            layout
+                .build_dir()
+                .join(TRIPLE)
+                .join("build/md5/libmd5-1.rlib"),
+        );
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
         let stream = [
             artifact_line(
                 "registry+https://github.com/rust-lang/crates.io-index#md-5@0.10.6",
                 "md5",
                 &["lib"],
-                release_profile(),
                 &[md5],
             ),
             artifact_line(
                 "path+file:///w/consumer#0.1.0",
                 "consumer",
                 &["dylib"],
-                release_profile(),
                 &[primary],
             ),
         ]
         .join("\n");
-        let deps = parse_build_output(&stream, "consumer", String::new())
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
         let mut staged = suite(&["consumer"], &["md-5"]);
@@ -1453,81 +1925,30 @@ mod tests {
             message.contains("package `md-5` provides the library `md5`"),
             "{message}"
         );
-        assert!(message.contains("list the library name"), "{message}");
-    }
-
-    #[test]
-    fn ambiguous_versions_pick_the_highest_semver_and_warn() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ext = dylib_extensions()[0];
-        let old = touch(tmp.path().join("build/rand_core-a/librand_core-a.rlib"));
-        let new = touch(tmp.path().join("build/rand_core-b/librand_core-b.rlib"));
-        let primary = touch(tmp.path().join(format!("libconsumer.{ext}")));
-        let registry = "registry+https://github.com/rust-lang/crates.io-index";
-        let stream = [
-            // 0.10.1 sorts BELOW 0.6.4 as a string; semver order must win.
-            artifact_line(
-                &format!("{registry}#rand_core@0.10.1"),
-                "rand_core",
-                &["lib"],
-                release_profile(),
-                std::slice::from_ref(&new),
-            ),
-            artifact_line(
-                &format!("{registry}#rand_core@0.6.4"),
-                "rand_core",
-                &["lib"],
-                release_profile(),
-                std::slice::from_ref(&old),
-            ),
-            artifact_line(
-                "path+file:///w/consumer#0.1.0",
-                "consumer",
-                &["dylib"],
-                release_profile(),
-                &[primary],
-            ),
-        ]
-        .join("\n");
-        let deps = parse_build_output(&stream, "consumer", String::new())
-            .unwrap()
-            .dependencies;
-        let resolved = deps
-            .fixture_dependencies(
-                "consumer",
-                &suite(&["consumer"], &["rand_core"]),
-                &tmp.path().join("args"),
-            )
-            .unwrap();
-        assert_eq!(
-            resolved.fixture.externs[0].path,
-            new.canonicalize().unwrap()
-        );
-        assert_eq!(resolved.warnings.len(), 1, "{:?}", resolved.warnings);
-        let warning = &resolved.warnings[0];
-        assert!(
-            warning.contains("dev_deps entry \"rand_core\" matches 2 libraries"),
-            "{warning}"
-        );
-        assert!(warning.contains("passing rand_core@0.10.1"), "{warning}");
-        assert!(warning.contains("not passing rand_core@0.6.4"), "{warning}");
     }
 
     #[test]
     fn dylib_crate_and_duplicate_entries_collapse() {
         let tmp = tempfile::tempdir().unwrap();
-        let graph = probe_graph(tmp.path(), |package, hash| {
-            tmp.path().join("build").join(package).join(hash)
-        });
-        let deps = parse_build_output(&graph.stream, "consumer", String::new())
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let build_dir = layout.build_dir().to_path_buf();
+        let unit_dir = move |side: Side, package: &str, hash: &str| match side {
+            Side::Target => build_dir.join(TRIPLE).join(package).join(hash),
+            Side::Host => build_dir.join(package).join(hash),
+        };
+        let graph = probe_graph(&layout, &unit_dir);
+        let deps = parse_build_output(&graph.stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
         let resolved = deps
             .fixture_dependencies(
                 "consumer",
                 // `consumer` is always the managed dylib; `leaf` is
-                // requested three times across both keys.
-                &suite(&["consumer", "leaf"], &["consumer", "leaf", "leaf"]),
+                // requested four times across both keys and spellings.
+                &suite(
+                    &["consumer", "leaf"],
+                    &["consumer", "leaf", "leaf", "leaf@0.3"],
+                ),
                 &tmp.path().join("args"),
             )
             .unwrap();
@@ -1546,33 +1967,29 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
-        let deps_dir = tmp.path().join("deps");
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let deps_dir = layout.build_dir().join(TRIPLE).join("release/deps");
         let outside = touch(tmp.path().join("outside/libdemo-abc.rlib"));
-        std::fs::create_dir(&deps_dir).unwrap();
+        std::fs::create_dir_all(&deps_dir).unwrap();
         let linked = deps_dir.join("libdemo-abc.rlib");
         symlink(&outside, &linked).unwrap();
         let primary = touch(
-            tmp.path()
-                .join(format!("libconsumer.{}", dylib_extensions()[0])),
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{}", dylib_extensions()[0])),
         );
         let stream = [
-            artifact_line(
-                "path+file:///w/demo#0.1.0",
-                "demo",
-                &["lib"],
-                release_profile(),
-                &[linked],
-            ),
+            artifact_line("path+file:///w/demo#0.1.0", "demo", &["lib"], &[linked]),
             artifact_line(
                 "path+file:///w/consumer#0.1.0",
                 "consumer",
                 &["dylib"],
-                release_profile(),
                 &[primary],
             ),
         ]
         .join("\n");
-        let deps = parse_build_output(&stream, "consumer", String::new())
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
         assert!(deps.libraries.is_empty());
@@ -1663,16 +2080,6 @@ mod tests {
     }
 
     #[test]
-    fn version_keys_follow_semver_precedence() {
-        assert!(version_key("0.10.1") > version_key("0.6.4"));
-        assert!(version_key("1.0.0") > version_key("1.0.0-rc.1"));
-        assert_eq!(version_key("1.2.3+build.5"), Some((1, 2, 3, true)));
-        assert_eq!(version_key("1.2"), None);
-        assert_eq!(version_key("1.2.3.4"), None);
-        assert_eq!(version_key("x.y.z"), None);
-    }
-
-    #[test]
     fn dependency_args_paths_mirror_manifest_naming() {
         let target = Path::new("/p/target");
         assert_eq!(
@@ -1685,94 +2092,207 @@ mod tests {
         );
     }
 
-    fn parse_dylib_path(stdout: &str, crate_name: &str) -> Option<PathBuf> {
-        parse_build_output(stdout, crate_name, String::new())
-            .ok()
-            .map(|out| out.cargo_dylib_path)
+    /// The layout the synthetic `/p/target` streams below assume.
+    fn synthetic_layout() -> BuildLayout {
+        BuildLayout::new(Path::new("/p/lihaaf-build"), TRIPLE)
+    }
+
+    /// A target-side path of the synthetic layout.
+    fn target_side(file: &str) -> String {
+        format!("/p/lihaaf-build/{TRIPLE}/release/{file}")
+    }
+
+    fn parse_dylib_path(stdout: &str, crate_name: &str) -> Result<BuildOutput, Error> {
+        parse_build_output(stdout, crate_name, String::new(), &synthetic_layout())
+    }
+
+    fn dylib_line(package_id: &str, lib_name: &str, crate_types: &[&str], file: &str) -> String {
+        json!({
+            "reason": "compiler-artifact",
+            "package_id": package_id,
+            "target": {"name": lib_name, "kind": ["lib"], "crate_types": crate_types},
+            "filenames": [file],
+        })
+        .to_string()
     }
 
     #[test]
-    fn parse_dylib_path_picks_dylib_crate_type_and_extension() {
-        // Linux: `.so`. The test bakes an artifact line; the parser must pick
-        // the first `.so` listed in `filenames`.
-        #[cfg(target_os = "linux")]
-        let line = r#"{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{"name":"consumer","kind":["lib"],"crate_types":["rlib","dylib"]},"filenames":["/p/target/release/deps/libconsumer-abc.so"]}"#;
-        #[cfg(target_os = "macos")]
-        let line = r#"{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{"name":"consumer","kind":["lib"],"crate_types":["rlib","dylib"]},"filenames":["/p/target/release/deps/libconsumer-abc.dylib"]}"#;
-        #[cfg(target_os = "windows")]
-        let line = r#"{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{"name":"consumer","kind":["lib"],"crate_types":["rlib","dylib"]},"filenames":["C:/p/target/release/deps/consumer-abc.dll"]}"#;
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        let line = r#"{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{"name":"consumer","kind":["lib"],"crate_types":["rlib","dylib"]},"filenames":["/p/target/release/deps/libconsumer-abc.so"]}"#;
+    fn primary_is_the_dylib_artifact_of_the_named_package() {
+        let ext = dylib_extensions()[0];
+        let stream = [
+            json!({"reason": "compiler-artifact",
+                   "target": {"name": "unrelated", "kind": ["lib"]},
+                   "filenames": ["/p/x.rlib"]})
+            .to_string(),
+            dylib_line(
+                "path+file:///p#consumer@0.1.0",
+                "consumer",
+                &["rlib", "dylib"],
+                &target_side(&format!("libconsumer-abc.{ext}")),
+            ),
+        ]
+        .join("\n");
+        let output = parse_dylib_path(&stream, "consumer").unwrap();
+        assert!(
+            output
+                .cargo_dylib_path
+                .to_string_lossy()
+                .ends_with(&format!("libconsumer-abc.{ext}"))
+        );
+    }
 
-        let path = parse_dylib_path(line, "consumer").unwrap();
-        assert!(path.to_string_lossy().contains("consumer-abc"));
+    /// The `--extern` name for the dylib is its library name, which a
+    /// `[lib] name` can make differ from the package name.
+    #[test]
+    fn primary_lib_name_can_differ_from_the_package_name() {
+        let ext = dylib_extensions()[0];
+        let stream = dylib_line(
+            "path+file:///p#consumer@0.1.0",
+            "consumer_lib",
+            &["rlib", "dylib"],
+            &target_side(&format!("libconsumer_lib.{ext}")),
+        );
+        let output = parse_dylib_path(&stream, "consumer").unwrap();
+        assert_eq!(output.dylib_lib_name, "consumer_lib");
+    }
+
+    /// The package name in the package id decides, exactly: a package
+    /// `other` whose source directory is named `consumer`, or whose
+    /// library is named `consumer`, is not the dylib crate.
+    #[test]
+    fn primary_matching_uses_the_exact_package_name() {
+        let ext = dylib_extensions()[0];
+        for (package_id, lib_name) in [
+            ("path+file:///work/consumer#other@0.1.0", "other"),
+            ("path+file:///p#other@0.1.0", "consumer"),
+            ("path+file:///p#consumer-x@0.1.0", "consumer_x"),
+        ] {
+            let stream = dylib_line(
+                package_id,
+                lib_name,
+                &["dylib"],
+                &target_side(&format!("lib{lib_name}.{ext}")),
+            );
+            match parse_dylib_path(&stream, "consumer") {
+                Err(Error::Session(Outcome::DylibNotFound { crate_name, .. })) => {
+                    assert_eq!(crate_name, "consumer")
+                }
+                other => panic!("{package_id}: expected DylibNotFound, got {other:?}"),
+            }
+        }
+        // The name-only package id form (name = last path segment).
+        let stream = dylib_line(
+            "path+file:///workspace/consumer#0.1.0",
+            "consumer",
+            &["dylib"],
+            &target_side(&format!("libconsumer.{ext}")),
+        );
+        assert!(parse_dylib_path(&stream, "consumer").is_ok());
     }
 
     #[test]
-    fn parse_dylib_path_skips_unrelated_artifacts() {
-        let stream = "\
-{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"unrelated\",\"kind\":[\"lib\"]},\"filenames\":[\"/p/x.rlib\"]}
-{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"consumer\",\"kind\":[\"lib\"]},\"filenames\":[\"/p/libconsumer.rlib\"]}
-{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"consumer\",\"kind\":[\"dylib\"]},\"filenames\":[\"/p/libconsumer-abc.so\"]}
-";
-        // On non-Linux the test still expects the dylib kind to be picked
-        // — the extension match guards platform-correctness in the real
-        // path, but for parser unit tests `.so` is treated as accepted
-        // because the test fixture string says so. Skip on Windows.
-        #[cfg(target_os = "windows")]
-        let _ = stream;
-        #[cfg(not(target_os = "windows"))]
-        {
-            let p = parse_dylib_path(stream, "consumer").unwrap();
-            assert!(p.to_string_lossy().ends_with(".so"));
+    fn primary_uses_crate_types_when_cargo_provides_them() {
+        let ext = dylib_extensions()[0];
+        let stream = format!(
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{{"name":"consumer","kind":["dylib"],"crate_types":["rlib"]}},"filenames":["{}"]}}"#,
+            target_side(&format!("libconsumer-not-dylib.{ext}"))
+        );
+        assert!(matches!(
+            parse_dylib_path(&stream, "consumer"),
+            Err(Error::Session(Outcome::DylibNotFound { .. }))
+        ));
+    }
+
+    /// A host-side build of the dylib package is not what fixtures link;
+    /// only the target-side one is the primary.
+    #[test]
+    fn primary_must_be_compiled_for_the_target() {
+        let ext = dylib_extensions()[0];
+        let host = dylib_line(
+            "path+file:///p#consumer@0.1.0",
+            "consumer",
+            &["dylib"],
+            &format!("/p/lihaaf-build/build/release/deps/libconsumer-host.{ext}"),
+        );
+        assert!(matches!(
+            parse_dylib_path(&host, "consumer"),
+            Err(Error::Session(Outcome::DylibNotFound { .. }))
+        ));
+        let stream = [
+            host,
+            dylib_line(
+                "path+file:///p#consumer@0.1.0",
+                "consumer",
+                &["dylib"],
+                &target_side(&format!("libconsumer.{ext}")),
+            ),
+        ]
+        .join("\n");
+        let output = parse_dylib_path(&stream, "consumer").unwrap();
+        assert!(
+            output
+                .cargo_dylib_path
+                .starts_with(format!("/p/lihaaf-build/{TRIPLE}"))
+        );
+    }
+
+    #[test]
+    fn several_target_side_primaries_are_ambiguous() {
+        let ext = dylib_extensions()[0];
+        let stream = [
+            dylib_line(
+                "path+file:///p#consumer@0.1.0",
+                "consumer",
+                &["dylib"],
+                &target_side(&format!("libconsumer-a.{ext}")),
+            ),
+            dylib_line(
+                "path+file:///q#consumer@0.2.0",
+                "consumer",
+                &["dylib"],
+                &target_side(&format!("libconsumer-b.{ext}")),
+            ),
+        ]
+        .join("\n");
+        match parse_dylib_path(&stream, "consumer") {
+            Err(Error::Session(outcome @ Outcome::DylibAmbiguous { .. })) => {
+                assert_eq!(outcome.exit_code(), crate::exit::ExitCode::DylibNotFound);
+                let rendered = outcome.to_string();
+                assert!(rendered.contains("2 `dylib` artifacts"), "{rendered}");
+                assert!(rendered.contains("libconsumer-a"), "{rendered}");
+                assert!(rendered.contains("libconsumer-b"), "{rendered}");
+            }
+            other => panic!("expected DylibAmbiguous, got {other:?}"),
         }
     }
 
     #[test]
-    fn parse_dylib_path_can_match_package_id_when_lib_target_name_differs() {
-        let stream = r#"{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{"name":"consumer_lib","kind":["lib"],"crate_types":["rlib","dylib"]},"filenames":["/p/libconsumer_lib-abc.so"]}"#;
-        #[cfg(target_os = "windows")]
-        let _ = stream;
-        #[cfg(not(target_os = "windows"))]
-        {
-            let p = parse_dylib_path(stream, "consumer").unwrap();
-            assert!(p.to_string_lossy().ends_with(".so"));
+    fn layout_classifies_target_host_and_outside_paths() {
+        let roots = synthetic_layout().roots();
+        let cases = [
+            (
+                format!("/p/lihaaf-build/{TRIPLE}/release/libx.so"),
+                Some(Side::Target),
+            ),
+            (
+                format!("/p/lihaaf-build/build/{TRIPLE}/release/build/x/1/out/libx.rlib"),
+                Some(Side::Target),
+            ),
+            (
+                "/p/lihaaf-build/build/release/build/x/1/out/libx.rlib".to_string(),
+                Some(Side::Host),
+            ),
+            (
+                "/p/lihaaf-build/release/deps/libx.rlib".to_string(),
+                Some(Side::Host),
+            ),
+            ("/p/elsewhere/libx.rlib".to_string(), None),
+            // A path merely starting with the same characters is outside.
+            ("/p/lihaaf-build-other/libx.rlib".to_string(), None),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(roots.side_of(Path::new(&path)), expected, "{path}");
         }
-    }
-
-    #[test]
-    fn parse_dylib_path_prefers_package_id_over_target_name_collision() {
-        let ext = dylib_extensions()[0];
-        let stream = format!(
-            "\
-{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///p#consumer@0.1.0\",\"target\":{{\"name\":\"consumer_lib\",\"kind\":[\"lib\"],\"crate_types\":[\"rlib\",\"dylib\"]}},\"filenames\":[\"/p/libconsumer_lib-right.{ext}\"]}}
-{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///p#other@0.1.0\",\"target\":{{\"name\":\"consumer\",\"kind\":[\"lib\"],\"crate_types\":[\"rlib\",\"dylib\"]}},\"filenames\":[\"/p/libconsumer-wrong.{ext}\"]}}
-"
-        );
-
-        let p = parse_dylib_path(&stream, "consumer").unwrap();
-        assert!(p.to_string_lossy().contains("right"));
-    }
-
-    #[test]
-    fn parse_dylib_path_uses_crate_types_when_cargo_provides_them() {
-        let ext = dylib_extensions()[0];
-        let stream = format!(
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///p#consumer@0.1.0","target":{{"name":"consumer","kind":["dylib"],"crate_types":["rlib"]}},"filenames":["/p/libconsumer-not-dylib.{ext}"]}}"#
-        );
-
-        assert!(parse_dylib_path(&stream, "consumer").is_none());
-    }
-
-    #[test]
-    fn parse_dylib_path_matches_path_package_id_source_tail() {
-        let ext = dylib_extensions()[0];
-        let stream = format!(
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///workspace/consumer#0.1.0","target":{{"name":"consumer","kind":["dylib"],"crate_types":["dylib"]}},"filenames":["/p/libconsumer.{ext}"]}}"#
-        );
-
-        let p = parse_dylib_path(&stream, "consumer").unwrap();
-        assert!(p.to_string_lossy().contains("libconsumer"));
     }
 
     #[test]
@@ -1806,5 +2326,33 @@ mod tests {
     fn build_dir_for_named_suite_includes_name() {
         let p = build_dir_for_suite(Path::new("/p/target"), "spatial");
         assert_eq!(p, PathBuf::from("/p/target/lihaaf-build-spatial"));
+    }
+
+    #[test]
+    fn build_layout_pins_the_build_directory_inside_the_target_directory() {
+        let layout = BuildLayout::new(Path::new("/p/target/lihaaf-build"), TRIPLE);
+        assert_eq!(
+            layout.build_dir(),
+            Path::new("/p/target/lihaaf-build/build")
+        );
+        assert_eq!(layout.triple(), TRIPLE);
+        let mut cmd = Command::new("cargo");
+        let (env_fragment, target_fragment) = apply_layout(&mut cmd, &layout);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--target", TRIPLE]);
+        let build_dir = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "CARGO_BUILD_BUILD_DIR").then_some(v))
+            .flatten()
+            .expect("CARGO_BUILD_BUILD_DIR is set");
+        assert_eq!(Path::new(build_dir), layout.build_dir());
+        assert!(
+            env_fragment.starts_with("CARGO_BUILD_BUILD_DIR="),
+            "{env_fragment}"
+        );
+        assert_eq!(target_fragment, format!("--target {TRIPLE}"));
     }
 }

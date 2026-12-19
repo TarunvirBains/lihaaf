@@ -45,6 +45,7 @@ use crate::error::CrateLoadCause;
 use crate::freshness::{self, FreshnessFailure, FreshnessSnapshot};
 use crate::normalize::{self, NormalizationContext};
 use crate::snapshot;
+use crate::toolchain::Toolchain;
 use crate::verdict::{CleanupFailure, FixtureResult, FixtureWarning, MalformedSource, Verdict};
 
 /// Per-session worker context. Shared (read-only) across all worker
@@ -62,10 +63,15 @@ pub struct WorkerContext {
     /// Crate names (rustc spelling) lihaaf supplies to every fixture:
     /// the dylib crate plus `extern_crates` and `dev_deps`. rustc failing
     /// to load one of these is an environment failure, never a fixture
-    /// diagnostic — see [`crate_load_failure_diagnostics`].
+    /// diagnostic — see [`environment_failure`].
     pub provided_crates: BTreeSet<String>,
-    /// `dylib_crate` from the metadata.
-    pub dylib_crate: String,
+    /// The dylib's library name in rustc's spelling: the name its
+    /// `--extern` carries and fixtures write.
+    pub dylib_extern_name: String,
+    /// The host triple `rustc -vV` reported at session start. Fixtures
+    /// compile for it, and its sysroot library directory holds the
+    /// `libstd` the prefer-dynamic dylib loads.
+    pub host_triple: String,
     /// `features` from the metadata. Each becomes a `--cfg
     /// feature="<f>"` flag.
     pub features: Vec<String>,
@@ -103,10 +109,10 @@ pub struct WorkerContext {
 }
 
 impl WorkerContext {
-    /// Build a context from the validated suite + global dylib_crate +
-    /// resolved suite dependencies + session-startup state.
+    /// Build a context from the validated suite + the dylib's library
+    /// name + resolved suite dependencies + session-startup state.
     ///
-    /// `dylib_crate` is owned by the top-level [`Config`] (one per
+    /// The dylib crate is owned by the top-level [`Config`] (one per
     /// session), not the suite — see `config::Config` rustdoc for why
     /// `dylib_crate` is intentionally NOT a per-suite key. Everything
     /// else (`features`, `extern_crates`, `edition`, `dev_deps`,
@@ -131,20 +137,28 @@ impl WorkerContext {
         crate_root: PathBuf,
         managed_dylib: PathBuf,
         dependencies: FixtureDependencies,
-        dylib_crate: &str,
+        dylib_extern_name: &str,
         suite: &Suite,
         bless: bool,
         verbose: bool,
         keep_output: bool,
         session_temp: PathBuf,
         norm_ctx: NormalizationContext,
-        sysroot: &Path,
+        toolchain: &Toolchain,
         freshness_snapshot: FreshnessSnapshot,
     ) -> Self {
-        let provided_crates = std::iter::once(dylib_crate)
-            .chain(suite.extern_crates.iter().map(String::as_str))
-            .chain(suite.dev_deps.iter().map(String::as_str))
-            .map(|name| name.replace('-', "_"))
+        let requested = suite
+            .extern_crates
+            .iter()
+            .chain(suite.dev_deps.iter())
+            .map(|entry| {
+                crate::config::CrateSpec::parse(entry)
+                    .map(|spec| spec.crate_name())
+                    .unwrap_or_else(|_| entry.replace('-', "_"))
+            });
+        let provided_crates = std::iter::once(dylib_extern_name.to_string())
+            .chain(dependencies.externs.iter().map(|e| e.name.clone()))
+            .chain(requested)
             .collect();
         let norm_ctx = norm_ctx
             .with_extra_substitutions(suite.extra_substitutions.clone())
@@ -168,7 +182,8 @@ impl WorkerContext {
             managed_dylib,
             dependencies,
             provided_crates,
-            dylib_crate: dylib_crate.to_string(),
+            dylib_extern_name: dylib_extern_name.to_string(),
+            host_triple: toolchain.host.clone(),
             features: suite.features.clone(),
             allow_lints: suite.allow_lints.clone(),
             edition: suite.edition.clone(),
@@ -179,7 +194,7 @@ impl WorkerContext {
             keep_output,
             session_temp,
             norm_ctx,
-            sysroot_lib_dir: sysroot.join("lib"),
+            sysroot_lib_dir: toolchain.sysroot.join("lib"),
             freshness_snapshot,
         }
     }
@@ -1198,10 +1213,13 @@ enum MonitorKind {
 fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
     // LD_LIBRARY_PATH so the dylib's `-C prefer-dynamic` link can find
     // libstd.so. The sysroot lib dir contains
-    // `rustlib/<host>/lib/libstd-<hash>.so`.
+    // `rustlib/<host>/lib/libstd-<hash>.so`, for the host triple rustc
+    // itself reported.
     let host_lib = ctx
         .sysroot_lib_dir
-        .join(format!("rustlib/{}/lib", host_triple_or_default()));
+        .join("rustlib")
+        .join(&ctx.host_triple)
+        .join("lib");
     let mut ld_paths = std::env::var_os("LD_LIBRARY_PATH")
         .map(|s| std::env::split_paths(&s).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -1281,11 +1299,12 @@ fn spawn_and_monitor(
         .arg(format!("native={}", ctx.sysroot_lib_dir.display()))
         // dylib comes through as the canonical extern.
         .arg("--extern")
-        .arg(format!(
-            "{}={}",
-            ctx.dylib_crate.replace('-', "_"),
-            ctx.managed_dylib.display()
-        ));
+        .arg({
+            let mut arg = OsString::from(&ctx.dylib_extern_name);
+            arg.push("=");
+            arg.push(&ctx.managed_dylib);
+            arg
+        });
 
     apply_dependency_args(&mut cmd, &ctx.dependencies);
 
@@ -1426,26 +1445,6 @@ fn spawn_and_monitor(
                 };
             }
         }
-    }
-}
-
-/// Best-effort host triple guess for the LD_LIBRARY_PATH sysroot
-/// rustlib subdir. Falls back to the build-time host triple. The
-/// canonical case is the lihaaf host = the dylib host. Adopters with
-/// cross toolchains override LD_LIBRARY_PATH externally.
-fn host_triple_or_default() -> &'static str {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "x86_64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "aarch64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        "x86_64-apple-darwin"
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "aarch64-apple-darwin"
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "x86_64-pc-windows-msvc"
-    } else {
-        "x86_64-unknown-linux-gnu"
     }
 }
 
@@ -1822,7 +1821,8 @@ plain text line
             managed_dylib: PathBuf::from("/p/target/lihaaf/lib.so"),
             dependencies: FixtureDependencies::default(),
             provided_crates: BTreeSet::from(["consumer".to_string()]),
-            dylib_crate: "consumer".into(),
+            dylib_extern_name: "consumer".into(),
+            host_triple: "x86_64-unknown-linux-gnu".into(),
             features: vec![],
             allow_lints: vec![],
             edition: "2021".into(),
@@ -2181,7 +2181,13 @@ plain text line
             false,
             PathBuf::from("/tmp/lihaaf-session"),
             NormalizationContext::new(PathBuf::from("/p"), PathBuf::from("/r")),
-            Path::new("/r"),
+            &crate::toolchain::Toolchain {
+                release_line: "rustc 1.95.0 (test 2026-01-01)".into(),
+                release: "1.95.0".into(),
+                host: "x86_64-unknown-linux-gnu".into(),
+                commit_hash: "0".repeat(40),
+                sysroot: PathBuf::from("/r"),
+            },
             FreshnessSnapshot {
                 managed_dylib_path: PathBuf::from("/p/target/lihaaf/lib.so"),
                 original_mtime_unix_secs: 0,
@@ -2827,9 +2833,13 @@ plain text line
         assert_eq!(empty.get_args().count(), 0);
     }
 
+    /// The sysroot library directory comes from the host triple rustc
+    /// reported, not from the triple lihaaf itself was compiled for: a
+    /// toolchain for another host must still find its own `libstd`.
     #[test]
-    fn loader_path_holds_rust_dylib_dirs_ahead_of_the_sysroot() {
+    fn loader_path_holds_rust_dylib_dirs_ahead_of_the_reported_hosts_sysroot() {
         let mut ctx = unit_test_ctx();
+        ctx.host_triple = "riscv64gc-unknown-linux-gnu".into();
         ctx.dependencies.loader_dirs = vec![PathBuf::from("/t/build/shared/1/out")];
         let mut cmd = Command::new("rustc");
         apply_rustc_env(&mut cmd, &ctx);
@@ -2844,9 +2854,7 @@ plain text line
             [
                 PathBuf::from("/p/target/lihaaf"),
                 PathBuf::from("/t/build/shared/1/out"),
-                PathBuf::from("/r/lib/rustlib")
-                    .join(host_triple_or_default())
-                    .join("lib"),
+                PathBuf::from("/r/lib/rustlib/riscv64gc-unknown-linux-gnu/lib"),
             ]
         );
     }

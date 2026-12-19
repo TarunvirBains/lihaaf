@@ -26,7 +26,8 @@ pub struct BuildParams<'a> {
     pub metadata_manifest_path: &'a std::path::Path,
     /// The suite-specific lihaaf target directory.
     pub target_dir: &'a std::path::Path,
-    /// Captured rustc identity for parity with the default build API.
+    /// Captured rustc identity: its host triple is the `--target` of the
+    /// build.
     pub toolchain: &'a crate::toolchain::Toolchain,
 }
 
@@ -41,6 +42,9 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         params.target_dir,
     )?;
 
+    // Same explicit host target and pinned build directory as the
+    // default build path; see `dylib::BuildLayout`.
+    let layout = dylib::BuildLayout::new(params.target_dir, &params.toolchain.host);
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("-p")
@@ -53,18 +57,14 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         .arg(&plan.root_manifest)
         .arg("--target-dir")
         .arg(params.target_dir);
+    let (build_dir_env, target_arg) = dylib::apply_layout(&mut cmd, &layout);
 
     for feature in &params.suite.features {
         cmd.arg("--features")
             .arg(format!("{}/{}", params.dylib_crate, feature));
     }
 
-    let prior_rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let rustflags = if prior_rustflags.is_empty() {
-        "-C prefer-dynamic".to_string()
-    } else {
-        format!("{prior_rustflags} -C prefer-dynamic")
-    };
+    let rustflags = dylib::suite_rustflags();
     cmd.env("RUSTFLAGS", &rustflags);
 
     let feature_args = params
@@ -74,8 +74,9 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         .map(|f| format!(" --features {}/{}", params.dylib_crate, f))
         .collect::<String>();
     let invocation = format!(
-        "RUSTFLAGS={:?} cargo build -p {} -p {} --release \
-         --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?}{}",
+        "RUSTFLAGS={:?} {build_dir_env} cargo build -p {} -p {} --release \
+         --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
+         {target_arg}{}",
         rustflags,
         params.dylib_crate,
         COLLECTOR_PACKAGE,
@@ -98,11 +99,11 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         }));
     }
 
-    let _ = params.toolchain;
     dylib::parse_build_output(
         &String::from_utf8_lossy(&output.stdout),
         params.dylib_crate,
         invocation,
+        &layout,
     )
 }
 

@@ -682,6 +682,9 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         }));
     }
 
+    let dev_deps = raw.dev_deps.clone().unwrap_or_default();
+    validate_crate_entries(DEFAULT_SUITE_NAME, &extern_crates, &dev_deps)?;
+
     let fixture_dirs: Vec<PathBuf> = raw
         .fixture_dirs
         .clone()
@@ -759,7 +762,7 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         fixture_dirs,
         features,
         edition,
-        dev_deps: raw.dev_deps.clone().unwrap_or_default(),
+        dev_deps,
         build_targets: raw
             .build_targets
             .clone()
@@ -815,6 +818,11 @@ fn finalize_named_suite(
             ),
         }));
     }
+
+    let dev_deps = raw
+        .dev_deps
+        .unwrap_or_else(|| default_suite.dev_deps.clone());
+    validate_crate_entries(&name, &extern_crates, &dev_deps)?;
 
     let raw_dirs = raw.fixture_dirs.ok_or_else(|| {
         Error::Session(Outcome::ConfigInvalid {
@@ -902,9 +910,7 @@ fn finalize_named_suite(
         fixture_dirs,
         features,
         edition,
-        dev_deps: raw
-            .dev_deps
-            .unwrap_or_else(|| default_suite.dev_deps.clone()),
+        dev_deps,
         build_targets: raw
             .build_targets
             .unwrap_or_default()
@@ -1413,6 +1419,185 @@ fn validate_dylib_crate(dylib_crate: &str) -> Result<(), Error> {
                  it, surfacing as WORKER_CRASHED instead of an actionable CONFIG_INVALID."
                 .to_string(),
         }));
+    }
+    Ok(())
+}
+
+/// One `extern_crates` / `dev_deps` entry, parsed: a crate name with an
+/// optional `@<version>` selector (`"rand_core"`, `"rand_core@0.6"`).
+///
+/// The selector picks one of several versions of a crate in a suite's
+/// build graph; without one, an entry that matches several versions is
+/// rejected rather than resolved by a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateSpec {
+    /// The name as written (dashes kept).
+    pub(crate) name: String,
+    /// The `@<version>` part, if any.
+    pub(crate) version: Option<VersionSelector>,
+}
+
+impl CrateSpec {
+    /// Parse `name` or `name@version`.
+    ///
+    /// The name must be ASCII letters, digits, `-`, or `_`, starting with
+    /// a letter or `_` — the characters Cargo package and library names
+    /// use. The version is `MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
+    /// `MAJOR.MINOR.PATCH-PRE`, matched the way Cargo matches a partial
+    /// version in a package id spec.
+    ///
+    /// # Errors
+    ///
+    /// A human-readable reason when `entry` has neither shape.
+    pub(crate) fn parse(entry: &str) -> Result<Self, String> {
+        let (name, version) = match entry.split_once('@') {
+            Some((name, version)) => (name, Some(version)),
+            None => (entry, None),
+        };
+        let Some(first) = name.bytes().next() else {
+            return Err("the crate name is empty".to_string());
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return Err(format!(
+                "the crate name `{name}` must start with an ASCII letter or `_`"
+            ));
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "the crate name `{name}` may contain only ASCII letters, digits, `-`, and `_`"
+            ));
+        }
+        let version = version.map(VersionSelector::parse).transpose()?;
+        Ok(Self {
+            name: name.to_string(),
+            version,
+        })
+    }
+
+    /// The name in rustc's spelling (`-` replaced by `_`).
+    pub(crate) fn crate_name(&self) -> String {
+        self.name.replace('-', "_")
+    }
+}
+
+/// A partial semantic version from a `name@version` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VersionSelector {
+    major: u64,
+    minor: Option<u64>,
+    patch: Option<u64>,
+    pre: Option<String>,
+}
+
+impl VersionSelector {
+    fn parse(text: &str) -> Result<Self, String> {
+        let shape = "the version after `@` must be MAJOR, MAJOR.MINOR, MAJOR.MINOR.PATCH, or \
+                     MAJOR.MINOR.PATCH-PRE";
+        let (core, pre) = match text.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (text, None),
+        };
+        let mut numbers = Vec::new();
+        for part in core.split('.') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("{shape}; `{text}` is not"));
+            }
+            numbers.push(
+                part.parse::<u64>()
+                    .map_err(|_| format!("{shape}; `{part}` in `{text}` is too large"))?,
+            );
+        }
+        if numbers.len() > 3 {
+            return Err(format!("{shape}; `{text}` is not"));
+        }
+        if let Some(pre) = pre {
+            let valid = numbers.len() == 3
+                && !pre.is_empty()
+                && pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if !valid {
+                return Err(format!("{shape}; `{text}` is not"));
+            }
+        }
+        Ok(Self {
+            major: numbers[0],
+            minor: numbers.get(1).copied(),
+            patch: numbers.get(2).copied(),
+            pre: pre.map(str::to_string),
+        })
+    }
+
+    /// True when `version` (a full `MAJOR.MINOR.PATCH[-PRE][+BUILD]`, as
+    /// in a Cargo package id) matches this selector. Every component the
+    /// selector names must be equal; build metadata is ignored; and, as
+    /// in Cargo's package id specs, a pre-release version only matches a
+    /// selector that names its pre-release.
+    pub(crate) fn matches(&self, version: &str) -> bool {
+        let version = version.split('+').next().unwrap_or(version);
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
+        let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+        let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if pre.is_some() && self.pre.is_none() {
+            return false;
+        }
+        self.major == major
+            && self.minor.is_none_or(|m| m == minor)
+            && self.patch.is_none_or(|p| p == patch)
+            && self.pre.as_deref().is_none_or(|p| Some(p) == pre)
+    }
+}
+
+impl std::fmt::Display for VersionSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.major)?;
+        if let Some(minor) = self.minor {
+            write!(f, ".{minor}")?;
+        }
+        if let Some(patch) = self.patch {
+            write!(f, ".{patch}")?;
+        }
+        if let Some(pre) = &self.pre {
+            write!(f, "-{pre}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate the shape of every `extern_crates[1..]` and `dev_deps` entry.
+/// `extern_crates[0]` is checked separately (it must equal `dylib_crate`).
+fn validate_crate_entries(
+    suite_label: &str,
+    extern_crates: &[String],
+    dev_deps: &[String],
+) -> Result<(), Error> {
+    let entries = extern_crates
+        .iter()
+        .skip(1)
+        .map(|entry| ("extern_crates", entry))
+        .chain(dev_deps.iter().map(|entry| ("dev_deps", entry)));
+    for (key, entry) in entries {
+        if let Err(reason) = CrateSpec::parse(entry) {
+            return Err(Error::Session(Outcome::ConfigInvalid {
+                message: format!(
+                    "suite \"{suite_label}\": {key} entry \"{entry}\" is not a crate name with an \
+                     optional `@<version>`: {reason}.\n\
+                     Why this matters: lihaaf resolves each entry to one library Cargo built for \
+                     the suite and passes it to fixtures as an `--extern` flag; the optional \
+                     version picks one of several versions of a crate."
+                ),
+            }));
+        }
     }
     Ok(())
 }
@@ -3827,5 +4012,149 @@ mod tests {
             !serde_msg.contains("not path-like"),
             "serde path fired is_path_like before reporting missing `to`: {serde_msg}",
         );
+    }
+
+    // ---- extern_crates / dev_deps entry syntax ----
+
+    #[test]
+    fn crate_specs_parse_names_and_partial_versions() {
+        let spec = CrateSpec::parse("serde_json").unwrap();
+        assert_eq!(spec.name, "serde_json");
+        assert!(spec.version.is_none());
+
+        let spec = CrateSpec::parse("rand-core@0.6").unwrap();
+        assert_eq!(spec.name, "rand-core");
+        assert_eq!(spec.crate_name(), "rand_core");
+        assert_eq!(spec.version.unwrap().to_string(), "0.6");
+
+        for (entry, shown) in [
+            ("x@1", "1"),
+            ("x@1.2", "1.2"),
+            ("x@1.2.3", "1.2.3"),
+            ("x@1.2.3-rc.1", "1.2.3-rc.1"),
+            ("_x@0.0.0", "0.0.0"),
+        ] {
+            let spec = CrateSpec::parse(entry).unwrap_or_else(|e| panic!("{entry}: {e}"));
+            assert_eq!(spec.version.unwrap().to_string(), shown, "{entry}");
+        }
+    }
+
+    #[test]
+    fn crate_specs_reject_malformed_entries() {
+        for entry in [
+            "",
+            "@1.0",
+            "1crate",
+            "-crate",
+            "has space",
+            "dot.ted",
+            "x@",
+            "x@v1",
+            "x@1.",
+            "x@1..2",
+            "x@1.2.3.4",
+            "x@1-rc",
+            "x@1.2-rc",
+            "x@1.2.3-",
+            "x@1.2.3+build",
+            "x@1.2.3-rc+1",
+            "x@99999999999999999999",
+        ] {
+            assert!(
+                CrateSpec::parse(entry).is_err(),
+                "{entry:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn version_selectors_match_like_cargo_partial_versions() {
+        let selector = |text: &str| {
+            CrateSpec::parse(&format!("x@{text}"))
+                .unwrap()
+                .version
+                .unwrap()
+        };
+        assert!(selector("0.6").matches("0.6.4"));
+        assert!(selector("0").matches("0.6.4"));
+        assert!(selector("0.6.4").matches("0.6.4"));
+        assert!(selector("0.6.4").matches("0.6.4+build.7"));
+        assert!(!selector("0.6").matches("0.10.1"));
+        assert!(!selector("0.6.4").matches("0.6.5"));
+        assert!(!selector("1").matches("0.6.4"));
+        // A pre-release only matches a selector that names it.
+        assert!(!selector("1.0.0").matches("1.0.0-rc.1"));
+        assert!(!selector("1").matches("1.0.0-rc.1"));
+        assert!(selector("1.0.0-rc.1").matches("1.0.0-rc.1"));
+        assert!(!selector("1.0.0-rc.1").matches("1.0.0-rc.2"));
+        assert!(!selector("1.0.0-rc.1").matches("1.0.0"));
+        // Not a full version: never matches.
+        assert!(!selector("1").matches("1.0"));
+        assert!(!selector("1").matches("garbage"));
+    }
+
+    #[test]
+    fn malformed_dev_deps_entries_are_config_invalid_at_parse_time() {
+        let text = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["serde@latest"]
+"#;
+        let err = parse(text, Path::new("/x/Cargo.toml")).unwrap_err();
+        let Error::Session(Outcome::ConfigInvalid { message }) = err else {
+            panic!("expected ConfigInvalid, got {err:?}");
+        };
+        assert!(
+            message.contains("suite \"default\": dev_deps entry \"serde@latest\""),
+            "{message}"
+        );
+        assert!(message.contains("MAJOR.MINOR"), "{message}");
+    }
+
+    #[test]
+    fn malformed_entries_on_named_suites_are_config_invalid_at_parse_time() {
+        let text = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+
+[[package.metadata.lihaaf.suite]]
+name = "spatial"
+fixture_dirs = ["tests/spatial"]
+extern_crates = ["consumer", "bad name"]
+"#;
+        let err = parse(text, Path::new("/x/Cargo.toml")).unwrap_err();
+        let Error::Session(Outcome::ConfigInvalid { message }) = err else {
+            panic!("expected ConfigInvalid, got {err:?}");
+        };
+        assert!(
+            message.contains("suite \"spatial\": extern_crates entry \"bad name\""),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn versioned_entries_are_accepted_at_parse_time() {
+        let text = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer", "consumer-macros@0.1"]
+dev_deps = ["rand_core@0.6", "serde"]
+"#;
+        let config = parse(text, Path::new("/x/Cargo.toml")).unwrap();
+        assert_eq!(config.suites[0].dev_deps, ["rand_core@0.6", "serde"]);
     }
 }

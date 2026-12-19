@@ -46,8 +46,12 @@ fn run_lihaaf(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> O
     cmd.output().unwrap()
 }
 
+/// Both build paths resolve dependencies when the adopter's environment
+/// configures its own Cargo build directory (`run_lihaaf` sets
+/// `CARGO_BUILD_BUILD_DIR` to `build cache`). lihaaf pins the build
+/// directory of its own builds, so nothing lands there.
 #[test]
-fn ordinary_and_staged_suites_resolve_dependencies_outside_the_target_directory() {
+fn ordinary_and_staged_suites_resolve_dependencies_despite_a_configured_build_dir() {
     if !cargo_build_tests_enabled() {
         return;
     }
@@ -101,39 +105,40 @@ fixture_dirs = ["staged"]
         assert!(output.status.success(), "{stderr}");
         assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
     }
+    assert!(
+        !root.join("build cache").exists(),
+        "lihaaf's builds must not use the adopter's build directory"
+    );
 }
 
-/// A crate used by both the dylib and one of its proc macros is built
-/// twice by Cargo: once for the dylib and once, with the
-/// `build-override` profile, for the proc macro. A fixture that names
-/// the crate in `dev_deps` must receive the dylib's copy — with the other
-/// copy, `leaf::Marker` and the dylib's re-export are different types.
-#[test]
-fn dev_dep_resolves_to_the_copy_the_dylib_links() {
-    if !cargo_build_tests_enabled() {
-        return;
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+/// The probe shape that makes Cargo build a crate twice: `consumer`
+/// (dylib) depends on `leaf` and on the proc macro `consumer-macros`,
+/// which depends on `leaf` too — once compiled for the target (the copy
+/// the dylib links), once for the host (the proc macro's copy). The
+/// fixture names `leaf` in `dev_deps` and needs the dylib's copy: with
+/// the other one, `leaf::Marker` and the dylib's re-export are different
+/// types. `profile` is appended to `Cargo.toml`.
+fn write_shared_leaf_consumer(root: &Path, profile: &str) {
     write(
         root,
         "Cargo.toml",
-        r#"[package]
+        &format!(
+            r#"[package]
 name = "consumer"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-leaf = { path = "leaf" }
-consumer-macros = { path = "macros" }
+leaf = {{ path = "leaf" }}
+consumer-macros = {{ path = "macros" }}
 
 [package.metadata.lihaaf]
 dylib_crate = "consumer"
 extern_crates = ["consumer", "consumer-macros"]
 dev_deps = ["leaf"]
 fixture_dirs = ["fixtures/compile_pass"]
-"#,
+{profile}"#
+        ),
     );
     write(
         root,
@@ -174,15 +179,122 @@ leaf = { path = "../leaf" }
              let _ = consumer_macros::passthrough!(marker);\n\
          }\n",
     );
+}
 
+/// Run the shared-leaf probe with `profile` settings and require the
+/// fixture to receive the dylib's copy of `leaf`.
+fn assert_fixture_gets_the_dylibs_copy(profile: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_shared_leaf_consumer(root, profile);
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{profile}\n{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    assert!(
+        !stderr.contains("multiple different versions"),
+        "the fixture received the proc macro's copy of `leaf`: {stderr}"
+    );
+}
+
+#[test]
+fn dev_dep_resolves_to_the_copy_the_dylib_links() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    assert_fixture_gets_the_dylibs_copy("");
+}
+
+/// A per-package override gives both builds of `leaf` a profile that
+/// differs from the dylib's (debuginfo 2 on both copies, opt-level 3 on
+/// the target copy and 0 on the host copy), so no profile comparison can
+/// pick the dylib's copy. The build layout still separates them.
+#[test]
+fn dev_dep_resolves_to_the_dylibs_copy_under_a_per_package_profile() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    assert_fixture_gets_the_dylibs_copy("\n[profile.release.package.leaf]\ndebug = 2\n");
+}
+
+/// The dylib (a workspace member) gets debuginfo while every other
+/// package, `leaf` included, does not: again neither copy of `leaf`
+/// shares the dylib's profile.
+#[test]
+fn dev_dep_resolves_to_the_dylibs_copy_under_a_wildcard_package_profile() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    assert_fixture_gets_the_dylibs_copy(
+        "\n[profile.release]\ndebug = true\n\n[profile.release.package.\"*\"]\ndebug = false\n",
+    );
+}
+
+/// Two semver-incompatible versions of one package in the dylib's graph:
+/// a bare entry is CONFIG_INVALID naming both versions (lihaaf does not
+/// guess), and `name@version` picks one.
+#[test]
+fn several_versions_of_a_dev_dep_need_a_version_selector() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |dev_dep: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf_one = {{ package = "leaf", path = "leaf1" }}
+leaf_two = {{ package = "leaf", path = "leaf2" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["{dev_dep}"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#
+        )
+    };
+    write(root, "src/lib.rs", "pub use leaf_two::Two;\n");
+    write(
+        root,
+        "leaf1/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(root, "leaf1/src/lib.rs", "pub struct One;");
+    write(
+        root,
+        "leaf2/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '0.2.0'\nedition = '2021'\n",
+    );
+    write(root, "leaf2/src/lib.rs", "pub struct Two;");
+    write(
+        root,
+        "fixtures/compile_pass/uses_two.rs",
+        "fn main() { let _: consumer::Two = leaf::Two; }",
+    );
+
+    write(root, "Cargo.toml", &manifest("leaf"));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(stderr.contains("leaf@0.1.0"), "{stderr}");
+    assert!(stderr.contains("leaf@0.2.0"), "{stderr}");
+    assert!(
+        stderr.contains("\"leaf@0.1\" or \"leaf@0.2\""),
+        "the fix names selectors: {stderr}"
+    );
+
+    write(root, "Cargo.toml", &manifest("leaf@0.2"));
     let output = run_lihaaf(root, &[], &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
-    assert!(
-        !stderr.contains("lihaaf: warning:"),
-        "the profile rule resolves this graph without ambiguity: {stderr}"
-    );
 }
 
 /// A `dev_deps` entry the build graph does not contain stops the session

@@ -455,14 +455,14 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
         crate_root.to_path_buf(),
         managed_path.clone(),
         resolved.fixture,
-        &config.dylib_crate,
+        &build_out.dylib_lib_name,
         suite,
         cli.effective_bless(),
         cli.verbose,
         cli.keep_output,
         session_temp.to_path_buf(),
         norm_ctx,
-        &toolchain.sysroot,
+        toolchain,
         freshness_snapshot,
     );
 

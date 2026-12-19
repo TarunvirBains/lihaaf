@@ -185,6 +185,19 @@ pub enum Outcome {
         crate_name: String,
     },
 
+    /// cargo reported more than one `dylib` artifact compiled for the
+    /// target for the package `dylib_crate`, so lihaaf cannot tell which
+    /// one fixtures should link. Shares `DYLIB_NOT_FOUND` with
+    /// [`Outcome::DylibNotFound`]: no single dylib was identified.
+    DylibAmbiguous {
+        /// The cargo invocation, for repro.
+        invocation: String,
+        /// The package that was searched for.
+        crate_name: String,
+        /// Every matching artifact Cargo reported.
+        artifacts: Vec<PathBuf>,
+    },
+
     /// Captured rustc identity at fixture-dispatch time differs from the
     /// identity captured at dylib build time, on any field of the
     /// four-field drift key (release_line, host, commit_hash, sysroot).
@@ -346,7 +359,9 @@ impl Outcome {
         match self {
             Self::ConfigInvalid { .. } => crate::exit::ExitCode::ConfigInvalid,
             Self::DylibBuildFailed { .. } => crate::exit::ExitCode::DylibBuildFailed,
-            Self::DylibNotFound { .. } => crate::exit::ExitCode::DylibNotFound,
+            Self::DylibNotFound { .. } | Self::DylibAmbiguous { .. } => {
+                crate::exit::ExitCode::DylibNotFound
+            }
             Self::ToolchainDrift { .. } => crate::exit::ExitCode::ToolchainDrift,
             // Freshness drift maps to the same exit code as TOOLCHAIN_DRIFT:
             // both indicate the dylib/toolchain state changed mid-session and
@@ -376,6 +391,24 @@ impl fmt::Display for Outcome {
                 write!(
                     f,
                     "lihaaf: cargo succeeded but emitted no `compiler-artifact` message naming the `dylib` artifact for `{crate_name}`.\n  invocation: {invocation}\n  Re-check `dylib_crate` in `[package.metadata.lihaaf]` matches a workspace member."
+                )
+            }
+            Self::DylibAmbiguous {
+                invocation,
+                crate_name,
+                artifacts,
+            } => {
+                write!(
+                    f,
+                    "lihaaf: cargo reported {} `dylib` artifacts for package `{crate_name}`, so lihaaf cannot tell which one fixtures should link:",
+                    artifacts.len()
+                )?;
+                for artifact in artifacts {
+                    write!(f, "\n    {}", artifact.display())?;
+                }
+                write!(
+                    f,
+                    "\n  invocation: {invocation}\n  Make sure only one package in the build graph is named `{crate_name}`."
                 )
             }
             Self::ToolchainDrift { original, current } => {

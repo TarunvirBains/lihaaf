@@ -325,8 +325,9 @@ edition = "2021"
 # DEFAULT: []. Extra crates beyond extern_crates that fixtures import
 # directly (e.g., serde, serde_json). Resolved against the dependency
 # graph Cargo reports for the suite build (Section 5.3) and forwarded as
-# `--extern` flags. An entry the graph does not contain is
-# CONFIG_INVALID.
+# `--extern` flags. An entry the graph does not contain, or that matches
+# several versions, is CONFIG_INVALID; `name@version` (for example
+# "rand_core@0.6") picks one of several versions.
 dev_deps = ["serde", "serde_json"]
 
 # DEFAULT: []. v0.1.0 accepts only ["tests"]. Opts the suite into a
@@ -441,6 +442,10 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
 - `dylib_crate` missing or empty.
 - `dylib_crate` does not name a workspace member or the current crate.
 - `extern_crates` missing, empty, or `extern_crates[0] != dylib_crate`.
+- An entry of `extern_crates[1..]` or `dev_deps` is not a crate name
+  (ASCII letters, digits, `-`, `_`, starting with a letter or `_`)
+  optionally followed by `@` and a partial version (`MAJOR`,
+  `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-PRE`).
 - `fixture_dirs` resolves to zero existing directories.
 - `edition` not in the allowed set.
 - `fixture_timeout_secs` not a positive integer.
@@ -665,36 +670,55 @@ The suite build must satisfy these behavioral requirements:
 - Cargo's JSON message stream (`--message-format=json` or equivalent)
   is captured so that `compiler-artifact` messages are available for
   artifact-path recovery.
-- lihaaf finds the `compiler-artifact` message whose Cargo
-  `package_id` matches `dylib_crate`, whose `target.crate_types`
-  includes `"dylib"`, and whose `filenames` entry has the platform's
-  dynamic-library extension. If Cargo omits `package_id`, lihaaf falls
-  back to `target.name` for default/synthetic message streams only.
+- The build is a cross-compilation-shaped build for the host: lihaaf
+  passes `--target <host>` (the host triple `rustc -vV` reports) and
+  sets Cargo's build directory to `<suite target dir>/build`
+  (`CARGO_BUILD_BUILD_DIR`). Cargo then compiles every unit the dylib
+  links below `<dir>/<host>/` (for `<dir>` the suite target directory
+  or its build directory) and every build-time unit — proc macros,
+  build scripts, and their dependencies — below `<dir>/` but outside
+  `<host>/`. A crate both sides need is compiled twice, and the two
+  copies are told apart by path alone. This shape is why lihaaf
+  overrides an adopter's `build.target` and `build.build-dir` settings
+  for its own builds (the adopter's builds are unaffected), and why
+  `RUSTFLAGS`, which Cargo applies only to target units when `--target`
+  is given, does not reach proc macros or build scripts. Builds of the
+  standard library (`-Zbuild-std`) are not supported: fixtures always
+  link the toolchain's prebuilt standard library.
+- lihaaf finds the `compiler-artifact` message for a target-side unit
+  whose package name (parsed from Cargo's `package_id`) equals
+  `dylib_crate` exactly, whose `target.crate_types` includes `"dylib"`,
+  and whose `filenames` entry has the platform's dynamic-library
+  extension. If Cargo omits `package_id`, lihaaf falls back to
+  `target.name` for default/synthetic message streams only. The
+  message's `target.name` is the library name fixtures write and the
+  name of the dylib's `--extern`.
 
-If multiple `compiler-artifact` messages match, the last one wins
-(cargo's normal "newest artifact" rule). If none match, lihaaf
-hard-errors, printing both the cargo invocation used and the JSON
-output verbatim so the adopter can reproduce the failure.
+If more than one message matches, lihaaf reports `DYLIB_NOT_FOUND`
+listing every match instead of guessing. If none match, lihaaf
+hard-errors, printing the cargo invocation used so the adopter can
+reproduce the failure.
 
 Every other `compiler-artifact` message in the same stream — Cargo
 emits one per unit, including units that were already fresh — is
 recorded as part of the suite's dependency graph: the `.rlib` of each
 `lib`/`rlib` unit and the platform dynamic library of each `proc-macro`
-or `dylib` unit, together with the unit's package id and `profile`.
-Fixture search paths and `--extern` files come only from this record
-(Section 5.3), never from scanning a directory. Cargo's on-disk layout
-is not a stable interface — toolchains before Rust 1.100 share one
-`<profile>/deps/` directory, Cargo 1.100's build-dir layout gives each
-unit its own `<profile>/build/<package>/<hash>/out/` directory, and a
-configured `build-dir` moves units outside the target directory — while
-the messages describe every unit under any layout. A reported library
-file that is not a regular file (for example a symbolic link) is not
-recorded; the session prints a warning naming it.
+or `dylib` unit, together with the unit's package id and its side
+(target or host, from its path). Fixture search paths and `--extern`
+files come only from this record (Section 5.3), never from scanning a
+directory. Cargo's on-disk layout is not a stable interface —
+toolchains before Rust 1.100 share one `<profile>/deps/` directory per
+side, and Cargo 1.100's build-dir layout gives each unit its own
+`<profile>/build/<package>/<hash>/out/` directory — while the messages
+describe every unit under any layout. A reported library file that is
+not a regular file (for example a symbolic link), or that lies outside
+the suite's target and build directories, is not recorded; the session
+prints a warning naming it.
 
 When `suite.build_targets` is empty, lihaaf uses the default
-`cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib`
-shape with the suite's feature set and `RUSTFLAGS="-C prefer-dynamic"`.
-This path remains byte-stable for adopters that omit `build_targets`.
+`cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib
+--target <host>` shape with the suite's feature set and
+`RUSTFLAGS="-C prefer-dynamic"`.
 
 When `suite.build_targets == ["tests"]`, lihaaf synthesizes a temporary
 suite workspace under the suite target dir:
@@ -981,22 +1005,27 @@ Where:
   suite workspace build also compiles the collector package into the
   same graph, so explicit `dev_deps` have libraries before fixture
   dispatch.
-- Each `--extern` after the first resolves one crate in
+- Each `--extern` after the first resolves one entry of
   `extern_crates[1..] ++ dev_deps` (duplicates and the dylib crate
   skipped) against the recorded graph, deterministically and never by
-  file timestamp: a crate name with one library resolves to it; when
-  several share the name — typically one package built twice, once for
-  the dylib and once with the `build-override` profile for a proc macro
-  or build script — the library built with the primary dylib's profile
-  wins, because that is the copy the dylib links (handing the fixture
-  the other copy turns every type that crosses into the dylib into a
-  mismatch); if several remain (for example two semver-incompatible
-  versions), the highest version wins and the session prints a warning
-  naming the alternatives. A name with no library in the graph is
-  `CONFIG_INVALID`: passing nothing would leave fixtures failing on an
-  unresolved crate, which `--bless` could record. The dylib crate itself
-  always uses `<managed_dylib_path>` so fixture workers never link the
-  cargo-managed original.
+  file timestamp. An entry is a crate name, optionally followed by
+  `@<version>` (`MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
+  `MAJOR.MINOR.PATCH-PRE`, matched like a partial version in a Cargo
+  package id spec). It matches the recorded libraries of that name
+  that fixtures can use: proc macros, and libraries compiled for the
+  target. A library compiled only for the host is a build-time
+  dependency the dylib does not link, so it never matches; when a crate
+  is compiled for both sides (one package built for the dylib and for a
+  proc macro), the target-side copy is therefore the only candidate —
+  the copy the dylib links, so values crossing into the dylib keep
+  their types. The version, when given, keeps only matching packages.
+  Exactly one library must remain: none, several (for example two
+  semver-incompatible versions — the message lists them and suggests
+  `name@version` entries), or a version no library has, are all
+  `CONFIG_INVALID`. Passing nothing, or a guess, would leave fixtures
+  failing on crate-resolution or type errors that `--bless` could
+  record. The dylib crate itself always uses `<managed_dylib_path>` so
+  fixture workers never link the cargo-managed original.
 - The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the managed
   dylib's directory, the directories of dependencies built as Rust
   `dylib`s, and the sysroot's target library directory. rlib and
@@ -1899,8 +1928,8 @@ These are conscious omissions, not oversights:
 - **No `--report html|json|junit` flag.** Section 11.3. v0.1 emits
   text only.
 - **No interactive bless.** Section 7.3.
-- **No `--target <triple>` flag.** Section 11.1. v0.1 always uses the
-  host triple.
+- **No `--target <triple>` flag.** Section 11.1. lihaaf always builds
+  and compiles fixtures for the host triple `rustc -vV` reports.
 - **No `--profile <name>` flag.** v0.1 always uses release. The
   decision (Section 4.2) is conscious.
 
