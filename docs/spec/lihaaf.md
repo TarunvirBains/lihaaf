@@ -1865,9 +1865,11 @@ inner version-stamped sub-tree to bare `$RUST`).
 `strip_lines`, `strip_line_prefixes`, `keep_foreign_span_bodies`) are
 unsupported in compat mode. The compat driver (`cargo lihaaf --compat`)
 synthesizes `[package.metadata.lihaaf]` and does not carry adopter TOML into
-the inner session, so all four keys have no effect there. Adopters who need
-extra-substitution or strip behavior must run the direct lihaaf path without
-`--compat`. Note that foreign-span source-body suppression IS active in compat
+the inner session, so all four keys have no effect there; when the upstream
+manifest sets any of them (top-level or in a suite), compat mode prints one
+`lihaaf: warning:` line naming them rather than ignoring them silently.
+Adopters who need extra-substitution or strip behavior must run the direct
+lihaaf path without `--compat`. Note that foreign-span source-body suppression IS active in compat
 mode as a core normalization behavior; because `keep_foreign_span_bodies` is
 stripped along with the other three keys, compat-mode foreign-span suppression
 is non-optional (it cannot be disabled from inside a `--compat` run). This is

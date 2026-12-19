@@ -355,6 +355,12 @@ existing setup.
 
 ### Changed
 
+- **`--compat` names the normalization keys it ignores.** Compat mode runs
+  lihaaf with synthetic metadata, so an upstream manifest's
+  `extra_substitutions`, `strip_lines`, `strip_line_prefixes`, and
+  `keep_foreign_span_bodies` have no effect there; a compat run now prints
+  a `lihaaf: warning:` line naming the ones the manifest sets (top-level or
+  per suite) instead of ignoring them silently.
 - **Fixture dependency directory.** Each suite gets one lihaaf-owned
   directory, `target/lihaaf/deps` (named suites: `target/lihaaf/deps-<suite>`),
   holding the managed dylib copy and a hard link to every library a fixture

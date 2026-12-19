@@ -109,6 +109,12 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     let compat_root = dual_root.workspace_root.clone();
     let member_root = dual_root.member_root.clone();
     let upstream_manifest = dual_root.member_manifest.clone();
+    // The inner session runs with synthetic metadata that does not carry
+    // the adopter's own normalization keys: say so rather than ignore
+    // them silently. Printed even under `--quiet`, like every warning.
+    if let Some(warning) = ignored_normalization_keys_warning(&upstream_manifest) {
+        eprintln!("lihaaf: warning: {warning}");
+    }
 
     let guard = cleanup::CleanupGuard::new(args.inner_cli.keep_output);
 
@@ -471,6 +477,59 @@ fn basename_fallback(compat_root: &Path) -> String {
 /// snapshots expecting the trybuild short form would mismatch as
 /// non-compat `$CARGO/registry/...` strings. The field is hidden from
 /// the public CLI surface (see `Cli::inner_compat_normalize`).
+/// The normalization keys of `[package.metadata.lihaaf]` that compat mode
+/// does not apply.
+const COMPAT_IGNORED_KEYS: [&str; 4] = [
+    "extra_substitutions",
+    "strip_lines",
+    "strip_line_prefixes",
+    "keep_foreign_span_bodies",
+];
+
+/// The warning compat mode prints when `manifest`'s
+/// `[package.metadata.lihaaf]` sets a normalization key compat mode does
+/// not apply ([`COMPAT_IGNORED_KEYS`], in the top-level table or in a
+/// `[[package.metadata.lihaaf.suite]]`), or `None`.
+///
+/// Compat mode runs the inner session with a synthetic metadata table of
+/// its own, so these keys have no effect on the comparison. A manifest
+/// that cannot be read or parsed yields `None`: the overlay step reports
+/// that failure itself, with its own message.
+fn ignored_normalization_keys_warning(manifest: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let metadata = value.get("package")?.get("metadata")?.get("lihaaf")?;
+    let mut found: Vec<String> = COMPAT_IGNORED_KEYS
+        .iter()
+        .filter(|key| metadata.get(**key).is_some())
+        .map(|key| format!("`{key}`"))
+        .collect();
+    for suite in metadata
+        .get("suite")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = suite
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("<unnamed>");
+        for key in COMPAT_IGNORED_KEYS {
+            if suite.get(key).is_some() {
+                found.push(format!("suite \"{name}\" `{key}`"));
+            }
+        }
+    }
+    (!found.is_empty()).then(|| {
+        format!(
+            "--compat does not apply {} from `{}`: compat mode runs lihaaf with metadata of its \
+             own, so the comparison uses only lihaaf's built-in normalization.",
+            found.join(", "),
+            manifest.display()
+        )
+    })
+}
+
 fn build_inner_cli(args: &cli::CompatArgs, overlay_manifest: &Path) -> crate::cli::Cli {
     crate::cli::Cli {
         bless: args.inner_cli.bless,
@@ -879,6 +938,38 @@ mod tests {
                 inner_compat_normalize: false,
             },
         }
+    }
+
+    #[test]
+    fn compat_warns_about_the_normalization_keys_it_does_not_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"x\"\n\n[package.metadata.lihaaf]\n\
+             strip_lines = [\"note: banner\"]\n\n[[package.metadata.lihaaf.suite]]\n\
+             name = \"spatial\"\nextra_substitutions = []\n",
+        )
+        .unwrap();
+        let warning = ignored_normalization_keys_warning(&manifest).unwrap();
+        assert!(
+            warning.starts_with(
+                "--compat does not apply `strip_lines`, suite \"spatial\" `extra_substitutions` \
+                 from"
+            ),
+            "{warning}"
+        );
+
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"x\"\n\n[package.metadata.lihaaf]\ndylib_crate = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(ignored_normalization_keys_warning(&manifest), None);
+        assert_eq!(
+            ignored_normalization_keys_warning(&tmp.path().join("missing.toml")),
+            None
+        );
     }
 
     #[test]
