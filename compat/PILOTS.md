@@ -1,13 +1,13 @@
-# Compat-mode pilots (v0.1)
+# Compat-mode pilots
 
 Operational reference for the lihaaf compat-mode pilot ladder. See
 `docs/compatibility-plan.md` §4 for the spec and §5 for the gate
 contract.
 
-## Enrolled pilots (v0.1)
+## Enrolled pilots
 
-Four crates are on the stage-2 ladder. None are stage-3 enrolled in
-`compat/baseline.toml` yet — that table ships empty in v0.1.0-beta.4.
+Six crates are on the stage-2 ladder. None are stage-3 enrolled in
+`compat/baseline.toml` yet — that table is empty.
 
 | upstream crate | pilot fork |
 | --- | --- |
@@ -15,9 +15,13 @@ Four crates are on the stage-2 ladder. None are stage-3 enrolled in
 | `serde_json` | <https://github.com/TarunvirBains/serde-json-lihaaf-pilot> |
 | `anyhow` | <https://github.com/TarunvirBains/anyhow-lihaaf-pilot> |
 | `thiserror` | <https://github.com/TarunvirBains/thiserror-lihaaf-pilot> |
+| `derive_more` | <https://github.com/TarunvirBains/derive_more-lihaaf-pilot> |
+| `axum-macros` | <https://github.com/TarunvirBains/axum-lihaaf-pilot> (workspace member; the job passes `package: axum-macros`) |
 
-All four forks are owned by `TarunvirBains`. Naming convention:
-`TarunvirBains/<upstream-crate>-lihaaf-pilot`. The orchestrator at
+All six forks are owned by `TarunvirBains`. Naming convention:
+`TarunvirBains/<upstream>-lihaaf-pilot`, where `<upstream>` is the
+upstream crate, or its repository for a workspace member
+(`axum-lihaaf-pilot` hosts `axum-macros`). The orchestrator at
 `.github/workflows/refresh-pilots.yml` declares one explicit job per
 fork (matrix expressions are forbidden in `jobs.<job_id>.uses`).
 
@@ -32,8 +36,8 @@ fork (matrix expressions are forbidden in `jobs.<job_id>.uses`).
 2. **Stage 2** — fork's CI produces a §3.3 envelope per run. This is
    what `compat/templates/pilot-stage2.yml` enables.
 3. **Stage 3** — PR to this repo adds `[<crate-name>] n_max = <count>`
-   to `compat/baseline.toml`. v0.1.0 GA cuts after EVERY enrolled
-   pilot fork has a merged stage-3 row.
+   to `compat/baseline.toml`. The ladder is complete when EVERY
+   enrolled pilot fork has a merged stage-3 row.
 
 ## Execution-context essentials (read before debugging)
 
@@ -53,21 +57,19 @@ invocation:
   threaded into the §3.3 envelope via `cargo lihaaf --compat-commit
   "$FORK_SHA"`. Stage-3 PR reviewers reproduce from envelope alone.
 
-### Public-only forks (v0.1)
+### Public-only forks
 
-v0.1 pilot forks MUST be public repositories. The orchestrator's
+Pilot forks MUST be public repositories. The orchestrator's
 GITHUB_TOKEN is scoped to `TarunvirBains/lihaaf` only; cross-repo
 `actions/checkout` against a private fork returns 403 because that
-token carries zero scope on the fork repo. The four v0.1 forks
-(`cxx-lihaaf-pilot`, `serde-json-lihaaf-pilot`, `anyhow-lihaaf-pilot`,
-`thiserror-lihaaf-pilot`) are forks of public upstream crates, so they
-default to public. Verify each fork's **Settings → General → Danger
-Zone** shows "Public repository" before enrolling.
+token carries zero scope on the fork repo. Every fork listed above is
+a fork of a public upstream repository, so it defaults to public.
+Verify each fork's **Settings → General → Danger Zone** shows
+"Public repository" before enrolling.
 
-Private-fork support is **v0.2 work** and requires a PAT-based
-dispatch design (the orchestrator would need a PAT scoped across each
-fork, with the corresponding rotation procedure — out of scope for
-v0.1 GA).
+Private forks are not supported: they need a PAT-based dispatch
+design (the orchestrator would need a PAT scoped across each fork,
+with the corresponding rotation procedure).
 
 ## One-time fork setup
 
@@ -113,8 +115,8 @@ For each new pilot fork:
 
 5. **Add the fork to the orchestrator** by declaring a new job in
    `.github/workflows/refresh-pilots.yml` in this repo (PR-reviewed
-   change — pilot enrollment is intentionally not dynamic). The job
-   block mirrors the four existing jobs; the `fork_repo`,
+   change — pilot enrollment is intentionally not dynamic). The new
+   job mirrors the existing ones; the `fork_repo`,
    `pilot_name`, and `uses:` paths change per fork. Matrix
    expressions are forbidden in `jobs.<job_id>.uses`, so each fork is
    its own job.
@@ -122,10 +124,10 @@ For each new pilot fork:
 ## SHA-rotation workflow
 
 Cross-repo reusable workflows should be SHA-pinned (per
-https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions).
-v0.1 ships with `@main` placeholders because the four forks do not
-yet have `pilot-stage2.yml` committed — we cannot pin a SHA that
-does not exist.
+https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions),
+and every `uses:` line in the orchestrator is. A newly enrolled fork
+can start on `@main` until its first `pilot-stage2.yml` commit
+exists — a SHA that does not exist cannot be pinned.
 
 When a fork lands its first copy of `pilot-stage2.yml` (or when the
 lihaaf template updates and the fork copies the new version), the
@@ -142,16 +144,15 @@ SHA needs to be rotated in the orchestrator:
    ```
 
 4. User opens a PR to `TarunvirBains/lihaaf` updating
-   `refresh-pilots.yml`'s `uses:` line for that fork from
-   `@main` to `@<SHA>`. The TODO comment immediately above each
-   `uses:` line marks the locations.
-5. When the lihaaf template itself updates (e.g., a future v0.2
-   hardening pass), each fork copies the new template, commits, and
+   `refresh-pilots.yml`'s `uses:` line for that fork to
+   `@<SHA>`.
+5. When the lihaaf template itself updates (e.g., a hardening
+   change), each fork copies the new template, commits, and
    the user opens a follow-up PR to lihaaf updating the SHA.
 
-Why `@main` is acceptable for v0.1:
+Why a temporary `@main` is acceptable:
 
-- The user owns all four forks. The threat model is "user's GitHub
+- The user owns every pilot fork. The threat model is "user's GitHub
   credentials are compromised", which would compromise BOTH the
   orchestrator and any pinned SHA strategy.
 - The follow-up "pin SHAs after fork setup" task is naturally
@@ -159,32 +160,33 @@ Why `@main` is acceptable for v0.1:
 
 ## Running a refresh
 
-Manual only in v0.1 (workflow_dispatch).
+Manual only (workflow_dispatch).
 
 1. Navigate to <https://github.com/TarunvirBains/lihaaf/actions> ->
    "refresh pilots (stage-2 cross-repo)".
 2. Click "Run workflow". Optionally override `lihaaf_version`
    (default pins to the version released alongside this PILOTS.md
    revision).
-3. The orchestrator dispatches four parallel jobs — one per pilot
+3. The orchestrator dispatches parallel jobs — one per pilot
    fork. Each job invokes the fork's `pilot-stage2.yml` via
    cross-repo `workflow_call`. The called workflow runs in the
    orchestrator's run context but checks out the fork via
    `repository: ${{ inputs.fork_repo }}`.
 
 Independent jobs (no `needs:`): one fork's failure does not cancel
-the other three. Inspect each pilot job in the orchestrator's
+the others. Inspect each pilot job in the orchestrator's
 Actions run.
 
 ## Inspecting results
 
-All four pilots' logs and artifacts live in lihaaf's Actions tab
+Every pilot's logs and artifacts live in lihaaf's Actions tab
 under one orchestrator run.
 
 1. Open <https://github.com/TarunvirBains/lihaaf/actions> -> the
    most recent "refresh pilots (stage-2 cross-repo)" run.
-2. Each of the four jobs (`refresh-cxx`, `refresh-serde-json`,
-   `refresh-anyhow`, `refresh-thiserror`) shows:
+2. Each job (`refresh-cxx`, `refresh-serde-json`, `refresh-anyhow`,
+   `refresh-thiserror`, `refresh-derive_more`, `refresh-axum-macros`)
+   shows:
    - the step summary table (fork SHA, mismatch_count, exit codes);
    - the envelope artifact
      (`compat-envelope-<pilot-name>-<run-id>`), 30-day retention.
@@ -198,10 +200,10 @@ under one orchestrator run.
    ```
 
    `<pilot-name>` is one of `cxx`, `serde-json`, `anyhow`,
-   `thiserror`. Artifact names include `<pilot-name>` because all
-   four shards share the orchestrator's `github.run_id` and
-   `actions/upload-artifact@v4.6.2` (the SHA pinned in
-   `pilot-stage2.yml`) rejects duplicate names within a run.
+   `thiserror`, `derive_more`, `axum-macros`. Artifact names include
+   `<pilot-name>` because all shards share the orchestrator's
+   `github.run_id` and `actions/upload-artifact@v4.6.2` (the SHA
+   pinned in `pilot-stage2.yml`) rejects duplicate names within a run.
 
 ## Opening a stage-3 PR
 
@@ -236,7 +238,7 @@ After a fork produces a clean envelope:
 
 ## Operational notes
 
-### Trigger surface (v0.1)
+### Trigger surface
 
 The orchestrator at `.github/workflows/refresh-pilots.yml` triggers
 on **`workflow_dispatch` only**. There is NO `pull_request` /
@@ -247,8 +249,8 @@ on **`workflow_dispatch` only**. There is NO `pull_request` /
   authors. Manual `workflow_dispatch` requires `repo` write scope,
   which PR authors don't have — so the dispatch surface stays gated
   to maintainers.
-- Drift detection is manual in v0.1 (Mondays-after-release cadence,
-  or ad-hoc on lihaaf releases). v0.2 may add a `schedule:` trigger
+- Drift detection is manual (Mondays-after-release cadence, or
+  ad-hoc on lihaaf releases). A `schedule:` trigger can be added
   once the dispatch surface has been re-audited under load.
 
 ### Per-pilot vs aggregated summary
@@ -258,7 +260,7 @@ outputs in GitHub Actions retain only the LAST matrix entry's
 values (silent overwrite); separate jobs sidestep this but a clean
 cross-pilot summary still needs either an artifact-collection step
 or a downstream JS aggregation, both of which are fragile enough
-that v0.1 ships without them.
+that the orchestrator does without them.
 
 Operators inspect each job's step summary in the orchestrator's
 Actions run. Each pilot's step summary includes a ready-to-paste
@@ -271,19 +273,19 @@ Each cross-repo `workflow_call` shard runs in the ORCHESTRATOR's run
 context (`TarunvirBains/lihaaf`). The GITHUB_TOKEN available to the
 called workflow is the orchestrator's, scoped by the orchestrator's
 `permissions: contents: read` block. No PAT required for any of the
-four pilots; all four forks are owned by `TarunvirBains`, so
-cross-org governance does not apply.
+pilots; every fork is owned by `TarunvirBains`, so cross-org
+governance does not apply.
 
-### v0.2 work
+### Not yet supported
 
 - **Windows runner**: the KNOWN_DIFFS Windows-cleanup divergence is
-  v0.2 work. v0.1 stage-2 runs `ubuntu-24.04` only.
+  open, so stage-2 runs `ubuntu-24.04` only.
 - **Scheduled refresh**: `schedule: - cron: '0 6 * * 1'` is the
-  intended v0.2 cadence (Mondays 06:00 UTC), gated on the
+  intended cadence (Mondays 06:00 UTC), gated on the
   dispatch-surface audit above.
-- **Aggregated summary**: v0.2 may add a downstream summarize job
-  that re-downloads each pilot's envelope artifact and emits a
-  single-page summary. Designed-around-Actions-matrix-output limits.
-- **Asymmetric `expected_exit_code`**: per-side baseline/lihaaf exit
-  code expectation lives in v0.2 (see `KNOWN_DIFFS.md`
+- **Aggregated summary**: a downstream summarize job could re-download
+  each pilot's envelope artifact and emit a single-page summary,
+  designed around the Actions matrix-output limits.
+- **Asymmetric `expected_exit_code`**: a per-side baseline/lihaaf exit
+  code expectation is not supported (see the `KNOWN_DIFFS.md`
   schema-version section).
