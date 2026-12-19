@@ -145,8 +145,15 @@ existing setup.
   `build.target-dir` setting was ignored. The target directory now comes
   from `cargo metadata` (`CARGO_TARGET_DIR`, `build.target-dir`, or the
   workspace root's `target/`); `target/lihaaf*` directories may move there,
-  and the first run rebuilds. A `cargo metadata` failure now stops any
-  session before it builds (exit 65).
+  and the first run rebuilds. Members of one workspace now share that
+  target directory, and with it the session lock
+  (`target/lihaaf/.session.lock`): a session started while another
+  member's runs prints `lihaaf: waiting for another lihaaf session ...`
+  and starts when it ends. Their default suites also share
+  `target/lihaaf-build/` and `target/lihaaf/deps/`; each session rebuilds
+  its fixture dependency directory, so one never sees another's. A
+  `cargo metadata` failure now stops any session before it builds
+  (exit 65).
 - **Staged suites use the workspace Cargo reports.** A
   `build_targets = ["tests"]` suite took the first ancestor `Cargo.toml`
   with a `[workspace]` table as its workspace — for the `$WORKSPACE`
