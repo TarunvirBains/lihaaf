@@ -102,7 +102,8 @@ existing setup.
   longer applies to lihaaf's builds — set `RUSTC` instead; a session where
   plain `cargo` would resolve a different compiler (compared by
   `rustc -vV` release, host, and commit hash) says so in a
-  `lihaaf: warning:` line naming both. Cargo is the
+  `lihaaf: warning:` line naming both, and one where that compiler cannot
+  build at all says the two were not compared. Cargo is the
   program `CARGO` names (Cargo sets it when it runs `cargo lihaaf`), else
   `cargo` on `PATH`. `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` still
   apply to the dylib build only; fixtures never run through a wrapper.
@@ -118,8 +119,11 @@ existing setup.
   string, in `build.rustflags`, `target.<triple>.rustflags`, or a matching
   `target.<cfg>.rustflags`) — by building a dependency-free probe package
   under `target/lihaaf/cargo-probe/` whose build script reports them (one
-  short Cargo run per session; a probe that reports nothing is
-  `DYLIB_BUILD_FAILED` with its invocation). Every suite build then passes
+  short Cargo run per session, written for the 2018 edition and long-stable
+  APIs so any toolchain that builds a suite builds it). When the compiler
+  plain `cargo` resolves cannot build the probe, lihaaf builds it once more
+  with its own compiler; a probe that reports nothing either way is
+  `DYLIB_BUILD_FAILED` with both builds' output. Every suite build then passes
   exactly those flags plus `-C prefer-dynamic` as `CARGO_ENCODED_RUSTFLAGS`
   and drops `RUSTFLAGS` from its environment. Dylibs built with configured
   flags can change compiled behavior, and the first run rebuilds each

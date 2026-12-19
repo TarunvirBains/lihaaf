@@ -35,7 +35,7 @@
 //! and every fixture use one compiler. That overrides a `build.rustc` set
 //! in a Cargo configuration file — set `RUSTC` instead; a session where
 //! plain `cargo` would resolve a different compiler says so (see
-//! [`crate::cargo_probe::compiler_mismatch_warning`]). Cargo itself is the `CARGO` variable, which Cargo sets when it
+//! [`crate::cargo_probe::CargoCompiler::warning`]). Cargo itself is the `CARGO` variable, which Cargo sets when it
 //! runs `cargo lihaaf`, or `cargo` on `PATH`; so `cargo +1.95.0 lihaaf`
 //! and a Cargo binary run by path both drive the session with that Cargo.
 //!

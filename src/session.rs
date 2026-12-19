@@ -301,9 +301,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         &workspace_target.join("lihaaf").join("cargo-probe"),
         &cwd,
     )?;
-    if let Some(warning) =
-        cargo_probe::compiler_mismatch_warning(&toolchain, probe.rustc.as_deref())
-    {
+    if let Some(warning) = probe.compiler.warning(&toolchain) {
         eprintln!("lihaaf: warning: {warning}");
     }
     let rustflags = cargo_probe::SuiteRustflags::new(&probe.rustflags);

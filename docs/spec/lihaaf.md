@@ -770,11 +770,14 @@ The suite build must satisfy these behavioral requirements:
   once per session, from the directory the suite builds run from and for
   the same `--target <host>`, lihaaf builds a dependency-free probe
   package under `target/lihaaf/cargo-probe/` (an empty `[workspace]`, a
-  documented library) whose build script reports both, hex-encoded, as
+  documented library, the 2018 edition, and only long-stable
+  standard-library APIs, so any toolchain that can build a suite builds
+  it) whose build script reports both, hex-encoded, as
   `cargo:rustc-env` values, and reads them from Cargo's
   `build-script-executed` message — also when the probe's library then
-  fails under those flags. No report is `DYLIB_BUILD_FAILED` with the
-  probe's invocation and stderr. Every suite build (default and staged)
+  fails under those flags. No report from both builds described next is
+  `DYLIB_BUILD_FAILED` with the second build's invocation and both
+  builds' stderr. Every suite build (default and staged)
   then sets `CARGO_ENCODED_RUSTFLAGS` to those flags plus
   `-C prefer-dynamic` and removes `RUSTFLAGS` from its environment.
   Configured flags reach the suite build only; fixtures are compiled
@@ -784,7 +787,12 @@ The suite build must satisfy these behavioral requirements:
   lihaaf compares it with its own by `rustc --version --verbose`
   identity (release, host, commit hash — not path) and, when they
   differ, prints one `lihaaf: warning:` line naming both and saying to
-  set `RUSTC`.
+  set `RUSTC`. When that build reports nothing (the compiler Cargo
+  resolves on its own cannot build the probe — a broken `build.rustc`,
+  say), lihaaf builds the probe once more with its own compiler as
+  `RUSTC`, as every suite build runs, takes the flags from that build,
+  and prints one `lihaaf: warning:` line saying the compilers were not
+  compared, with the first build's output.
 - The crates lihaaf writes compile under the lints the adopter's target
   flags deny. The probe's library and a staged suite's dev-dependency
   collector each carry a crate doc; the collector, which names its

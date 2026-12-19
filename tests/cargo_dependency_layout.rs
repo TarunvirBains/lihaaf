@@ -1684,6 +1684,63 @@ fn rustc_and_cargo_variables_name_the_programs_of_the_whole_session() {
     );
 }
 
+/// A `build.rustc` in `.cargo/config.toml` names a compiler that cannot
+/// build anything. lihaaf's builds pass its own compiler as `RUSTC`, so the
+/// session still runs: the flag probe, which first runs as a plain `cargo`
+/// command would, is built once more with lihaaf's compiler, and a warning
+/// says the two compilers were not compared. A probe that failed used to
+/// stop the session.
+#[cfg(unix)]
+#[test]
+fn a_configured_build_rustc_that_cannot_build_skips_the_comparison() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"fixtures/compile_pass\"]\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "fixtures/compile_pass/uses_marker.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    let broken = root.join("bin/broken-rustc");
+    write(
+        root,
+        "bin/broken-rustc",
+        "#!/bin/sh\necho 'broken-rustc: not a compiler' >&2\nexit 1\n",
+    );
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        root,
+        ".cargo/config.toml",
+        &format!("[build]\nrustc = \"{}\"\n", broken.display()),
+    );
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "lihaaf: warning: The compiler Cargo resolves here on its own could not build \
+             lihaaf's probe"
+        ) && stderr.contains("did not compare the two")
+            && stderr.contains("broken-rustc: not a compiler"),
+        "{stderr}"
+    );
+}
+
 /// A `build.rustc` in `.cargo/config.toml` names a compiler that differs
 /// from lihaaf's (here: the same rustc reporting another commit hash).
 /// lihaaf keeps one compiler for the dylib and the fixtures — its own,
