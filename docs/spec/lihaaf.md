@@ -58,7 +58,8 @@ right tool for that workload, not stretch lihaaf to fit.
   edge cases (rapid OOM where the OS kills before lihaaf's RSS
   sampling fires, OOMkiller targeting a sibling process) can produce
   environment-dependent verdicts that lihaaf cannot eliminate without
-  cgroups-level enforcement (v0.x). The promise is "no flake from
+  cgroups-level enforcement, which lihaaf does not implement. The
+  promise is "no flake from
   lihaaf's own machinery"; OS-level resource pressure remains an
   honest external variable.
 
@@ -239,7 +240,7 @@ surface or shift one step of the session lifecycle.
 
 ### 2.5 Disk footprint: lihaaf vs trybuild
 
-The disk arithmetic motivates several v0.1 decisions — copy-default
+The disk arithmetic motivates several design decisions — copy-default
 for the dylib (Section 4.3), and per-fixture artifact cleanup regardless
 of outcome (Section 5.3).
 
@@ -601,11 +602,11 @@ survive into the inner session. The synthesized block sets
 `allow_lints = ["unexpected_cfgs"]` as **forward-only insurance**: the
 `unexpected_cfgs` lint is `--check-cfg`-gated and lihaaf does not
 currently pass `--check-cfg` (verified at `src/worker.rs:916-919,
-929-972`), so this default is a no-op under v0.1.0 today. It will
+929-972`), so this default has no effect yet. It will
 start suppressing noise on the day lihaaf or rustc enables
 check-cfg-driven diagnostics. Adopters who want to surface
 `unexpected_cfgs` (e.g. to test diagnostic output of macros that emit
-`#[cfg]`) must drop out of compat mode and use the v0.1 TOML-driven
+`#[cfg]`) must drop out of compat mode and use the TOML-driven
 path with `allow_lints = []`.
 
 **Cross-suite invariants.** Fixture directories must be **disjoint**
@@ -786,10 +787,10 @@ root inheritance carries down `[workspace.dependencies]`,
 or package names `dylib_crate` is rejected rather than
 rewritten through compat-mode self-patch policy.
 
-Release profile is non-negotiable for v0.1. Debug-mode dylibs are
+Release profile is non-negotiable. Debug-mode dylibs are
 faster on first build but slower on every steady-state run because of
 larger size, longer initial linker step, and worse per-fixture rustc
-time. v0.1 optimizes steady-state.
+time. lihaaf optimizes steady-state.
 
 ### 4.3 The dylib copy — rationale and mechanics
 
@@ -864,13 +865,14 @@ on the caller: lihaaf will NOT detect concurrent cargo activity when
 `WORKER_CRASHED` or wrong verdicts. The flag documents this constraint
 explicitly. Never set in CI unless you can guarantee serial cargo access.
 
-**v0.2 optimization (not in v0.1).** CoW platforms (Linux on btrfs or
+**Copy-on-write clones (not used).** CoW platforms (Linux on btrfs or
 XFS with reflink support, macOS APFS, Windows ReFS) support clone
 operations via `ioctl(FICLONE)` / `clonefile()` /
 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` that give copy semantics at symlink
 cost — the kernel deduplicates physical pages until one side is
-modified. v0.1 uses a plain file copy for simplicity and broad platform support.
-v0.2 may detect CoW support and use it when available.
+modified. lihaaf uses a plain file copy for simplicity and broad
+platform support; detecting CoW support and cloning where it is
+available is an optimization it does not implement.
 
 **What lihaaf does NOT do.** It does not acquire an exclusive flock on
 the cargo-managed dylib, because cargo does not honor advisory flock
@@ -933,7 +935,7 @@ Note: the freshness check covers the MANAGED copy, not the
 cargo-managed original. Cargo may freely replace its own artifact
 between fixture dispatches — that is the whole point of the copy.
 
-**v0.1 behavior on divergence: hard-fail.** Any of the four invariants
+**Behavior on divergence: hard-fail.** Any of the four invariants
 failing terminates the session with `TOOLCHAIN_DRIFT` (exit code 67,
 Section 10.3). The dispatch loop drains in-flight workers, refuses new
 work, and the diagnostic names which invariant fired and what the
@@ -941,7 +943,7 @@ observed-vs-expected values were. This unifies all four §4.5
 invariants under the same hard-fail policy that §4.6 already applies
 to rustc-version drift specifically.
 
-The hard-fail policy is the right v0.1 default for two reasons. First,
+The hard-fail policy is the right default for two reasons. First,
 the four invariants cover the same blast radius as the rustc-drift
 case in §4.6: a stale or replaced dylib means the linked fixture
 binaries no longer reflect the consumer code under test, and "try
@@ -952,7 +954,7 @@ without orphaning their child rustc processes requires either a
 coordinated drain-and-restart (suspends progress without telling the
 operator why) or a per-worker re-bind step (re-resolves the dylib
 path mid-session — significant new state machine in
-`worker::dispatch_pool`). v0.1 takes the conservative answer; an
+`worker::dispatch_pool`). lihaaf takes the conservative answer; an
 operator who hits drift re-runs the session and gets a clean rebuild
 through the normal stage 3 path.
 
@@ -1245,9 +1247,9 @@ The per-session temporary directory (parent of all per-fixture work
 directories) is removed unconditionally at session exit in all cases
 EXCEPT when `--keep-output` is set.
 
-### 5.4 OOM containment (v0.1 requirement)
+### 5.4 OOM containment
 
-OOM containment is in v0.1 because deferring it would cause exactly
+OOM containment is required because leaving it out would cause exactly
 the cross-fixture flake Section 5.2 warns about, on the very runs
 where adopters set `-j` aggressively for throughput.
 
@@ -1289,8 +1291,8 @@ sent the signal itself; everything else is crash territory whose root
 cause lihaaf cannot reliably attribute to memory pressure. KR-1
 documents the resulting gap (rapid OOM where the OS kills before
 lihaaf's 100 ms sampling can fire surfaces as `WORKER_CRASHED` with no
-lihaaf-side ceiling event); the v0.x cgroups-based memory limits on
-Linux are the path to closing it.
+lihaaf-side ceiling event); cgroups-based memory limits on Linux
+would close it, and lihaaf does not implement them.
 
 Default `per_fixture_memory_mb` is a platform-derived sane default
 for typical proc-macro fixtures (see Section 3.2). The implementer
@@ -1463,10 +1465,10 @@ and toolchain.
 The OS qualifier is honest: rustc messages can mention `\\` inside
 strings (a fixture containing `\\` in source) and the normalizer
 does NOT rewrite those — only path-shaped substrings on `--> ` /
-`::: ` lines. v0.1 documents this; v0.x adds per-platform snapshot
-files (`.stderr.linux`, `.stderr.macos`, `.stderr.windows`) if
-adopters need true cross-OS portability for fixtures that lean on
-paths inside strings.
+`::: ` lines. This is a documented limit: per-platform snapshot files
+(`.stderr.linux`, `.stderr.macos`, `.stderr.windows`) would give
+fixtures that lean on paths inside strings true cross-OS portability,
+and lihaaf does not implement them.
 
 ### 6.6 Adopter-extensible normalization
 
@@ -1779,8 +1781,8 @@ Each compile_fail fixture has a sibling `.stderr` file with the
 expected normalized stderr. Compile_pass fixtures have no `.stderr`
 sibling; the assertion is "rustc exits 0" and the rendered diagnostics
 (if any — warnings) are not compared against a snapshot. Compile_pass
-fixtures with warnings still pass; warning-aware compile_pass is a
-v0.x extension (Section 11).
+fixtures with warnings still pass; warning-aware compile_pass is not
+implemented (Section 7.5).
 
 A missing `.stderr` for a compile_fail fixture is treated as
 "snapshot empty"; the diff will produce a full insertion and the
@@ -1876,16 +1878,16 @@ PRs without git's CRLF normalization fighting back.
 
 ### 7.5 What about compile_pass diagnostics?
 
-Compile_pass fixtures may emit warnings. v0.1 ignores these — the
-verdict is purely "rustc exited 0". v0.1 omits warning-aware
+Compile_pass fixtures may emit warnings. lihaaf ignores these — the
+verdict is purely "rustc exited 0". lihaaf omits warning-aware
 compile_pass because the dominant macro-testing workload is "macro
 emits valid Rust that type-checks," and adopters who want to pin
 warning text today can write a compile_fail fixture with
 `#![deny(...)]` at the top.
 
-If demand surfaces, v0.x adds a `compile_pass_warnings_*` directory
-convention parallel to compile_fail with the same snapshot-and-bless
-flow.
+If demand surfaces, a `compile_pass_warnings_*` directory convention
+parallel to compile_fail, with the same snapshot-and-bless flow, is the
+natural extension.
 
 ---
 
@@ -1971,11 +1973,11 @@ supplies an explicit manifest path, bypassing the resolver). Mirrors
 cargo's `-p` convention; multi-valued is rejected at parse time
 (single package per invocation).
 
-**v0.1.0 scope.** Only virtual workspaces are supported (workspace
+**Supported shape.** Only virtual workspaces are supported (workspace
 root declares `[workspace]` WITHOUT `[package]`). The package+workspace
 shape (root declares both `[package]` and `[workspace]`, treating the
 root as both a workspace coordinator AND a publishable package) is
-left to v0.2 / v1.0; the resolver REJECTs that shape with a directed
+not supported; the resolver REJECTs that shape with a directed
 diagnostic.
 
 Example invocation for axum-macros:
@@ -2060,12 +2062,12 @@ These are conscious omissions, not oversights:
 
 - **No `--watch` mode.** Section 11.4.
 - **No `--coverage` flag.** Section 11.2.
-- **No `--report html|json|junit` flag.** Section 11.3. v0.1 emits
+- **No `--report html|json|junit` flag.** Section 11.3. lihaaf emits
   text only.
 - **No interactive bless.** Section 7.3.
 - **No `--target <triple>` flag.** Section 11.1. lihaaf always builds
   and compiles fixtures for the host triple `rustc -vV` reports.
-- **No `--profile <name>` flag.** v0.1 always uses release. The
+- **No `--profile <name>` flag.** lihaaf always uses release. The
   decision (Section 4.2) is conscious.
 
 ### 8.5 Semver commitment
@@ -2102,7 +2104,7 @@ entry for that release lists each such change with upgrade guidance.
 
 ### 9.1 Side-by-side parity with the prior art
 
-Before lihaaf v0.1 ships, the harness MUST be validated against the
+Before a release ships, the harness MUST be validated against the
 canonical adopter's existing trybuild corpus by running the two
 side-by-side and diffing outputs. The "canonical adopter" here is the
 framework crate that drove lihaaf's design: a Rust ORM/framework with
@@ -2120,7 +2122,7 @@ The validation procedure:
    files. Capture per-fixture pass/fail and total wall-clock.
 4. For each fixture, compare verdicts. Each disagreement resolves to
    one of:
-   - lihaaf is wrong → fix lihaaf before v0.1 ships.
+   - lihaaf is wrong → fix lihaaf before the release ships.
    - trybuild is wrong → record, file the trybuild issue, document.
    - Fixture is ambiguous (relies on undocumented diagnostic wording)
      → fix the fixture.
@@ -2189,7 +2191,7 @@ For the validation report:
 - Number of cargo invocations (trybuild: one per per-phase test fn ×
   one per fixture; lihaaf: one per session).
 
-The numbers are reported in the v0.1 release notes, not in the spec
+The numbers are reported in release notes, not in the spec
 itself (the spec describes the validation procedure, not the
 results).
 
@@ -2317,9 +2319,9 @@ truly waiting for a concrete signal.
 
 ### 11.1 Multi-target / cross-compilation
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** The set of adopter targets driving v0.1 is
+**Anchor:** The set of adopter targets driving the design is
 host-Linux + host-macOS. Cross-compiling proc-macros for testing has
 the additional complication that the target dylib must be loadable on
 the host (proc-macro resolution happens on the host, not the target).
@@ -2332,7 +2334,7 @@ machinery.
 
 ### 11.2 Coverage instrumentation
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
 **Anchor:** `cargo-llvm-cov` drives cargo invocations end-to-end;
 lihaaf bypasses cargo for the fixture path. Integration would require
@@ -2346,9 +2348,9 @@ per-fixture RUSTFLAGS and emits profiles into `target/lihaaf/coverage/`.
 
 ### 11.3 HTML / JSON / JUnit reporters
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 emits text + exit codes. CI parses text logs fine
+**Anchor:** lihaaf emits text + exit codes. CI parses text logs fine
 for compile-fail/compile-pass; JUnit XML is over-spec'd for
 "fixture passed/failed" granularity.
 
@@ -2406,7 +2408,7 @@ cargo subcommand.
 
 ### 11.6 `.rhai` fixture support
 
-**Status:** deferred to v0.x with a strong "probably never" lean.
+**Status:** not supported, with a strong "probably never" lean.
 
 **Anchor:** A different consumer (the Rhai-based interactive shell
 mentioned in Section 2.4) has its own thin test harness for `.rhai`
@@ -2421,9 +2423,9 @@ is the right shape, not a flag on this one.
 
 ### 11.7 Workspace-scope invocation
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 is per-crate (`cargo lihaaf` from inside the consumer
+**Anchor:** lihaaf is per-crate (`cargo lihaaf` from inside the consumer
 crate, or `--manifest-path` pointing to it). Workspaces with multiple
 crates each carrying `[package.metadata.lihaaf]` would need traversal.
 
@@ -2434,22 +2436,22 @@ that point, lihaaf adds `--workspace`, `--exclude <pkg>`, and
 
 ### 11.8 IDE integration
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
 **Anchor:** IDEs hook into `cargo test` and rust-analyzer's test
 discovery. lihaaf-as-subcommand doesn't fit that machinery. The CLI
 surface (Section 8) needs to stabilize before IDE-plugin work.
 
-**Future trigger:** the v0.1 CLI ships, real adopters use it, and an
+**Future trigger:** real adopters use the CLI, and an
 IDE-integration request lands with a concrete protocol (LSP
 diagnostics, Test Explorer adapter). The hook gets designed with
 knowledge of which IDE and which protocol — not speculatively.
 
 ### 11.9 Per-fixture result caching across runs
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 re-runs every selected fixture on every invocation.
+**Anchor:** lihaaf re-runs every selected fixture on every invocation.
 With the dylib cached, a 200-fixture sweep finishes in seconds.
 Caching requires fingerprinting `(fixture content, dylib SHA-256,
 rustc release)` and the bookkeeping is not free.
@@ -2461,9 +2463,9 @@ adds a fingerprint-keyed verdict cache under
 
 ### 11.10 Built-in shard splitter
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 supports CI-side sharding via `--list` + external
+**Anchor:** lihaaf supports CI-side sharding via `--list` + external
 `split` + `--filter`. A native `--shard <i>/<n>` is convenient, not
 load-bearing.
 
@@ -2531,14 +2533,14 @@ two reasons:
   changed" signal would file a bug against lihaaf for what is
   actually a toolchain transition.
 
-The friction is real. v0.x can soften with a `--rebuild-on-drift`
-opt-in that does the rebuild loudly. The default stays hard-fail.
+The friction is real. An opt-in `--rebuild-on-drift` that rebuilds
+loudly could soften it; the default stays hard-fail.
 
-### 12.3 "RAM-aware parallelism with OOM containment is over-engineered for v0.1"
+### 12.3 "RAM-aware parallelism with OOM containment is over-engineered"
 
 **The challenge.** Per-rustc RSS sampling, OOM containment, back-off,
-and serial-retry logic in v0.1 add code volume and edge-case surface.
-A simpler v0.1 (no sampling, fixed `-j num_cpus / 4`) would ship
+and serial-retry logic add code volume and edge-case surface.
+A simpler harness (no sampling, fixed `-j num_cpus / 4`) would ship
 faster and stress-test the architecture sooner.
 
 **The response.** The over-engineering charge is fair on volume, but
@@ -2556,7 +2558,7 @@ the inclusion is justified by the failure mode prevented:
   Both features are small relative to the rest of the harness.
 
 If validation (Section 9) shows the OOM path never triggers on real
-adopters, v0.x can simplify. The v0.1 default ships the defense and
+adopters, it can be simplified. The default ships the defense and
 observes.
 
 ### 12.4 "Refusing to support `#[test]` integration locks out real adopters"
@@ -2572,10 +2574,10 @@ compromise parallelism, OOM containment, and drift detection) is
 load-bearing on the architectural commitments. The lens prioritizes
 scalability + stability over adopter ergonomics here.
 
-If the wrapper snippet turns out to be unacceptable in practice, v0.x
-can ship a `lihaaf-test` shim crate whose sole purpose is a
-`#[test]`-friendly entry point that subprocess-spawns `cargo lihaaf`
-— smallest possible footprint without compromising the architecture.
+If the wrapper snippet turns out to be unacceptable in practice, a
+`lihaaf-test` shim crate whose sole purpose is a `#[test]`-friendly
+entry point that subprocess-spawns `cargo lihaaf` is the smallest
+possible footprint that does not compromise the architecture.
 
 ### 12.5 "No regex is purist; it'll cost you a clean implementation"
 
@@ -2605,8 +2607,8 @@ invocation. Even with cargo's incremental cache hot, that's a
 multi-second cost. A smarter design would skip stage 3 when
 `dylib_sha256` matches the on-disk artifact.
 
-**The response.** Fair optimization opportunity, deferred to v0.x.
-v0.1's posture is:
+**The response.** Fair optimization opportunity, not taken. lihaaf's
+posture is:
 
 - Always run cargo. cargo itself decides whether anything needs
   rebuilding; if nothing does, the invocation is fast (a few hundred
@@ -2614,9 +2616,9 @@ v0.1's posture is:
 - The freshness check (Section 4.5) re-checks SHA-256 cheaply.
 
 Skipping cargo entirely requires verifying lihaaf's freshness model
-is strictly conservative versus cargo's. v0.1 errs toward "let cargo
+is strictly conservative versus cargo's. lihaaf errs toward "let cargo
 handle it" to avoid shipping a stale-cache bug. The overhead is real;
-the v0.1 budget accepts it.
+the time budget accepts it.
 
 ---
 
@@ -2681,7 +2683,7 @@ re-validate for each new adopter the same way:
   GO_NATIVE.
 
 A spike outcome that fails ONLY one of these prerequisites — say,
-self-contained dylib works for runtime-load consumers (Phase 9 shell)
+self-contained dylib works for runtime-load consumers (an interactive shell)
 but `-C prefer-dynamic` produces a dylib that compile-time-link
 consumers (lihaaf) can't use — sits between GO_NATIVE and
 RUNTIME_INCOMPATIBLE. The honest classification is: the dylib is
@@ -2689,7 +2691,7 @@ valid for SOME consumer styles but not others. Lihaaf's per-fixture
 path requires compile-time-link to work; if `-C prefer-dynamic` fails,
 lihaaf falls back to the self-contained dylib (~1.5 MB tax per
 fixture link, no functional change) and notes the cost in the
-manifest. The Phase 9 shell, which uses runtime `dlopen`, is unaffected
+manifest. A shell that loads the dylib with runtime `dlopen` is unaffected
 by this prerequisite.
 
 ### 13.3 Outcome 2 — `GO_WITH_MANIFEST`
@@ -2725,16 +2727,16 @@ Adopter-friction cost: one line of Cargo.toml. Acceptable.
 without help. Items registered inside the dylib are not visible to
 consumers that link the dylib at runtime.
 
-**v0.1 scope reduction.** If this outcome applies on revalidation,
-v0.1 ships WITHOUT inventory propagation support — the architectural
+**Scope reduction.** If this outcome applies on revalidation,
+lihaaf ships WITHOUT inventory propagation support — the architectural
 simplification doesn't survive the workaround. Fixtures whose macros
 emit `inventory::submit!` calls won't observe those registrations at
-runtime. This is acceptable for v0.1 because the dominant fixture
+runtime. This is acceptable because the dominant fixture
 workload is "compile and type-check," not "run and observe registered
 items." Adopters whose fixtures DO need runtime inventory inspection
-fall back to the prior art (trybuild) until v0.x ships a workaround.
+fall back to the prior art (trybuild) until a workaround exists.
 
-**v0.x workaround sketch.** Before locking in any
+**Workaround sketch.** Before locking in any
 `lihaaf_inventory_collect_<T>()` workaround, the implementation team
 must evaluate alternate registration mechanisms (`linkme`, `ctor`,
 manual init) to determine whether one provides cleaner propagation
@@ -2755,9 +2757,8 @@ generated thunk and re-emits registrations in a generated stub the
 fixture pulls in.
 
 The adopter-friction cost is significant; the spec doesn't pretend
-this outcome is a clean degradation. If revalidation returns it, the
-orchestrator gets a clear "v0.1 scope narrows; amend before
-implementation" signal.
+this outcome is a clean degradation. If revalidation returns it, that
+is a clear "scope narrows; amend before implementation" signal.
 
 ### 13.5 Outcome 4 — `RUNTIME_INCOMPATIBLE`
 
@@ -2815,8 +2816,9 @@ a fixture whose memory footprint balloons in the milliseconds between
 spawn and OOM. The mitigation is the OS-level OOMkiller (which still
 exists as a backstop), but lihaaf's verdict in that case will be
 `WORKER_CRASHED`, not `MEMORY_EXHAUSTED`. Adopters reading the report
-may mis-classify the cause. v0.x can move to `cgroups`-based memory
-limits on Linux for accurate enforcement; v0.1 documents this gap.
+may mis-classify the cause. `cgroups`-based memory limits on Linux
+would enforce the ceiling accurately; lihaaf documents this gap
+instead.
 
 ### KR-2 — Atomicity of the manifest rewrite
 
@@ -2857,9 +2859,9 @@ Section 7.3's `--bless` overwrites `.stderr` files in the working
 copy. If an adopter has the `.stderr` open in an editor that auto-saves
 (VS Code's autosave, vim's `autowriteall`, etc.), a `--bless` mid-edit
 can produce conflicting writes. lihaaf does not coordinate with editors;
-the convention is "bless is destructive; close editors first." v0.x
+the convention is "bless is destructive; close editors first." lihaaf
 could write to a sibling `.stderr.new` and require the user to confirm,
-but this is a workflow issue rather than a correctness issue and v0.1
+but this is a workflow issue rather than a correctness issue and lihaaf
 opts for the simpler "overwrite, trust git" path.
 
 ### KR-5 — Per-platform RSS sampling API selection
@@ -2882,12 +2884,12 @@ the wrong value for live workers and the ceiling check would never
 fire.
 
 **Mitigation requirement.** The implementer is expected to validate,
-before shipping v0.1, that the chosen per-platform API actually returns
+before shipping a release, that the chosen per-platform API actually returns
 live per-process RSS for a running child on each target OS. Validation
 must be confirmed against at least one fixture corpus that exercises
 the ceiling on each target OS (i.e., a fixture that actually exceeds
 `per_fixture_memory_mb` must produce `MEMORY_EXHAUSTED`, not
-`WORKER_CRASHED`). v0.1 does not ship until this per-platform
+`WORKER_CRASHED`). A release does not ship until this per-platform
 sampling has been verified.
 
 ---
