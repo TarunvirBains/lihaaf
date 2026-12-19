@@ -881,6 +881,7 @@ features = [{features}]
 /// A consumer whose dylib exports `PROBE` only when built with
 /// `--cfg lihaaf_probe`, and whose proc macro reports whether it saw the
 /// cfg: two suites, so a once-per-session message is visible as such.
+/// Documented, so flags that reject undocumented code can apply.
 fn write_rustflags_probe(root: &Path) {
     write(
         root,
@@ -909,7 +910,8 @@ fixture_dirs = ["fixtures/second"]
     write(
         root,
         "src/lib.rs",
-        "pub use consumer_macros::flavor;\n#[cfg(lihaaf_probe)]\npub const PROBE: bool = true;\n",
+        "//! Consumer.\npub use consumer_macros::flavor;\n#[cfg(lihaaf_probe)]\n/// Probe.\n\
+         pub const PROBE: bool = true;\n",
     );
     write(
         root,
@@ -966,25 +968,68 @@ fn rustflags_reach_the_dylib_and_the_session_warns_once() {
     );
 }
 
-/// The configurations `configured_rustflags_reach_the_dylib_in_both_build_paths`
-/// tries: `build.rustflags`, `target.<host>.rustflags`, and a matching
-/// `target.<cfg>.rustflags`, each setting `--cfg lihaaf_probe`.
+/// Every form a configured `--cfg lihaaf_probe` can take: an array or a
+/// space-separated string, in `build.rustflags`, `target.<host>.rustflags`,
+/// or a matching `target.<cfg>.rustflags` — plus flags that reject
+/// undocumented code (`-D missing-docs`).
 fn rustflags_configs() -> Vec<String> {
-    vec![
-        "[build]\nrustflags = [\"--cfg\", \"lihaaf_probe\"]\n".to_string(),
-        format!(
-            "[target.{}]\nrustflags = [\"--cfg\", \"lihaaf_probe\"]\n",
-            host_triple()
-        ),
-        "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"lihaaf_probe\"]\n".to_string(),
-    ]
+    let mut configs = Vec::new();
+    for table in [
+        "build".to_string(),
+        format!("target.{}", host_triple()),
+        "target.'cfg(all())'".to_string(),
+    ] {
+        configs.push(format!(
+            "[{table}]\nrustflags = [\"--cfg\", \"lihaaf_probe\"]\n"
+        ));
+        configs.push(format!("[{table}]\nrustflags = \"--cfg lihaaf_probe\"\n"));
+    }
+    configs.push(
+        "[build]\nrustflags = [\"--cfg\", \"lihaaf_probe\", \"-D\", \"missing-docs\"]\n"
+            .to_string(),
+    );
+    configs
+}
+
+/// [`write_rustflags_probe`] with the second suite on the staged path: a
+/// documented dev-dependency the fixture imports, collected with
+/// `build_targets = ["tests"]`.
+fn write_staged_rustflags_probe(root: &Path) {
+    write_rustflags_probe(root);
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let manifest = manifest
+        .replace(
+            "[lints.rust]",
+            "[dev-dependencies]\nhelper = { path = \"helper\" }\n\n[lints.rust]",
+        )
+        .replace(
+            "name = \"second\"\n",
+            "name = \"second\"\nbuild_targets = [\"tests\"]\ndev_deps = [\"helper\"]\n",
+        );
+    write(root, "Cargo.toml", &manifest);
+    write(
+        root,
+        "helper/Cargo.toml",
+        "[package]\nname = 'helper'\nversion = '0.0.0'\nedition = '2021'\n",
+    );
+    write(
+        root,
+        "helper/src/lib.rs",
+        "//! Helper.\n/// Marker.\npub struct Marker;\n",
+    );
+    write(
+        root,
+        "fixtures/second/probe.rs",
+        "fn main() { let _: (bool, helper::Marker) = (consumer::PROBE, helper::Marker); }",
+    );
 }
 
 /// Rustflags configured in `.cargo/config.toml` reach the dylib build
-/// together with lihaaf's `-C prefer-dynamic` — `build.rustflags` and
-/// `target.*` `rustflags` alike, in the default and the staged build path.
-/// lihaaf used to set `RUSTFLAGS` for its builds, which made Cargo ignore
-/// every configured flag: `consumer::PROBE` did not exist.
+/// together with lihaaf's `-C prefer-dynamic` — every table and form, in
+/// the default and the staged build path. lihaaf used to set `RUSTFLAGS`
+/// for its builds, which made Cargo ignore every configured flag, and then
+/// passed `--config <key>=[...]`, which Cargo cannot join with a string
+/// value and which a `-D missing-docs` probe library failed.
 #[test]
 fn configured_rustflags_reach_the_dylib_in_both_build_paths() {
     if !cargo_build_tests_enabled() {
@@ -994,26 +1039,7 @@ fn configured_rustflags_reach_the_dylib_in_both_build_paths() {
     for config in rustflags_configs() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write_rustflags_probe(root);
-        // The second suite takes the staged path: a dev-dependency the
-        // fixture imports, collected with `build_targets = ["tests"]`.
-        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-        let manifest = manifest
-            .replace(
-                "[lints.rust]",
-                "[dev-dependencies]\nhelper = { path = \"helper\" }\n\n[lints.rust]",
-            )
-            .replace(
-                "name = \"second\"\n",
-                "name = \"second\"\nbuild_targets = [\"tests\"]\ndev_deps = [\"helper\"]\n",
-            );
-        write(root, "Cargo.toml", &manifest);
-        write_marker_package(root, "helper", "helper");
-        write(
-            root,
-            "fixtures/second/probe.rs",
-            "fn main() { let _: (bool, helper::Marker) = (consumer::PROBE, helper::Marker); }",
-        );
+        write_staged_rustflags_probe(root);
         write(root, ".cargo/config.toml", &config);
 
         let output = run_lihaaf(root, &["-j", "1"], &[]);
@@ -1023,6 +1049,41 @@ fn configured_rustflags_reach_the_dylib_in_both_build_paths() {
         assert!(
             !stderr.contains("RUSTFLAGS"),
             "no flag variable is set, so nothing to warn about: {stderr}"
+        );
+    }
+}
+
+/// Flags from either variable reach both build paths too, over a
+/// configuration Cargo then ignores.
+#[test]
+fn rustflags_variables_reach_the_dylib_in_both_build_paths() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    for (variable, value) in [
+        ("RUSTFLAGS", "--cfg lihaaf_probe"),
+        ("CARGO_ENCODED_RUSTFLAGS", "--cfg\u{1f}lihaaf_probe"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_staged_rustflags_probe(root);
+        write(
+            root,
+            ".cargo/config.toml",
+            "[build]\nrustflags = \"--cfg ignored_while_a_variable_is_set\"\n",
+        );
+        let value = std::ffi::OsString::from(value);
+        let output = run_lihaaf(root, &["-j", "1"], &[(variable, value.as_os_str())]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{variable}\n{stderr}");
+        assert!(stderr.contains("2 ok, 0 failed"), "{variable}\n{stderr}");
+        assert_eq!(
+            stderr
+                .matches(&format!("lihaaf: warning: {variable} is set;"))
+                .count(),
+            1,
+            "{stderr}"
         );
     }
 }
@@ -1300,6 +1361,76 @@ fn rustc_and_cargo_variables_name_the_programs_of_the_whole_session() {
             .any(|l| l.starts_with("rustc -p consumer --lib")),
         "the suite build: {cargo_calls}"
     );
+}
+
+/// A `build.rustc` in `.cargo/config.toml` names a compiler that differs
+/// from lihaaf's (here: the same rustc reporting another commit hash).
+/// lihaaf keeps one compiler for the dylib and the fixtures — its own,
+/// passed to its builds as `RUSTC` — and warns that plain `cargo` commands
+/// there use the other, naming both and saying to set `RUSTC`.
+#[cfg(unix)]
+#[test]
+fn a_configured_build_rustc_that_differs_is_named_in_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"fixtures/compile_pass\"]\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "fixtures/compile_pass/uses_marker.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    let real = real_rustc();
+    let log = root.join("configured-rustc.log");
+    let configured = root.join("bin/configured-rustc");
+    write(
+        root,
+        "bin/configured-rustc",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" = \"-vV\" ] || [ \"$1 $2\" = \"--version --verbose\" ]; then\n\
+               '{real}' -vV | sed 's/^commit-hash: .*/commit-hash: \
+             0000000000000000000000000000000000000000/'\n  exit 0\nfi\n\
+             exec '{real}' \"$@\"\n",
+            log = log.display(),
+            real = real.display(),
+        ),
+    );
+    fs::set_permissions(&configured, fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        root,
+        ".cargo/config.toml",
+        &format!("[build]\nrustc = \"{}\"\n", configured.display()),
+    );
+
+    let output = run_lihaaf(root, &["-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "lihaaf: warning: Cargo resolves its compiler here to `{}`",
+            configured.display()
+        )) && stderr.contains("Set RUSTC"),
+        "{stderr}"
+    );
+    // The configured compiler served only the probe that found it; the
+    // dylib was built with lihaaf's compiler.
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("lihaaf_cargo_probe"), "{calls}");
+    assert!(!calls.contains("--crate-name consumer"), "{calls}");
 }
 
 /// With CARGO_ENCODED_RUSTFLAGS set, Cargo ignores RUSTFLAGS, so lihaaf's

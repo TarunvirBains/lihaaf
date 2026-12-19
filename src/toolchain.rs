@@ -33,8 +33,9 @@
 //! back to `rustc` on `PATH`, and passes its choice to every Cargo run it
 //! starts as `RUSTC`: the suite build, `cargo metadata`, toolchain capture,
 //! and every fixture use one compiler. That overrides a `build.rustc` set
-//! in a Cargo configuration file (lihaaf cannot see those) — set `RUSTC`
-//! instead. Cargo itself is the `CARGO` variable, which Cargo sets when it
+//! in a Cargo configuration file — set `RUSTC` instead; a session where
+//! plain `cargo` would resolve a different compiler says so (see
+//! [`crate::cargo_probe::compiler_mismatch_warning`]). Cargo itself is the `CARGO` variable, which Cargo sets when it
 //! runs `cargo lihaaf`, or `cargo` on `PATH`; so `cargo +1.95.0 lihaaf`
 //! and a Cargo binary run by path both drive the session with that Cargo.
 //!
@@ -173,11 +174,41 @@ pub fn recapture(original: &Toolchain) -> Result<Toolchain, Error> {
     capture_with(original.rustc.clone(), original.cargo.clone())
 }
 
-/// Capture the identity of the compiler `rustc`, recording `cargo` as
-/// the session's Cargo.
-fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
-    let program = Path::new(&rustc).display().to_string();
-    let version_out = Command::new(&rustc)
+/// What `rustc --version --verbose` says about a compiler: the fields
+/// two compilers are compared by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RustcIdentity {
+    /// The first line (`rustc 1.95.0 (59807616e 2026-04-14)`).
+    pub(crate) release_line: String,
+    /// `release:`.
+    pub(crate) release: String,
+    /// `host:`.
+    pub(crate) host: String,
+    /// `commit-hash:`, empty when absent (custom builds).
+    pub(crate) commit_hash: String,
+}
+
+impl RustcIdentity {
+    /// Whether two compilers are the same build: same release, host, and
+    /// commit hash, whatever their paths (a rustup proxy and the toolchain
+    /// binary it runs are one compiler).
+    pub(crate) fn same_compiler(&self, other: &RustcIdentity) -> bool {
+        self.release == other.release
+            && self.host == other.host
+            && self.commit_hash == other.commit_hash
+    }
+}
+
+/// Run `rustc --version --verbose` for `rustc` and parse it.
+///
+/// # Errors
+///
+/// [`Error::SubprocessSpawn`] when it cannot be run, and
+/// [`crate::error::Outcome::ConfigInvalid`] when it fails or its output
+/// lacks `release:` or `host:`.
+pub(crate) fn identify(rustc: &OsStr) -> Result<RustcIdentity, Error> {
+    let program = Path::new(rustc).display().to_string();
+    let version_out = Command::new(rustc)
         .args(["--version", "--verbose"])
         .output()
         .map_err(|e| Error::SubprocessSpawn {
@@ -196,34 +227,54 @@ fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
     }
 
     let text = String::from_utf8_lossy(&version_out.stdout);
-    let mut release_line = String::new();
-    let mut release = String::new();
-    let mut host = String::new();
-    let mut commit_hash = String::new();
+    parse_version_verbose(&text).ok_or_else(|| {
+        Error::Session(crate::error::Outcome::ConfigInvalid {
+            message: format!(
+                "`{program} --version --verbose` did not include `release:` and/or `host:` \
+                 lines.\n  output:\n{text}"
+            ),
+        })
+    })
+}
+
+/// Parse `rustc --version --verbose` output; `None` without `release:`
+/// or `host:`. The first line is the release line; the rest are
+/// `key: value` pairs, in any order.
+fn parse_version_verbose(text: &str) -> Option<RustcIdentity> {
+    let mut identity = RustcIdentity {
+        release_line: String::new(),
+        release: String::new(),
+        host: String::new(),
+        commit_hash: String::new(),
+    };
     for (idx, line) in text.lines().enumerate() {
         if idx == 0 {
-            release_line = line.trim().to_string();
+            identity.release_line = line.trim().to_string();
             continue;
         }
         if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim();
-            let value = value.trim();
-            match key {
-                "release" => release = value.to_string(),
-                "host" => host = value.to_string(),
-                "commit-hash" => commit_hash = value.to_string(),
+            let value = value.trim().to_string();
+            match key.trim() {
+                "release" => identity.release = value,
+                "host" => identity.host = value,
+                "commit-hash" => identity.commit_hash = value,
                 _ => {}
             }
         }
     }
+    (!identity.release.is_empty() && !identity.host.is_empty()).then_some(identity)
+}
 
-    if release.is_empty() || host.is_empty() {
-        return Err(Error::Session(crate::error::Outcome::ConfigInvalid {
-            message: format!(
-                "`rustc --version --verbose` did not include `release:` and/or `host:` lines.\n  output:\n{text}"
-            ),
-        }));
-    }
+/// Capture the identity of the compiler `rustc`, recording `cargo` as
+/// the session's Cargo.
+fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
+    let program = Path::new(&rustc).display().to_string();
+    let RustcIdentity {
+        release_line,
+        release,
+        host,
+        commit_hash,
+    } = identify(&rustc)?;
 
     let sysroot_out = Command::new(&rustc)
         .args(["--print", "sysroot"])
@@ -321,9 +372,6 @@ mod tests {
 
     #[test]
     fn parse_matches_real_rustc_block_shape() {
-        // rustc is not called in unit tests (it is called once in
-        // the integration test). This test exercises the parser directly
-        // against a captured shape.
         let captured = "\
 rustc 1.95.0 (59807616e 2026-04-14)
 binary: rustc
@@ -332,32 +380,23 @@ commit-date: 2026-04-14
 host: x86_64-unknown-linux-gnu
 release: 1.95.0
 LLVM version: 22.1.2";
+        let identity = parse_version_verbose(captured).unwrap();
+        assert_eq!(identity.release_line, "rustc 1.95.0 (59807616e 2026-04-14)");
+        assert_eq!(identity.release, "1.95.0");
+        assert_eq!(identity.host, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            identity.commit_hash,
+            "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf"
+        );
+        assert_eq!(parse_version_verbose("rustc 1.95.0\nhost: x\n"), None);
 
-        let mut release_line = String::new();
-        let mut release = String::new();
-        let mut host = String::new();
-        let mut commit_hash = String::new();
-        for (idx, line) in captured.lines().enumerate() {
-            if idx == 0 {
-                release_line = line.trim().to_string();
-                continue;
-            }
-            if let Some((key, value)) = line.split_once(':') {
-                let key = key.trim();
-                let value = value.trim();
-                match key {
-                    "release" => release = value.to_string(),
-                    "host" => host = value.to_string(),
-                    "commit-hash" => commit_hash = value.to_string(),
-                    _ => {}
-                }
-            }
-        }
-
-        assert_eq!(release_line, "rustc 1.95.0 (59807616e 2026-04-14)");
-        assert_eq!(release, "1.95.0");
-        assert_eq!(host, "x86_64-unknown-linux-gnu");
-        assert_eq!(commit_hash, "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf");
+        // Two paths to one compiler (a rustup proxy and its toolchain
+        // binary) are the same compiler; another commit is not.
+        let mut other = identity.clone();
+        other.release_line = "rustc 1.95.0 (via a proxy)".into();
+        assert!(identity.same_compiler(&other));
+        other.commit_hash = "0000000000000000000000000000000000000000".into();
+        assert!(!identity.same_compiler(&other));
     }
 
     /// Build a canonical [`Toolchain`] for the comparator tests. Each

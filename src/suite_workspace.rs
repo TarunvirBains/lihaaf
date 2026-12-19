@@ -30,8 +30,8 @@ pub struct BuildParams<'a> {
     /// Captured rustc identity: its host triple is the `--target` of the
     /// build.
     pub toolchain: &'a crate::toolchain::Toolchain,
-    /// How the build adds `-C prefer-dynamic` (resolved once per session).
-    pub rustflags: &'a dylib::SuiteRustflags,
+    /// The build's compiler flags (resolved once per session).
+    pub rustflags: &'a crate::cargo_probe::SuiteRustflags,
 }
 
 /// A synthesized staged suite workspace, ready for [`build`].
@@ -117,7 +117,7 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
             .arg(format!("{}/{}", params.dylib_crate, feature));
     }
 
-    let (rustflags_env, rustflags_args) = params.rustflags.apply(&mut cmd);
+    let rustflags_env = params.rustflags.apply(&mut cmd);
 
     let feature_args = params
         .suite
@@ -128,7 +128,7 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
     let invocation = format!(
         "{rustflags_env} {build_dir_env} {} build -p {} -p {} --release \
          --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
-         {target_arg}{rustflags_args}{}",
+         {target_arg}{}",
         params.toolchain.cargo_invocation_prefix(),
         params.dylib_crate,
         COLLECTOR_PACKAGE,
@@ -283,7 +283,13 @@ fn synthesize_workspace(
     write_manifest(&root_manifest, &root)?;
     write_manifest(&staged_dylib_manifest, &dylib_table)?;
     write_manifest(&collector_manifest, &collector_table)?;
-    write_file(&workspace_dir.join("collector/src/lib.rs"), b"")?;
+    // The collector is compiled for the target with the caller's compiler
+    // flags, so it carries a crate doc: flags such as `-D missing-docs`
+    // must not reject a crate lihaaf wrote.
+    write_file(
+        &workspace_dir.join("collector/src/lib.rs"),
+        b"//! Collects the dev-dependencies a lihaaf suite's fixtures use.\n",
+    )?;
 
     Ok(Synthesis {
         root_manifest,

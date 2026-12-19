@@ -60,6 +60,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::cargo_probe;
 use crate::cli::Cli;
 use crate::config::{self, Config, Suite};
 use crate::declarations;
@@ -282,12 +283,22 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         eprintln!("lihaaf: warning: {warning}");
     }
 
-    // How every suite build adds `-C prefer-dynamic` while keeping the
-    // flags Cargo would otherwise use (environment or configuration).
-    let rustflags = dylib::SuiteRustflags::resolve(
+    // What Cargo resolves here — the target compiler flags from every
+    // source, and its compiler — before any suite builds: every build then
+    // passes exactly those flags plus `-C prefer-dynamic`.
+    let cwd =
+        std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
+    let probe = cargo_probe::probe(
         &toolchain,
-        &workspace_target.join("lihaaf").join("rustflags-probe"),
+        &workspace_target.join("lihaaf").join("cargo-probe"),
+        &cwd,
     )?;
+    if let Some(warning) =
+        cargo_probe::compiler_mismatch_warning(&toolchain, probe.rustc.as_deref())
+    {
+        eprintln!("lihaaf: warning: {warning}");
+    }
+    let rustflags = cargo_probe::SuiteRustflags::new(&probe.rustflags);
 
     let context = SessionContext {
         config: &config,
@@ -492,7 +503,7 @@ struct SessionContext<'a> {
     manifest_path: &'a Path,
     workspace_target: &'a Path,
     toolchain: &'a Toolchain,
-    rustflags: &'a dylib::SuiteRustflags,
+    rustflags: &'a cargo_probe::SuiteRustflags,
     /// The configuration package's workspace as Cargo reports it, loaded
     /// on first use (see [`SessionContext::workspace`]).
     workspace: std::cell::OnceCell<declarations::WorkspaceLayout>,

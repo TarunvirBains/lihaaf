@@ -99,7 +99,10 @@ existing setup.
   `rustc` on `PATH` (Cargo's order); lihaaf uses it for toolchain capture,
   the drift checks, and every fixture, and passes it to every Cargo run as
   `RUSTC`. A `build.rustc` set in a Cargo configuration file therefore no
-  longer applies to lihaaf's builds — set `RUSTC` instead. Cargo is the
+  longer applies to lihaaf's builds — set `RUSTC` instead; a session where
+  plain `cargo` would resolve a different compiler (compared by
+  `rustc -vV` release, host, and commit hash) says so in a
+  `lihaaf: warning:` line naming both. Cargo is the
   program `CARGO` names (Cargo sets it when it runs `cargo lihaaf`), else
   `cargo` on `PATH`. `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` still
   apply to the dylib build only; fixtures never run through a wrapper.
@@ -110,16 +113,22 @@ existing setup.
   configured `build.rustflags` / `target.<triple>.rustflags` while that
   variable is set — so flags from `.cargo/config.toml` or
   `CARGO_BUILD_RUSTFLAGS` (a `--cfg` that changes the crate's API, say)
-  silently missed the dylib. Unless the environment sets `RUSTFLAGS` or
-  `CARGO_ENCODED_RUSTFLAGS`, lihaaf now adds the flag with `--config` to
-  the configuration key Cargo reads, which it learns from a one-line probe
-  build under `target/lihaaf/rustflags-probe/` (one short Cargo run per
-  session; its failure is `DYLIB_BUILD_FAILED`). Dylibs built with
-  configured flags can change compiled behavior, and the first run
-  rebuilds each suite. Like the variables, configured flags apply only to
-  the crates the dylib links, not to proc macros, build scripts, or
-  fixtures. The once-per-session `RUSTFLAGS` warning now adds that Cargo
-  ignores configured rustflags while the variable is set.
+  silently missed the dylib. lihaaf now asks Cargo which flags it
+  resolves — from either variable or any configuration form (an array or a
+  string, in `build.rustflags`, `target.<triple>.rustflags`, or a matching
+  `target.<cfg>.rustflags`) — by building a dependency-free probe package
+  under `target/lihaaf/cargo-probe/` whose build script reports them (one
+  short Cargo run per session; a probe that reports nothing is
+  `DYLIB_BUILD_FAILED` with its invocation). Every suite build then passes
+  exactly those flags plus `-C prefer-dynamic` as `CARGO_ENCODED_RUSTFLAGS`
+  and drops `RUSTFLAGS` from its environment. Dylibs built with configured
+  flags can change compiled behavior, and the first run rebuilds each
+  suite. Like the variables, configured flags apply only to the crates the
+  dylib links, not to proc macros, build scripts, or fixtures. The
+  once-per-session `RUSTFLAGS` warning now adds that Cargo ignores
+  configured rustflags while the variable is set. The staged suite's
+  dev-dependency collector now carries a crate doc, so flags such as
+  `-D missing-docs` apply to it cleanly.
 - **Staged suites use the workspace Cargo reports.** A
   `build_targets = ["tests"]` suite took the first ancestor `Cargo.toml`
   with a `[workspace]` table as its workspace — for the `$WORKSPACE`

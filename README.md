@@ -367,12 +367,12 @@ felt easiest to keep stable and debuggable in day-to-day use:
   --target-dir=<lihaaf-build>` with `-C prefer-dynamic` added to the
   compiler flags Cargo already uses and
   `CARGO_BUILD_BUILD_DIR=<lihaaf-build>/build` when `build_targets` is
-  omitted. The flag joins `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` when
-  one is set (Cargo then reads only that variable); otherwise it is passed
-  as `--config build.rustflags=[...]` or `--config
-  target."<host>".rustflags=[...]`, whichever key Cargo reads in that
-  directory — lihaaf asks Cargo with a one-line probe build — so flags in
-  `.cargo/config.toml` (or `CARGO_BUILD_RUSTFLAGS`) keep applying. With `build_targets = ["tests"]`, lihaaf instead runs
+  omitted. lihaaf learns the flags Cargo resolves — from `RUSTFLAGS`,
+  `CARGO_ENCODED_RUSTFLAGS`, or any `rustflags` setting in
+  `.cargo/config.toml` — from a small probe build whose build script
+  reports them, and passes them plus `-C prefer-dynamic` as
+  `CARGO_ENCODED_RUSTFLAGS`, so every configured flag keeps applying.
+  With `build_targets = ["tests"]`, lihaaf instead runs
   `cargo build` against the staged suite workspace described above, with
   the same target and build directory. The explicit host `--target`
   makes Cargo compile the crates the dylib links apart from build-time
@@ -391,7 +391,8 @@ felt easiest to keep stable and debuggable in day-to-day use:
   the fixtures always share a compiler; the Cargo it runs is the one
   `CARGO` names (set when Cargo runs `cargo lihaaf`), else `cargo` on
   `PATH`. A `build.rustc` in a Cargo configuration file does not apply
-  to lihaaf's builds — set `RUSTC`. `RUSTC_WRAPPER` (say, sccache)
+  to lihaaf's builds — set `RUSTC`; when it names a different compiler,
+  lihaaf says so in a warning. `RUSTC_WRAPPER` (say, sccache)
   applies to the dylib build only; fixtures run the compiler directly.
 
 - **Standard-library spans need one `rust-src` state**: without the

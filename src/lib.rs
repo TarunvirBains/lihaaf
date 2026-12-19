@@ -82,6 +82,7 @@
 // surface stays small via fixed-string handling and a tight normalization
 // pass. Enforcement is convention + dependency checks in CI.
 
+pub(crate) mod cargo_probe;
 pub mod cli;
 pub(crate) mod compat;
 pub mod config;

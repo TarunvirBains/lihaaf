@@ -1,0 +1,444 @@
+//! What Cargo resolves for a build of the host target, learned before any
+//! suite builds: the compiler flags it applies to target crates and the
+//! compiler it runs.
+//!
+//! ## Why a probe build
+//!
+//! Cargo reads target compiler flags from exactly one source — the first
+//! that is set of `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, the matching
+//! `target.<triple>.rustflags` / `target.<cfg>.rustflags` (joined), and
+//! `build.rustflags` — and each configuration key may be an array or a
+//! space-separated string. lihaaf must add `-C prefer-dynamic` to those
+//! flags without dropping any, and stable Cargo has no command that prints
+//! them (`cargo config get` and `cargo rustc --print` are unstable). But
+//! Cargo tells every build script the flags it resolved for the package
+//! (`CARGO_ENCODED_RUSTFLAGS`) and the compiler it runs (`RUSTC`). So
+//! [`probe`] builds a dependency-free package for the host target whose
+//! build script reports both, and reads them from Cargo's
+//! `build-script-executed` message. Every suite build then passes exactly
+//! those flags plus `-C prefer-dynamic` as `CARGO_ENCODED_RUSTFLAGS`, the
+//! variable Cargo reads before every other source (see
+//! [`SuiteRustflags`]).
+//!
+//! The probe runs once per session from the directory the suite builds
+//! run from, where Cargo looks for its configuration, and without the
+//! `RUSTC` lihaaf passes to its suite builds, so it also reports the
+//! compiler plain `cargo` commands resolve there (see
+//! [`compiler_mismatch_warning`]).
+
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::process::Command;
+
+use serde::Deserialize;
+
+use crate::dylib::{self, BuildLayout};
+use crate::error::{Error, Outcome};
+use crate::toolchain::{self, RustcIdentity, Toolchain};
+
+/// The probe package's name.
+const PROBE_PACKAGE: &str = "lihaaf-cargo-probe";
+
+/// The `cargo:rustc-env` key carrying the hex-encoded
+/// `CARGO_ENCODED_RUSTFLAGS` the probe's build script saw.
+const RUSTFLAGS_KEY: &str = "LIHAAF_PROBE_RUSTFLAGS";
+
+/// The `cargo:rustc-env` key carrying the hex-encoded `RUSTC` the probe's
+/// build script saw.
+const RUSTC_KEY: &str = "LIHAAF_PROBE_RUSTC";
+
+/// The probe's manifest. An empty `[workspace]` keeps Cargo from attaching
+/// it to a workspace above it.
+const PROBE_MANIFEST: &str = "[package]\nname = \"lihaaf-cargo-probe\"\nversion = \"0.0.0\"\n\
+    edition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[lib]\npath = \"lib.rs\"\n\n\
+    [workspace]\n";
+
+/// The probe's build script: reports the flags and the compiler Cargo
+/// resolved, hex-encoded so any byte survives the one-line `cargo:`
+/// protocol. The single-colon form works with every supported Cargo.
+const PROBE_BUILD_SCRIPT: &str = "fn hex(value: Option<std::ffi::OsString>) -> String {\n    \
+    value\n        .unwrap_or_default()\n        .as_encoded_bytes()\n        .iter()\n        \
+    .map(|byte| format!(\"{byte:02x}\"))\n        .collect()\n}\n\nfn main() {\n    \
+    println!(\n        \"cargo:rustc-env=LIHAAF_PROBE_RUSTFLAGS={}\",\n        \
+    hex(std::env::var_os(\"CARGO_ENCODED_RUSTFLAGS\"))\n    );\n    \
+    println!(\"cargo:rustc-env=LIHAAF_PROBE_RUSTC={}\", hex(std::env::var_os(\"RUSTC\")));\n}\n";
+
+/// The probe's library. Documented, and free of anything a caller's
+/// `-D warnings` or `-D missing-docs` could reject.
+const PROBE_LIB: &str = "//! Reports the compiler flags and the compiler Cargo resolves for a \
+    build; lihaaf builds it before its own builds.\n";
+
+/// What the probe learned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CargoProbe {
+    /// The target compiler flags Cargo resolved, separated by `\x1f` (the
+    /// `CARGO_ENCODED_RUSTFLAGS` encoding); empty when there are none.
+    pub(crate) rustflags: String,
+    /// The compiler Cargo runs, as Cargo names it; `None` when Cargo did
+    /// not say.
+    pub(crate) rustc: Option<OsString>,
+}
+
+/// Build the probe package in `probe_dir`, from `cwd`, and read what its
+/// build script reported.
+///
+/// The probe is built for the host target with lihaaf's build directory
+/// layout, so Cargo resolves the flags exactly as for a suite build. A
+/// probe library that fails to compile under the caller's flags still
+/// reports them: the build script runs first, and the suite build reports
+/// that failure itself.
+///
+/// # Errors
+///
+/// [`Outcome::DylibBuildFailed`] carrying the probe's invocation and
+/// Cargo's stderr when no report arrives (Cargo could not run the build
+/// script); [`Error::SubprocessSpawn`] when Cargo cannot be run;
+/// [`Error::Io`] when the probe cannot be written.
+pub(crate) fn probe(
+    toolchain: &Toolchain,
+    probe_dir: &Path,
+    cwd: &Path,
+) -> Result<CargoProbe, Error> {
+    for (name, contents) in [
+        ("Cargo.toml", PROBE_MANIFEST),
+        ("build.rs", PROBE_BUILD_SCRIPT),
+        ("lib.rs", PROBE_LIB),
+    ] {
+        let path = probe_dir.join(name);
+        // Rewriting unchanged files would make Cargo rebuild the probe on
+        // every session.
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(contents) {
+            crate::util::write_file_atomic(&path, contents.as_bytes())?;
+        }
+    }
+    let manifest = probe_dir.join("Cargo.toml");
+    let target_dir = probe_dir.join("target");
+    let layout = BuildLayout::new(&target_dir, &toolchain.host);
+    // Deliberately not `toolchain.cargo_command()`: without lihaaf's
+    // `RUSTC`, Cargo resolves its compiler as a plain `cargo` command would.
+    let mut cmd = Command::new(&toolchain.cargo);
+    cmd.current_dir(cwd)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .arg("--message-format=json");
+    let (build_dir_env, target_arg) = dylib::apply_layout(&mut cmd, &layout);
+    let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
+        program: Path::new(&toolchain.cargo).display().to_string(),
+        source: e,
+    })?;
+    parse_probe_messages(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
+        Error::Session(Outcome::DylibBuildFailed {
+            invocation: format!(
+                "{build_dir_env} {} build --manifest-path {manifest:?} --target-dir \
+                 {target_dir:?} --message-format=json {target_arg} (lihaaf's probe of the \
+                 compiler flags and compiler Cargo resolves, run from {})",
+                Path::new(&toolchain.cargo).display(),
+                cwd.display()
+            ),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    })
+}
+
+/// One Cargo JSON message, the parts the probe reads.
+#[derive(Debug, Deserialize)]
+struct Message {
+    reason: String,
+    #[serde(default)]
+    package_id: String,
+    /// `build-script-executed`: the `cargo:rustc-env` pairs.
+    #[serde(default)]
+    env: Vec<(String, String)>,
+}
+
+/// The probe's report in Cargo's `--message-format=json` stdout, or
+/// `None` when its `build-script-executed` message is missing or
+/// malformed.
+fn parse_probe_messages(stdout: &str) -> Option<CargoProbe> {
+    stdout.lines().find_map(|line| {
+        let message: Message = serde_json::from_str(line).ok()?;
+        if message.reason != "build-script-executed" || !message.package_id.contains(PROBE_PACKAGE)
+        {
+            return None;
+        }
+        let value = |key: &str| {
+            message
+                .env
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, hex)| unhex(hex))
+        };
+        let rustflags = String::from_utf8(value(RUSTFLAGS_KEY)?).ok()?;
+        let rustc = value(RUSTC_KEY)
+            .filter(|bytes| !bytes.is_empty())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(OsString::from);
+        Some(CargoProbe { rustflags, rustc })
+    })
+}
+
+/// Decode lowercase or uppercase hex; `None` for anything else.
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    let digits = hex.as_bytes();
+    if !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |digit: u8| (digit as char).to_digit(16).map(|value| value as u8);
+    digits
+        .chunks(2)
+        .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
+}
+
+/// The compiler flags of every suite build: the flags Cargo resolved (see
+/// [`probe`]) plus `-C prefer-dynamic`, passed as `CARGO_ENCODED_RUSTFLAGS`.
+///
+/// Cargo reads that variable before every other flag source, so the dylib
+/// is built with exactly the caller's flags — from the environment or any
+/// configuration form — and the one lihaaf needs: without it the dylib
+/// would link the standard library statically and no fixture could use
+/// it. `RUSTFLAGS` is removed from the build's environment; Cargo would
+/// ignore it anyway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SuiteRustflags {
+    /// The `CARGO_ENCODED_RUSTFLAGS` value.
+    encoded: String,
+}
+
+impl SuiteRustflags {
+    /// The flags for `resolved`, the `\x1f`-separated flags Cargo resolved.
+    pub(crate) fn new(resolved: &str) -> Self {
+        Self {
+            encoded: if resolved.is_empty() {
+                "-C\x1fprefer-dynamic".to_string()
+            } else {
+                format!("{resolved}\x1f-C\x1fprefer-dynamic")
+            },
+        }
+    }
+
+    /// Set the flags on `cmd` (a suite build) and return the `NAME="value"`
+    /// fragment for the copy-pasteable invocation line.
+    pub(crate) fn apply(&self, cmd: &mut Command) -> String {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", &self.encoded);
+        cmd.env_remove("RUSTFLAGS");
+        format!("CARGO_ENCODED_RUSTFLAGS={:?}", self.encoded)
+    }
+}
+
+/// The warning a session prints when the compiler Cargo resolves on its
+/// own (`cargo_rustc`, from [`probe`]) is not the compiler lihaaf runs,
+/// or `None`.
+///
+/// Compilers are compared by `rustc --version --verbose` identity —
+/// release, host, and commit hash — not by path: a rustup proxy and the
+/// toolchain binary it runs are one compiler. lihaaf passes its compiler
+/// to its own Cargo builds as `RUSTC`, so the dylib and the fixtures still
+/// share one compiler; the warning says that plain `cargo` commands there
+/// use another, typically through a `build.rustc` setting, and how to make
+/// them agree.
+pub(crate) fn compiler_mismatch_warning(
+    toolchain: &Toolchain,
+    cargo_rustc: Option<&OsStr>,
+) -> Option<String> {
+    let cargo_rustc = cargo_rustc?;
+    let lihaaf = RustcIdentity {
+        release_line: toolchain.release_line.clone(),
+        release: toolchain.release.clone(),
+        host: toolchain.host.clone(),
+        commit_hash: toolchain.commit_hash.clone(),
+    };
+    let described = |identity: Result<RustcIdentity, Error>| match identity {
+        Ok(identity) => identity.release_line,
+        Err(error) => format!("not identifiable: {error}"),
+    };
+    let cargo_identity = toolchain::identify(cargo_rustc);
+    if cargo_identity
+        .as_ref()
+        .is_ok_and(|identity| identity.same_compiler(&lihaaf))
+    {
+        return None;
+    }
+    Some(format!(
+        "Cargo resolves its compiler here to `{}` ({}), but lihaaf runs `{}` ({}). lihaaf \
+         passes its compiler to its own Cargo builds as RUSTC, so the dylib and the fixtures \
+         share one compiler, but plain `cargo` commands here use the other (a `build.rustc` \
+         setting, say). Set RUSTC to the compiler both should use.",
+        Path::new(cargo_rustc).display(),
+        described(cargo_identity),
+        Path::new(&toolchain.rustc).display(),
+        lihaaf.release_line,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn script_message(package: &str, rustflags: &str, rustc: &str) -> String {
+        serde_json::json!({
+            "reason": "build-script-executed",
+            "package_id": format!("path+file:///p/{package}#{package}@0.0.0"),
+            "linked_libs": [],
+            "linked_paths": [],
+            "cfgs": [],
+            "env": [
+                [RUSTFLAGS_KEY, hex(rustflags.as_bytes())],
+                [RUSTC_KEY, hex(rustc.as_bytes())],
+            ],
+            "out_dir": "/p/out",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_report_comes_from_the_probes_build_script_message() {
+        let stdout = [
+            script_message("other", "--cfg\x1fwrong", "/wrong/rustc"),
+            "not json".to_string(),
+            script_message(
+                PROBE_PACKAGE,
+                "--cfg\x1fa b\x1f-D\x1fwarnings",
+                "/t/bin/rustc",
+            ),
+        ]
+        .join("\n");
+        assert_eq!(
+            parse_probe_messages(&stdout),
+            Some(CargoProbe {
+                rustflags: "--cfg\x1fa b\x1f-D\x1fwarnings".to_string(),
+                rustc: Some(OsString::from("/t/bin/rustc")),
+            })
+        );
+        assert_eq!(
+            parse_probe_messages(&script_message(PROBE_PACKAGE, "", "")),
+            Some(CargoProbe {
+                rustflags: String::new(),
+                rustc: None,
+            })
+        );
+        assert_eq!(parse_probe_messages(&script_message("other", "", "")), None);
+        assert_eq!(parse_probe_messages(""), None);
+        assert_eq!(unhex("2d43"), Some(b"-C".to_vec()));
+        assert_eq!(unhex("2D4"), None);
+        assert_eq!(unhex("zz"), None);
+    }
+
+    #[test]
+    fn suite_builds_get_the_resolved_flags_and_prefer_dynamic_only() {
+        let mut cmd = Command::new("cargo");
+        cmd.env("RUSTFLAGS", "--cfg from_the_caller");
+        let fragment = SuiteRustflags::new("--cfg\x1fx").apply(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(
+                OsStr::new("CARGO_ENCODED_RUSTFLAGS"),
+                Some(OsStr::new("--cfg\x1fx\x1f-C\x1fprefer-dynamic"))
+            )),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&(OsStr::new("RUSTFLAGS"), None)),
+            "RUSTFLAGS is removed: {envs:?}"
+        );
+        assert_eq!(
+            fragment,
+            "CARGO_ENCODED_RUSTFLAGS=\"--cfg\\u{1f}x\\u{1f}-C\\u{1f}prefer-dynamic\""
+        );
+        assert_eq!(
+            SuiteRustflags::new("").encoded,
+            "-C\x1fprefer-dynamic".to_string()
+        );
+    }
+
+    /// The probe reports the flags Cargo resolves from every configuration
+    /// form — arrays and strings, `build` and `target` tables — even when
+    /// they reject undocumented code. Runs Cargo from directories holding
+    /// each configuration.
+    #[test]
+    fn the_probe_reports_the_flags_cargo_resolves() {
+        let toolchain = crate::toolchain::capture().expect("rustc and cargo are on PATH");
+        let tmp = tempfile::tempdir().unwrap();
+        let probe_dir = tmp.path().join("probe");
+        let host = &toolchain.host;
+        let cases = [
+            ("", ""),
+            (
+                "[build]\nrustflags = \"--cfg a1 --cfg a2\"\n",
+                "--cfg\x1fa1\x1f--cfg\x1fa2",
+            ),
+            ("[build]\nrustflags = [\"--cfg\", \"b1\"]\n", "--cfg\x1fb1"),
+            (
+                &format!(
+                    "[build]\nrustflags = [\"--cfg\", \"ignored\"]\n[target.{host}]\nrustflags = \
+                     \"--cfg t1\"\n"
+                ),
+                "--cfg\x1ft1",
+            ),
+            (
+                &format!("[target.{host}]\nrustflags = [\"--cfg\", \"t2\"]\n"),
+                "--cfg\x1ft2",
+            ),
+            (
+                "[target.'cfg(all())']\nrustflags = \"--cfg c1\"\n",
+                "--cfg\x1fc1",
+            ),
+            (
+                "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"c2\"]\n",
+                "--cfg\x1fc2",
+            ),
+            (
+                "[build]\nrustflags = [\"--cfg\", \"x\", \"-D\", \"missing-docs\"]\n",
+                "--cfg\x1fx\x1f-D\x1fmissing-docs",
+            ),
+        ];
+        for (index, (config, expected)) in cases.iter().enumerate() {
+            let cwd = tmp.path().join(format!("cwd-{index}"));
+            std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
+            std::fs::write(cwd.join(".cargo/config.toml"), config).unwrap();
+            let report = probe(&toolchain, &probe_dir, &cwd).unwrap();
+            assert_eq!(report.rustflags, *expected, "{config}");
+            assert!(report.rustc.is_some(), "{config}");
+        }
+    }
+
+    /// Cargo's own compiler is compared with lihaaf's by identity, not by
+    /// path, and a different one is named in a warning.
+    #[cfg(unix)]
+    #[test]
+    fn a_different_cargo_compiler_is_reported_by_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let toolchain = crate::toolchain::capture().expect("rustc is on PATH");
+        assert_eq!(
+            compiler_mismatch_warning(&toolchain, Some(toolchain.rustc.as_os_str())),
+            None,
+            "lihaaf's own compiler matches itself"
+        );
+        assert_eq!(compiler_mismatch_warning(&toolchain, None), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other-rustc");
+        std::fs::write(
+            &other,
+            "#!/bin/sh\nprintf 'rustc 0.0.1 (other 2000-01-01)\\nhost: other-host\\n\
+             release: 0.0.1\\ncommit-hash: 1111111111111111111111111111111111111111\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let warning = compiler_mismatch_warning(&toolchain, Some(other.as_os_str())).unwrap();
+        assert!(
+            warning.contains("rustc 0.0.1 (other 2000-01-01)")
+                && warning.contains(&toolchain.release_line)
+                && warning.contains("Set RUSTC"),
+            "{warning}"
+        );
+    }
+}

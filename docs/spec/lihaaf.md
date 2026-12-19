@@ -752,26 +752,32 @@ The suite build must satisfy these behavioral requirements:
   own compiler runs never go through a wrapper: a caching wrapper gains
   nothing on one-off fixture compiles, and a wrapper that changed the
   compiler's output would change snapshots.
-- `-C prefer-dynamic` joins the flags Cargo already uses for the
-  target, from whichever single source Cargo reads them:
-  `CARGO_ENCODED_RUSTFLAGS` (flags separated by `\x1f`) whenever it is
-  set — Cargo then ignores `RUSTFLAGS` and its configuration — then
-  `RUSTFLAGS` when it is set, in both cases after the caller's own
-  flags. With neither variable set, lihaaf never sets one (that would
-  hide every configured flag): it passes `--config
-  build.rustflags=["-C", "prefer-dynamic"]` or `--config
-  target."<host>".rustflags=[...]`, which Cargo joins with the same key
-  from its configuration files and `CARGO_BUILD_RUSTFLAGS` /
-  `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. Cargo reads the `target.*` key
-  whenever a `target.<triple>` or `target.<cfg>` `rustflags` matches the
-  host, and `build.rustflags` otherwise; lihaaf asks Cargo instead of
-  reading configuration itself, by building a dependency-free one-line
-  library under `target/lihaaf/rustflags-probe/` that compiles only when
-  a `--cfg` added through `build.rustflags` takes effect. The probe runs
-  once per session, from the directory the suite builds run from, and a
-  probe failure is reported as `DYLIB_BUILD_FAILED` with its invocation.
+- `-C prefer-dynamic` joins the flags Cargo resolves for the target,
+  from whichever single source Cargo reads them: `CARGO_ENCODED_RUSTFLAGS`
+  (flags separated by `\x1f`) whenever it is set, then `RUSTFLAGS`, then
+  the matching `target.<triple>` / `target.<cfg>` `rustflags` (joined),
+  then `build.rustflags` — each configuration key an array or a
+  space-separated string. Stable Cargo has no command that prints the
+  result, but it tells every build script the flags it resolved
+  (`CARGO_ENCODED_RUSTFLAGS`) and the compiler it runs (`RUSTC`). So
+  once per session, from the directory the suite builds run from and for
+  the same `--target <host>`, lihaaf builds a dependency-free probe
+  package under `target/lihaaf/cargo-probe/` (an empty `[workspace]`, a
+  documented library) whose build script reports both, hex-encoded, as
+  `cargo:rustc-env` values, and reads them from Cargo's
+  `build-script-executed` message — also when the probe's library then
+  fails under those flags. No report is `DYLIB_BUILD_FAILED` with the
+  probe's invocation and stderr. Every suite build (default and staged)
+  then sets `CARGO_ENCODED_RUSTFLAGS` to those flags plus
+  `-C prefer-dynamic` and removes `RUSTFLAGS` from its environment.
   Configured flags reach the suite build only; fixtures are compiled
   without the adopter's compiler flags.
+- The probe runs without the `RUSTC` lihaaf passes to its suite builds,
+  so the compiler it reports is the one plain `cargo` resolves there.
+  lihaaf compares it with its own by `rustc --version --verbose`
+  identity (release, host, commit hash — not path) and, when they
+  differ, prints one `lihaaf: warning:` line naming both and saying to
+  set `RUSTC`.
 - lihaaf finds the `compiler-artifact` message for a target-side unit
   whose package name (parsed from Cargo's `package_id`) equals
   `dylib_crate` exactly, whose `target.crate_types` includes `"dylib"`,
