@@ -2220,7 +2220,7 @@ authoritative result for that fixture in the run.
 | `BLESSED` | `--bless` was set and the snapshot was overwritten. (Treated as OK for exit-code purposes.) |
 | `TIMEOUT` | Worker exceeded `fixture_timeout_secs`. |
 | `MEMORY_EXHAUSTED` | Worker exceeded `per_fixture_memory_mb` on both initial and serial retry. |
-| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill. The verdict line names the signal/code. |
+| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill, or lihaaf's own handling of the fixture panicked. The verdict line names the signal/code or the panic message. A panic never aborts the session or loses a verdict: the other fixtures run, the panicking worker gives back its parallelism permit, and every fixture a worker dispatched ends with exactly one verdict (or the environment failure that stopped the session). |
 | `SNAPSHOT_DIFF_TOO_LARGE` | compile_fail fixture, normalized stderr or snapshot exceeds the 100,000-line hard ceiling (Section 7.2). Diff is skipped; the verdict line includes both line counts and the first 100 lines of each side. |
 | `MALFORMED_DIAGNOSTIC` | Non-UTF-8 bytes detected in the rustc `--error-format=json` output's `rendered` field, or in the snapshot file. Diff is skipped; the verdict line names the byte offset where validation failed (Section 7.2). |
 | `CLEANUP_FAILED` | The fixture's pass/fail outcome is captured normally, but the per-fixture work directory could not be removed (filesystem error, permission denied, foreign process holding a file open). Appended to the fixture's verdict slot rather than replacing it; surfaces at session end as the `CLEANUP_RESIDUE` session outcome. |
@@ -2233,9 +2233,12 @@ before any fixture runs (Section 4.1): no verdict exists and no snapshot
 was written. `TOOLCHAIN_DRIFT` and `CRATE_LOAD_FAILED` can happen while
 fixtures run; dispatch stops, and lihaaf prints the aggregate of the
 verdicts already reached plus a line naming the interrupted suite, the
-suites that finished, and how many snapshots were blessed before the
-failure. A Rust caller receives the same partial report in the error.
-The outcome's exit code applies either way.
+suites that finished, how many snapshots were blessed before the
+failure, and how many of the interrupted suite's fixtures did not run. A
+Rust caller receives the same partial report in the error: since every
+dispatched fixture has a verdict, a fixture missing from it never ran
+(or ended in the environment failure the outcome describes). The
+outcome's exit code applies either way.
 
 | Outcome | Meaning |
 |---|---|

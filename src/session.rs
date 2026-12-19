@@ -84,6 +84,13 @@ use crate::worker::{self, WorkerContext};
 pub struct Report {
     /// Per-fixture results across every suite that ran. Ordered by
     /// suite-execution order, then lexicographically within each suite.
+    ///
+    /// Every fixture lihaaf dispatched has exactly one result here: a run
+    /// that could not produce a verdict — a panic inside lihaaf, say — is
+    /// `WORKER_CRASHED`. So in the report of an [`Error::Interrupted`], a
+    /// fixture without a result never ran — except one whose run ended in
+    /// the `CRATE_LOAD_FAILED` environment failure that stopped the
+    /// session (the outcome names the first), which has no verdict.
     pub results: Vec<FixtureResult>,
     /// True when at least one cleanup error accumulated. Maps onto the
     /// `CLEANUP_RESIDUE` outcome.
@@ -292,12 +299,16 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
                 all_results.extend(suite_results);
                 suites_run.push(suite_name);
             }
-            Err(Stopped { outcome, results }) => {
+            Err(Stopped {
+                outcome,
+                results,
+                not_run,
+            }) => {
                 all_results.extend(results);
                 let wall_ms = total_dispatch_start.elapsed().as_millis() as u64;
                 let cleanup_residue = all_results.iter().any(|r| r.cleanup_failure.is_some());
                 print_aggregate(&all_results, wall_ms, cleanup_residue);
-                print_interruption(&suite_name, &suites_run, &all_results);
+                print_interruption(&suite_name, &suites_run, &all_results, not_run);
                 keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
                 return Err(Error::Interrupted {
                     outcome: *outcome,
@@ -353,13 +364,29 @@ fn keep_session_temp_if_needed(session_temp: tempfile::TempDir, cli: &Cli, clean
 }
 
 /// The progress line printed when dispatch stops early: which suites
-/// finished, and what the interrupted session already did to the tree.
-fn print_interruption(suite: &str, completed: &[String], results: &[FixtureResult]) {
-    eprintln!("{}", interruption_summary(suite, completed, results));
+/// finished, what the interrupted session already did to the tree, and
+/// how many of the interrupted suite's fixtures never ran (`not_run`) —
+/// every fixture that ran has a verdict, so those are the only fixtures
+/// without one.
+fn print_interruption(
+    suite: &str,
+    completed: &[String],
+    results: &[FixtureResult],
+    not_run: usize,
+) {
+    eprintln!(
+        "{}",
+        interruption_summary(suite, completed, results, not_run)
+    );
 }
 
 /// See [`print_interruption`].
-fn interruption_summary(suite: &str, completed: &[String], results: &[FixtureResult]) -> String {
+fn interruption_summary(
+    suite: &str,
+    completed: &[String],
+    results: &[FixtureResult],
+    not_run: usize,
+) -> String {
     let blessed = results
         .iter()
         .filter(|r| matches!(r.verdict, crate::verdict::Verdict::Blessed { .. }))
@@ -379,7 +406,8 @@ fn interruption_summary(suite: &str, completed: &[String], results: &[FixtureRes
     };
     format!(
         "lihaaf: session stopped while running suite \"{suite}\" ({completed}); {} fixture \
-         verdict{} recorded and {blessed} snapshot{} blessed before the failure.",
+         verdict{} recorded and {blessed} snapshot{} blessed before the failure; {not_run} of \
+         the suite's fixtures did not run.",
         results.len(),
         if results.len() == 1 { "" } else { "s" },
         if blessed == 1 { "" } else { "s" },
@@ -460,6 +488,9 @@ struct BuiltSuite<'a> {
 struct Stopped {
     outcome: Box<Outcome>,
     results: Vec<FixtureResult>,
+    /// The suite's fixtures that never ran (a fixture whose run ended in
+    /// an environment failure ran, but has no verdict).
+    not_run: usize,
 }
 
 /// The checks for one suite: everything that needs no Cargo build.
@@ -732,6 +763,7 @@ fn dispatch_suite(
                     current: format!("rustc could not be captured: {error}"),
                 }),
                 results: Vec::new(),
+                not_run: built.fixtures.len(),
             });
         }
     };
@@ -742,6 +774,7 @@ fn dispatch_suite(
                 current: toolchain::format_drift_key(&post_capture),
             }),
             results: Vec::new(),
+            not_run: built.fixtures.len(),
         });
     }
 
@@ -770,12 +803,19 @@ fn dispatch_suite(
 
     // the policy: a per-dispatch freshness failure is a session-level
     // hard fail, mapped onto exit code 67 (same as TOOLCHAIN_DRIFT).
+    // Every dispatched fixture has a verdict or ended in an environment
+    // failure, so the rest never ran.
+    let not_run = built
+        .fixtures
+        .len()
+        .saturating_sub(dispatch_outcome.results.len() + dispatch_outcome.without_verdict.len());
     if let Some(failure) = dispatch_outcome.freshness_failure {
         return Err(Stopped {
             outcome: Box::new(Outcome::FreshnessDrift {
                 invariant: failure.invariant_label().to_string(),
                 detail: failure.detail(),
             }),
+            not_run,
             results: dispatch_outcome.results,
         });
     }
@@ -791,6 +831,7 @@ fn dispatch_suite(
                 cause: failure.cause,
                 diagnostics: failure.diagnostics,
             }),
+            not_run,
             results: dispatch_outcome.results,
         });
     }
@@ -1270,14 +1311,16 @@ mod tests {
             }),
         ];
         assert_eq!(
-            interruption_summary("spatial", &["default".to_string()], &results),
+            interruption_summary("spatial", &["default".to_string()], &results, 3),
             "lihaaf: session stopped while running suite \"spatial\" (completed suite \
-             \"default\"); 2 fixture verdicts recorded and 1 snapshot blessed before the failure."
+             \"default\"); 2 fixture verdicts recorded and 1 snapshot blessed before the failure; \
+             3 of the suite's fixtures did not run."
         );
         assert_eq!(
-            interruption_summary("default", &[], &[]),
+            interruption_summary("default", &[], &[], 0),
             "lihaaf: session stopped while running suite \"default\" (no suite completed); 0 \
-             fixture verdicts recorded and 0 snapshots blessed before the failure."
+             fixture verdicts recorded and 0 snapshots blessed before the failure; 0 of the \
+             suite's fixtures did not run."
         );
     }
 

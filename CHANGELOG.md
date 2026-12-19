@@ -62,8 +62,9 @@ existing setup.
   Outcomes reached before any fixture runs stay `Error::Session`. A `rustc`
   that can no longer report its version when a suite's dispatch starts is now
   `TOOLCHAIN_DRIFT` (exit 67) rather than exit 64. The binary prints the partial aggregate and a
-  line naming the interrupted suite, the finished suites, and how many
-  snapshots were blessed; `Error::exit_code` covers every variant. A
+  line naming the interrupted suite, the finished suites, how many
+  snapshots were blessed, and how many of the interrupted suite's fixtures
+  did not run; `Error::exit_code` covers every variant. A
   `--compat` report's `results.lihaaf` pass / fail counts include the verdicts
   an interrupted session reached (0.2 reported zero for any session error).
 - **Every selected suite is checked and built before any fixture runs.** A
@@ -165,6 +166,17 @@ existing setup.
 
 ### Fixed
 
+- **A panic while handling one fixture no longer loses verdicts.** lihaaf
+  reports a panic in its own handling of a fixture as that fixture's
+  `WORKER_CRASHED` verdict (`lihaaf worker panicked: <message>`) and keeps
+  running the others, with `-j 1` and in the worker pool alike; 0.2 aborted a
+  serial session, and lost the fixture's verdict in a parallel one. A
+  panicking worker always gives back its parallelism permit — after an OOM the
+  pool can run on a single permit, which a lost permit would stall for good —
+  shared state survives the panic, and every fixture a worker dispatched ends
+  with exactly one verdict (or the environment failure that stopped the
+  session). A fixture missing from an interrupted session's report therefore
+  never ran.
 - **No partial runs on a misconfigured later suite.** No fixture runs, and
   nothing is blessed, until every selected suite has passed its checks and
   built (see the upgrade notes).

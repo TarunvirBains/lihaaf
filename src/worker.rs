@@ -30,9 +30,10 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -220,6 +221,12 @@ pub struct DispatchOutcome {
     /// failure, it stops new dispatches: every later fixture would see the
     /// same broken environment.
     pub crate_load_failure: Option<CrateLoadFailure>,
+    /// Every fixture whose run ended in such an environment failure — the
+    /// first is [`Self::crate_load_failure`]'s; with parallel workers, a
+    /// fixture already running can hit the same failure. They have no
+    /// verdict, so they are not in [`Self::results`]; every other fixture
+    /// a worker dispatched is.
+    pub without_verdict: Vec<String>,
 }
 
 /// A fixture whose rustc run showed that the fixture environment lihaaf
@@ -285,6 +292,29 @@ struct GateInner {
     closed: bool,
 }
 
+/// Lock `mutex`, recovering the data when a thread panicked while holding
+/// the lock. Every structure lihaaf shares between workers stays valid
+/// across such a panic (each update is a single assignment or push), and
+/// propagating the poison would turn one failure into a crash of every
+/// worker — losing their verdicts.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A permit from [`ParallelismGate::acquire`]. Dropping it releases the
+/// permit — also while a panic unwinds, so a failing worker can never
+/// strand a permit its peers are waiting for (after an OOM reduction the
+/// pool may run on a single permit).
+struct Permit<'a> {
+    gate: &'a ParallelismGate,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
 impl ParallelismGate {
     /// Create a gate with `n` initial permits. `n.max(1)` enforces the
     /// floor at construction time.
@@ -300,27 +330,27 @@ impl ParallelismGate {
         }
     }
 
-    /// Acquire a permit, blocking if none is available. Returns
-    /// `false` if the gate has been closed (the dispatch loop is
-    /// shutting down). The caller must call [`Self::release`] after
-    /// each successful acquire.
-    fn acquire(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
+    /// Acquire a permit, blocking if none is available. Returns `None` if
+    /// the gate has been closed (the dispatch loop is shutting down). The
+    /// permit is released when the returned guard drops.
+    fn acquire(&self) -> Option<Permit<'_>> {
+        let mut g = lock(&self.inner);
         loop {
             if g.closed {
-                return false;
+                return None;
             }
             if g.available > 0 {
                 g.available -= 1;
-                return true;
+                return Some(Permit { gate: self });
             }
-            g = self.cv.wait(g).unwrap();
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
-    /// Release a permit. Wakes one waiting acquirer.
+    /// Release a permit. Wakes one waiting acquirer. Called by
+    /// [`Permit`]'s `Drop`.
     fn release(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         // Only credit the release if it doesn't push `available` past
         // `cap`. A `reduce` between this acquire/release pair burns the
         // permit; it is not restored.
@@ -338,7 +368,7 @@ impl ParallelismGate {
     /// floor — calling `reduce` on a gate already at cap=1 is a no-op
     /// and returns 1.
     fn reduce(&self) -> usize {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         if g.cap > 1 {
             g.cap -= 1;
             // The permit count tracks `available` independently of
@@ -355,9 +385,9 @@ impl ParallelismGate {
     }
 
     /// Close the gate. Wakes all blocked acquirers; subsequent
-    /// `acquire` calls return `false` immediately.
+    /// `acquire` calls return `None` immediately.
     fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         g.closed = true;
         self.cv.notify_all();
     }
@@ -365,7 +395,105 @@ impl ParallelismGate {
     /// Snapshot current cap, for tests + diagnostics.
     #[cfg(test)]
     fn current_cap(&self) -> usize {
-        self.inner.lock().unwrap().cap
+        lock(&self.inner).cap
+    }
+
+    /// Snapshot available permits, for tests.
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        lock(&self.inner).available
+    }
+}
+
+/// Runs one fixture: [`run_one`] in a session; tests inject their own.
+trait FixtureRunner: Fn(&Fixture, &WorkerContext) -> RunOneOutcome + Send + Sync {}
+
+impl<F: Fn(&Fixture, &WorkerContext) -> RunOneOutcome + Send + Sync> FixtureRunner for F {}
+
+/// Run one fixture with `runner`, turning a panic into the fixture's
+/// `WORKER_CRASHED` verdict. A bug in lihaaf's handling of one fixture
+/// must neither abort the session nor lose this or any other fixture's
+/// verdict.
+///
+/// `AssertUnwindSafe` holds: the runner reads the shared context and
+/// writes only to the fixture's own work directory and snapshot (written
+/// atomically), so no state a later fixture reads can be left half
+/// updated. The work directory a panicking run leaves behind is removed
+/// with the session's temporary directory.
+fn run_guarded(runner: &impl FixtureRunner, fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
+    let started = Instant::now();
+    match std::panic::catch_unwind(AssertUnwindSafe(|| runner(fx, ctx))) {
+        Ok(outcome) => outcome,
+        Err(payload) => RunOneOutcome {
+            completion: RunCompletion::Finished(crashed(
+                &fx.relative_path,
+                format!("lihaaf worker panicked: {}", panic_message(&*payload)),
+                started.elapsed().as_millis() as u64,
+            )),
+            harness_oom_observed: false,
+        },
+    }
+}
+
+/// The message a panic carried: the `&str` or `String` passed to
+/// `panic!`, or a placeholder for any other payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "the panic payload is not a string".to_string()
+    }
+}
+
+/// A `WORKER_CRASHED` result for the fixture at `relative_path`.
+fn crashed(relative_path: &str, cause: String, wall_ms: u64) -> FixtureResult {
+    FixtureResult {
+        relative_path: relative_path.to_string(),
+        verdict: Verdict::WorkerCrashed { cause },
+        cleanup_failure: None,
+        wall_ms,
+        warning: None,
+    }
+}
+
+/// Give every dispatched fixture without a result — other than those in
+/// `without_verdict`, whose runs ended in an environment failure and have
+/// no verdict by design — a `WORKER_CRASHED` result, reported through
+/// `progress`.
+///
+/// [`run_guarded`] turns a panicking run into a verdict, so this only
+/// fires if a worker thread itself died outside a run; `thread_panics`
+/// holds the messages of any that did. Afterwards every dispatched
+/// fixture has exactly one result or an environment failure, so in a
+/// stopped dispatch a fixture with neither was never dispatched — never a
+/// lost verdict.
+fn record_lost_verdicts(
+    dispatched: &[String],
+    results: &mut Vec<FixtureResult>,
+    without_verdict: &[String],
+    thread_panics: &[String],
+    progress: &impl Fn(&FixtureResult),
+) {
+    let cause = match thread_panics.first() {
+        Some(message) => format!(
+            "lihaaf lost this fixture's verdict: the worker thread running it panicked \
+             ({message})"
+        ),
+        None => "lihaaf lost this fixture's verdict: the worker running it stopped without \
+                 reporting one"
+            .to_string(),
+    };
+    for path in dispatched {
+        if without_verdict.contains(path)
+            || results.iter().any(|result| result.relative_path == *path)
+        {
+            continue;
+        }
+        let result = crashed(path, cause.clone(), 0);
+        progress(&result);
+        results.push(result);
     }
 }
 
@@ -378,11 +506,15 @@ impl ParallelismGate {
 /// Used both for `-j 1` and as the fallback when parallelism reduces
 /// to 1 mid-session. Serial mode is already at the policy floor;
 /// OOM events still observe the retry path inside `run_one` but the
-/// "reduce parallelism by 1" rule is a no-op at the floor.
-pub fn dispatch_serial(
+/// "reduce parallelism by 1" rule is a no-op at the floor. A run that
+/// panics becomes that fixture's `WORKER_CRASHED` verdict, and the
+/// remaining fixtures still run. `runner` runs one fixture ([`run_one`]
+/// in a session).
+fn dispatch_serial(
     fixtures: &[Fixture],
     ctx: &WorkerContext,
     progress: impl Fn(&FixtureResult),
+    runner: &impl FixtureRunner,
 ) -> DispatchOutcome {
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixtures.len());
     for fx in fixtures {
@@ -392,9 +524,10 @@ pub fn dispatch_serial(
                 results,
                 freshness_failure: Some(failure),
                 crate_load_failure: None,
+                without_verdict: Vec::new(),
             };
         }
-        match run_one(fx, ctx).completion {
+        match run_guarded(runner, fx, ctx).completion {
             RunCompletion::Finished(result) => {
                 progress(&result);
                 results.push(result);
@@ -403,6 +536,7 @@ pub fn dispatch_serial(
                 return DispatchOutcome {
                     results,
                     freshness_failure: None,
+                    without_verdict: vec![failure.fixture.clone()],
                     crate_load_failure: Some(failure),
                 };
             }
@@ -412,6 +546,7 @@ pub fn dispatch_serial(
         results,
         freshness_failure: None,
         crate_load_failure: None,
+        without_verdict: Vec::new(),
     }
 }
 
@@ -434,6 +569,12 @@ pub fn dispatch_serial(
 /// observed is recorded, the queue is drained, and in-flight fixtures
 /// finish normally.
 ///
+/// A run that panics becomes that fixture's `WORKER_CRASHED` verdict
+/// (see [`run_guarded`]); the worker's permit is released on every path,
+/// and every fixture a worker took from the queue ends with exactly one
+/// result (see [`record_lost_verdicts`]), whether or not dispatch stopped
+/// early.
+///
 /// the policy dynamic-parallelism reduction: the pool is governed by an
 /// internal permit gate. On every harness-attributed OOM kill (the
 /// worker observes a harness-initiated kill on the initial attempt —
@@ -450,90 +591,102 @@ pub fn dispatch_pool(
     parallelism: usize,
     progress: impl Fn(&FixtureResult) + Send + Sync + 'static,
 ) -> DispatchOutcome {
+    dispatch_pool_with(fixtures, ctx, parallelism, progress, run_one)
+}
+
+/// [`dispatch_pool`] with an injectable fixture runner.
+fn dispatch_pool_with(
+    fixtures: &[Fixture],
+    ctx: &WorkerContext,
+    parallelism: usize,
+    progress: impl Fn(&FixtureResult) + Send + Sync + 'static,
+    runner: impl FixtureRunner + 'static,
+) -> DispatchOutcome {
     if parallelism <= 1 {
-        return dispatch_serial(fixtures, ctx, |r| progress(r));
+        return dispatch_serial(fixtures, ctx, |r| progress(r), &runner);
     }
     let (tx, rx) = mpsc::channel::<FixtureResult>();
     let queue: Arc<Mutex<std::collections::VecDeque<Fixture>>> =
         Arc::new(Mutex::new(fixtures.iter().cloned().collect()));
+    // Every fixture a worker took from the queue, so a verdict that never
+    // arrives is noticed instead of silently missing, and every fixture
+    // whose run ended in an environment failure (no verdict by design).
+    let dispatched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let without_verdict: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let freshness_failure: Arc<Mutex<Option<FreshnessFailure>>> = Arc::new(Mutex::new(None));
     let crate_load_failure: Arc<Mutex<Option<CrateLoadFailure>>> = Arc::new(Mutex::new(None));
     let gate = Arc::new(ParallelismGate::new(parallelism));
     let ctx = Arc::new(ctx.clone());
+    let runner = Arc::new(runner);
     let mut handles = Vec::with_capacity(parallelism);
     for _ in 0..parallelism {
         let q = Arc::clone(&queue);
+        let d = Arc::clone(&dispatched);
+        let nv = Arc::clone(&without_verdict);
         let c = Arc::clone(&ctx);
         let t = tx.clone();
         let ff = Arc::clone(&freshness_failure);
         let clf = Arc::clone(&crate_load_failure);
         let g = Arc::clone(&gate);
+        let r = Arc::clone(&runner);
         let h = thread::spawn(move || {
             loop {
                 // Permit acquisition is the dynamic parallelism gate.
                 // If the cap shrank below the number of running
                 // workers, this acquire blocks until peers finish
                 // their current task; if the gate closes (the
-                // dispatch loop is shutting down), exit cleanly.
-                if !g.acquire() {
+                // dispatch loop is shutting down), exit cleanly. The
+                // permit is released when `_permit` drops, at the end
+                // of the iteration or while a panic unwinds.
+                let Some(_permit) = g.acquire() else {
                     break;
-                }
+                };
                 // the policy: re-check before pulling. If a peer worker
                 // already recorded a failure, exit promptly without
                 // pulling more work.
-                if ff.lock().unwrap().is_some() || clf.lock().unwrap().is_some() {
-                    g.release();
+                if lock(&ff).is_some() || lock(&clf).is_some() {
                     break;
                 }
                 if let Err(failure) = freshness::check(&c.freshness_snapshot) {
-                    let mut slot = ff.lock().unwrap();
+                    let mut slot = lock(&ff);
                     if slot.is_none() {
                         *slot = Some(failure);
                     }
                     // Drain the queue so other workers don't pull
                     // anything new after observing the failure.
-                    q.lock().unwrap().clear();
-                    g.release();
+                    lock(&q).clear();
                     break;
                 }
-                let next = {
-                    let mut g_q = q.lock().unwrap();
-                    g_q.pop_front()
+                let Some(fx) = lock(&q).pop_front() else {
+                    break;
                 };
-                match next {
-                    Some(fx) => {
-                        let outcome = run_one(&fx, &c);
-                        // the policy: every harness-attributed OOM
-                        // event reduces the cap by 1, on every
-                        // subsequent dispatch across all workers.
-                        if outcome.harness_oom_observed {
-                            g.reduce();
-                        }
-                        match outcome.completion {
-                            RunCompletion::Finished(result) => {
-                                if t.send(result).is_err() {
-                                    g.release();
-                                    break;
-                                }
-                                g.release();
-                            }
-                            RunCompletion::CrateLoadFailed(failure) => {
-                                let mut slot = clf.lock().unwrap();
-                                if slot.is_none() {
-                                    *slot = Some(failure);
-                                }
-                                drop(slot);
-                                // Same drain as a freshness failure: no
-                                // fixture dispatched after this point
-                                // could run in a working environment.
-                                q.lock().unwrap().clear();
-                                g.release();
-                                break;
-                            }
+                lock(&d).push(fx.relative_path.clone());
+                let outcome = run_guarded(&*r, &fx, &c);
+                // the policy: every harness-attributed OOM
+                // event reduces the cap by 1, on every
+                // subsequent dispatch across all workers.
+                if outcome.harness_oom_observed {
+                    g.reduce();
+                }
+                match outcome.completion {
+                    RunCompletion::Finished(result) => {
+                        // The receiver outlives every worker; a failed
+                        // send is caught by `record_lost_verdicts`.
+                        if t.send(result).is_err() {
+                            break;
                         }
                     }
-                    None => {
-                        g.release();
+                    RunCompletion::CrateLoadFailed(failure) => {
+                        lock(&nv).push(failure.fixture.clone());
+                        let mut slot = lock(&clf);
+                        if slot.is_none() {
+                            *slot = Some(failure);
+                        }
+                        drop(slot);
+                        // Same drain as a freshness failure: no
+                        // fixture dispatched after this point
+                        // could run in a working environment.
+                        lock(&q).clear();
                         break;
                     }
                 }
@@ -552,16 +705,28 @@ pub fn dispatch_pool(
     // worker that observed `g.cap` shrink below the number of live
     // threads and was waiting for a permit that will never come).
     gate.close();
-    for h in handles {
-        let _ = h.join();
-    }
+    let thread_panics: Vec<String> = handles
+        .into_iter()
+        .filter_map(|h| h.join().err())
+        .map(|payload| panic_message(&*payload))
+        .collect();
+    let freshness_failure = lock(&freshness_failure).take();
+    let crate_load_failure = lock(&crate_load_failure).take();
+    let mut without_verdict = std::mem::take(&mut *lock(&without_verdict));
+    without_verdict.sort();
+    record_lost_verdicts(
+        &lock(&dispatched),
+        &mut results,
+        &without_verdict,
+        &thread_panics,
+        &progress,
+    );
     results.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    let freshness_failure = freshness_failure.lock().unwrap().take();
-    let crate_load_failure = crate_load_failure.lock().unwrap().take();
     DispatchOutcome {
         results,
         freshness_failure,
         crate_load_failure,
+        without_verdict,
     }
 }
 
@@ -1793,27 +1958,29 @@ plain text line
 
     #[test]
     fn parallelism_gate_acquire_release_round_trips() {
-        let g = Arc::new(ParallelismGate::new(2));
-        assert!(g.acquire());
-        assert!(g.acquire());
-        // Cap is 2 — third acquire would block. The release
-        // path is tested by releasing twice and re-acquiring.
-        g.release();
-        g.release();
-        assert!(g.acquire());
-        assert!(g.acquire());
+        let g = ParallelismGate::new(2);
+        let first = g.acquire().expect("a permit");
+        let second = g.acquire().expect("a permit");
+        // Cap is 2 — a third acquire would block. Dropping the permits
+        // releases them.
+        assert_eq!(g.available(), 0);
+        drop(first);
+        drop(second);
+        assert_eq!(g.available(), 2);
+        let _a = g.acquire().expect("a permit");
+        let _b = g.acquire().expect("a permit");
     }
 
     #[test]
     fn parallelism_gate_close_unblocks_waiters() {
         let g = Arc::new(ParallelismGate::new(1));
-        assert!(g.acquire()); // hold the only permit
+        let _held = g.acquire().expect("the only permit");
         let g2 = Arc::clone(&g);
-        let waiter = thread::spawn(move || g2.acquire());
+        let waiter = thread::spawn(move || g2.acquire().is_some());
         // Give the waiter a moment to block, then close the gate.
         thread::sleep(Duration::from_millis(50));
         g.close();
-        // The waiter must have woken with `false`.
+        // The waiter must have woken without a permit.
         assert!(!waiter.join().unwrap());
     }
 
@@ -1821,20 +1988,281 @@ plain text line
     fn parallelism_gate_reduce_burns_in_flight_permit() {
         // Scenario: cap=2, both permits acquired; cap is then reduced.
         // Currently-acquired permits are not credited back beyond the
-        // new cap, so after both `release` calls only `cap=1` permit
-        // remains available.
+        // new cap, so after both releases only `cap=1` permit remains
+        // available.
         let g = ParallelismGate::new(2);
-        assert!(g.acquire());
-        assert!(g.acquire());
+        let a = g.acquire().expect("a permit");
+        let b = g.acquire().expect("a permit");
         let new_cap = g.reduce();
         assert_eq!(new_cap, 1);
-        g.release();
-        g.release();
-        // After both releases, available <= cap. Acquire once more
-        // succeeds, second would block — the second is not attempted to
-        // avoid a hang in the test.
-        assert!(g.acquire());
+        drop(a);
+        drop(b);
+        assert_eq!(g.available(), 1);
+        let _c = g.acquire().expect("a permit");
         assert_eq!(g.current_cap(), 1);
+    }
+
+    /// A worker that panics while holding a permit releases it as the
+    /// panic unwinds. After an OOM reduction the pool can run on a single
+    /// permit; stranding it would leave every peer waiting forever.
+    #[test]
+    fn a_permit_is_released_when_its_holder_panics() {
+        let g = Arc::new(ParallelismGate::new(2));
+        assert_eq!(g.reduce(), 1);
+        let holder = {
+            let g = Arc::clone(&g);
+            thread::spawn(move || {
+                let _permit = g.acquire().expect("the only permit");
+                panic!("worker failure while holding the permit");
+            })
+        };
+        assert!(holder.join().is_err());
+        assert_eq!(g.available(), 1);
+        let (tx, rx) = mpsc::channel();
+        {
+            let g = Arc::clone(&g);
+            thread::spawn(move || {
+                let acquired = g.acquire().is_some();
+                let _ = tx.send(acquired);
+            });
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(true));
+    }
+
+    /// A lock a panicking peer held stays usable.
+    #[test]
+    fn locks_poisoned_by_a_panicking_peer_are_recovered() {
+        let shared = Arc::new(Mutex::new(vec![1]));
+        let peer = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let mut guard = lock(&shared);
+                guard.push(2);
+                panic!("peer failure while holding the lock");
+            })
+        };
+        assert!(peer.join().is_err());
+        assert!(shared.is_poisoned());
+        assert_eq!(*lock(&shared), vec![1, 2]);
+    }
+
+    #[test]
+    fn panic_messages_come_from_str_and_string_payloads() {
+        let caught = |f: fn()| std::panic::catch_unwind(f).unwrap_err();
+        assert_eq!(panic_message(&*caught(|| panic!("plain"))), "plain");
+        assert_eq!(
+            panic_message(&*caught(|| panic!("formatted {}", 7))),
+            "formatted 7"
+        );
+        assert_eq!(
+            panic_message(&*caught(|| std::panic::panic_any(7_u8))),
+            "the panic payload is not a string"
+        );
+    }
+
+    /// A context whose freshness snapshot holds for a real file and the
+    /// active toolchain, so dispatch runs every fixture it is given.
+    fn dispatch_ctx(dir: &Path) -> WorkerContext {
+        let dylib = dir.join("libconsumer.so");
+        std::fs::write(&dylib, b"managed dylib").unwrap();
+        let mut ctx = unit_test_ctx();
+        ctx.session_temp = dir.join("session");
+        ctx.freshness_snapshot = FreshnessSnapshot {
+            managed_dylib_path: dylib.clone(),
+            original_mtime_unix_secs: crate::dylib::mtime_unix_secs(&dylib).unwrap(),
+            original_sha256: crate::util::sha256_file(&dylib).unwrap(),
+            original_toolchain: crate::toolchain::capture().unwrap(),
+        };
+        ctx
+    }
+
+    /// compile_fail fixtures named `stems` under `dir` (never written:
+    /// the injected runners below do not read them).
+    fn named_fixtures(dir: &Path, stems: &[&str]) -> Vec<Fixture> {
+        stems
+            .iter()
+            .map(|stem| Fixture {
+                path: dir.join(format!("tests/compile_fail/{stem}.rs")),
+                relative_path: format!("tests/compile_fail/{stem}.rs"),
+                stem: (*stem).to_string(),
+                kind: FixtureKind::CompileFail,
+            })
+            .collect()
+    }
+
+    /// An `OK` run of `fx`, optionally reporting a harness OOM kill.
+    fn ok_run(fx: &Fixture, harness_oom_observed: bool) -> RunOneOutcome {
+        RunOneOutcome {
+            completion: RunCompletion::Finished(FixtureResult {
+                relative_path: fx.relative_path.clone(),
+                verdict: Verdict::Ok,
+                cleanup_failure: None,
+                wall_ms: 1,
+                warning: None,
+            }),
+            harness_oom_observed,
+        }
+    }
+
+    /// Run `dispatch` on another thread, failing the test instead of
+    /// hanging when it has not finished within a minute.
+    fn within_a_minute<T: Send + 'static>(dispatch: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(dispatch());
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("dispatch did not finish: a worker is stuck")
+    }
+
+    /// One fixture's run panics among many: in serial and parallel
+    /// dispatch alike it becomes that fixture's `WORKER_CRASHED` verdict
+    /// with the panic message, every other fixture keeps its verdict,
+    /// progress reports all of them, nothing is blessed for the crashed
+    /// one, and the run's exit code is non-zero.
+    #[test]
+    fn a_panicking_run_becomes_worker_crashed_in_both_dispatch_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let stems = ["a", "b", "c_boom", "d", "e", "f", "g", "h"];
+        let fixtures = named_fixtures(tmp.path(), &stems);
+        for parallelism in [1, 3] {
+            let reported = Arc::new(Mutex::new(Vec::new()));
+            let outcome = {
+                let (ctx, fixtures, reported) =
+                    (ctx.clone(), fixtures.clone(), Arc::clone(&reported));
+                within_a_minute(move || {
+                    dispatch_pool_with(
+                        &fixtures,
+                        &ctx,
+                        parallelism,
+                        move |r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
+                        |fx: &Fixture, _: &WorkerContext| {
+                            if fx.stem == "c_boom" {
+                                panic!("injected failure in {}", fx.stem);
+                            }
+                            ok_run(fx, false)
+                        },
+                    )
+                })
+            };
+            assert!(outcome.freshness_failure.is_none(), "-j {parallelism}");
+            assert!(outcome.crate_load_failure.is_none(), "-j {parallelism}");
+            assert_eq!(outcome.results.len(), stems.len(), "-j {parallelism}");
+            assert_eq!(lock(&reported).len(), stems.len(), "-j {parallelism}");
+            for result in &outcome.results {
+                if result.relative_path.ends_with("/c_boom.rs") {
+                    match &result.verdict {
+                        Verdict::WorkerCrashed { cause } => {
+                            assert_eq!(cause, "lihaaf worker panicked: injected failure in c_boom")
+                        }
+                        other => panic!("-j {parallelism}: expected WORKER_CRASHED, got {other:?}"),
+                    }
+                } else {
+                    assert!(
+                        matches!(result.verdict, Verdict::Ok),
+                        "-j {parallelism}: {result:?}"
+                    );
+                }
+            }
+            let code = outcome
+                .results
+                .iter()
+                .fold(crate::exit::ExitCode::Ok, |code, r| {
+                    code.merge(r.verdict.exit_code())
+                });
+            assert_eq!(code, crate::exit::ExitCode::WorkerCrashed);
+            assert!(!snapshot::snapshot_path(&fixtures[2].path).exists());
+        }
+    }
+
+    /// After an OOM drops the pool to a single permit, a run that panics
+    /// while holding it gives it back: the pool finishes, and every
+    /// fixture has its verdict.
+    #[test]
+    fn a_panic_after_an_oom_reduction_does_not_stall_the_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let stems = ["a_oom", "b_boom", "c", "d", "e", "f"];
+        let fixtures = named_fixtures(tmp.path(), &stems);
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                2,
+                |_: &FixtureResult| {},
+                |fx: &Fixture, _: &WorkerContext| match fx.stem.as_str() {
+                    "a_oom" => {
+                        thread::sleep(Duration::from_millis(20));
+                        ok_run(fx, true)
+                    }
+                    "b_boom" => {
+                        thread::sleep(Duration::from_millis(60));
+                        panic!("injected failure after the reduction");
+                    }
+                    _ => {
+                        thread::sleep(Duration::from_millis(10));
+                        ok_run(fx, false)
+                    }
+                },
+            )
+        });
+        assert_eq!(outcome.results.len(), stems.len());
+        let crashed: Vec<&str> = outcome
+            .results
+            .iter()
+            .filter(|r| matches!(r.verdict, Verdict::WorkerCrashed { .. }))
+            .map(|r| r.relative_path.as_str())
+            .collect();
+        assert_eq!(crashed, ["tests/compile_fail/b_boom.rs"]);
+    }
+
+    /// The backstop: a dispatched fixture whose verdict never arrived gets
+    /// `WORKER_CRASHED`, reported through progress — except a fixture whose
+    /// run ended in an environment failure, which has no verdict by
+    /// design. Fixtures that were never dispatched stay absent.
+    #[test]
+    fn every_dispatched_fixture_without_a_result_is_worker_crashed() {
+        let dispatched: Vec<String> = ["t/a.rs", "t/b.rs", "t/c.rs", "t/d.rs"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let ok = |path: &str| FixtureResult {
+            relative_path: path.into(),
+            verdict: Verdict::Ok,
+            cleanup_failure: None,
+            wall_ms: 1,
+            warning: None,
+        };
+        let mut results = vec![ok("t/a.rs")];
+        let reported = Mutex::new(Vec::new());
+        record_lost_verdicts(
+            &dispatched,
+            &mut results,
+            &["t/c.rs".to_string()],
+            &["worker exploded".to_string()],
+            &|r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
+        );
+        let paths: Vec<&str> = results.iter().map(|r| r.relative_path.as_str()).collect();
+        assert_eq!(paths, ["t/a.rs", "t/b.rs", "t/d.rs"]);
+        assert_eq!(*lock(&reported), ["t/b.rs", "t/d.rs"]);
+        match &results[1].verdict {
+            Verdict::WorkerCrashed { cause } => assert_eq!(
+                cause,
+                "lihaaf lost this fixture's verdict: the worker thread running it panicked \
+                 (worker exploded)"
+            ),
+            other => panic!("expected WORKER_CRASHED, got {other:?}"),
+        }
+
+        let mut results = Vec::new();
+        record_lost_verdicts(&dispatched[..1], &mut results, &[], &[], &|_| {});
+        match &results[0].verdict {
+            Verdict::WorkerCrashed { cause } => {
+                assert!(cause.contains("stopped without reporting one"), "{cause}")
+            }
+            other => panic!("expected WORKER_CRASHED, got {other:?}"),
+        }
     }
 
     /// Minimal `WorkerContext` for unit tests of pure-function logic
@@ -2797,7 +3225,12 @@ plain text line
         for first in [&with_snapshot, &without_snapshot] {
             let mut fixtures = vec![first.clone()];
             fixtures.extend(unrelated.iter().cloned());
-            let outcome = dispatch_serial(&fixtures, &ctx, |r| panic!("unexpected verdict {r:?}"));
+            let outcome = dispatch_serial(
+                &fixtures,
+                &ctx,
+                |r| panic!("unexpected verdict {r:?}"),
+                &run_one,
+            );
             assert!(outcome.results.is_empty());
             assert!(outcome.freshness_failure.is_none());
             let failure = outcome.crate_load_failure.expect("crate-load failure");

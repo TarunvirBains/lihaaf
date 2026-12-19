@@ -62,11 +62,13 @@ pub enum Verdict {
     /// retry.
     MemoryExhausted,
     /// Worker exited via signal or non-rustc exit code without
-    /// lihaaf-initiated kill.
+    /// lihaaf-initiated kill — or lihaaf's own handling of the fixture
+    /// panicked, which this verdict reports instead of aborting the
+    /// session or losing the fixture's result.
     #[non_exhaustive]
     WorkerCrashed {
-        /// Human-readable description: `signal: SIGSEGV (11)` or
-        /// `exit code: 101`.
+        /// Human-readable description: `signal: SIGSEGV (11)`,
+        /// `exit code: 101`, or `lihaaf worker panicked: <message>`.
         cause: String,
     },
     /// compile_fail fixture, normalized stderr or snapshot exceeds the

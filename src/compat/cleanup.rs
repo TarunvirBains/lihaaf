@@ -578,15 +578,17 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // The hook fires on every panic in the process, not just
-        // compat-mode panics. We deliberately keep the diagnostic
-        // minimal — adding context that depends on global state
-        // (e.g. "the current compat run was tracking <paths>") would
-        // require shared mutable state with its own poisoning
+        // compat-mode panics — including one the session catches, such
+        // as a worker panic it reports as a WORKER_CRASHED verdict — so
+        // the message holds either way. We deliberately keep the
+        // diagnostic minimal — adding context that depends on global
+        // state (e.g. "the current compat run was tracking <paths>")
+        // would require shared mutable state with its own poisoning
         // failure modes. The Drop guard owns the cleanup; this hook
         // just makes sure the panic surface stays informative.
         eprintln!(
-            "lihaaf compat: panic during compat run — Drop guard will attempt cleanup of \
-             registered paths; see envelope for residue list"
+            "lihaaf compat: a panic occurred during the compat run; if it ends the run, the \
+             registered paths are cleaned up as it unwinds — see the envelope for any residue"
         );
         previous(info);
     }));
