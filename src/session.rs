@@ -7,10 +7,12 @@
 //!
 //! 1. Configuration load → [`crate::config::load`].
 //! 2. Toolchain capture → [`crate::toolchain::capture`].
-//! 3. Suite selection — apply `--suite` filtering across `config.suites`.
-//! 4. Checks, for every selected suite before any build: fixture
-//!    discovery → [`crate::discovery::collect`], the staged suite
-//!    workspace → [`crate::suite_workspace::prepare`], and the
+//! 3. Suite selection — apply `--suite` filtering across `config.suites`,
+//!    then fixture discovery → [`crate::discovery::collect`] and
+//!    `--filter` for every selected suite. A run that would select no
+//!    fixture stops here, before it touches the target directory.
+//! 4. Checks, for every selected suite before any build: the staged
+//!    suite workspace → [`crate::suite_workspace::prepare`] and the
 //!    normalization root.
 //! 5. Builds, for every selected suite before any fixture runs (in
 //!    declared metadata order):
@@ -130,7 +132,8 @@ impl Report {
 /// snapshots:
 ///
 /// 1. **Checks** — for every selected suite, everything that needs no
-///    Cargo build: fixture discovery, the staged suite workspace (for
+///    Cargo build: fixture discovery and `--filter` (an empty selection
+///    is `CONFIG_INVALID`), the staged suite workspace (for
 ///    `build_targets = ["tests"]` suites), and the normalization root.
 /// 2. **Builds** — for every selected suite, the Cargo build, resolution
 ///    of `extern_crates` / `dev_deps`, the fixture dependency directory,
@@ -190,18 +193,37 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     let selected_indexes = select_suites_by_cli(&config.suites, &cli.suite)?;
     let multi_suite = selected_indexes.len() > 1;
 
+    // Fixture discovery for every selected suite, then `--filter`. It
+    // reads only the fixture directories, so a mistyped directory or a
+    // filter that matches nothing stops the session before it touches the
+    // target directory.
+    let mut discovered: Vec<(&Suite, Vec<discovery::Fixture>)> =
+        Vec::with_capacity(selected_indexes.len());
+    let mut selection: Vec<SuiteSelection<'_>> = Vec::with_capacity(selected_indexes.len());
+    for &idx in &selected_indexes {
+        let suite = &config.suites[idx];
+        let all = discovery::collect(suite, &crate_root)?;
+        let discovered_count = all.len();
+        let fixtures = discovery::filter(all, &cli.filter);
+        selection.push(SuiteSelection {
+            suite: &suite.name,
+            discovered: discovered_count,
+            selected: fixtures.len(),
+        });
+        discovered.push((suite, fixtures));
+    }
+    check_fixture_selection(&selection, &cli.filter)?;
+
     // List mode short-circuits before the dylib build (the policy).
-    // Multi-suite list mode walks each selected suite and prints its
-    // fixtures; the per-suite header is only emitted when more than one
-    // suite is selected so single-suite output stays unchanged.
+    // Multi-suite list mode prints each selected suite's fixtures; the
+    // per-suite header is only emitted when more than one suite is
+    // selected so single-suite output stays unchanged.
     if cli.list {
-        for &idx in &selected_indexes {
-            let suite = &config.suites[idx];
+        for (suite, fixtures) in &discovered {
             if multi_suite {
                 eprintln!("# suite \"{}\"", suite.name);
             }
-            let fixtures = discovery::collect(suite, &crate_root, &cli.filter)?;
-            for f in &fixtures {
+            for f in fixtures {
                 println!("{}", f.relative_path);
             }
         }
@@ -271,9 +293,9 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     };
 
     // Checks for every selected suite.
-    let prepared = selected_indexes
-        .iter()
-        .map(|&idx| prepare_suite(&context, &config.suites[idx]))
+    let prepared = discovered
+        .into_iter()
+        .map(|(suite, fixtures)| prepare_suite(&context, suite, fixtures))
         .collect::<Result<Vec<_>, Error>>()?;
 
     // Build and resolve every selected suite.
@@ -493,19 +515,18 @@ struct Stopped {
     not_run: usize,
 }
 
-/// The checks for one suite: everything that needs no Cargo build.
-///
-/// Fixture discovery (a suite whose `fixture_dirs` resolve to no
-/// directory is `CONFIG_INVALID`), the staged suite workspace of a
+/// The checks for one suite beyond fixture discovery (which `run` does
+/// for every selected suite first): everything else that needs no Cargo
+/// build. That is the staged suite workspace of a
 /// `build_targets = ["tests"]` suite (every `dev_deps` entry must name a
-/// `[dev-dependencies]` entry; unsupported manifest shapes are rejected),
+/// `[dev-dependencies]` entry; unsupported manifest shapes are rejected)
 /// and the normalization root (which reads ancestor manifests for staged
 /// suites).
 fn prepare_suite<'a>(
     context: &SessionContext<'_>,
     suite: &'a Suite,
+    fixtures: Vec<discovery::Fixture>,
 ) -> Result<PreparedSuite<'a>, Error> {
-    let fixtures = discovery::collect(suite, context.crate_root, &context.cli.filter)?;
     let staged = if suite.build_targets.is_empty() {
         None
     } else {
@@ -879,6 +900,61 @@ pub fn select_suites_by_cli(
         .filter(|(_, s)| requested.contains(s.name.as_str()))
         .map(|(i, _)| i)
         .collect())
+}
+
+/// How many fixtures one selected suite has, before and after `--filter`.
+#[derive(Debug, Clone, Copy)]
+struct SuiteSelection<'a> {
+    suite: &'a str,
+    discovered: usize,
+    selected: usize,
+}
+
+/// Reject a run that would run no fixture at all: `--filter` matched
+/// none of the selected suites' fixtures.
+///
+/// Discovery already rejects a suite without fixtures, so only a filter
+/// can empty the selection. A run that tests nothing would exit 0 — a
+/// mistyped filter in CI would look like a pass. A filter that matches
+/// only some suites' fixtures is fine: the other suites run none.
+fn check_fixture_selection(
+    selection: &[SuiteSelection<'_>],
+    filters: &[String],
+) -> Result<(), Error> {
+    if selection.iter().any(|suite| suite.selected > 0) {
+        return Ok(());
+    }
+    let discovered: usize = selection.iter().map(|suite| suite.discovered).sum();
+    let suites = selection
+        .iter()
+        .map(|suite| format!("\"{}\"", suite.suite))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let selector = if filters.is_empty() {
+        // Unreachable through discovery, which rejects empty suites;
+        // still worded for the case rather than assumed away.
+        "the selection".to_string()
+    } else {
+        format!(
+            "--filter {}",
+            filters
+                .iter()
+                .map(|filter| format!("\"{filter}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Err(Error::Session(Outcome::ConfigInvalid {
+        message: format!(
+            "{selector} matched none of the {discovered} fixture{} in the selected suite{} \
+             ({suites}).\nWhy this matters: a run that tests nothing would exit 0, so a \
+             mistyped filter would look like a pass.\nFix: `--filter` matches a case-sensitive \
+             substring of each fixture's path relative to the crate root, as `cargo lihaaf \
+             --list` prints it; several filters select the fixtures any of them matches.",
+            if discovered == 1 { "" } else { "s" },
+            if selection.len() == 1 { "" } else { "s" },
+        ),
+    }))
 }
 
 fn print_aggregate(results: &[FixtureResult], wall_ms: u64, cleanup_residue: bool) {
@@ -1614,5 +1690,48 @@ mod tests {
         let suites = suites_named(&["default", "spatial"]);
         let idx = select_suites_by_cli(&suites, &["default".to_string()]).unwrap();
         assert_eq!(idx, vec![0]);
+    }
+
+    fn selection(entries: &[(&'static str, usize, usize)]) -> Vec<SuiteSelection<'static>> {
+        entries
+            .iter()
+            .map(|&(suite, discovered, selected)| SuiteSelection {
+                suite,
+                discovered,
+                selected,
+            })
+            .collect()
+    }
+
+    /// A filter that matches nothing used to run zero fixtures and exit 0.
+    #[test]
+    fn a_filter_that_selects_no_fixture_is_config_invalid() {
+        let filters = ["typo".to_string(), "other".to_string()];
+        let err = check_fixture_selection(
+            &selection(&[("default", 3, 0), ("spatial", 2, 0)]),
+            &filters,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), ExitCode::ConfigInvalid);
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "--filter \"typo\", \"other\" matched none of the 5 fixtures in the selected \
+                 suites (\"default\", \"spatial\")"
+            ),
+            "{message}"
+        );
+    }
+
+    /// Suites a filter does not reach run no fixture; that is not an error
+    /// while another suite runs some.
+    #[test]
+    fn a_filter_that_selects_fixtures_in_one_suite_passes() {
+        check_fixture_selection(
+            &selection(&[("default", 3, 0), ("spatial", 2, 1)]),
+            &["spatial_only".to_string()],
+        )
+        .unwrap();
+        check_fixture_selection(&selection(&[("default", 1, 1)]), &[]).unwrap();
     }
 }

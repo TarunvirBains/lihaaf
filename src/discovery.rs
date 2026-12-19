@@ -8,14 +8,25 @@
 //!
 //! The flat walk keeps fixture intent obvious and avoids ambiguity in
 //! marker handling. If a project wants deep fixture trees, each sub-dir
-//! is listed explicitly in `fixture_dirs`.
+//! is listed explicitly in `fixture_dirs`. Subdirectories and files other
+//! than `.rs` fixtures and `.stderr` snapshots are not fixtures (helper
+//! modules, READMEs) and are left alone.
+//!
+//! ## Nothing is skipped silently
+//!
+//! A configured directory that does not exist, a symlinked fixture, a
+//! snapshot whose fixture is gone, and a suite with no fixtures are all
+//! `CONFIG_INVALID` (see [`collect`]): each would otherwise shrink the run
+//! without a trace.
 //!
 //! ## Filtering
 //!
-//! `--filter <substr>` is applied here. Multiple filters
+//! `--filter <substr>` is applied by [`filter`]. Multiple filters
 //! are OR'd. Substring match against the relative path from the
 //! crate root (forward-slash form for cross-OS determinism).
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::config::Suite;
@@ -49,8 +60,10 @@ pub enum FixtureKind {
     CompileFail,
 }
 
-/// Collect all fixtures under `suite.fixture_dirs`, sort
-/// lexicographically, apply `--filter` if non-empty.
+/// Collect every fixture under `suite.fixture_dirs`, sorted
+/// lexicographically by relative path. `--filter` is applied separately
+/// by [`filter`], so the caller can tell an empty suite from a filter that
+/// matched nothing.
 ///
 /// `crate_root` is the directory containing the consumer crate's
 /// `Cargo.toml`. Relative `fixture_dirs` resolve against it.
@@ -58,11 +71,26 @@ pub enum FixtureKind {
 /// Each suite's discovery runs independently — fixtures from different
 /// suites never appear in the same returned vector. The session orchestrator
 /// loops over suites and aggregates per-suite results into a final report.
-pub fn collect(
-    suite: &Suite,
-    crate_root: &Path,
-    filters: &[String],
-) -> Result<Vec<Fixture>, Error> {
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`], naming every offending path, when:
+///
+/// - a `fixture_dirs` entry does not exist, is not a directory, resolves
+///   outside the crate root, or names a directory another entry already
+///   names. Only the default directories — used when the default suite
+///   sets no `fixture_dirs` — may be absent, and at least one directory
+///   must exist;
+/// - a fixture directory holds a `.rs` entry that is not a regular file
+///   (a symlink, say) or whose name is not UTF-8, or a `.stderr` snapshot
+///   with no `.rs` fixture beside it;
+/// - the suite's directories hold no fixture at all.
+///
+/// Each of these would otherwise drop fixtures from the run without
+/// notice: a mistyped directory, a fixture renamed away from its
+/// snapshot, an empty suite. [`Error::Io`] when a directory cannot be
+/// read.
+pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> {
     let canonical_crate_root = crate_root.canonicalize().map_err(|e| {
         Error::io(
             e,
@@ -71,88 +99,240 @@ pub fn collect(
         )
     })?;
 
-    let mut existing_dirs: Vec<PathBuf> = Vec::new();
-    for dir in &suite.fixture_dirs {
-        let resolved = if dir.is_absolute() {
-            dir.clone()
-        } else {
-            crate_root.join(dir)
-        };
-
-        let canonical_resolved = match resolved.canonicalize() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        if canonical_resolved.is_dir() && canonical_resolved.starts_with(&canonical_crate_root) {
-            existing_dirs.push(canonical_resolved);
-        }
-    }
-
-    if existing_dirs.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "suite \"{}\".fixture_dirs resolves to zero existing directories under {}.\nWhy this matters: nothing to test.\n  Configured: {:?}",
-                suite.name,
-                crate_root.display(),
-                suite.fixture_dirs
-            ),
-        }));
-    }
+    let existing_dirs = resolve_fixture_dirs(suite, crate_root, &canonical_crate_root)?;
 
     let marker = suite.compile_fail_marker.as_str();
     let mut fixtures: Vec<Fixture> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
 
     for dir in &existing_dirs {
         let kind = classify_dir(dir, marker);
         let entries = std::fs::read_dir(dir)
             .map_err(|e| Error::io(e, "reading fixture_dirs", Some(dir.clone())))?;
+        // Stems of every `.rs` entry and of every `.stderr` entry, to find
+        // snapshots whose fixture is gone.
+        let mut fixture_stems: BTreeSet<OsString> = BTreeSet::new();
+        let mut snapshots: Vec<PathBuf> = Vec::new();
         for entry in entries {
             let entry =
                 entry.map_err(|e| Error::io(e, "iterating fixture_dirs", Some(dir.clone())))?;
-            let file_type = match entry.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            if !file_type.is_file() {
-                continue;
-            }
             let p = entry.path();
-            let p = match util::canonicalize_within_base(dir, &p) {
-                Ok(canonical) => canonical,
-                Err(_) => continue,
+            let (Some(stem), Some(extension)) = (p.file_stem(), p.extension()) else {
+                continue;
             };
-            if !p.is_file() {
+            if extension == "stderr" {
+                snapshots.push(p.clone());
                 continue;
             }
-            if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+            if extension != "rs" {
+                // Not a fixture: helper modules live in subdirectories,
+                // and READMEs or `.gitkeep` files may sit beside fixtures.
                 continue;
             }
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let rel =
-                util::relative_to(&p, crate_root).unwrap_or_else(|err| err.non_absolute_path());
+            fixture_stems.insert(stem.to_os_string());
+            let shown = display_path(&p, &canonical_crate_root);
+            let file_type = entry
+                .file_type()
+                .map_err(|e| Error::io(e, "reading a fixture's file type", Some(p.clone())))?;
+            if !file_type.is_file() {
+                problems.push(format!(
+                    "{shown}: not a regular file (a symlink or directory); a fixture must be a \
+                     file in its fixture directory, because its snapshot is written beside it"
+                ));
+                continue;
+            }
+            let Some(stem) = stem.to_str() else {
+                problems.push(format!(
+                    "{shown}: the file name is not UTF-8; fixture names appear in reports, \
+                     `--filter`, and snapshot paths"
+                ));
+                continue;
+            };
+            let p = util::canonicalize_within_base(dir, &p).map_err(|e| {
+                Error::io(
+                    e,
+                    "resolving a fixture inside its directory",
+                    Some(p.clone()),
+                )
+            })?;
+            let rel = util::relative_to(&p, &canonical_crate_root)
+                .unwrap_or_else(|err| err.non_absolute_path());
             fixtures.push(Fixture {
                 path: p,
                 relative_path: rel,
-                stem,
+                stem: stem.to_string(),
                 kind,
             });
         }
+        for snapshot in snapshots {
+            if snapshot
+                .file_stem()
+                .is_some_and(|stem| !fixture_stems.contains(stem))
+            {
+                problems.push(format!(
+                    "{}: a snapshot without a fixture (no `{}` beside it)",
+                    display_path(&snapshot, &canonical_crate_root),
+                    snapshot.with_extension("rs").file_name().map_or_else(
+                        || String::from("<fixture>.rs"),
+                        |name| name.to_string_lossy().into_owned()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !problems.is_empty() {
+        problems.sort();
+        return Err(Error::Session(Outcome::ConfigInvalid {
+            message: format!(
+                "suite \"{}\": fixture directory entries lihaaf cannot use:\n{}\nWhy this \
+                 matters: lihaaf would skip each of these silently — a fixture renamed away from \
+                 its snapshot, or a snapshot left behind by a deleted fixture, would make a run \
+                 that tests less look like a pass.\nFix: rename or restore the fixture beside \
+                 each snapshot, delete snapshots whose fixture is gone, and make each fixture a \
+                 regular `.rs` file with a UTF-8 name.",
+                suite.name,
+                bullet_list(&problems),
+            ),
+        }));
+    }
+
+    if fixtures.is_empty() {
+        return Err(Error::Session(Outcome::ConfigInvalid {
+            message: format!(
+                "suite \"{}\" has no fixtures: its fixture directories ({}) hold no `.rs` \
+                 files.\nWhy this matters: a suite that runs nothing would pass and hide the \
+                 mistake.\nFix: add fixtures, point `fixture_dirs` at the directories that hold \
+                 them, or remove the suite.",
+                suite.name,
+                existing_dirs
+                    .iter()
+                    .map(|dir| display_path(dir, &canonical_crate_root))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        }));
     }
 
     // Sort lexicographically by relative path for deterministic
     // emission (the policy).
     fixtures.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
+    Ok(fixtures)
+}
+
+/// Keep the fixtures whose relative path contains any of `filters`
+/// (`--filter`, OR'd, case-sensitive substring match). No filters keeps
+/// every fixture.
+pub fn filter(mut fixtures: Vec<Fixture>, filters: &[String]) -> Vec<Fixture> {
     if !filters.is_empty() {
         fixtures.retain(|f| filters.iter().any(|sub| f.relative_path.contains(sub)));
     }
+    fixtures
+}
 
-    Ok(fixtures)
+/// Resolve and check `suite.fixture_dirs` (see [`collect`]): the canonical
+/// directories, in configuration order.
+fn resolve_fixture_dirs(
+    suite: &Suite,
+    crate_root: &Path,
+    canonical_crate_root: &Path,
+) -> Result<Vec<PathBuf>, Error> {
+    let defaulted = suite.inherited.default_fixture_dirs;
+    let mut existing_dirs: Vec<PathBuf> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    for dir in &suite.fixture_dirs {
+        let resolved = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            crate_root.join(dir)
+        };
+        let entry = format!("\"{}\"", dir.display());
+
+        let canonical = match resolved.canonicalize() {
+            Ok(canonical) => canonical,
+            // lihaaf's default directories are a convention, not a
+            // requirement: a crate may have only one of them.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && defaulted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                problems.push(format!(
+                    "{entry}: does not exist (looked for {})",
+                    resolved.display()
+                ));
+                continue;
+            }
+            Err(e) => {
+                return Err(Error::io(
+                    e,
+                    "resolving a fixture_dirs entry",
+                    Some(resolved),
+                ));
+            }
+        };
+        if !canonical.is_dir() {
+            problems.push(format!("{entry}: is not a directory"));
+        } else if !canonical.starts_with(canonical_crate_root) {
+            problems.push(format!(
+                "{entry}: resolves to {}, outside the crate root {}; fixtures and their \
+                 snapshots must live inside the crate",
+                canonical.display(),
+                canonical_crate_root.display()
+            ));
+        } else if existing_dirs.contains(&canonical) {
+            problems.push(format!(
+                "{entry}: names the same directory as an earlier entry, so its fixtures would \
+                 run twice"
+            ));
+        } else {
+            existing_dirs.push(canonical);
+        }
+    }
+
+    if !problems.is_empty() {
+        return Err(Error::Session(Outcome::ConfigInvalid {
+            message: format!(
+                "suite \"{}\".fixture_dirs has entries that do not name a fixture directory \
+                 inside the crate root {}:\n{}\nWhy this matters: lihaaf runs only the fixtures \
+                 it finds; a mistyped or misplaced directory would drop its fixtures from the \
+                 run without notice.\nFix: correct or remove each entry. Only the default \
+                 directories ({}), used when the default suite sets no `fixture_dirs`, may be \
+                 absent.",
+                suite.name,
+                crate_root.display(),
+                bullet_list(&problems),
+                crate::config::DEFAULT_FIXTURE_DIRS.join(", "),
+            ),
+        }));
+    }
+
+    if existing_dirs.is_empty() {
+        return Err(Error::Session(Outcome::ConfigInvalid {
+            message: format!(
+                "suite \"{}\".fixture_dirs resolves to zero existing directories under {}.\nWhy \
+                 this matters: nothing to test.\n  Configured: {:?}",
+                suite.name,
+                crate_root.display(),
+                suite.fixture_dirs
+            ),
+        }));
+    }
+    Ok(existing_dirs)
+}
+
+/// `path` relative to the crate root for messages, or as given when it
+/// lies outside it.
+fn display_path(path: &Path, canonical_crate_root: &Path) -> String {
+    util::relative_to(path, canonical_crate_root)
+        .unwrap_or_else(|_| util::to_forward_slash(&path.to_string_lossy()))
+}
+
+/// One `  - item` line per entry.
+fn bullet_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("  - {item}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Classify a fixture directory by name. the policy: a fixture is
@@ -216,7 +396,7 @@ mod tests {
             vec!["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pass"],
             "compile_fail",
         );
-        let fixtures = collect(&s, tmp.path(), &[]).unwrap();
+        let fixtures = collect(&s, tmp.path()).unwrap();
         assert_eq!(fixtures.len(), 2);
         let a = fixtures.iter().find(|f| f.stem == "a").unwrap();
         let b = fixtures.iter().find(|f| f.stem == "b").unwrap();
@@ -233,7 +413,7 @@ mod tests {
             fs::write(cf.join(name), "").unwrap();
         }
         let s = suite("default", vec!["tests/lihaaf/compile_fail"], "compile_fail");
-        let fixtures = collect(&s, tmp.path(), &[]).unwrap();
+        let fixtures = collect(&s, tmp.path()).unwrap();
         let stems: Vec<_> = fixtures.iter().map(|f| f.stem.clone()).collect();
         assert_eq!(stems, vec!["alpha".to_string(), "mu".into(), "zeta".into()]);
     }
@@ -247,50 +427,192 @@ mod tests {
         fs::write(cf.join("phase8_bbb.rs"), "").unwrap();
         fs::write(cf.join("unrelated.rs"), "").unwrap();
         let s = suite("default", vec!["tests/lihaaf/compile_fail"], "compile_fail");
-        let fixtures = collect(
-            &s,
-            tmp.path(),
-            &["phase7".to_string(), "phase8".to_string()],
-        )
-        .unwrap();
+        let all = collect(&s, tmp.path()).unwrap();
+        assert_eq!(all.len(), 3, "collect applies no filter");
+        let fixtures = filter(all, &["phase7".to_string(), "phase8".to_string()]);
         assert_eq!(fixtures.len(), 2);
+        assert!(
+            filter(fixtures.clone(), &[]).len() == 2,
+            "no filter keeps all"
+        );
+        assert!(
+            filter(fixtures, &["PHASE7".to_string()]).is_empty(),
+            "case-sensitive"
+        );
+    }
+
+    fn config_invalid_message(err: Error) -> String {
+        match err {
+            Error::Session(Outcome::ConfigInvalid { message }) => message,
+            other => panic!("expected ConfigInvalid, got {other:?}"),
+        }
     }
 
     #[test]
-    fn empty_fixture_dirs_is_session_outcome() {
+    fn missing_explicit_fixture_dirs_name_every_entry() {
         let tmp = tempdir().unwrap();
         let s = suite(
             "default",
             vec!["nope/never/exists", "also/missing"],
             "compile_fail",
         );
-        let err = collect(&s, tmp.path(), &[]).unwrap_err();
-        match err {
-            Error::Session(Outcome::ConfigInvalid { message }) => {
-                assert!(message.contains("zero existing directories"));
-                // The diagnostic names the offending suite so multi-suite
-                // adopters can locate the typo without grepping.
-                assert!(message.contains("\"default\""));
-            }
-            other => panic!("expected ConfigInvalid, got {other:?}"),
-        }
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        // The diagnostic names the offending suite so multi-suite
+        // adopters can locate the typo without grepping.
+        assert!(message.contains("\"default\""), "{message}");
+        assert!(
+            message.contains("\"nope/never/exists\": does not exist"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"also/missing\": does not exist"),
+            "{message}"
+        );
     }
 
     #[test]
-    fn empty_fixture_dirs_diagnostic_includes_named_suite() {
+    fn missing_fixture_dir_diagnostic_includes_named_suite() {
         // Multi-suite diagnostic surface: when a NAMED suite's
-        // fixture_dirs resolve to zero existing directories, the failure
-        // message must include that suite's name so adopters know where
-        // to look.
+        // fixture_dirs entry is missing, the failure message must include
+        // that suite's name so adopters know where to look.
         let tmp = tempdir().unwrap();
         let s = suite("spatial", vec!["tests/spatial/missing"], "compile_fail");
-        let err = collect(&s, tmp.path(), &[]).unwrap_err();
-        match err {
-            Error::Session(Outcome::ConfigInvalid { message }) => {
-                assert!(message.contains("\"spatial\""));
-            }
-            other => panic!("expected ConfigInvalid, got {other:?}"),
-        }
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(message.contains("\"spatial\""), "{message}");
+    }
+
+    /// A mistyped directory beside a correct one used to be skipped: the
+    /// run tested fewer fixtures and still passed.
+    #[test]
+    fn one_mistyped_explicit_dir_among_existing_ones_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/lihaaf/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("a.rs"), "").unwrap();
+        let s = suite(
+            "default",
+            vec!["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pas"],
+            "compile_fail",
+        );
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("\"tests/lihaaf/compile_pas\": does not exist"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("\"tests/lihaaf/compile_fail\""),
+            "only the bad entry is named: {message}"
+        );
+    }
+
+    /// The default directories are a convention: a crate may have only one
+    /// of them, as long as at least one exists.
+    #[test]
+    fn absent_default_dirs_are_allowed_when_one_exists() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/lihaaf/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("a.rs"), "").unwrap();
+        let mut s = suite(
+            "default",
+            crate::config::DEFAULT_FIXTURE_DIRS.to_vec(),
+            "compile_fail",
+        );
+        s.inherited.default_fixture_dirs = true;
+        let fixtures = collect(&s, tmp.path()).unwrap();
+        assert_eq!(fixtures.len(), 1);
+
+        // Spelled out explicitly, the same directories must all exist.
+        s.inherited.default_fixture_dirs = false;
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("\"tests/lihaaf/compile_pass\": does not exist"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn no_existing_default_dir_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let mut s = suite(
+            "default",
+            crate::config::DEFAULT_FIXTURE_DIRS.to_vec(),
+            "compile_fail",
+        );
+        s.inherited.default_fixture_dirs = true;
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(message.contains("zero existing directories"), "{message}");
+    }
+
+    #[test]
+    fn a_file_or_a_repeated_directory_is_not_a_fixture_dir() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("a.rs"), "").unwrap();
+        fs::write(tmp.path().join("tests/notes.txt"), "").unwrap();
+        let s = suite(
+            "default",
+            vec![
+                "tests/compile_fail",
+                "tests/notes.txt",
+                "./tests/compile_fail",
+            ],
+            "compile_fail",
+        );
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("\"tests/notes.txt\": is not a directory"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\"./tests/compile_fail\": names the same directory"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn existing_dirs_without_fixtures_are_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(cf.join("helpers")).unwrap();
+        fs::write(cf.join("README.md"), "").unwrap();
+        fs::write(cf.join("helpers/mod.rs"), "").unwrap();
+        let s = suite("spatial", vec!["tests/compile_fail"], "compile_fail");
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("suite \"spatial\" has no fixtures"),
+            "{message}"
+        );
+        assert!(message.contains("tests/compile_fail"), "{message}");
+    }
+
+    /// A snapshot whose fixture was renamed, deleted, or given a mistyped
+    /// extension: the fixture no longer runs, so the run must not pass.
+    #[test]
+    fn a_snapshot_without_a_fixture_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("kept.rs"), "").unwrap();
+        fs::write(cf.join("kept.stderr"), "").unwrap();
+        fs::write(cf.join("renamed.r"), "").unwrap();
+        fs::write(cf.join("renamed.stderr"), "").unwrap();
+        let s = suite("default", vec!["tests/compile_fail"], "compile_fail");
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains(
+                "tests/compile_fail/renamed.stderr: a snapshot without a fixture (no \
+                 `renamed.rs` beside it)"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("kept"), "{message}");
+
+        fs::remove_file(cf.join("renamed.stderr")).unwrap();
+        let fixtures = collect(&s, tmp.path()).unwrap();
+        let stems: Vec<_> = fixtures.iter().map(|f| f.stem.clone()).collect();
+        assert_eq!(stems, ["kept"], "other files are not fixtures");
     }
 
     #[cfg(unix)]
@@ -309,18 +631,19 @@ mod tests {
         symlink(&outside, &linked).unwrap();
 
         let s = suite("default", vec!["fixtures-link"], "compile_fail");
-        let err = collect(&s, &crate_root, &[]).unwrap_err();
-        match err {
-            Error::Session(Outcome::ConfigInvalid { message }) => {
-                assert!(message.contains("zero existing directories"));
-            }
-            other => panic!("expected ConfigInvalid, got {other:?}"),
-        }
+        let message = config_invalid_message(collect(&s, &crate_root).unwrap_err());
+        assert!(
+            message.contains("\"fixtures-link\": resolves to")
+                && message.contains("outside the crate root"),
+            "{message}"
+        );
     }
 
+    /// A symlinked fixture used to be skipped without notice; its snapshot
+    /// would be written beside the link target.
     #[cfg(unix)]
     #[test]
-    fn symlinked_fixture_file_outside_crate_root_is_skipped() {
+    fn symlinked_fixture_file_is_config_invalid() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempdir().unwrap();
@@ -339,9 +662,30 @@ mod tests {
         .unwrap();
 
         let s = suite("default", vec!["tests/lihaaf/compile_fail"], "compile_fail");
-        let fixtures = collect(&s, &crate_root, &[]).unwrap();
-        let stems: Vec<_> = fixtures.iter().map(|f| f.stem.clone()).collect();
-        assert_eq!(stems, vec!["local".to_string()]);
+        let message = config_invalid_message(collect(&s, &crate_root).unwrap_err());
+        assert!(
+            message.contains("tests/lihaaf/compile_fail/linked_escape.rs: not a regular file"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fixture_name_that_is_not_utf8_is_config_invalid() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("ok.rs"), "").unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.rs");
+        if fs::write(cf.join(name), "").is_err() {
+            // The filesystem refuses non-UTF-8 names; nothing to check.
+            return;
+        }
+        let s = suite("default", vec!["tests/compile_fail"], "compile_fail");
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(message.contains("the file name is not UTF-8"), "{message}");
     }
 
     #[test]
@@ -353,7 +697,7 @@ mod tests {
         fs::write(cf.join("flat.rs"), "").unwrap();
         fs::write(nested.join("deep.rs"), "").unwrap();
         let s = suite("default", vec!["tests/lihaaf/compile_fail"], "compile_fail");
-        let fixtures = collect(&s, tmp.path(), &[]).unwrap();
+        let fixtures = collect(&s, tmp.path()).unwrap();
         let stems: Vec<_> = fixtures.iter().map(|f| f.stem.clone()).collect();
         assert_eq!(stems, vec!["flat".to_string()]);
     }

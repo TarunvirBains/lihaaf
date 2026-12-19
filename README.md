@@ -144,7 +144,7 @@ laptop).
 | `--package <NAME>` / `-p <NAME>` | Compat-mode workspace-member selector. Required when `--compat-root` points at a workspace root that declares `[workspace]` without `[package]`. Single package per invocation. |
 ## Filtering fixtures
 
-You can use the `--filter` flag to select a subset of fixtures to run by path substring. The filter matches case-sensitively against the relative path of the fixtures.
+You can use the `--filter` flag to select a subset of fixtures to run by path substring. The filter matches case-sensitively against the relative path of the fixtures. A filter that matches none of the selected suites' fixtures stops the run with `CONFIG_INVALID` (exit 64) instead of passing with nothing tested.
 
 ### Examples
 
@@ -338,6 +338,15 @@ severe code from the fixture verdicts and session-level outcomes.
 | `DYLIB_NOT_FOUND` | 66 |
 | `TOOLCHAIN_DRIFT` | 67 |
 | `CRATE_LOAD_FAILED` | 68 |
+
+`CONFIG_INVALID` also stops a run that would test less than the
+configuration says: a `fixture_dirs` entry that does not exist (only the
+default directories, used when `fixture_dirs` is omitted, may be
+absent), a symlinked fixture, a `.stderr` snapshot whose `.rs` fixture is
+gone, a suite whose directories hold no fixture, or a `--filter` that
+matches nothing. lihaaf names each offending path. Other files in a
+fixture directory (a README, `.gitkeep`) and subdirectories are not
+fixtures and are left alone.
 
 `CRATE_LOAD_FAILED` means a fixture's rustc showed that the fixture
 environment lihaaf built is unusable: it could not load a crate lihaaf supplies

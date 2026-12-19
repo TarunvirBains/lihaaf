@@ -314,6 +314,8 @@ extern_crates = ["consumer", "consumer-macros"]
 
 # DEFAULT: ["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pass"].
 # Directories scanned for *.rs fixtures (non-recursive within each).
+# Every listed directory must exist inside the crate root; only the
+# default directories, used when the key is omitted, may be absent.
 fixture_dirs = ["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pass"]
 
 # DEFAULT: []. Cargo features enabled for both dylib build and per-
@@ -453,6 +455,23 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   optionally followed by `@` and a partial version (`MAJOR`,
   `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-PRE`).
 - `fixture_dirs` resolves to zero existing directories.
+- A `fixture_dirs` entry does not exist, is not a directory, resolves
+  outside the crate root (through a symlink, `..`, or an absolute
+  path), or names a directory another entry of the suite already names.
+  The default directories, used when the default suite omits
+  `fixture_dirs`, may be absent as long as one of them exists; a
+  directory the configuration names must exist. Each offending entry is
+  named.
+- A fixture directory holds a `.rs` entry that is not a regular file (a
+  symlink, a directory) or whose name is not UTF-8, or a `.stderr`
+  snapshot with no `.rs` fixture of the same stem beside it — a fixture
+  renamed away from its snapshot, deleted, or given a mistyped
+  extension. Other files (a README, a `.gitkeep`) and subdirectories
+  (helper modules) are not fixtures and are left alone.
+- A selected suite's fixture directories hold no fixture.
+- `--filter` matches none of the selected suites' fixtures (a filter
+  that matches only some suites' fixtures is fine; the other suites run
+  none).
 - `edition` not in the allowed set.
 - `fixture_timeout_secs` not a positive integer.
 - `per_fixture_memory_mb` (if set) not a positive integer.
@@ -647,7 +666,9 @@ suite workspace, the normalization root) run for every suite first, then
 stages 3–5 run for every suite, and only then does any suite's stage 7
 dispatch start, suite by suite in declared order. A configuration,
 build, or resolution error in any selected suite therefore stops the
-session before a single fixture runs or snapshot is blessed.
+session before a single fixture runs or snapshot is blessed. Fixture
+discovery (stage 6) and `--filter` run before anything touches the
+target directory, so a run that would select no fixture stops first.
 
 1. **Configuration load** — read and validate
    `[package.metadata.lihaaf]` (Section 3).
@@ -682,7 +703,10 @@ session before a single fixture runs or snapshot is blessed.
    `[package.metadata.lihaaf]`.
 6. **Fixture discovery** — walk `fixture_dirs` non-recursively,
    collect `*.rs`, classify via `compile_fail_marker`, sort
-   lexicographically for deterministic output.
+   lexicographically for deterministic output, then apply `--filter`.
+   Nothing is skipped silently: the fixture-directory and selection
+   rules of Section 3.4 make a mistyped directory, a snapshot without
+   its fixture, an empty suite, or an empty selection `CONFIG_INVALID`.
 7. **Worker pool dispatch** — spawn per Section 5.
 8. **Result aggregation** — collect verdicts, render the report.
 9. **Exit** — Section 10 dictates the code.
@@ -1924,6 +1948,8 @@ literal substring. Multiple `--filter` flags are OR'd. Substring
 match (not glob, not regex), case-sensitive. The match is against the
 full relative path, not just the file stem — `--filter phase7/`
 selects a phase directory, `--filter phase7_jsonb` selects a subset.
+A filter that matches none of the selected suites' fixtures is
+`CONFIG_INVALID` (exit 64): a run that tests nothing must not pass.
 
 #### `-j <n>`, `--jobs <n>`
 
@@ -2001,8 +2027,10 @@ normal "current directory + parent walk" lookup. Useful in CI.
 #### `--list`
 
 Print the fixtures the harness would run, one relative path per line,
-and exit 0. Does not build the dylib, does not invoke rustc.
-Composable with `--filter`. For CI-side sharding.
+and exit 0. Does not build the dylib or compile a fixture. Composable
+with `--filter`. For CI-side sharding. The fixture-directory and
+selection checks of Section 3.4 apply, so a mistyped directory or a
+filter that matches nothing exits 64 here too.
 
 #### `--quiet`, `-q`
 
@@ -2244,7 +2272,7 @@ outcome's exit code applies either way.
 
 | Outcome | Meaning |
 |---|---|
-| `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid (Section 3.4). |
+| `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid, or the run would test less than configured: a fixture directory that does not exist, a snapshot without its fixture, an empty suite, or a `--filter` that matches nothing (Section 3.4). |
 | `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or the `cargo metadata --no-deps` run that reads the suite's dependency declarations (Section 5.3) failed. lihaaf prints which of the two failed, the cargo invocation, and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |

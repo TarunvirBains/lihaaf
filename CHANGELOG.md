@@ -151,6 +151,24 @@ existing setup.
   `target/lihaaf/lib<crate>-current-<hash>.so`; the manifest's
   `managed_dylib_path` and `--verbose` invocations show the new path. Copies at
   the old path are no longer used and can be deleted.
+- **Fixture directories and selections are checked, not skipped.** A
+  `fixture_dirs` entry that does not exist, is not a directory, resolves
+  outside the crate root, or repeats another entry's directory is now
+  `CONFIG_INVALID` naming each offending entry; 0.2 skipped it, so a
+  mistyped directory beside a correct one silently dropped its fixtures.
+  Only the default directories (`tests/lihaaf/compile_fail`,
+  `tests/lihaaf/compile_pass`, used when the default suite omits
+  `fixture_dirs`) may be absent. Inside a fixture directory, a `.rs`
+  symlink (0.2 skipped it), a fixture name that is not UTF-8, and a
+  `.stderr` snapshot with no `.rs` fixture beside it — a fixture renamed
+  away from its snapshot, deleted, or given a mistyped extension — are
+  `CONFIG_INVALID` too; delete stale snapshots or restore their fixtures.
+  Other files and subdirectories are still left alone. A suite whose
+  directories hold no fixture is `CONFIG_INVALID`, and so is a `--filter`
+  that matches none of the selected suites' fixtures (0.2 ran nothing and
+  exited 0); `--list` applies the same checks. Discovery now runs before
+  the session lock and `--no-cache`, so these errors leave the target
+  directory untouched.
 - **`lihaaf: warning:` lines print even under `--quiet`.** Three new warnings
   describe build choices that are otherwise invisible: a library Cargo
   reported is ignored because lihaaf cannot use it (for example it lies outside
@@ -211,6 +229,10 @@ existing setup.
   the session stops with `DYLIB_NOT_FOUND` listing them instead of taking the
   last one. The dylib's `--extern` uses its library name, so a package with a
   `[lib] name` different from the package name works.
+- **Fixture paths are relative to the crate root behind a symlink.** When
+  the path to the crate went through a symlink, fixtures were reported
+  (and matched by `--filter`) as `outside-base/<absolute path>`; their
+  paths are now relative to the crate root.
 - **The standard-library search path follows the reported host.** The
   `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
   `rustc -vV` reports instead of one guessed from the platform lihaaf was

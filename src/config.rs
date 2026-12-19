@@ -275,21 +275,27 @@ pub struct Suite {
     #[serde(default)]
     pub keep_foreign_span_bodies: bool,
 
-    /// Which keys this named suite took from the top-level table because
-    /// it omitted them. Diagnostics use it to name the inheritance as the
-    /// reason an entry is present. Not serialized: it describes how the
-    /// TOML was written, not the suite.
+    /// Which keys this suite did not set itself: inherited from the
+    /// top-level table (named suites) or filled with lihaaf's default.
+    /// Diagnostics use it to name the inheritance as the reason an entry
+    /// is present, and discovery to tolerate absent default directories.
+    /// Not serialized: it describes how the TOML was written, not the
+    /// suite.
     #[serde(skip)]
     pub(crate) inherited: InheritedKeys,
 }
 
-/// Inherited crate-list keys of a named suite (see [`Suite`]).
+/// Keys of a suite the TOML did not set (see [`Suite`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InheritedKeys {
     /// `extern_crates` came from the top-level table.
     pub(crate) extern_crates: bool,
     /// `dev_deps` came from the top-level table.
     pub(crate) dev_deps: bool,
+    /// `fixture_dirs` is [`DEFAULT_FIXTURE_DIRS`]: the default suite left
+    /// it unset. Only then may a listed directory be absent; a directory
+    /// the TOML names must exist.
+    pub(crate) default_fixture_dirs: bool,
 }
 
 impl Suite {
@@ -796,7 +802,10 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         strip_lines,
         strip_line_prefixes,
         keep_foreign_span_bodies: raw.keep_foreign_span_bodies.unwrap_or(false),
-        inherited: Default::default(),
+        inherited: InheritedKeys {
+            default_fixture_dirs: raw.fixture_dirs.is_none(),
+            ..InheritedKeys::default()
+        },
     })
 }
 
@@ -820,6 +829,8 @@ fn finalize_named_suite(
     let inherited = InheritedKeys {
         extern_crates: raw.extern_crates.is_none(),
         dev_deps: raw.dev_deps.is_none(),
+        // A named suite must set `fixture_dirs` (checked below).
+        default_fixture_dirs: false,
     };
     let extern_crates = raw
         .extern_crates
