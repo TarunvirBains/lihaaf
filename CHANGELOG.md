@@ -358,6 +358,14 @@ existing setup.
   `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
   `rustc -vV` reports instead of one guessed from the platform lihaaf was
   compiled for.
+- **Writing a file never writes through a link planted beside it.**
+  Snapshots, `manifest.json`, generated manifests, and compat reports were
+  written to `<name>.lihaaf.tmp` with a truncating create that follows
+  symbolic links, so a symbolic or hard link left at that predictable name
+  redirected the write, and truncated the file it pointed at. Each write now
+  goes to an exclusively created temporary file with a random hidden name
+  (`.lihaaf-tmp-<16 hex digits>`) in the destination's directory, renamed onto
+  the destination; nothing already in the directory is opened for writing.
 
 ### Added
 

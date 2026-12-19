@@ -2,8 +2,6 @@
 //! normalization helpers used by snapshot comparisons.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -44,23 +42,33 @@ fn nibble_to_hex(n: u8) -> char {
     }
 }
 
-/// Atomic write helper: write to `path.tmp` then rename into place.
-/// `rename` is atomic on POSIX; on Windows read/readiness issues
-/// surface through normal session checks.
+/// Atomically replace the file at `path` with `contents`, creating missing
+/// parent directories first.
 ///
-/// The `.tmp` suffix is per-call (not per-process) to avoid collisions
-/// when the same path is rewritten in quick succession.
+/// For a destination the caller names explicitly (a report path, a file
+/// under a directory it chose): symbolic links in `path`'s directories are
+/// followed, as for any path a user passes. The bytes go to an exclusively
+/// created, randomly named temporary file in the destination's directory,
+/// which is renamed onto `path` (see
+/// [`crate::managed_fs::ManagedDir::write_file_atomic`]); nothing already at
+/// a predictable name is opened or truncated, and a link at `path` itself is
+/// replaced rather than written through.
 pub fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Error> {
-    let parent = path.parent().ok_or_else(|| {
+    let file_name = path.file_name().ok_or_else(|| {
         Error::io(
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "path has no parent directory",
+                "the path does not end in a file name",
             ),
             "atomic write",
             Some(path.to_path_buf()),
         )
     })?;
+    // `Path::parent` is empty for a bare file name: the current directory.
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     std::fs::create_dir_all(parent).map_err(|e| {
         Error::io(
             e,
@@ -68,28 +76,9 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Error> {
             Some(parent.to_path_buf()),
         )
     })?;
-
-    let mut tmp_path: PathBuf = path.to_path_buf();
-    let mut tmp_name = tmp_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    tmp_name.push(".lihaaf.tmp");
-    tmp_path.set_file_name(tmp_name);
-
-    {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| Error::io(e, "creating tmp file", Some(tmp_path.clone())))?;
-        f.write_all(contents)
-            .map_err(|e| Error::io(e, "writing tmp file", Some(tmp_path.clone())))?;
-        f.sync_all()
-            .map_err(|e| Error::io(e, "syncing tmp file", Some(tmp_path.clone())))?;
-    }
-
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| Error::io(e, "renaming tmp file into place", Some(path.to_path_buf())))?;
-
-    Ok(())
+    crate::managed_fs::ManagedDir::open_root(parent)
+        .and_then(|dir| dir.write_file_atomic(file_name, contents))
+        .map_err(|e| Error::io(e, "writing file atomically", Some(path.to_path_buf())))
 }
 
 /// Convert a path's separators to forward-slash form. Used by the
@@ -394,11 +383,69 @@ mod tests {
         write_file_atomic(&target, b"hello world").unwrap();
         let read = std::fs::read(&target).unwrap();
         assert_eq!(read, b"hello world");
-        // The .tmp sidecar must have been renamed away.
-        let mut tmp_name = target.file_name().unwrap().to_os_string();
-        tmp_name.push(".lihaaf.tmp");
-        let tmp_sidecar = target.with_file_name(tmp_name);
-        assert!(!tmp_sidecar.exists());
+        // Nothing but the destination is left in its directory.
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("out.txt")]);
+    }
+
+    /// `out.txt.lihaaf.tmp` used to be the temporary file, opened with a
+    /// truncating create that follows a symbolic link: a link planted at
+    /// that name redirected the write to its target.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_does_not_follow_a_link_at_a_predictable_temporary_name() {
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let target = tmp.path().join("out.txt");
+        std::os::unix::fs::symlink(&sentinel, tmp.path().join("out.txt.lihaaf.tmp")).unwrap();
+
+        write_file_atomic(&target, b"new bytes").unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new bytes");
+    }
+
+    /// A hard link at the old temporary name shared the sentinel's inode,
+    /// so truncating it destroyed the sentinel's bytes.
+    #[test]
+    fn write_file_atomic_does_not_truncate_a_hard_link_at_a_predictable_temporary_name() {
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let target = tmp.path().join("out.txt");
+        std::fs::hard_link(&sentinel, tmp.path().join("out.txt.lihaaf.tmp")).unwrap();
+
+        write_file_atomic(&target, b"new bytes").unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new bytes");
+    }
+
+    /// The destination's own links are replaced as directory entries:
+    /// the file a symbolic link points at, and the other name of a hard
+    /// link, keep their bytes.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_replaces_linked_destinations_without_writing_through_them() {
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let symlinked = tmp.path().join("symlinked.txt");
+        std::os::unix::fs::symlink(&sentinel, &symlinked).unwrap();
+        let hard_linked = tmp.path().join("hard_linked.txt");
+        std::fs::hard_link(&sentinel, &hard_linked).unwrap();
+
+        write_file_atomic(&symlinked, b"one").unwrap();
+        write_file_atomic(&hard_linked, b"two").unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious");
+        assert!(!symlinked.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(&symlinked).unwrap(), b"one");
+        assert_eq!(std::fs::read(&hard_linked).unwrap(), b"two");
     }
 
     #[test]

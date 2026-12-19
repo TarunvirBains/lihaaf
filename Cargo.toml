@@ -168,6 +168,15 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Directory-handle filesystem calls (`openat`, `mkdirat`, `unlinkat`,
+# `renameat`, `linkat`, ...) for the trees lihaaf manages: every write,
+# placement, and removal names its target relative to an open directory, so
+# a symbolic link planted or swapped in beneath the target directory cannot
+# redirect it (see `src/managed_fs.rs`). `rustix` is the safe binding for
+# those calls, and it is already in the dependency graph through `tempfile`
+# with the same `fs` feature, so declaring it directly adds no package.
+rustix = { version = "1.1", features = ["fs"] }
+
 # Windows FFI — `LockFileEx` / `UnlockFileEx` for the session lock.
 # `windows-sys` is the Microsoft-published curated bindings crate;
 # same justification shape as the Unix `libc` block above (canonical

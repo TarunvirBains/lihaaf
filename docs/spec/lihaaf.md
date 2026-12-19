@@ -700,7 +700,8 @@ target directory, so a run that would select no fixture stops first.
    workers reference the COPY and the links, never Cargo's own
    directories.
 5. **Manifest refresh** — write `target/lihaaf/manifest.json`
-   atomically (write `.tmp`, rename) capturing both the cargo dylib
+   atomically (an exclusively created temporary file renamed into
+   place; see Section 7.4) capturing both the cargo dylib
    path and the lihaaf-managed copy path, SHA-256, mtime, rustc
    release, host triple, features, and a verbatim snapshot of
    `[package.metadata.lihaaf]`.
@@ -2023,6 +2024,16 @@ final newline. They are rewritten in full (no append; no in-place
 edit). This guarantees adopter `.stderr` files are byte-identical
 across reruns and across OS, making them safe to commit and review in
 PRs without git's CRLF normalization fighting back.
+
+Every file lihaaf writes — snapshots, `manifest.json`, generated
+manifests, compat reports — is written to a new temporary file in the
+destination's directory and renamed onto the destination. The temporary
+is created exclusively under a random, hidden name without an extension
+(`.lihaaf-tmp-<16 hex digits>`, which fixture discovery never reads), so a
+file, symbolic link, or hard link that already exists in that directory is
+never opened for writing or truncated. A symbolic link or hard link at the
+destination itself is replaced as a directory entry: the file it points
+at, or the file's other names, keep their bytes.
 
 ### 7.5 What about compile_pass diagnostics?
 

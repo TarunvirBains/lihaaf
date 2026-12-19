@@ -65,6 +65,7 @@
 //! | `manifest` | `target/lihaaf/manifest.json` schema + atomic write. (pub(crate)) |
 //! | `freshness` | Per-dispatch freshness re-check (mtime / SHA-256 / rustc). (pub(crate)) |
 //! | `lock` | Session-wide advisory file lock on `target/lihaaf/.session.lock`. (pub(crate)) |
+//! | `managed_fs` | Writes, reads, and removals in the directories lihaaf manages, without following links beneath an explicitly chosen root. (pub(crate)) |
 //! | `discovery` | Walk `fixture_dirs`, classify pass/fail, sort. (pub(crate)) |
 //! | `worker` | Per-fixture `rustc` spawn, RSS sampling, OOM, timeout. (pub(crate)) |
 //! | `normalize` | Stderr normalization (fixed-string, byte-level). (pub(crate)) |
@@ -94,6 +95,7 @@ pub(crate) mod error;
 pub mod exit;
 pub(crate) mod freshness;
 pub(crate) mod lock;
+pub(crate) mod managed_fs;
 pub(crate) mod manifest;
 pub(crate) mod normalize;
 pub(crate) mod session;

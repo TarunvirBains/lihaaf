@@ -1,7 +1,8 @@
 //! `target/lihaaf/manifest.json` schema + atomic refresh.
 //!
-//! The manifest is written atomically (`.tmp` + rename), then re-read on each
-//! fixture dispatch so stale cache state is detected before linking continues.
+//! The manifest is written atomically (an exclusively created temporary file
+//! renamed into place), then re-read on each fixture dispatch so stale cache
+//! state is detected before linking continues.
 //!
 //! ## Why JSON, not TOML
 //!
