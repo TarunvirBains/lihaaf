@@ -144,6 +144,54 @@ jobs:
       - name: Secrets-scan self-tests
         run: bash scripts/run-scan-tests.sh
 
+  msrv:
+    name: MSRV (Rust 1.95.0)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          # The `rust-version` in Cargo.toml. rust-src as in the check
+          # job: `tests/rust_src_normalization.rs` compares the
+          # standard-library paths rustc prints with and without it.
+          toolchain: 1.95.0
+          components: rust-src
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-msrv-
+
+      - name: Check all targets
+        run: cargo +1.95.0 check --all-targets
+
+      - name: Cargo-build end-to-end tests
+        env:
+          LIHAAF_RUN_CARGO_BUILD_TESTS: "1"
+        # The test binaries that drive real Cargo builds (and the rust-src
+        # comparison), run with the oldest supported toolchain's Cargo and
+        # rustc. Older toolchains differ in ways the stable job cannot
+        # see: Cargo's build-directory layout, and the lints rustc reports
+        # on the crates lihaaf writes (`unused_crate_dependencies` on a
+        # staged suite's dependency collector, for one).
+        run: >-
+          cargo +1.95.0 test
+          --test cargo_dependency_layout
+          --test compat_inner_session
+          --test fixture_selection
+          --test lihaaf_allow_lints
+          --test overlay_determinism
+          --test rust_src_normalization
+          --test session_interruption
+
   docs:
     name: cargo doc
     runs-on: ubuntu-latest
