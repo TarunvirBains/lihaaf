@@ -1269,8 +1269,8 @@ const STRUCTURAL_BANNER_MARKERS: &[&str] = &[
 ///
 /// This predicate gates strip patterns alongside [`is_path_like`]
 /// (the strip-key validator is the disjunction
-/// `is_path_like || is_banner_shape`). See the plan for the
-/// defense-in-depth argument: `error: cannot find type` passes (A)
+/// `is_path_like || is_banner_shape`). Defense in depth:
+/// `error: cannot find type` passes (A)
 /// and (B) (no matching anti-prefix), then fails (C.1) (banner
 /// prefixes are anchored to specific tails) and (C.2) (lowercase
 /// first byte). Nothing resembling a rustc diagnostic message body

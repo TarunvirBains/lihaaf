@@ -334,7 +334,7 @@ impl Drop for SessionLock {
 mod tests {
     use super::*;
 
-    /// Test 1 (§5): a fresh acquire creates the lockfile at the
+    /// Test 1: a fresh acquire creates the lockfile at the
     /// documented path under `<workspace_target>/lihaaf/`.
     #[test]
     fn acquire_creates_lockfile_under_target_lihaaf() {
@@ -351,7 +351,7 @@ mod tests {
         );
     }
 
-    /// Test 2 (§5): dropping the guard releases the lock for an
+    /// Test 2: dropping the guard releases the lock for an
     /// immediate same-process re-acquire. The second `acquire` MUST
     /// hit the try-lock fast path; if it blocked, this test would
     /// either hang or (on Windows without the explicit `UnlockFileEx`
@@ -373,7 +373,7 @@ mod tests {
         // Second acquire must succeed quickly. Wall-clock under
         // POST_WAIT_REPORT_MS is the practical observable; we cannot
         // assert "no waiting line printed" portably without an
-        // in-process stderr-capture seam (deferred per spec §5).
+        // in-process stderr-capture seam.
         let start = std::time::Instant::now();
         let _guard2 = SessionLock::acquire(&workspace_target).unwrap();
         let elapsed = start.elapsed();
@@ -384,7 +384,7 @@ mod tests {
         );
     }
 
-    /// Test 3 (§5): two `acquire` calls against the same
+    /// Test 3: two `acquire` calls against the same
     /// `workspace_target` resolve to the same lockfile path
     /// deterministically. Regression guard for accidental
     /// random-suffix paths or PID-namespaced paths slipping into
@@ -406,7 +406,7 @@ mod tests {
         }
     }
 
-    // Spec §5 test 4 ("acquire_emits_waiting_diagnostic_on_contention")
+    // A contention test ("acquire_emits_waiting_diagnostic_on_contention")
     // is intentionally NOT implemented as a unit test.
     //
     // Capturing stderr from a specific thread inside a Rust unit test

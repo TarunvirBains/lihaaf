@@ -2648,7 +2648,7 @@ plain text line
         );
     }
 
-    // -- §8.4c worker plumbing tests --
+    // -- worker plumbing tests --
 
     /// Build a WorkerContext via the REAL WorkerContext::new from a Suite, so the
     /// keep_foreign_span_bodies forwarding code under test actually runs.

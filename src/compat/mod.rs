@@ -101,7 +101,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     //      so the dependency graph + patch resolution match baseline cargo.
     // See docs/compatibility-plan.md §3.2.3 (workspace-member entry).
     let dual_root = resolve_dual_root(&args)?;
-    // `compat_root` points at `workspace_root` per the §3.1.bis
+    // `compat_root` points at `workspace_root` per the dual-root
     // routing table. Consumers that need member-anchored paths route
     // through `member_root` explicitly below. In the non-`--package`
     // collapse case (`workspace_member_context.is_none()`) both paths
@@ -191,12 +191,12 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // Discovery walks `<member_root>/tests/*.rs`. The
     // workspace root has no `tests/` of its own in the virtual-
     // workspace shape, so anchoring on `compat_root` (= workspace_root)
-    // would find zero fixtures. Anchor on `member_root` per §3.1.bis
+    // would find zero fixtures. Anchor on `member_root` per the dual-root
     // routing table.
     let discovery_output = discovery::discover(&member_root, &args.compat_trybuild_macro)?;
 
     // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
-    // (per §3.1.bis routing table). Cargo writes `Cargo.lock` at the
+    // (per the dual-root routing). Cargo writes `Cargo.lock` at the
     // workspace root; the baseline `cargo test` invocation must run
     // from the workspace root for cargo to discover the lockfile +
     // workspace state. `compat_root` aliases `workspace_root` here.
@@ -360,7 +360,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
 /// 3. **`--package` supplied: dual-root resolver.** The default
 ///    manifest at `<compat_root>/Cargo.toml` MUST be a virtual
 ///    workspace root (declares `[workspace]` without `[package]` per
-///    the supported shape; see §1 / §11.11). The resolver
+///    the supported shape). The resolver
 ///    [`overlay::resolve_workspace_member_manifest`] verifies the
 ///    shape and walks `[workspace.members]` to find the member whose
 ///    `[package].name == args.compat_package`. The resolver returns
@@ -397,7 +397,7 @@ fn resolve_dual_root(args: &cli::CompatArgs) -> Result<overlay::DualRoot, Error>
 
     // 3. `--package` absent → single-root collapse. The overlay
     //    materializer's existing workspace-root-rejection branch at
-    //    `is_workspace_root_manifest` REJECT (§4.4 case 5 augmented)
+    //    `is_workspace_root_manifest` REJECT
     //    fires here if `compat_root` is a workspace root — the
     //    augmented diagnostic suggests `--package`.
     let Some(pkg) = &args.compat_package else {
@@ -412,7 +412,7 @@ fn resolve_dual_root(args: &cli::CompatArgs) -> Result<overlay::DualRoot, Error>
 
     // 4. `--package` supplied → dual-root resolver. The resolver
     //    verifies the workspace-root shape (rejects package+workspace
-    //    + non-workspace-root manifests via §4.3 step 2 / step 2.5)
+    //    + non-workspace-root manifests)
     //    and returns `(member_manifest, workspace_root_value)`.
     let (member_manifest, workspace_root_value) =
         overlay::resolve_workspace_member_manifest(&default_manifest, pkg)?;

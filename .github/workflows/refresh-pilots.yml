@@ -69,7 +69,7 @@ permissions:
 # Pilots: cxx, serde-json, anyhow, thiserror, derive_more, and
 # axum-macros. The axum-macros job sets `package: axum-macros` so the
 # lihaaf compat driver enters the tokio-rs/axum workspace via that
-# member; see `docs/compatibility-plan.md` §4.3 for the
+# member; see `docs/compatibility-plan.md` §4 for the
 # coverage-matrix rationale (derive macros + attribute proc-macros +
 # `#[test]`-wrapped Trybuild).
 jobs:

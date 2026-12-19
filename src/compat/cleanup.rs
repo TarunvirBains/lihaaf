@@ -405,7 +405,7 @@ impl Drop for CleanupGuard {
     ///
     /// Best-effort only: a filesystem error inside Drop is ignored
     /// rather than double-panicking — the original panic is the more
-    /// informative signal. Per the plan §5 risk note, this path uses
+    /// informative signal. This path uses
     /// `try_lock` rather than `lock` so a contended mutex (e.g. a
     /// parallel fixture-conversion worker) cannot cause
     /// Drop to block or to panic on a poisoned lock.
@@ -416,7 +416,7 @@ impl Drop for CleanupGuard {
             return;
         }
 
-        // `try_lock` avoids the two Drop-time hazards the plan calls
+        // `try_lock` avoids the two Drop-time hazards
         // out: blocking indefinitely when another thread holds the
         // lock, and an unwinding-Drop double-panic on a poisoned
         // mutex. If the lock is unavailable, we silently skip the
@@ -464,7 +464,7 @@ impl Drop for CleanupGuard {
 /// the right `.gitignore` rules apply (per-directory `.gitignore`
 /// files compose in git's pattern resolution).
 ///
-/// Per locked decision §5.3, a missing `git` binary or a non-git
+/// A missing `git` binary or a non-git
 /// directory falls through to `Cleaned` — the safe default when the
 /// classifier cannot prove the path is ignored or committed.
 fn classify(target_root: &Path, path: &Path) -> GeneratedPathClass {
@@ -564,8 +564,7 @@ fn remove_path_best_effort(path: &Path) -> Result<(), Error> {
 /// **Diagnostic, not cleanup.** This hook does NOT perform cleanup —
 /// the Drop guard does. The hook exists to surface partial-path
 /// information that would otherwise be lost in the panic noise. See
-/// locked decision §5.6 in this module's header for the full
-/// rationale.
+/// this module's header for the full rationale.
 ///
 /// `pub` to allow the test crate's `#[doc(hidden)]` re-export to
 /// reach this function.
@@ -599,8 +598,8 @@ mod tests {
     use super::*;
 
     /// Helper: classify a path against a directory that has no `git`
-    /// metadata. The classifier should fall through to `Cleaned` per
-    /// locked decision §5.3.
+    /// metadata. The classifier should fall through to `Cleaned`, the
+    /// safe default.
     #[test]
     fn classify_without_git_falls_through_to_cleaned() {
         let tmp = tempfile::tempdir().expect("tempdir for classify-no-git test");

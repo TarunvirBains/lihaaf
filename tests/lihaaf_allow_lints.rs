@@ -1,6 +1,6 @@
 /// Integration test for the `allow_lints` config key (GH #43).
 ///
-/// Design rationale (plan §4c):
+/// Design rationale:
 ///
 /// The fixture uses `unused_imports` — a default-on lint that fires under
 /// bare rustc with no `--check-cfg`, survives alongside an E0308 type error
@@ -19,7 +19,7 @@
 /// normalized stderr contains both the warning and the error; diff is
 /// non-empty → `Verdict::Diff`.
 ///
-/// Guard ordering per plan §4c.3:
+/// Guard ordering:
 /// 1. Skip-guard: `LIHAAF_RUN_CARGO_BUILD_TESTS` absent → `eprintln!` + `return`.
 /// 2. Panic-guard: env var present but `rustc` absent → `panic!`.
 #[test]
@@ -82,7 +82,7 @@ allow_lints = ["unused_imports"]
     std::fs::create_dir_all(&fixture_dir).expect("creating fixture dir");
 
     // The fixture: `unused_imports` warning + E0308 type error.
-    // Mirrors probe.rs from plan §4c.0:
+    // Mirrors the original probe:
     //   rustc --edition 2021 --crate-type=bin --error-format=json -o out probe.rs
     // produces (rustc 1.95.0):
     //   (1) warning: unused import: `std::collections::HashMap`

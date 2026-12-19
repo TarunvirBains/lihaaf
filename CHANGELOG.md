@@ -573,7 +573,7 @@ PR #68) with disjoint path-shape and banner-shape allowlists.
   gap. Compat-mode support is presently unavailable.
 
 - **76 new tests** added (444 → 451 lib tests since beta.9; 76 new
-  reflects the full plan §7 surface plus 6 round-1-fixup regression
+  reflects the full feature surface plus 6 regression
   tests plus 1 ordering-parity test). Coverage includes: predicate
   matrices (8 acceptance + 11+ rejection classes for `is_path_like`;
   banner-shape acceptance + structural-banner non-CI + round-2 BLOCK

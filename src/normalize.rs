@@ -97,7 +97,7 @@ impl SpanKind {
 }
 
 /// Per-block suppression state, threaded through the per-line loop as
-/// `Option<ActiveBlock>` (`None` between blocks). See §5.2 of the design spec.
+/// `Option<ActiveBlock>` (`None` between blocks).
 struct ActiveBlock {
     /// Lines still to consume in the active block (frame + content),
     /// including the current line. Drained one per consumed line.
@@ -423,7 +423,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
         if let Some(mut block) = active_block.take() {
             // Frame line: pipe-only (optionally preceded by whitespace).
             // Emits canonical "   |" without consuming a placeholder slot.
-            // Drained one per consumed line (spec §5.2) — frames are body lines.
+            // Drained one per consumed line — frames are body lines.
             if line.trim_start_matches([' ', '\t']) == "|" {
                 s = "   |".to_string();
                 block.remaining = block.remaining.saturating_sub(1);
@@ -527,7 +527,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
 /// (prefix match).
 ///
 /// Both rule sets are validated upstream at config-parse time
-/// (`is_path_like || is_banner_shape`) — see `crate::config` §3.3.
+/// (`is_path_like || is_banner_shape`) — see [`crate::config`].
 /// With empty rule vectors, both `iter().any` calls collapse to
 /// constant `false` and normalizer output is unchanged.
 fn should_strip_line(line: &str, exact: &[String], prefixes: &[String]) -> bool {
@@ -1108,7 +1108,7 @@ mod tests {
     fn is_foreign_pointer_rejects_dir_and_non_pointer_and_midline() {
         // $DIR is the fixture's own dir — not foreign.
         assert_eq!(is_foreign_pointer("  --> $DIR/foo.rs:3:1"), None);
-        // mid-line marker is not a pointer (spec §4.2 anchoring requirement).
+        // mid-line marker is not a pointer (markers count only at the line start).
         assert_eq!(
             is_foreign_pointer("= note: see --> for the closure syntax"),
             None
@@ -1473,7 +1473,7 @@ error: aborting due to 1 previous error
         // Non-compat mode: the literal-prefix substitution rewrites the
         // registry path to $CARGO/registry, then the Class K-fix collapses
         // the volatile `<host>-<16hex>` hash segment to $CARGO_HASH. The
-        // :LINE:COL tail is stripped by D-3a for foreign pointers.
+        // :LINE:COL tail is stripped for foreign pointers.
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:3:1\n";
         let c = ctx_non_compat_no_collision("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1720,7 +1720,7 @@ error: aborting due to 1 previous error
     #[test]
     fn compose_with_compat_short_cargo() {
         // Exercises normalizer-internal composition. Adopter extras remain
-        // unsupported in compat mode per §5 / §6.6 of the spec —
+        // unsupported in compat mode per §6.6 of the spec —
         // but the composition order is pinned here so the ordering is
         // already correct if compat-mode adopter extras are ever added:
         // short-CARGO post-pass runs first, then adopter extras, then
@@ -1775,7 +1775,7 @@ error: aborting due to 1 previous error
         // of `replace_advancing` doesn't silently change behavior.
         assert!(out.contains("$WORKSPACE/inserted"));
         // The `:1:1` tail that originally followed `/a/b/c` now sits on the
-        // first line as `::: $WORKSPACE/inserted:1:1`. D-3a strips the tail,
+        // first line as `::: $WORKSPACE/inserted:1:1`. The foreign-pointer rule strips the tail,
         // and the embedded newline splits the replacement across two lines,
         // so `bad` lands on its own line without the column suffix.
         assert!(out.contains("bad"));
@@ -1789,14 +1789,14 @@ error: aborting due to 1 previous error
         assert!(!d.keep_foreign_span_bodies, "default is false");
     }
 
-    // -- §8 span body suppression coverage tests --
+    // -- span body suppression coverage tests --
     // These tests verify that foreign -->/::: pointer bodies collapse
     // to kind-matched $*_SRC placeholders. They will fail RED until
     // Task 8 implements the interleaved suppression loop.
 
     #[test]
     fn foreign_primary_arrow_body_is_suppressed() {
-        // §8.1a: primary --> with body gets collapsed
+        // primary --> with body gets collapsed
         let input = "  --> /home/u/.rustup/x/lib/core/src/option.rs:512:9\n   |\n512 | pub enum Option<T> {\n513 |     None,\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -1809,7 +1809,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn compat_mode_suppresses_primary_arrow_foreign_body() {
-        // §8.3a: primary --> with compat-short $CARGO gets collapsed
+        // primary --> with compat-short $CARGO gets collapsed
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:9\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_compat("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1822,7 +1822,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn compat_mode_default_context_suppresses_foreign_body() {
-        // §8.2: compat-default ::: with body gets collapsed
+        // compat-default ::: with body gets collapsed
         let input = "  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_compat("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1835,12 +1835,9 @@ error: aborting due to 1 previous error
 
     #[test]
     fn compat_mode_primary_arrow_suppression_is_deliberate_lihaaf_divergence() {
-        // §8.3a (Form B — two-halves direct assertion, the spec-sanctioned
-        // substitute when no Pass/Fail compat-envelope harness exists; verified at
-        // plan time that tests/compat/ has no verdict harness, only raw-output
-        // assertions). Records that the primary-`-->` compat-mode foreign-span
-        // suppression is the DELIBERATE trybuild-vs-lihaaf divergence (the C-3
-        // carve-out, not `:::`-only), and that the verdict-relevant pointer line is
+        // A direct assertion on both halves of the comparison. Records that the primary-`-->` compat-mode foreign-span
+        // suppression is the DELIBERATE trybuild-vs-lihaaf divergence (primary
+        // `-->` spans are suppressed too, not only `:::`), and that the verdict-relevant pointer line is
         // unaffected.
         //
         // Half 1 (lihaaf produces the suppressed shape): the body collapses to the
@@ -1879,7 +1876,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_cargo_registry_span_body_is_suppressed() {
-        // §8.1 Class B non-compat: ::: with cargo registry path
+        // Non-compat: ::: with cargo registry path
         let input = "  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_non_compat_no_collision("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1892,7 +1889,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_cargo_short_span_body_is_suppressed() {
-        // §8.1 Class B compat-short: ::: with cargo registry, compat mode on
+        // Compat-short: ::: with cargo registry, compat mode on
         let input = "  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_compat("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1905,7 +1902,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn opt_out_keeps_extra_substitution_remapped_foreign_body() {
-        // §8.4 cross-key: extra_substitution remaps nix path to $RUST,
+        // cross-key: extra_substitution remaps nix path to $RUST,
         // keep_foreign_span_bodies = true keeps the body (no placeholder),
         // tail still stripped, path still remapped.
         let input = "  ::: /nix/store/abc-rust-stdlib/lib/rustlib/src/rust/library/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
@@ -1927,7 +1924,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitution_remap_alone_triggers_suppression() {
-        // §8.4 D-7: same input as above but WITHOUT keep_foreign_span_bodies.
+        // Same input as above but WITHOUT keep_foreign_span_bodies.
         // Extra sub remaps to $RUST, then suppression step detects foreign
         // pointer → body collapsed.
         let input = "  ::: /nix/store/abc-rust-stdlib/lib/rustlib/src/rust/library/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
@@ -1949,7 +1946,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn opt_out_body_is_pipeline_normalized_not_raw_bypass() {
-        // §8.4 — kept body still flows through TypeId.
+        // kept body still flows through TypeId.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | struct Foo(Bar#0);\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x").with_keep_foreign_span_bodies(true);
         let dir = PathBuf::from("/p/x");
@@ -1962,7 +1959,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn default_behavior_byte_identical_when_no_foreign_spans() {
-        // §8.4 zero-blast-radius: no foreign span → output unchanged
+        // zero-blast-radius: no foreign span → output unchanged
         // (no suppression fires). May already pass pre-Task-8.
         let input = "error[E0277]: the trait bound is not satisfied\n  --> $DIR/tests/foo.rs:3:1\n   |\n3 | let x = bad();\n   | ^^^\n";
         assert_normalizes(
@@ -1971,11 +1968,11 @@ error: aborting due to 1 previous error
         );
     }
 
-    // -- §8.1 core suppression tests --
+    // -- core suppression tests --
 
     #[test]
     fn foreign_rust_span_body_is_suppressed() {
-        // §8.1 — close frame PRESENT. Four-line collapsed block.
+        // close frame PRESENT. Four-line collapsed block.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -1991,7 +1988,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_rust_multi_line_body_collapses_to_one_placeholder() {
-        // §8.1 multi-line variant — three content lines collapse to ONE.
+        // multi-line variant — three content lines collapse to ONE.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n439 |     ptr: NonNull<T>,\n440 | }\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2005,7 +2002,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_rust_span_body_without_close_frame_is_suppressed() {
-        // §8.1b — NO close frame (the §1.1 motivating shape). THREE-line block,
+        // NO close frame. THREE-line block,
         // blank survives, trailing diagnostic survives byte-for-byte.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n\nerror: aborting due to 1 previous error\n";
         let c = ctx("/p", "/home/u/.rustup/x");
@@ -2017,11 +2014,11 @@ error: aborting due to 1 previous error
         );
     }
 
-    // -- §8.1c workspace body tests --
+    // -- workspace body tests --
 
     #[test]
     fn foreign_workspace_span_body_is_suppressed() {
-        // §8.1c — $WORKSPACE body collapses to $WORKSPACE_SRC (NOT $RUST_SRC).
+        // $WORKSPACE body collapses to $WORKSPACE_SRC (NOT $RUST_SRC).
         let input = "  ::: /p/axum/src/method_routing.rs:167:16\n   |\n167 | pub fn on(filter: MethodFilter, svc: T) -> Self {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/r");
         let dir = PathBuf::from("/p/x");
@@ -2036,7 +2033,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn opt_out_keeps_workspace_span_body() {
-        // §8.1c opt-out variant — body kept, tail still stripped.
+        // opt-out variant — body kept, tail still stripped.
         let input = "  ::: /p/axum/src/method_routing.rs:167:16\n   |\n167 | pub fn on(filter: MethodFilter, svc: T) -> Self {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/r").with_keep_foreign_span_bodies(true);
         let dir = PathBuf::from("/p/x");
@@ -2047,11 +2044,11 @@ error: aborting due to 1 previous error
         assert!(!out.contains("$WORKSPACE_SRC"));
     }
 
-    // -- §8.4 opt-out + pass-through tests --
+    // -- opt-out + pass-through tests --
 
     #[test]
     fn opt_out_keeps_foreign_body() {
-        // §8.4 — opt-out keeps the $RUST body content; tail still stripped.
+        // opt-out keeps the $RUST body content; tail still stripped.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x").with_keep_foreign_span_bodies(true);
         let dir = PathBuf::from("/p/x");
@@ -2064,7 +2061,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn fixture_own_dir_span_keeps_line_numbers() {
-        // §8.4 — $DIR span body passes through with numbers intact.
+        // $DIR span body passes through with numbers intact.
         let input = "  --> /p/tests/foo.rs:3:1\n   |\n3 | let x = bad();\n   | ^^^\n";
         let c = ctx("/p", "/r");
         let dir = PathBuf::from("/p/tests");
@@ -2076,7 +2073,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn primary_diagnostic_text_survives_foreign_span() {
-        // §8.4 — primary message + aborting summary survive; only foreign body suppressed.
+        // primary message + aborting summary survive; only foreign body suppressed.
         let input = "error[E0277]: the trait bound is not satisfied\n  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n\nerror: aborting due to 1 previous error\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2089,7 +2086,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn mixed_dir_and_rust_spans() {
-        // §8.4 — $DIR keeps numbers, $RUST suppressed, in one pass; state resets.
+        // $DIR keeps numbers, $RUST suppressed, in one pass; state resets.
         let input = "  --> /p/tests/foo.rs:3:1\n   |\n3 | let x = bad();\n   | ^^^\n  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/tests");
@@ -2101,11 +2098,11 @@ error: aborting due to 1 previous error
         assert!(!out.contains("pub struct Vec"));
     }
 
-    // -- §8.4a consecutive blocks + frame tests --
+    // -- consecutive blocks + frame tests --
 
     #[test]
     fn consecutive_foreign_blocks_each_get_one_placeholder() {
-        // §8.4a — two back-to-back foreign blocks, no blank between; per-block reset.
+        // two back-to-back foreign blocks, no blank between; per-block reset.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2118,7 +2115,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn interleaved_frame_line_inside_body_does_not_steal_placeholder_slot() {
-        // §8.4a — a bare frame between two content lines; one placeholder only.
+        // a bare frame between two content lines; one placeholder only.
         let input = "  ::: /home/u/.rustup/x/lib/core/src/option.rs:5:1\n   |\n5 | pub enum Option<T> {\n   |\n6 |     None,\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2129,11 +2126,11 @@ error: aborting due to 1 previous error
         assert!(out.contains("   |"));
     }
 
-    // -- §8.4b cross-width canonicalization test --
+    // -- cross-width canonicalization test --
 
     #[test]
     fn foreign_span_frame_lines_canonicalized_across_gutter_width() {
-        // §8.4b — two blocks differing only in gutter width normalize byte-equal.
+        // two blocks differing only in gutter width normalize byte-equal.
         let block3 = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let block4 = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:1438:1\n    |\n1438 | pub struct Vec<T> {\n    | ^^^ ...\n    |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
@@ -2148,11 +2145,11 @@ error: aborting due to 1 previous error
         );
     }
 
-    // -- §8.4 mid-line marker + blank boundary tests --
+    // -- mid-line marker + blank boundary tests --
 
     #[test]
     fn contains_but_not_anchored_marker_is_not_a_pointer() {
-        // §8.4 — mid-line markers + body-shaped followers are NOT suppressed.
+        // mid-line markers + body-shaped followers are NOT suppressed.
         let input = "= note: see --> for the closure syntax\n   |\n438 | pub struct Foo {\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2167,7 +2164,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_pointer_block_boundary_stops_at_blank_line() {
-        // §8.4 — blank terminates look-ahead; trailing diagnostic survives.
+        // blank terminates look-ahead; trailing diagnostic survives.
         let input = "  ::: /home/u/.rustup/x/lib/core/src/option.rs:5:1\n5 | pub enum Option<T> {\n\nerror: aborting due to 1 previous error\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2287,7 +2284,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitution_matching_cargo_hash_fires_after_collapse() {
-        // §8.2a — K-fix (step 4) runs BEFORE extras (step 6).
+        // K-fix (step 4) runs BEFORE extras (step 6).
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:5:1\n";
         let extras = vec![
             Substitution {

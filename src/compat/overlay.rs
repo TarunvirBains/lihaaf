@@ -221,7 +221,8 @@
 //!
 //! **Workspace-member entry via `--package`.** When the
 //! adopter supplies `--package <pkg>` and `--compat-root` is a virtual
-//! workspace root (the supported shape; see compat plan §3.2.3), the
+//! workspace root (the supported shape; see `docs/compatibility-plan.md`
+//! §3.2.3), the
 //! resolver ([`resolve_workspace_member_manifest`]) maps `<pkg>` to
 //! the member's manifest path. The materializer takes a
 //! [`WorkspaceMemberContext`] parameter and:
@@ -266,13 +267,13 @@ use crate::util;
 /// == member_root` and `workspace_root_manifest == member_manifest`.
 ///
 /// The struct is the resolver's structured output. Every downstream
-/// consumer (per §3.1.bis routing table) reads the explicit role
+/// consumer (per the dual-root routing) reads the explicit role
 /// instead of a single `compat_root` / `upstream_manifest`. The
 /// `workspace_member_context` field carries the parsed workspace-root
 /// TOML value (consumed by [`apply_workspace_member_inheritance`] for
-/// the §5.3 carry-down) and the workspace-root manifest path (consumed
+/// the workspace-root carry-down) and the workspace-root manifest path (consumed
 /// by [`apply_self_patch_policy`] when computing the workspace-root
-/// `[patch.<registry>]` effective tables per §5.3.bis — all registries,
+/// `[patch.<registry>]` effective tables — all registries,
 /// not just crates-io).
 ///
 /// **Invariant.** When `workspace_member_context.is_none()`:
@@ -285,7 +286,7 @@ use crate::util;
 pub(crate) struct DualRoot {
     /// Workspace-root directory. The dir passed via `--compat-root`. For
     /// `--package` invocations this MUST be a virtual workspace root
-    /// (the §1 scope). For non-`--package` invocations this
+    /// (the supported shape). For non-`--package` invocations this
     /// equals `member_root`.
     pub(crate) workspace_root: PathBuf,
     /// Workspace-root manifest path. `<workspace_root>/Cargo.toml` (or
@@ -293,7 +294,7 @@ pub(crate) struct DualRoot {
     ///
     /// Currently unused by the compat driver impl (the driver routes
     /// through `workspace_member_context.as_ref()` when it needs the
-    /// workspace-root manifest path), but pinned by §3.1.bis as a
+    /// workspace-root manifest path), but kept as a
     /// first-class field for diagnostics and future consumers — the
     /// dual-root vocabulary is the contract, not a one-off shape. T-10
     /// + T-24 unit tests assert the field round-trips correctly.
@@ -316,13 +317,12 @@ pub(crate) struct DualRoot {
     pub(crate) workspace_member_context: Option<WorkspaceMemberContext>,
 }
 
-/// Carry-down context for the workspace-member entry shape (workspace-member support —
-/// see plan §5.4). When the materializer is invoked with a populated
+/// Carry-down context for the workspace-member entry shape. When the materializer is invoked with a populated
 /// `WorkspaceMemberContext`, it (a) skips the implicit-ancestor REJECT
 /// branches of the workspace-inheritance override and (b) carries the
 /// workspace root's `[workspace.*]`, ALL `[patch.<registry>]` subtables
 /// (crates-io and alt registries), `[replace]`, and `[profile.*]` tables
-/// down into the staged overlay per §5.3 / §5.3.bis. The Option H 4-rule
+/// down into the staged overlay. The Option H 4-rule
 /// self-patch policy applies only to `[patch.crates-io]`; non-crates-io
 /// registry tables are carried verbatim (path-absolutized).
 ///
@@ -570,8 +570,8 @@ pub fn materialize_overlay_with_metadata_and_workspace_member_context(
 ///    explicitly named the member via `--package`).
 /// 2. Carries the workspace root's `[workspace.*]`, all
 ///    `[patch.<registry>]` tables, `[replace]`, and `[profile.*]` tables
-///    down into the staged overlay (per plan §5.3 / §5.3.bis composition
-///    order).
+///    down into the staged overlay (workspace root first, then the
+///    member).
 ///
 /// When `workspace_member_ctx` is `None`, behavior is identical to
 /// pre-#53 single-root materialization — the byte-determinism corpus
@@ -580,7 +580,7 @@ pub fn materialize_overlay_with_metadata_and_workspace_member_context(
 /// **Errors.** Same shape as [`materialize_overlay`], plus resolver-
 /// specific errors propagated from
 /// [`apply_workspace_member_inheritance`] (the member-local
-/// `[patch.<registry>]` REJECT for all registries per §5.3.bis Step 2).
+/// `[patch.<registry>]` REJECT for all registries).
 pub fn materialize_overlay_with_workspace_member_context<F>(
     upstream_manifest_path: &Path,
     builder: F,
@@ -757,14 +757,12 @@ where
         //
         // Apply workspace-member inheritance carry-down
         // BEFORE `apply_self_patch_policy`. The carry-down (a) rejects
-        // all member-local `[patch.<registry>]` tables per §5.3.bis
-        // Step 2 and (b) copies the workspace root's `[workspace.*]`,
+        // all member-local `[patch.<registry>]` tables and (b) copies the workspace root's `[workspace.*]`,
         // `[replace]`, `[profile.*]` tables into `top`.
         // `apply_self_patch_policy` then receives the workspace-root
         // `[patch.crates-io]` table via the `workspace_member_ctx`
         // parameter and runs the 4-rule dispatch on the merged effective
-        // table (per §5.3.bis Step 3 composition order: root-first,
-        // member-second).
+        // table (composition order: root-first, member-second).
         if let Some(ctx) = workspace_member_ctx {
             apply_workspace_member_inheritance(top, ctx, upstream_manifest_path)?;
         }
@@ -772,12 +770,12 @@ where
         // Targets the STAGED OVERLAY DIR (not the upstream dir) to
         // avoid the full clobber self-loop bug: pointing the patch at the upstream
         // dir IS the source-id cargo already aliases to crates.io. See
-        // `apply_self_patch_policy` rustdoc and §2.1 / §2.6 of the
-        // implementation plan for the cargo-anchoring reasoning. When
+        // `apply_self_patch_policy` rustdoc for the cargo-anchoring
+        // reasoning. When
         // `workspace_member_ctx` is `Some`, the function uses the
         // workspace-root's `[patch.crates-io]` as the effective input
         // and applies the simplified Rule 2 (unconditional REMAP on
-        // any `.path` self-entry) per §5.3.bis.
+        // any `.path` self-entry).
         apply_self_patch_policy(
             top,
             upstream_crate_name.as_deref(),
@@ -846,7 +844,7 @@ where
         util::write_file_atomic(&sibling_path, &serialized)?;
     }
 
-    // Staged package-root mirror (self-patch policy, §4.5). After the
+    // Staged package-root mirror (self-patch policy). After the
     // overlay manifest is written, populate the staged-overlay dir with
     // a structural mirror of the upstream package root so build scripts
     // can read package-root files via `CARGO_MANIFEST_DIR` / cwd:
@@ -863,8 +861,8 @@ where
     //
     // Exclusions: `target/` (disposable), `.git/` (must-be-absent),
     // `Cargo.toml` (overlay-generated, post-condition assertion),
-    // `Cargo.lock` (must-be-absent). Idempotency contract Option B
-    // (§4.5.6): skip-on-canonical-symlink, reconcile-by-replacement
+    // `Cargo.lock` (must-be-absent). Idempotency contract Option B:
+    // skip-on-canonical-symlink, reconcile-by-replacement
     // for all other states, exact-sync copy fallback.
     mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)?;
 
@@ -1466,7 +1464,7 @@ fn manifest_has_inheritance_reference(
 }
 
 /// Resolve `<workspace_root>/Cargo.toml` + `<package_name>` to the
-/// member's manifest path (see plan §4).
+/// member's manifest path.
 ///
 /// Reads the workspace root's `[workspace.members]` array, expands
 /// globs against the workspace-root directory, subtracts
@@ -1475,7 +1473,7 @@ fn manifest_has_inheritance_reference(
 /// package_name`, together with the parsed workspace-root TOML value
 /// (so the materializer's carry-down does not re-parse the file).
 ///
-/// # Algorithm (plan §4.3)
+/// # Algorithm
 ///
 /// 1. Read + parse `workspace_root_manifest`. I/O / TOML errors map
 ///    to `Error::Io` / `Error::TomlParse`.
@@ -1483,9 +1481,8 @@ fn manifest_has_inheritance_reference(
 ///    AND does NOT declare `[package]`). Other shapes — single-crate
 ///    (`[package]` only), workspace-member (no local `[workspace]`),
 ///    package+workspace (both `[package]` AND `[workspace]`) — REJECT
-///    with a directed diagnostic per §4.3 step 2 / step 2.5. The
-///    package+workspace shape is not supported (see plan
-///    §1 / §11.11).
+///    with a directed diagnostic. The
+///    package+workspace shape is not supported).
 /// 3. Read `[workspace.members]` (REJECT if absent / non-array).
 /// 4. Read `[workspace.exclude]` (optional); each entry is parsed by
 ///    the same string-or-glob rules as step 5 and subtracted from the
@@ -1586,7 +1583,7 @@ pub fn resolve_workspace_member_manifest(
         })?;
 
     // Step 2 + 2.5 — verify workspace-root shape (virtual workspace
-    // only, per the §1 scope; package+workspace REJECT).
+    // only, the supported shape; package+workspace REJECT).
     if !is_workspace_root_manifest(&value) {
         return Err(Error::Cli {
             clap_exit_code: 2,
@@ -1723,7 +1720,7 @@ pub fn resolve_workspace_member_manifest(
             // normalizes; the call here is the canonical comparison
             // shape and is idempotent.
             let key = lexical_normalize_pathbuf(&path);
-            // Apply exclude subtraction here (step 4 / §4.3 step 3.5).
+            // Apply exclude subtraction here.
             if exclude_dirs.contains(&key) {
                 continue;
             }
@@ -1778,7 +1775,7 @@ pub fn resolve_workspace_member_manifest(
         if is_workspace_root_manifest(&parsed) {
             continue;
         }
-        // Read `[package].name`. Per §4.3 step 6, name is NOT inheritable;
+        // Read `[package].name`. The name is NOT inheritable;
         // trust the literal field.
         let candidate_name = parsed
             .get("package")
@@ -1821,7 +1818,7 @@ pub fn resolve_workspace_member_manifest(
 }
 
 /// Validate a single `[workspace.members]` / `[workspace.exclude]`
-/// entry shape (see plan §4.3 step 5). REJECT shapes:
+/// entry shape. REJECT shapes:
 ///
 /// - Deep glob `**` (any segment containing `**`). Cargo does not
 ///   support `**` in workspace-members.
@@ -1898,7 +1895,7 @@ fn validate_workspace_member_entry(entry: &str, package_name: &str) -> Result<()
 
 /// Expand a single `[workspace.members]` entry into the candidate
 /// directories it resolves to, relative to `workspace_root_dir` (issue
-/// #53 — see plan §4.3 step 5).
+/// #53).
 ///
 /// The entry has already been validated by [`validate_workspace_member_entry`];
 /// this function assumes shape correctness and only performs the
@@ -1907,8 +1904,7 @@ fn validate_workspace_member_entry(entry: &str, package_name: &str) -> Result<()
 ///
 /// Shapes:
 /// - Literal entry without metachars: returns the single joined path
-///   (no existence check — caller skips missing dirs silently per
-///   §4.3 step 4).
+///   (no existence check — the caller skips missing dirs).
 /// - Bare wildcard `axum-*`: enumerates `<workspace_root>/*/` matching
 ///   the pattern against child names via `compat::discovery::glob_segment_matches`.
 /// - Single-segment-with-slash `crates/*`: enumerates
@@ -2035,28 +2031,28 @@ fn expand_workspace_member_entry(
 /// `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`,
 /// `[workspace.resolver]`, `[replace]`, and `[profile.*]` tables down
 /// into the staged overlay's matching top-level / `[workspace.*]`
-/// tables (see plan §5.3 / §5.3.bis).
+/// tables.
 ///
 /// `[patch.<registry>]` carry-down is NOT handled by this function —
 /// it is the concern of the Option H 4-rule policy implemented in
 /// [`apply_self_patch_policy`], which receives the workspace-root
 /// context via the `workspace_member_ctx` parameter and reads all
 /// `[patch.<registry>]` subtables from `ctx.workspace_root_value`
-/// for the workspace-member case (per §5.3.bis composition order:
-/// root-first, member-second).
+/// for the workspace-member case (composition order: root-first,
+/// member-second).
 ///
 /// # Path policy
 ///
 /// Workspace-root path-bearing keys are absolutized against
-/// `workspace_root_dir` per §3.2.bis policy table (the workspace-root
+/// `workspace_root_dir` (the workspace-root
 /// path category). The current implementation handles:
 ///
 /// - `[workspace.dependencies.<name>].path` — absolutized.
 /// - `[workspace.package.readme]` — absolutized.
 /// - `[workspace.package.license-file]` — absolutized.
 /// - `[workspace.package.include]` / `[workspace.package.exclude]` —
-///   carried verbatim per §3.2.bis (path globs; build-time-orthogonal,
-///   see policy table note for the publish-time caveat).
+///   carried verbatim (path globs; they matter at publish time, not to
+///   the build).
 /// - `[replace.<source-id>].path` — absolutized.
 ///
 /// Non-path workspace-root keys (URL / version / identifier) are
@@ -2066,7 +2062,7 @@ fn expand_workspace_member_entry(
 ///
 /// # Member-local `[patch.<registry>]` rejection (all registries)
 ///
-/// Per §5.3.bis Step 2, a workspace MEMBER manifest declaring any
+/// A workspace MEMBER manifest declaring any
 /// `[patch.<registry>]` table is rejected with a directed diagnostic.
 /// Cargo itself errors on member-level `[patch]`; we match by surfacing
 /// the error here before any merge.
@@ -2075,7 +2071,7 @@ fn apply_workspace_member_inheritance(
     ctx: &WorkspaceMemberContext,
     member_manifest: &Path,
 ) -> Result<(), Error> {
-    // Step 2 (§5.3.bis) — reject member-local `[patch.<registry>]` for
+    // Reject member-local `[patch.<registry>]` for
     // ALL registries. The resolver did not read the member's `[patch]`
     // table (it does not see member manifests). The check lives here
     // because this is the point where we decide which `[patch]` tables
@@ -2447,7 +2443,7 @@ fn inject_synthetic_metadata(
 /// **Why we disable auto-discovery for non-lib targets.** Cargo also
 /// auto-discovers `src/bin/`, `examples/`, `tests/`, `benches/` under
 /// the manifest's parent dir. The staged dir now contains symlinks to
-/// upstream top-level entries (§4.5 staged-mirror), so auto-discovery
+/// upstream top-level entries (the staged mirror), so auto-discovery
 /// WOULD surface upstream targets — which would produce duplicate or
 /// spurious build artifacts. Setting `autobins = false`,
 /// `autoexamples = false`, `autotests = false`, `autobenches = false`
@@ -2593,7 +2589,7 @@ fn absolutize_path_bearing_keys(
 
     // 4. Disable auto-discovery for non-lib targets. The staged overlay's
     // parent dir now contains symlinks to upstream top-level entries
-    // (§4.5 staged-mirror), so auto-discovery would surface upstream
+    // (the staged mirror), so auto-discovery would surface upstream
     // targets and produce spurious build artifacts. Making the overlay's
     // "lib-only" intent explicit also guards against future cargo
     // versions that might change auto-discovery semantics.
@@ -2732,7 +2728,7 @@ fn absolutize_path_bearing_keys(
     // would resolve against the staged manifest dir and either form a
     // self-reference (`path = "."`) or point at a nonexistent dir.
     // Only the `path` sub-key is rewritten; `git`, `branch`, `tag`, and
-    // `rev` pass through verbatim per spec §3.2.3.
+    // `rev` pass through verbatim per `docs/compatibility-plan.md` §3.2.3.
     absolutize_patch_paths(top, upstream_dir, manifest_path)?;
 
     // 10. `[replace."<source-id>"].path` — the older replacement form
@@ -2787,7 +2783,7 @@ fn absolutize_patch_paths(
             for (_krate, krate_value) in registry_table.iter_mut() {
                 if let toml::Value::Table(krate_table) = krate_value {
                     // Only rewrite `path`; leave `git`, `branch`, `tag`, `rev`
-                    // untouched per spec §3.2.3.
+                    // untouched per `docs/compatibility-plan.md` §3.2.3.
                     let needs_rewrite = krate_table
                         .get("path")
                         .and_then(|v| v.as_str())
@@ -2880,8 +2876,8 @@ fn absolutize_replace_paths(
 /// **Scope:** lexical only. `..` (`Component::ParentDir`) is preserved,
 /// not collapsed — collapsing `..` would change semantics on a
 /// filesystem with symlinks, and lihaaf is explicit about NOT calling
-/// `canonicalize()` here (see [`crate::compat::overlay`] module docs
-/// and self-patch policy plan §6.11). Symlinked-equivalent paths compare
+/// `canonicalize()` here (see the [`crate::compat::overlay`] module
+/// docs). Symlinked-equivalent paths compare
 /// lexically unequal.
 ///
 /// Tests in this module pin the supported equivalences:
@@ -2913,7 +2909,7 @@ fn lexical_path_normalize_path(p: &Path) -> Vec<std::path::Component<'_>> {
 /// **Semantics:** strictly lexical, matching [`lexical_path_normalize_path`]:
 /// `Component::CurDir` is dropped, `Component::ParentDir` is preserved
 /// (never collapsed — collapsing `..` lexically is unsound on filesystems
-/// with symlinks, per plan §6.11). An all-`CurDir` input (e.g. `.`,
+/// with symlinks). An all-`CurDir` input (e.g. `.`,
 /// `./.`) normalizes to `.` so downstream callers see a non-empty path.
 ///
 /// **Forward-slash representation:** callers that need a forward-slash
@@ -2977,8 +2973,7 @@ fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
 /// target (path lexically-normalized after joining against the
 /// upstream manifest dir) IS the upstream root crate. Replace the
 /// entire entry with a clean `{ path = "<absolutized
-/// staged-overlay-dir>" }` (matching the §6.1 Rule 2 normative
-/// emission). The upstream's "self-patch to root" intent is preserved
+/// staged-overlay-dir>" }` (Rule 2's emission). The upstream's "self-patch to root" intent is preserved
 /// — translated to the overlay's manifest context, the equivalent
 /// root is the staged-overlay-dir. Pilots: cxx (`path = "."`).
 ///
@@ -3027,7 +3022,7 @@ fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
 /// # Workspace-member case
 ///
 /// When `workspace_member_ctx` is `Some`, ALL `[patch.<registry>]` subtables
-/// come from the WORKSPACE ROOT (per §5.3.bis composition order: root-first,
+/// come from the WORKSPACE ROOT (composition order: root-first,
 /// member-second). The function:
 ///
 /// 1. Absolutizes path entries in each workspace-root `[patch.<registry>]`
@@ -3100,8 +3095,8 @@ fn apply_self_patch_policy(
 
     // Step 4.5 — workspace-member case: merge the
     // workspace-root's `[patch]` registries into the overlay's table
-    // BEFORE the 4-rule dispatch (per §5.3.bis Step 1 composition
-    // order). This runs FIRST so the `crates_io` long-lived borrow
+    // BEFORE the 4-rule dispatch (root-first composition order). This
+    // runs FIRST so the `crates_io` long-lived borrow
     // below covers only the dispatch, not the multi-registry walk.
     //
     // The merge is a SIMPLE INSERT: member-local `[patch]` was
@@ -3243,7 +3238,7 @@ fn apply_self_patch_policy(
     // Step 5: Option H 4-rule dispatch on
     // `top["patch"]["crates-io"][<self>]`. In the workspace-member case
     // (ctx is Some), the merged effective table is what we dispatch
-    // against per §5.3.bis Step 3.
+    // against.
     match crates_io.get(self_name).cloned() {
         // Rule 1: INJECT. No upstream entry; create a fresh one.
         None => {
@@ -3273,8 +3268,8 @@ fn apply_self_patch_policy(
             // to my own root".
             //
             // - Workspace-member (workspace_member_ctx is Some): Rule
-            // 2 fires unconditionally on any `.path` entry. Per
-            // §5.3.bis Step 3, the workspace-root's intent to self-
+            // 2 fires unconditionally on any `.path` entry: the
+            // workspace-root's intent to self-
             // patch the member is honored by re-anchoring to the
             // overlay-root form regardless of where the original
             // path pointed. The workspace-root's self-patch was
@@ -3294,8 +3289,8 @@ fn apply_self_patch_policy(
                 if fire_remap {
                     // Rule 2 REMAP: replace the entire entry with a
                     // clean `{ path = "<staged-overlay-dir>" }`.
-                    // Clearing (vs. upsert-path) is intentional per
-                    // §6.1 "Overwrite the entry": Rule 2's entry
+                    // Clearing (vs. upsert-path) is intentional — Rule 2
+                    // overwrites the entry: Rule 2's entry
                     // condition guarantees no git/branch/tag/rev
                     // keys today, but a future cargo manifest key
                     // would otherwise survive untouched. We want a
@@ -3373,8 +3368,8 @@ pub(crate) fn staged_overlay_dir(upstream_dir: &Path) -> PathBuf {
 const MIRROR_EXCLUDED_TOP_LEVEL: &[&str] = &["target", ".git", "Cargo.toml", "Cargo.lock"];
 
 /// Top-level upstream entries that, if found in the staged overlay
-/// dir, the stale-cleanup pass MUST remove (CASE 14b in the §4.5.6
-/// rerun-state table).
+/// dir, the stale-cleanup pass MUST remove (CASE 14b in the rerun-state
+/// table).
 ///
 /// `target/` is NOT in this list — it is "disposable" (CASE 14a):
 /// neither mirrored nor removed. Only `Cargo.toml` is checked
@@ -3388,7 +3383,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// `<upstream>/`, create a symlink (or copy under fallback) at the
 /// matching path under `<staged-overlay>/`.
 ///
-/// # Why this exists (self-patch policy, §4.5)
+/// # Why this exists (self-patch policy)
 ///
 /// When cargo builds the overlay package via `cargo rustc
 /// --manifest-path <staged-overlay>/Cargo.toml`, it sets
@@ -3411,7 +3406,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// script reading `manifest_dir.join("src/cxx.cc")` then follows the
 /// symlink and finds the real upstream file.
 ///
-/// # Excluded entries (§4.5.4)
+/// # Excluded entries
 ///
 /// - `target/` — disposable (CASE 14a); left alone in either direction.
 /// - `.git/` — must be absent (CASE 14b); removed if present.
@@ -3419,7 +3414,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 ///   (post-condition assertion).
 /// - `Cargo.lock` — must be absent (CASE 14b); removed if present.
 ///
-/// # Idempotency contract (Option B, §4.5.6)
+/// # Idempotency contract (Option B)
 ///
 /// Skip an entry only when the current state is the canonical symlink
 /// to the correct `<upstream>/<entry>` (CASE 2). For all other states,
@@ -3455,14 +3450,13 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 ///   regular file, not a symlink. Type-only structural check;
 ///   manifest content correctness is `write_file_atomic`'s contract.
 ///
-/// # Copy fallback (§4.5.3)
+/// # Copy fallback
 ///
 /// On platforms / configurations where symlink creation fails
 /// (`PermissionDenied`, `Unsupported`, Windows without symlink
 /// privilege), each entry falls back to a recursive copy. Copies
 /// follow exact-sync semantics for directories (removed-upstream
-/// files MUST NOT persist in the staged overlay — see decision 5 of
-/// §4.5.6).
+/// files MUST NOT persist in the staged overlay).
 ///
 /// # Errors
 ///
@@ -3656,7 +3650,7 @@ fn mirror_upstream_into_overlay(
 }
 
 /// Reconcile a single staged-overlay mirror entry against its upstream
-/// counterpart, applying the §4.5.6 Option B per-case decision tree.
+/// counterpart, applying the Option B per-case decision tree.
 ///
 /// Used by [`mirror_upstream_into_overlay`] for each non-excluded
 /// upstream top-level entry; the case classification is per the
@@ -3789,8 +3783,7 @@ fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(
     }
 }
 
-/// Recursive copy fallback used when symlink creation is unavailable
-/// (§4.5.3).
+/// Recursive copy fallback used when symlink creation is unavailable.
 ///
 /// Copies one upstream entry (file or directory tree) into the staged
 /// overlay. Directory copies are exact-sync: any pre-existing staged
@@ -3820,9 +3813,8 @@ fn copy_fallback_within(src: &Path, dst: &Path, dst_base: &Path) -> std::io::Res
             Ok(())
         } else if ftype.is_dir() {
             // Exact-sync: if `dst` already exists (e.g. from a partial
-            // prior run), remove it before re-copying. Decision 5 of
-            // §4.5.6: NO MERGE — destination-only files must not
-            // persist.
+            // prior run), remove it before re-copying. NO MERGE —
+            // destination-only files must not persist.
             if canonical_dst.exists() {
                 std::fs::remove_dir_all(&canonical_dst)?;
             }
@@ -6277,8 +6269,7 @@ version = "0.1.0"
     }
 
     // ───────────────────────────────────────────────────────────────
-    // §5.1 Option H self-patch policy + staged-mirror tests
-    // (self-patch policy).
+    // Option H self-patch policy + staged-mirror tests.
     // ───────────────────────────────────────────────────────────────
 
     /// Helper: drop an input manifest in a tempdir, run the
@@ -6305,7 +6296,7 @@ version = "0.1.0"
         (tmp, plan.sibling_manifest, out)
     }
 
-    /// §5.1.1: Rule 1 (INJECT) happy path. Bare upstream with
+    /// Rule 1 (INJECT) happy path. Bare upstream with
     /// `[package].name = "demo"` and no `[patch]` table → overlay
     /// carries `[patch.crates-io.demo]` pointing at the staged-
     /// overlay-dir.
@@ -6340,7 +6331,7 @@ edition = "2021"
         drop(tmp);
     }
 
-    /// §5.1.2: defense-in-depth. Input where `[package]` exists but
+    /// defense-in-depth. Input where `[package]` exists but
     /// `name` is missing (or empty) — the policy returns `Ok(_)` and
     /// no `[patch.crates-io]` entry is injected.
     #[test]
@@ -6368,7 +6359,7 @@ version = "0.1.0"
         drop(tmp);
     }
 
-    /// §5.1.3: Rule 1 + case 1 self-loop avoidance pin. The emitted
+    /// Rule 1 + case 1 self-loop avoidance pin. The emitted
     /// `path` must be the absolutized staged-overlay-dir (ends with
     /// `/target/lihaaf-overlay`), NOT the upstream dir. A regression
     /// pointing at the upstream dir would reintroduce the self-loop
@@ -6393,7 +6384,7 @@ version = "0.1.0"
             "Rule 1 emission must target the STAGED-OVERLAY-DIR \
  (`<upstream>/target/lihaaf-overlay`), NOT the upstream dir. \
  Got `{path}`. A regression to the upstream-dir target would \
- reintroduce the full clobber self-loop bug (self-patch policy §2.1)."
+ reintroduce the full clobber self-loop bug."
         );
 
         // Double-pin: the staged manifest's parent dir is exactly the
@@ -6410,7 +6401,7 @@ version = "0.1.0"
         drop(tmp);
     }
 
-    /// §5.1.4 (idempotency extension extended): Option B idempotency contract — second
+    /// Option B idempotency contract — second
     /// `materialize_overlay` call returns Ok, the staged state is
     /// byte-identical, and the canonical mirror symlinks preserve
     /// their inodes (CASE 2 idempotent skip — no re-creation).
@@ -6508,7 +6499,7 @@ version = "0.1.0"
         drop(tmp);
     }
 
-    /// §5.1.5: Rule 2 (REMAP) cxx-shape pin. Upstream carries
+    /// Rule 2 (REMAP) cxx-shape pin. Upstream carries
     /// `[patch.crates-io.demo] = { path = "." }`. The policy must
     /// REMAP to the staged-overlay-dir.
     #[test]
@@ -6552,7 +6543,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    /// §5.1.6: Rule 2 variant pin. Upstream `path = "./"` (trailing
+    /// Rule 2 variant pin. Upstream `path = "./"` (trailing
     /// slash) — the lexical normalizer treats this as upstream-root
     /// equivalent, so Rule 2 fires.
     #[test]
@@ -6585,7 +6576,7 @@ demo = { path = "./" }
         drop(tmp);
     }
 
-    /// §5.1.7: Rule 4 (REJECT) — vendored fork (`path = "../forked"`)
+    /// Rule 4 (REJECT) — vendored fork (`path = "../forked"`)
     /// resolves to a sibling dir, NOT upstream root. The
     /// materializer must return `Error::CompatPatchOverrideConflict`
     /// with a clear unsupported-combination diagnostic.
@@ -6628,7 +6619,7 @@ demo = { path = "../forked-demo" }
         drop(tmp);
     }
 
-    /// §5.1.8: Rule 4 (REJECT) — git source (`git = "..."`). Rule 4
+    /// Rule 4 (REJECT) — git source (`git = "..."`). Rule 4
     /// fires regardless of whether `.path` is also present.
     #[test]
     fn apply_self_patch_rejects_when_upstream_git_form_rule4_git() {
@@ -6655,7 +6646,7 @@ demo = { git = "https://example.com/demo" }
         drop(tmp);
     }
 
-    /// §5.1.9: Rule 4 (REJECT) — mixed shape (`path = "."` AND
+    /// Rule 4 (REJECT) — mixed shape (`path = "."` AND
     /// `git = "..."`). Both keys present → Rule 4 fires because the
     /// git key disqualifies Rule 2 detection.
     #[test]
@@ -6683,7 +6674,7 @@ demo = { path = ".", git = "https://example.com/demo" }
         drop(tmp);
     }
 
-    /// §5.1.10: orthogonal-key preservation. Two upstream patch
+    /// orthogonal-key preservation. Two upstream patch
     /// entries: `serde` (an unrelated crate; git source — Rule 3
     /// CONTINUE-ABSOLUTIZE no-op) and `demo` (the self-key; Rule 2
     /// REMAP fires). Both must end up in the overlay; `serde` must
@@ -6741,7 +6732,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    /// §5.1.11: lexical normalizer — `.` and trailing-slash
+    /// lexical normalizer — `.` and trailing-slash
     /// equivalences. `/work/cxx`, `/work/cxx/.`, `/work/cxx/` all
     /// lexically-normalize to the same component vector; `..` is
     /// preserved; nested dirs do not equate.
@@ -6766,7 +6757,7 @@ demo = { path = "." }
         );
     }
 
-    /// §5.1.12: lexical normalizer — repeated separators (inheritance-reference rejection case 2
+    /// lexical normalizer — repeated separators (inheritance-reference rejection case 2
     /// finish). `Path::components()` collapses `//` and `///` on
     /// Unix; the normalizer naturally handles this case.
     #[cfg(unix)]
@@ -6782,9 +6773,9 @@ demo = { path = "." }
         assert_eq!(a, c, "multiple separators must also collapse");
     }
 
-    /// §5.1.13: lexical normalizer — does NOT resolve symlinks
+    /// lexical normalizer — does NOT resolve symlinks
     /// (inheritance-reference rejection case 2 finish; known limitation documented in
-    /// `apply_self_patch_policy` rustdoc and plan §6.11). Two paths
+    /// `apply_self_patch_policy` rustdoc). Two paths
     /// that point to the same canonical filesystem location via
     /// symlinks compare UNEQUAL at the lexical layer.
     #[cfg(unix)]
@@ -6810,12 +6801,12 @@ demo = { path = "." }
         assert_ne!(
             real_norm, alias_norm,
             "lexical normalize must NOT resolve symlinks; \
- this is a documented known limitation (plan §6.11): \
+ this is a documented known limitation: \
  symlinked-equivalent paths fall to Rule 4 REJECT"
         );
     }
 
-    /// §5.1.14: Option B reconcile-by-replacement for representative
+    /// Option B reconcile-by-replacement for representative
     /// CASEs 3 / 5 / 6 / 7 / 12 (mixed partial state). Pre-seeds the
     /// staged overlay dir with stale entries, runs
     /// `mirror_upstream_into_overlay`, and asserts the stale state is
@@ -6982,7 +6973,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    /// §5.1.15: copy-fallback exact-sync — removed-upstream files
+    /// copy-fallback exact-sync — removed-upstream files
     /// MUST be purged from staged on rerun (decision 5 of the
     /// idempotency contract).
     #[test]
@@ -7023,10 +7014,10 @@ demo = { path = "." }
 
     // ────────────────────────────────────────────────────────────────────
     // workspace-member entry via `--package` (tests T-1
-    // through T-17 + selective rewrite NEW tests T-24 through T-41 per plan §7.2).
+    // through T-17, plus T-24 through T-41).
     //
-    // Each test exercises one acceptance contract from the plan; group
-    // boundaries mirror the §7.2 sub-sections.
+    // Each test exercises one acceptance contract of the workspace-member
+    // entry; groups follow the contract's areas.
     // ────────────────────────────────────────────────────────────────────
 
     /// Test helper: synthesize a workspace root + members on disk.
@@ -7059,7 +7050,7 @@ demo = { path = "." }
         std::fs::write(dir.join("Cargo.toml"), toml_text).expect("write member Cargo.toml");
     }
 
-    // ── §7.2 #1: literal member match ────────────────────────────────
+    // ── literal member match ────────────────────────────────
 
     /// `members = ["axum"]` + pkg `axum` → resolves to `<root>/axum/Cargo.toml`.
     #[test]
@@ -7072,7 +7063,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #2: glob match (axum-* shape pin) ─────────────────────
+    // ── glob match (axum-* shape pin) ─────────────────────
 
     /// `members = ["axum-*"]` + pkg `axum-macros` → resolves to
     /// `<root>/axum-macros/Cargo.toml`. The axum-macros shape pin.
@@ -7091,7 +7082,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #3: matches by package name, not directory name ─────
+    // ── matches by package name, not directory name ─────
 
     /// Directory `foo/`, manifest declares `[package].name = "bar"`,
     /// `members = ["foo"]` + pkg `bar` → resolves to `<root>/foo/Cargo.toml`.
@@ -7110,7 +7101,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #4: glob does not match bare prefix ──────────────────
+    // ── glob does not match bare prefix ──────────────────
 
     /// `members = ["axum-*"]` + pkg `axum` → no-match. The glob
     /// requires the `-` separator literally; a directory named `axum`
@@ -7131,10 +7122,10 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #5: workspace-root not actually a workspace root ─────
+    // ── workspace-root not actually a workspace root ─────
 
     /// Workspace-root manifest is a single-crate `[package]` Cargo.toml
-    /// (no `[workspace]`) → §6.6a diagnostic.
+    /// (no `[workspace]`) → the "not a virtual workspace" diagnostic.
     #[test]
     fn resolve_workspace_member_manifest_rejects_when_root_not_workspace_root() {
         let tmp = tempfile::tempdir().expect("tempdir for non-workspace-root test");
@@ -7156,10 +7147,10 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #6: workspace root has no `[workspace.members]` ──────
+    // ── workspace root has no `[workspace.members]` ──────
 
     /// Workspace root has `[workspace]` but no `[workspace.members]` →
-    /// directed diagnostic per §4.3 step 3.
+    /// directed diagnostic.
     #[test]
     fn resolve_workspace_member_manifest_rejects_when_no_members_array() {
         let tmp = tempfile::tempdir().expect("tempdir for no-members test");
@@ -7178,7 +7169,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #7: no-match diagnostic lists scanned members ────────
+    // ── no-match diagnostic lists scanned members ────────
 
     /// `members = ["a","b"]` + pkg `c` → error mentions both `a` and
     /// `b` in the scanned list.
@@ -7203,7 +7194,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #8: skips unparseable member manifest ────────────────
+    // ── skips unparseable member manifest ────────────────
 
     /// A member with malformed TOML is logged + skipped (non-fatal).
     /// The resolver treats it as a non-match candidate.
@@ -7230,7 +7221,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #9: skips missing member directory ───────────────────
+    // ── skips missing member directory ───────────────────
 
     /// `members = ["a"]`, no `a/` directory, pkg `a` → silently
     /// skipped, no-match.
@@ -7250,7 +7241,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #10: workspace inheritance captured in returned value ─
+    // ── workspace inheritance captured in returned value ─
 
     /// The resolver returns the parsed workspace-root `toml::Value`;
     /// the driver wraps it into `WorkspaceMemberContext.workspace_root_value`
@@ -7286,7 +7277,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #11: symlinked member outside workspace root rejected ─
+    // ── symlinked member outside workspace root rejected ─
 
     /// Workspace declares a member that is a symlink to a directory
     /// outside the workspace root → containment guard rejects with
@@ -7380,7 +7371,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #12: override_workspace_inheritance skips Branch 2 with ctx ─
+    // ── override_workspace_inheritance skips Branch 2 with ctx ─
 
     /// With `workspace_member_context: Some(_)`, the implicit-ancestor
     /// REJECT (Branch 2) is suppressed and the function succeeds.
@@ -7428,7 +7419,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #12: override_workspace_inheritance skips Branch 3 with ctx ─
+    // ── override_workspace_inheritance skips Branch 3 with ctx ─
 
     /// Manifest with `{ workspace = true }` inheritance reference and
     /// `workspace_member_context: Some(_)`: Branch 3 is suppressed,
@@ -7461,7 +7452,7 @@ demo = { path = "." }
             .expect("Branch 3 must be suppressed with ctx Some");
     }
 
-    // ── §7.2 #13: Branch 1 STILL rejects even with ctx ────────────
+    // ── Branch 1 STILL rejects even with ctx ────────────
 
     /// Manifest with explicit `[package].workspace = "<path>"` AND
     /// `workspace_member_context: Some(_)`: Branch 1 REJECTs (the
@@ -7491,7 +7482,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 #14: apply_workspace_member_inheritance carries deps ─
+    // ── apply_workspace_member_inheritance carries deps ─
 
     /// `[workspace.dependencies]` from workspace root flows into
     /// overlay's `[workspace.dependencies]`.
@@ -7518,7 +7509,7 @@ demo = { path = "." }
         assert!(deps.contains_key("serde"), "serde dep must be carried");
     }
 
-    // ── §7.2 #15: carries package/lints/metadata ──────────────────
+    // ── carries package/lints/metadata ──────────────────
 
     /// `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`
     /// all flow into the overlay's `[workspace.*]`.
@@ -7544,7 +7535,7 @@ demo = { path = "." }
         assert!(workspace.contains_key("metadata"));
     }
 
-    // ── §7.2 #16: strips membership keys ──────────────────────────
+    // ── strips membership keys ──────────────────────────
 
     /// After the carry-down + override_workspace_inheritance Branch 4,
     /// the overlay's `[workspace]` MUST NOT carry `members`, `exclude`,
@@ -7584,12 +7575,12 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #17: carries workspace-root `[patch.crates-io]` via Option H ─
+    // ── carries workspace-root `[patch.crates-io]` via Option H ─
 
     /// Workspace-root `[patch.crates-io.other-dep] = { path = "vendored/other-dep" }`
     /// flows through `apply_self_patch_policy(..., ctx)` into the
     /// overlay's `[patch.crates-io]`. The non-self entry (`other-dep`)
-    /// is absolutized against `workspace_root` (per §5.3.bis Step 1)
+    /// is absolutized against `workspace_root`
     /// but NOT Rule-2-REMAPPED (Rule 2 only fires for the `<self>`
     /// crate).
     #[test]
@@ -7655,9 +7646,9 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #24: dual-root routing ───────────────────────────────
+    // ── dual-root routing ───────────────────────────────
 
-    /// `DualRoot` struct routes paths to consumers per §3.1.bis. In
+    /// `DualRoot` struct routes paths to consumers by role. In
     /// the non-`--package` collapse case, all paths equal; in the
     /// `--package` case, `workspace_root` and `member_root` differ.
     #[test]
@@ -7690,14 +7681,14 @@ demo = { path = "." }
         assert_ne!(dual.workspace_root, dual.member_root);
         assert_ne!(dual.workspace_root_manifest, dual.member_manifest);
         assert!(dual.workspace_member_context.is_some());
-        // Per §3.1.bis routing table, the BASELINE cargo cwd uses
+        // Per the dual-root routing, the BASELINE cargo cwd uses
         // `workspace_root` (not `member_root`) and the OVERLAY uses
         // `member_root` (not `workspace_root`).
         assert_eq!(dual.workspace_root, PathBuf::from("/ws"));
         assert_eq!(dual.member_root, PathBuf::from("/ws/axum-macros"));
     }
 
-    // ── §7.2 #25: workspace-root path absolutization (dependencies.path) ─
+    // ── workspace-root path absolutization (dependencies.path) ─
 
     /// `[workspace.dependencies.foo] = { path = "crates/foo" }`
     /// (workspace-root-relative) is absolutized to
@@ -7746,7 +7737,7 @@ demo = { path = "." }
         assert_eq!(bar_git, "https://example.com/bar.git");
     }
 
-    // ── §7.2 #26: workspace-root path absolutization (package readme/license-file) ─
+    // ── workspace-root path absolutization (package readme/license-file) ─
 
     /// `[workspace.package].readme` and `.license-file` are absolutized
     /// against `workspace_root` before carry-down.
@@ -7791,7 +7782,7 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #27: Option H root-first with workspace-root self-patch ─
+    // ── Option H root-first with workspace-root self-patch ─
 
     /// Workspace root declares `[patch.crates-io.pkg-name].path = "../local-fork"`
     /// (a self-patch on the member-under-test). The pipeline:
@@ -7848,10 +7839,10 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #28: rejects member-local `[patch.crates-io]` ──────
+    // ── rejects member-local `[patch.crates-io]` ──────
 
     /// A workspace member declaring `[patch.crates-io]` is rejected
-    /// per §5.3.bis Step 2 — cargo itself errors on member-level
+    /// — cargo itself errors on member-level
     /// `[patch]`; we match.
     #[test]
     fn option_h_rejects_member_local_patch_crates_io() {
@@ -7881,7 +7872,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 #29-#35: resolver glob / path / exclude / nested tests ───
+    // ── resolver glob / path / exclude / nested tests ───
 
     /// `members = ["crates/*"]` resolves to nested members.
     #[test]
@@ -7999,7 +7990,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #36-#41: exclude/default/nested/dup/scope tests ─────
+    // ── exclude/default/nested/dup/scope tests ─────
 
     /// `[workspace.exclude]` is subtracted before package-name match.
     #[test]
@@ -8131,10 +8122,9 @@ demo = { path = "." }
         drop(tmp2);
     }
 
-    /// Per the §1 scope: package+workspace root manifests (declaring
+    /// Outside the supported shape: package+workspace root manifests (declaring
     /// both `[package]` AND `[workspace]`) are rejected with a directed
-    /// diagnostic; §11.11 records that the policy for that shape is
-    /// not designed.
+    /// diagnostic: no policy for that shape is designed.
     #[test]
     fn resolver_rejects_package_plus_workspace_root_per_v01_scope() {
         let tmp = tempfile::tempdir().expect("tempdir for package+workspace test");
@@ -8157,7 +8147,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 case 1 : resolver path
+    // ── resolver path
     // normalization ───────────────────────────────────────────────
     //
     // The `--package` resolver compares `[workspace.members]` /
@@ -8199,11 +8189,11 @@ demo = { path = "." }
         }
 
         // `..` is NOT collapsed — matches the `lexical_path_normalize_path`
-        // contract (plan §6.11: no canonicalize).
+        // contract (no canonicalize).
         let with_parent = lexical_normalize_pathbuf(&root.join("pkg-a/.."));
         assert_ne!(
             with_parent, first,
-            "`pkg-a/..` must NOT collapse to `pkg-a` (ParentDir preserved per plan §6.11)"
+            "`pkg-a/..` must NOT collapse to `pkg-a` (ParentDir preserved)"
         );
     }
 
@@ -8331,7 +8321,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 case 2 : workspace-root non-table
+    // ── workspace-root non-table
     // silent-absence → hard rejection ─────────────────────────────
     //
     // Workspace-root keys that MUST be tables (`[workspace.dependencies]`,
@@ -8491,7 +8481,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 non-table rejection : broader non-table
+    // ── broader non-table
     // tolerance → hard rejection ─────────────────────────────────
     //
     // Same silent-absence pattern as case 2, but in sites that
@@ -8693,7 +8683,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 member-local patch rejection : member-local patch
+    // ── member-local patch
     // bypass ─────────────────────────────────────────────────────
     //
     // The member-local `[patch.crates-io]` rejection at
@@ -8761,7 +8751,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 case 3 : member-local non-crates-io
+    // ── member-local non-crates-io
     // `[patch.<registry>]` rejection ─────────────────────────────────
     //
     // case 3 extends the member-local patch rejection to ALL registries.
@@ -8897,7 +8887,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 multi-registry carry-down : multi-registry
+    // ── multi-registry
     // `[patch]` carry-down ────────────────────────────────────────
     //
     // The workspace-member `[patch]` carry-down (introduced in PR

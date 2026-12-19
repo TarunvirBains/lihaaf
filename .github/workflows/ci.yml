@@ -82,7 +82,7 @@ jobs:
         # A non-zero exit fails CI; the success path proves the full
         # session pipeline (config load → toolchain capture → per-suite
         # dylib build → per-suite manifest refresh → discovery → worker
-        # pool dispatch with §4.5 freshness checks → §3.3 aggregate
+        # pool dispatch with freshness checks → aggregate
         # report) works end-to-end on the current toolchain across two
         # independent suites.
         run: cargo run --release --bin cargo-lihaaf -- lihaaf

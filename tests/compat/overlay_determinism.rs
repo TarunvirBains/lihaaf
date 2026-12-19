@@ -552,7 +552,7 @@ unsafe_code = "forbid"
             let actual = read_overlay(&plan.sibling_manifest);
             // The overlay's `[lib].path` and Rule-1-INJECTed
             // self-patch path are anchored against the MEMBER root
-            // (per §3.1.bis routing table — overlay materialization
+            // (per the dual-root routing — overlay materialization
             // anchors on `member_root`), so the `__UPSTREAM_DIR__`
             // placeholder substitutes for the member dir.
             let member_dir = member_manifest
@@ -1089,7 +1089,7 @@ serde = { git = "https://example.com/serde", branch = "main" }
         .and_then(|v| v.get("crates-io"))
         .expect("[patch.crates-io] must survive overlay");
 
-    // cxx-demo path = "." → absolute staged overlay dir (Rule 2 REMAP, Option H §4.2).
+    // cxx-demo path = "." → absolute staged overlay dir (Rule 2 REMAP, Option H).
     // The self-patch entry is remapped to the staged dir so cargo resolves the
     // overlay manifest, not the upstream root directly.
     let cxx_path = crates_io
@@ -2304,7 +2304,7 @@ version = "0.1.0"
 }
 
 // =====================================================================
-// Self-patch policy §5.2 cargo-build-gated integration tests.
+// Self-patch policy cargo-build-gated integration tests.
 //
 // These tests prove the Option H 4-rule self-patch policy and the
 // staged-mirror writer at the cargo-build integration layer, end to
@@ -2312,27 +2312,20 @@ version = "0.1.0"
 // against the materialized overlay and asserts cargo accepts the
 // resulting topology / package-root access pattern.
 //
-// **Gating contract.** All §5.2.5–§5.2.7 / §5.2.9–§5.2.11 tests gate
-// on `LIHAAF_RUN_CARGO_BUILD_TESTS=1` per [[lihaaf-no-local-binary-builds]]
-// — cargo spawns subprocess + downloads + on-disk artifacts that OOM
-// RAM-constrained WSL2 / dev hosts. CI exports the env var so the
-// authoritative verification happens there; local-only test runs
-// silently skip. Section §5.2.8 is intentionally UNGATED — it is a
-// negative test that exercises the materializer's REJECT branch and
-// makes NO cargo invocation, so the OOM gate does not apply (a plan
-// surface deviation: §5.2.8 was labelled "Cargo-build-gated test" in
-// the §5.2 list header, but its mechanics make no cargo call; the
-// gate would silently skip the integration-layer Rule 4 REJECT
-// coverage on local runs, defeating the discipline contract).
-// §5.2.12 (the absolute-path pin) is also UNGATED — it is a
-// unit-style integration assertion that runs `materialize_overlay`
-// and inspects the emitted byte shape, no cargo spawn.
-//
-// Plan reference: `docs/plans/issue-40-47-overlay-vs-registry.md`
-// §5.2 (ancestor-workspace rejection Option H 4-rule mapping + staged-mirror closure/idempotency extension staged-mirror closure).
+// **Gating contract.** The tests that spawn cargo gate on
+// `LIHAAF_RUN_CARGO_BUILD_TESTS=1` — cargo spawns subprocesses,
+// downloads, and on-disk artifacts that OOM RAM-constrained WSL2 / dev
+// hosts. CI exports the env var so the authoritative verification
+// happens there; local-only test runs silently skip. The Rule 4 REJECT
+// test is intentionally UNGATED: it exercises the materializer's REJECT
+// branch and makes NO cargo invocation, so the OOM gate does not apply,
+// and gating it would silently skip the integration-layer REJECT
+// coverage on local runs. The absolute-path pin is also UNGATED — it
+// runs `materialize_overlay` and inspects the emitted byte shape, no
+// cargo spawn.
 // =====================================================================
 
-/// §5.2.5 — Rule 1 INJECT cargo-graph proof (anyhow-shape).
+/// Rule 1 INJECT cargo-graph proof (anyhow-shape).
 ///
 /// Constructs the minimal anyhow-shape repro: a clean single-crate
 /// upstream with no pre-existing `[patch.crates-io.<self>]` table.
@@ -2340,14 +2333,14 @@ version = "0.1.0"
 /// `[patch.crates-io.anyhow-like] = { path = "<staged-overlay-dir>" }`.
 /// Cargo's resolver accepts the injected patch as benign because no
 /// workspace member references the crate by registry name — the patch
-/// is a no-op for the standalone case (plan §6.4).
+/// is a no-op for the standalone case.
 ///
 /// **What this test bites.** A regression that fails to absolutize
 /// the injected `path` value, or emits a relative `.` form, would
 /// break cargo's `[patch.crates-io.<X>].path` resolution (cargo
 /// anchors the path relative to the staged manifest dir; a `.` path
 /// would resolve to the staged overlay dir itself, accidentally
-/// correct today but coincidence-dependent per plan §6.5). An
+/// correct today but coincidence-dependent). An
 /// absolute path is unambiguous.
 ///
 /// **Pre-fix:** without Option H Rule 1, no patch is injected → the
@@ -2355,8 +2348,7 @@ version = "0.1.0"
 /// verify). Post-fix: the patch is injected AND cargo accepts the
 /// resulting graph.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` per
-/// [[lihaaf-no-local-binary-builds]]; plan §5.2.5.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_inject_when_clean_upstream_anyhow_shape() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2451,7 +2443,7 @@ path = "src/lib.rs"
     );
 }
 
-/// §5.2.6 — Rule 2 REMAP cargo-graph proof + staged-mirror (cxx-shape).
+/// Rule 2 REMAP cargo-graph proof + staged-mirror (cxx-shape).
 ///
 /// Constructs the cxx-shape repro: upstream carries
 /// `[patch.crates-io.foo] = { path = "." }` (resolves to upstream
@@ -2479,7 +2471,7 @@ path = "src/lib.rs"
 /// - Mirror writer fails to populate `<staged>/src/` → build.rs
 ///   `read_to_string` fails with `No such file or directory`.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.6.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_remap_when_upstream_self_patch_cxx_shape() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2676,7 +2668,7 @@ foo = "1.0"
     );
 }
 
-/// §5.2.7 — Rule 3 CONTINUE-ABSOLUTIZE cargo-graph proof.
+/// Rule 3 CONTINUE-ABSOLUTIZE cargo-graph proof.
 ///
 /// Upstream has BOTH a self-patch (`foo` → Rule 2 REMAP) AND a
 /// non-self sibling patch (`foo-helper = { path = "helper" }` → Rule
@@ -2692,7 +2684,7 @@ foo = "1.0"
 /// → cargo resolution diverges) or (b) REJECT the sibling patch
 /// (cargo never runs).
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.7.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_continue_absolutize_when_non_root_patch() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2820,7 +2812,7 @@ path = "src/lib.rs"
     );
 }
 
-/// §5.2.8 — Rule 4 REJECT integration test.
+/// Rule 4 REJECT integration test.
 ///
 /// Negative test: upstream carries a vendored-fork-style self-patch
 /// (`path = "../my-fork"`). The path resolves to a sibling dir, NOT
@@ -2828,13 +2820,11 @@ path = "src/lib.rs"
 /// `Error::CompatPatchOverrideConflict` with a clear unsupported-
 /// combination diagnostic.
 ///
-/// **Plan-mechanics deviation.** Plan §5.2.8 was labelled
-/// "Cargo-build-gated test" in the §5.2 list header, but the test
-/// itself makes NO cargo invocation — it stops at the materializer's
-/// REJECT branch. Gating this test would silently skip the
-/// integration-layer Rule 4 REJECT coverage on local dev runs,
-/// defeating the discipline contract. The §5.1.7–§5.1.9 unit tests
-/// cover the same Rule 4 cases at the in-crate layer; this test is
+/// **Not gated.** The test makes NO cargo invocation — it stops at the
+/// materializer's REJECT branch — and gating it would silently skip the
+/// integration-layer Rule 4 REJECT coverage on local dev runs. The
+/// Rule 4 unit tests in `src/compat/overlay.rs` cover the same cases at
+/// the in-crate layer; this test is
 /// the cross-crate-boundary mirror that exercises the same path via
 /// the `lihaaf::Error::CompatPatchOverrideConflict` re-export.
 ///
@@ -2843,8 +2833,6 @@ path = "src/lib.rs"
 /// vendored-fork entry) would let cargo see a misrouted source-id
 /// at build time, producing a confusing downstream failure rather
 /// than a clear-message-up-front REJECT.
-///
-/// Plan §5.2.8.
 #[test]
 fn materialize_rejects_when_upstream_patch_targets_external_source_rule4() {
     let tmp = tempfile::tempdir().expect("creating tempdir for Rule 4 REJECT integration test");
@@ -2910,7 +2898,7 @@ foo = { path = "../my-fork" }
     }
 }
 
-/// §5.2.9 — SEC-8 Rule 1 INJECT cargo-graph proof: workspace member registry
+/// Rule 1 INJECT cargo-graph proof: workspace member registry
 /// dep remapped via injected self-patch (self-patch rescope rescope).
 ///
 /// **self-patch rescope rescope (implementation update):** The prior fixture
@@ -2939,10 +2927,10 @@ foo = { path = "../my-fork" }
 /// cycle (root declares test-suite as a `[dependencies]` entry that also
 /// dep-on-root-by-registry-name) is rejected by cargo regardless of patch
 /// state. That topology is unfaithful to real upstreams (cxx does not carry
-/// a root dep on its test-suite workspace member). Tests §5.2.6 and this
-/// §5.2.9 both mirror faithful upstream shapes.
+/// a root dep on its test-suite workspace member). The cxx-shape REMAP
+/// test and this one both mirror faithful upstream shapes.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.9.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_workspace_member_registry_dep_via_self_patch() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -3065,7 +3053,7 @@ bar = "1.0"
     );
 }
 
-/// §5.2.10 — M.5 staged-mirror fixes anyhow-shape silent-false probe.
+/// staged-mirror fixes anyhow-shape silent-false probe.
 ///
 /// Constructs the anyhow build-script probe pattern: `build.rs`
 /// checks `Path::new("src").join("nightly.rs")` via
@@ -3086,7 +3074,7 @@ bar = "1.0"
 /// Gating downstream code on the cfg via `compile_error!` makes the
 /// silent-false a loud, gate-tripping compile failure.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.10.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_build_anyhow_shape_probe_file_resolves_via_mirror() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -3203,16 +3191,16 @@ compile_error!("probe_file_missing: staged-mirror did not provide src/nightly.rs
     );
 }
 
-/// §5.2.11 — M.6 staged-mirror fixes thiserror-shape silent-false probe.
+/// staged-mirror fixes thiserror-shape silent-false probe.
 ///
-/// Same pattern as §5.2.10 but for the `build/probe.rs` path form
+/// Same pattern as the anyhow-shape mirror test but for the `build/probe.rs` path form
 /// (distinct top-level mirror entry: `build/` instead of `src/`).
 /// This pins the contract that the mirror writer handles top-level
 /// `build/` as a real directory to be mirrored, not as a cargo-
 /// reserved name. If the implementation special-cases `src/` but
 /// forgets `build/`, this test surfaces the gap.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.11.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_build_thiserror_shape_probe_file_resolves_via_mirror() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -3320,7 +3308,7 @@ compile_error!("probe_file_missing: staged-mirror did not provide build/probe.rs
     );
 }
 
-/// §5.2.12 — absolute-path pin for the injected/remapped self-patch.
+/// absolute-path pin for the injected/remapped self-patch.
 ///
 /// Unit-style integration test (UNGATED) that asserts the
 /// materialized overlay's `[patch.crates-io.<self>].path` value is:
@@ -3331,19 +3319,17 @@ compile_error!("probe_file_missing: staged-mirror did not provide build/probe.rs
 ///    directory shape).
 ///
 /// Applies to BOTH Rule 1 (INJECT) and Rule 2 (REMAP) emission
-/// paths — both rules emit the same absolute byte shape per plan
-/// §6.5 (the unified emission contract).
+/// paths — both rules emit the same absolute byte shape (one emission
+/// contract).
 ///
-/// **Why this is a separate test from §5.1.3 (the unit-test inode
-/// pin).** §5.1.3 is in `src/compat/overlay.rs::tests` and exercises
-/// the policy from inside the crate. §5.2.12 is at the
-/// integration-crate boundary, going through the
+/// **Why this is a separate test from the unit-test inode pin.** That
+/// pin is in `src/compat/overlay.rs::tests` and exercises the policy
+/// from inside the crate. This test is at the integration-crate
+/// boundary, going through the
 /// `lihaaf::compat_overlay_materialize` re-export. A future
 /// regression that downgraded the re-export's surface (e.g.
 /// returning a stripped path representation across the crate
-/// boundary) would slip past §5.1.3.
-///
-/// Plan §5.2.12 (the absolute-path pin).
+/// boundary) would slip past the unit-test pin.
 #[test]
 fn patch_crates_io_self_injection_absolute_path_only() {
     // Rule 1 INJECT case: clean upstream, no pre-existing patch.
@@ -3364,14 +3350,14 @@ version = "0.1.0"
         .expect("Rule 1 INJECT must produce [patch.crates-io.demo].path");
     assert!(
         Path::new(rule1_path).is_absolute(),
-        "Rule 1 INJECT path MUST be absolute (plan §6.5: avoids cargo's \
+        "Rule 1 INJECT path MUST be absolute (avoids cargo's \
  coincidental anchoring of `.`; future-proofs against \
  absolutize_patch_paths policy changes); got `{rule1_path}`"
     );
     assert!(
         rule1_path.ends_with("/target/lihaaf-overlay"),
         "Rule 1 INJECT path MUST tail-match `/target/lihaaf-overlay` \
- (plan §6.5 emission contract); got `{rule1_path}`"
+ (emission contract); got `{rule1_path}`"
     );
     drop(tmp1);
 
@@ -3396,7 +3382,7 @@ demo = { path = "." }
         .expect("Rule 2 REMAP must produce [patch.crates-io.demo].path");
     assert!(
         Path::new(rule2_path).is_absolute(),
-        "Rule 2 REMAP path MUST be absolute (plan §6.5 emission contract \
+        "Rule 2 REMAP path MUST be absolute (the emission contract \
  is unified across Rule 1 / Rule 2); got `{rule2_path}`"
     );
     assert!(
@@ -3429,7 +3415,7 @@ demo = { path = "." }
     drop(tmp2);
 }
 
-/// **§7.3 integration test: axum-macros workspace-member shape.**
+/// **Integration test: axum-macros workspace-member shape.**
 ///
 /// Synthesizes a workspace that mirrors `tokio-rs/axum`'s shape (virtual
 /// workspace with `members = ["pkg-a", "pkg-*"]`, `[workspace.package]
@@ -3443,11 +3429,11 @@ demo = { path = "." }
 /// 1. The resolver returns the member manifest at
 ///    `<ws>/pkg-macros/Cargo.toml`.
 /// 2. The overlay is staged at
-///    `<ws>/pkg-macros/target/lihaaf-overlay/Cargo.toml` per §3.1.bis
+///    `<ws>/pkg-macros/target/lihaaf-overlay/Cargo.toml` per the dual-root routing
 ///    (the staging dir is `<member_root>/target/lihaaf-overlay/`, NOT
 ///    `<workspace_root>/target/lihaaf-overlay/`).
 /// 3. The overlay's `[workspace.dependencies.serde]` carries the
-///    workspace-root value (carry-down from §5.3).
+///    workspace-root value (the workspace-root carry-down).
 /// 4. The overlay's `[workspace.package.edition]` carries the
 ///    workspace-root value.
 /// 5. The overlay's `[workspace]` table does NOT carry `members`,
@@ -3457,8 +3443,7 @@ demo = { path = "." }
 ///    workspace-member context suppresses Branches 2 + 3 of
 ///    `override_workspace_inheritance`.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` per
-/// [[lihaaf-no-local-binary-builds]] — although this test does not
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` — although this test does not
 /// spawn `cargo`, it stays under the same gate as the other compat-
 /// pipeline integration tests so adopters running `cargo test --lib`
 /// on RAM-limited boxes can opt in once for the whole compat-pipeline
@@ -3566,7 +3551,7 @@ serde = { workspace = true }
         .join("Cargo.toml");
     assert_eq!(
         plan.sibling_manifest, expected_overlay_path,
-        "overlay must be staged under <member_root>/target/lihaaf-overlay/ per §3.1.bis"
+        "overlay must be staged under <member_root>/target/lihaaf-overlay/ (dual-root routing)"
     );
 
     // 3-5. Read the overlay and assert the carry-down + strip
@@ -3632,7 +3617,7 @@ serde = { workspace = true }
     drop(tmp);
 }
 
-/// **case 1 §7.3 extension: dot-prefix + exclude integration test.**
+/// **Dot-prefix + exclude integration test.**
 ///
 /// Variant of `cargo_lihaaf_resolves_axum_macros_shape_workspace_member` that
 /// exercises the case 1 path-normalization contract end-to-end:
