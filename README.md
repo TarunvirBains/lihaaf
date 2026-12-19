@@ -335,6 +335,13 @@ severe code from the fixture verdicts and session-level outcomes.
 | `DYLIB_BUILD_FAILED` | 65 |
 | `DYLIB_NOT_FOUND` | 66 |
 | `TOOLCHAIN_DRIFT` | 67 |
+| `CRATE_LOAD_FAILED` | 68 |
+
+`CRATE_LOAD_FAILED` means a fixture's rustc could not load a crate lihaaf
+supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their
+dependencies, or a sysroot crate). That is a broken fixture environment, not a
+fixture diagnostic: lihaaf stops dispatching, and the output is never compared
+against a snapshot or blessed.
 
 ## What lihaaf is not
 

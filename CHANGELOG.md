@@ -6,6 +6,48 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Fixture dependency resolution works with the Cargo artifact layout shipped in
+Rust 1.100, and a broken fixture environment can no longer pass, or be blessed,
+as fixture output.
+
+### Fixed
+
+- **Rust 1.100 build-dir layout.** Cargo 1.100 gives every compilation unit its
+  own `<profile>/build/<package>/<hash>/out/` directory instead of a shared
+  `<profile>/deps/`, so fixtures failed with `error[E0463]: can't find crate for
+  <dylib_crate>`. Dependency search paths and `--extern` files now come from
+  Cargo's `compiler-artifact` messages, which describe every unit under the
+  shared, per-unit, and relocated (`build-dir`) layouts alike.
+- **Deterministic `--extern` selection.** When Cargo builds a crate twice — once
+  for the dylib and once, with the `build-override` profile, for a proc macro or
+  build script — fixtures now always receive the copy the dylib links. The
+  choice used to depend on file timestamps and could hand fixtures the other
+  copy, producing "multiple different versions of crate" type mismatches.
+  Remaining ties (for example two semver-incompatible versions) pick the
+  highest version and print a warning naming the alternatives.
+
+### Added
+
+- **`CRATE_LOAD_FAILED` (exit code 68).** When a fixture's rustc cannot load a
+  crate lihaaf supplies — the dylib crate, an `extern_crates` / `dev_deps`
+  entry, one of their dependencies, or a sysroot crate — lihaaf stops
+  dispatching and reports the rustc diagnostics. That output is never compared
+  against a snapshot or blessed, so a snapshot recorded while the environment
+  was broken cannot produce a passing run.
+
+### Changed
+
+- An `extern_crates` or `dev_deps` entry with no library in the suite's build
+  graph is now `CONFIG_INVALID`, naming the entry and the fix. It used to be
+  skipped silently, leaving fixtures to fail on an unresolved crate.
+- Library search paths reach rustc through an argument file,
+  `target/lihaaf/rustc-dependency-paths.args` (or
+  `rustc-dependency-paths-<suite>.args`), so the command line stays short
+  however many units the build graph has.
+- `LD_LIBRARY_PATH` for fixture rustc invocations lists only the managed dylib's
+  directory, directories of dependencies built as Rust `dylib`s, and the
+  sysroot — not every library directory of the graph.
+
 ## [0.2.0] — 2026-06-17
 
 Foreign diagnostic span bodies are now normalized so snapshots stay stable

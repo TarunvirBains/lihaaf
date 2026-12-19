@@ -323,8 +323,10 @@ features = ["testing"]
 edition = "2021"
 
 # DEFAULT: []. Extra crates beyond extern_crates that fixtures import
-# directly (e.g., serde, serde_json). Resolved from the suite build's
-# deps dir and forwarded as `--extern` flags.
+# directly (e.g., serde, serde_json). Resolved against the dependency
+# graph Cargo reports for the suite build (Section 5.3) and forwarded as
+# `--extern` flags. An entry the graph does not contain is
+# CONFIG_INVALID.
 dev_deps = ["serde", "serde_json"]
 
 # DEFAULT: []. v0.1.0 accepts only ["tests"]. Opts the suite into a
@@ -628,10 +630,15 @@ failure is terminal — lihaaf does not skip ahead.
    and build the staged dylib package plus the synthetic dev-deps
    collector in one Cargo resolver graph. Both paths emit cargo's JSON
    message stream so `compiler-artifact` messages can be parsed to
-   recover the dylib path. See Section 4.2 for behavioral requirements;
-   Section 13 records the spike-validated default invocation.
-4. **Dylib copy** — copy the cargo-emitted dylib from the suite target
-   dir's `release/deps/lib<crate>-<hash>.*` artifact to a
+   recover the dylib path and the library files of every unit in the
+   graph. lihaaf then resolves `extern_crates[1..]` and `dev_deps`
+   against that record and writes the rustc argument file listing its
+   library search paths (Section 5.3); an entry with no library in the
+   graph is `CONFIG_INVALID`. See Section 4.2 for behavioral
+   requirements; Section 13 records the spike-validated default
+   invocation.
+4. **Dylib copy** — copy the cargo-emitted dylib (the path its
+   `compiler-artifact` message names) to a
    lihaaf-managed stable path `target/lihaaf/lib<crate>-current-<hash>.so`.
    See Section 4.3 for the full rationale and behavioral requirements.
    All subsequent fixture workers reference the COPY, never the
@@ -668,6 +675,21 @@ If multiple `compiler-artifact` messages match, the last one wins
 (cargo's normal "newest artifact" rule). If none match, lihaaf
 hard-errors, printing both the cargo invocation used and the JSON
 output verbatim so the adopter can reproduce the failure.
+
+Every other `compiler-artifact` message in the same stream — Cargo
+emits one per unit, including units that were already fresh — is
+recorded as part of the suite's dependency graph: the `.rlib` of each
+`lib`/`rlib` unit and the platform dynamic library of each `proc-macro`
+or `dylib` unit, together with the unit's package id and `profile`.
+Fixture search paths and `--extern` files come only from this record
+(Section 5.3), never from scanning a directory. Cargo's on-disk layout
+is not a stable interface — toolchains before Rust 1.100 share one
+`<profile>/deps/` directory, Cargo 1.100's build-dir layout gives each
+unit its own `<profile>/build/<package>/<hash>/out/` directory, and a
+configured `build-dir` moves units outside the target directory — while
+the messages describe every unit under any layout. A reported library
+file that is not a regular file (for example a symbolic link) is not
+recorded; the session prints a warning naming it.
 
 When `suite.build_targets` is empty, lihaaf uses the default
 `cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib`
@@ -918,8 +940,8 @@ rustc
     --crate-type bin
     --error-format=json
     -o <per_fixture_workdir>/<fixture_stem>
-    -L dependency=<deps_dir>
     --extern <crate1>=<managed_dylib_path>
+    @<dependency_args_file>
     --extern <crate2>=<rlib_or_dylib_path>
     [--cfg feature="<feat1>"]
     [--cfg feature="<feat2>"]
@@ -945,16 +967,52 @@ Where:
   affecting any in-progress fixture.
 - `<per_fixture_workdir>` is a per-fixture subdirectory under a
   per-session temporary directory, created before the rustc spawn.
-- `<deps_dir>` is the suite build output's `release/deps` directory.
-  On the default path this is the dylib build's deps dir. On
-  `build_targets = ["tests"]`, the staged suite workspace build also
-  compiles the collector package there, so explicit `dev_deps` have
-  rlibs available before fixture dispatch.
-- Each `--extern` after the first resolves by scanning `<deps_dir>` for
-  the matching compiled artifact name for each crate in
-  `extern_crates[1..] ++ dev_deps`. The dylib crate itself always uses
-  `<managed_dylib_path>` so fixture workers never link the cargo-managed
-  original.
+- `<dependency_args_file>` is a rustc argument file
+  (`target/lihaaf/rustc-dependency-paths.args`, or
+  `rustc-dependency-paths-<suite>.args` for a named suite) holding one
+  `-L dependency=<dir>` pair per directory in the suite's recorded
+  dependency graph (Section 4.2), plus the primary dylib's directory.
+  These search paths are how rustc finds the transitive dependencies of
+  the crates passed with `--extern`. They live in a file because under
+  Cargo's per-unit layout their count grows with the dependency graph,
+  and Windows caps a command line at 32,767 characters. The file sits
+  beside the manifest so a `--verbose` rustc command stays re-runnable
+  after the session ends. On `build_targets = ["tests"]`, the staged
+  suite workspace build also compiles the collector package into the
+  same graph, so explicit `dev_deps` have libraries before fixture
+  dispatch.
+- Each `--extern` after the first resolves one crate in
+  `extern_crates[1..] ++ dev_deps` (duplicates and the dylib crate
+  skipped) against the recorded graph, deterministically and never by
+  file timestamp: a crate name with one library resolves to it; when
+  several share the name — typically one package built twice, once for
+  the dylib and once with the `build-override` profile for a proc macro
+  or build script — the library built with the primary dylib's profile
+  wins, because that is the copy the dylib links (handing the fixture
+  the other copy turns every type that crosses into the dylib into a
+  mismatch); if several remain (for example two semver-incompatible
+  versions), the highest version wins and the session prints a warning
+  naming the alternatives. A name with no library in the graph is
+  `CONFIG_INVALID`: passing nothing would leave fixtures failing on an
+  unresolved crate, which `--bless` could record. The dylib crate itself
+  always uses `<managed_dylib_path>` so fixture workers never link the
+  cargo-managed original.
+- The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the managed
+  dylib's directory, the directories of dependencies built as Rust
+  `dylib`s, and the sysroot's target library directory. rlib and
+  proc-macro directories are not added: rlibs are static archives and
+  rustc opens proc macros by absolute path.
+- **Crate-load failures are environment failures.** If rustc reports
+  that it cannot load a crate lihaaf supplies — E0463 for the dylib
+  crate, an `extern_crates` / `dev_deps` entry, a transitive dependency,
+  or a sysroot crate; any other crate-locator error (E0460, E0461,
+  E0462, E0464, E0514, E0519, E0523, E0786); or a missing `--extern`
+  file — the fixture's output describes the broken environment rather
+  than the code under test. lihaaf never compares that output with a
+  snapshot or blesses it, stops dispatching new fixtures, and ends the
+  session with `CRATE_LOAD_FAILED` (Section 10.2). An E0463 for a crate
+  lihaaf does not supply stays an ordinary diagnostic: that is what a
+  fixture's own `extern crate missing;` produces.
 - `-A <lint>`: one flag pair per entry in the suite's `allow_lints`;
   omitted when the list is empty; forwarded verbatim to rustc with no
   shell expansion (lihaaf uses `Command::arg`, not a shell string).
@@ -1993,6 +2051,7 @@ no per-fixture verdicts are reported.
 | `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero. lihaaf prints the cargo invocation and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib. |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build (Section 4.6). |
+| `CRATE_LOAD_FAILED` | A fixture's rustc could not load a crate lihaaf supplies — the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a sysroot crate (Section 5.3). The fixture environment is broken: dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, and the rustc diagnostics. |
 | `MANIFEST_CORRUPT` | `target/lihaaf/manifest.json` is unreadable or schema-invalid. lihaaf treats this as a stale-cache event and rebuilds the dylib without further error. |
 | `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. |
 
@@ -2012,11 +2071,12 @@ no per-fixture verdicts are reported.
 65  DYLIB_BUILD_FAILED
 66  DYLIB_NOT_FOUND
 67  TOOLCHAIN_DRIFT
+68  CRATE_LOAD_FAILED
 ```
 
 When multiple verdicts are present in a single run, the exit code is
 the maximum (most severe) one (1 < 2 < 3 < 4 < 5 < 6 < 7 < 8 < 64 <
-65 < 66 < 67). `CLEANUP_RESIDUE` (8) sits between fixture failures
+65 < 66 < 67 < 68). `CLEANUP_RESIDUE` (8) sits between fixture failures
 and session-level "couldn't even start" outcomes — disk hygiene is
 worse than a normal fixture failure but doesn't invalidate the
 verdict signal. The exact ordering is part of the stable surface

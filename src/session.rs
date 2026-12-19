@@ -12,7 +12,9 @@
 //! 4. For each selected suite (in declared metadata order):
 //!    a. Dylib build for the suite's feature set → [`crate::dylib::build`]
 //!    or [`crate::suite_workspace::build`] for opted-in dev-dep
-//!    collector suites.
+//!    collector suites, then resolution of `extern_crates` / `dev_deps`
+//!    against the dependency graph that build reported →
+//!    [`crate::dylib::DependencyArtifacts::fixture_dependencies`].
 //!    b. Dylib copy → [`crate::dylib::copy_dylib`] / `symlink_dylib`.
 //!    c. Manifest refresh — per-suite manifest path under
 //!    `target/lihaaf/manifest{,-<suite>}.json`.
@@ -348,6 +350,21 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
         eprintln!("lihaaf: built {} dylib in {:.1}s", config.dylib_crate, secs);
     }
 
+    // Resolve the suite's extern crates against the graph Cargo just
+    // reported, and write the rustc argument file carrying its library
+    // search paths. Resolution failures stop the session here, before
+    // any fixture can turn a missing crate into a blessable diagnostic.
+    // Warnings print even under `--quiet`: each one describes a
+    // dependency choice the adopter cannot otherwise see.
+    let resolved = build_out.dependencies.fixture_dependencies(
+        &config.dylib_crate,
+        suite,
+        &dylib::dependency_args_path_for_suite(workspace_target, &suite.name),
+    )?;
+    for warning in &resolved.warnings {
+        eprintln!("lihaaf: warning: {warning}");
+    }
+
     // Stage 4b — dylib copy (or symlink).
     let managed_path = dylib::managed_dylib_path(workspace_target, &build_out.cargo_dylib_path);
     if cli.use_symlink {
@@ -433,7 +450,7 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
     let worker_ctx = WorkerContext::new(
         crate_root.to_path_buf(),
         managed_path.clone(),
-        build_out.dependencies,
+        resolved.fixture,
         &config.dylib_crate,
         suite,
         cli.effective_bless(),
@@ -489,6 +506,18 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
         return Err(Error::Session(Outcome::FreshnessDrift {
             invariant: failure.invariant_label().to_string(),
             detail: failure.detail(),
+        }));
+    }
+
+    // A fixture whose rustc could not load a crate lihaaf supplies means
+    // the fixture environment is broken. Checked after freshness, which
+    // is the likelier root cause when both fire (a replaced managed
+    // dylib also breaks crate loading).
+    if let Some(failure) = dispatch_outcome.crate_load_failure {
+        return Err(Error::Session(Outcome::CrateLoadFailed {
+            suite: suite.name.clone(),
+            fixture: failure.fixture,
+            diagnostics: failure.diagnostics,
         }));
     }
 

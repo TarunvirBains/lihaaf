@@ -570,17 +570,25 @@ needs the sysroot sources to normalize those paths at bless time.
 ### `dev_deps` resolution
 
 The `dev_deps` key lists crates that fixtures `use` directly beyond `extern_crates`.
-lihaaf resolves each entry via `cargo metadata` and forwards it as a `--extern`
-flag on the per-fixture `rustc` invocation. If a fixture fails with
-`error[E0432]: unresolved import` for a crate that is in `[dev-dependencies]`
-but not in `extern_crates` or `dev_deps`, add it to `dev_deps`.
+lihaaf resolves each entry against the libraries Cargo reports while building the
+suite (its `compiler-artifact` messages, which work the same under every Cargo
+artifact layout) and forwards it as a `--extern` flag on the per-fixture `rustc`
+invocation. If a fixture fails with `error[E0432]: unresolved import` for a crate
+that is in `[dev-dependencies]` but not in `extern_crates` or `dev_deps`, add it
+to `dev_deps`.
 
-When the default dylib build already leaves the needed rlibs in Cargo's deps dir,
-`dev_deps` is usually enough. If the fixture still fails to resolve a
-metadata-side dev-dep after adding it to `dev_deps`, opt that suite into
-`build_targets = ["tests"]`. Named suites inherit `dev_deps` when they omit it,
+When the crate is also a dependency of the dylib crate, `dev_deps` is enough. If
+it is not, lihaaf stops before running any fixture with a `CONFIG_INVALID` error
+naming the entry; opt that suite into `build_targets = ["tests"]` so the staged
+dev-dep collector builds it. Named suites inherit `dev_deps` when they omit it,
 but they do not inherit `build_targets`, so add the opt-in to each named suite
 that needs the staged dev-dep collector.
+
+If a run ends with `CRATE_LOAD_FAILED` (exit code 68), rustc could not load one of
+the crates lihaaf supplies to fixtures. That is a broken build environment, not a
+fixture result: nothing was compared or blessed. Re-run with `--verbose` to see the
+rustc invocation (its `@...args` file lists the dependency search paths), or with
+`--no-cache` to rebuild the suite from scratch.
 
 ## Troubleshooting and Debugging with `--keep-output`
 

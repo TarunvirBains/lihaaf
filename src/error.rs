@@ -7,7 +7,8 @@
 //!   context for a developer to debug quickly.
 //! - **Session outcomes** — the `Outcome::*` values surfaced to users
 //!   (`CONFIG_INVALID`, `DYLIB_BUILD_FAILED`, `DYLIB_NOT_FOUND`,
-//!   `TOOLCHAIN_DRIFT`, `MANIFEST_CORRUPT`, `CLEANUP_RESIDUE`).
+//!   `TOOLCHAIN_DRIFT`, `CRATE_LOAD_FAILED`, `MANIFEST_CORRUPT`,
+//!   `CLEANUP_RESIDUE`).
 //!   These map to an [`crate::exit::ExitCode`] and a stable diagnostic message
 //!   that `main` prints before exiting.
 //!
@@ -204,6 +205,25 @@ pub enum Outcome {
         /// `freshness::FreshnessFailure::detail` for the upstream renderer.
         detail: String,
     },
+
+    /// A fixture's rustc could not load a crate lihaaf supplies to every
+    /// fixture: the dylib crate, an `extern_crates` / `dev_deps` entry,
+    /// one of their dependencies, or a sysroot crate.
+    ///
+    /// The search environment lihaaf built is broken, so the fixture's
+    /// output — and every later fixture's — would describe that breakage
+    /// rather than the code under test. Dispatch stops at the first
+    /// occurrence; the output is never compared against a snapshot and
+    /// never blessed, so an environment failure cannot pass as `OK` or
+    /// be recorded by `--bless`.
+    CrateLoadFailed {
+        /// Name of the suite whose fixture failed.
+        suite: String,
+        /// Fixture path relative to the crate root.
+        fixture: String,
+        /// The rendered rustc diagnostics that identified the failure.
+        diagnostics: String,
+    },
 }
 
 impl Outcome {
@@ -218,6 +238,7 @@ impl Outcome {
             // both indicate the dylib/toolchain state changed mid-session and
             // CI scripts usually treat this as "rebuild cache and re-run."
             Self::FreshnessDrift { .. } => crate::exit::ExitCode::ToolchainDrift,
+            Self::CrateLoadFailed { .. } => crate::exit::ExitCode::CrateLoadFailed,
         }
     }
 }
@@ -266,6 +287,21 @@ impl fmt::Display for Outcome {
                 write!(
                     f,
                     "lihaaf: freshness invariant `{invariant}` drifted mid-session.\n  {detail}\nRe-run `cargo lihaaf` to rebuild against the current dylib + toolchain."
+                )
+            }
+            Self::CrateLoadFailed {
+                suite,
+                fixture,
+                diagnostics,
+            } => {
+                let indented = diagnostics
+                    .lines()
+                    .map(|l| format!("    {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                write!(
+                    f,
+                    "lihaaf: CRATE_LOAD_FAILED: rustc could not load a crate lihaaf supplies to fixtures (suite \"{suite}\", fixture {fixture}).\n  rustc reported:\n{indented}\nThis is a harness environment failure, not a fixture diagnostic: lihaaf stopped dispatching fixtures, and no snapshot was compared or written for this fixture.\nRe-run with `--verbose` to print the rustc invocation, including the argument file that lists the dependency search paths; `--no-cache` rebuilds the suite from scratch."
                 )
             }
         }
@@ -392,3 +428,38 @@ impl Error {
 /// `Result` alias used throughout the crate.
 #[allow(dead_code)] // exported convenience alias; callers spell `Result<_, Error>` directly.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crate_load_failure_names_the_fixture_and_quotes_rustc() {
+        let outcome = Outcome::CrateLoadFailed {
+            suite: "spatial".into(),
+            fixture: "tests/compile_fail/uses_consumer.rs".into(),
+            diagnostics: "error[E0463]: can't find crate for `consumer`\n  --> $DIR/x.rs:1:5\n"
+                .into(),
+        };
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::CrateLoadFailed);
+        let rendered = outcome.to_string();
+        assert!(
+            rendered.starts_with("lihaaf: CRATE_LOAD_FAILED: "),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("(suite \"spatial\", fixture tests/compile_fail/uses_consumer.rs)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "\n    error[E0463]: can't find crate for `consumer`\n      --> $DIR/x.rs:1:5\n"
+            ),
+            "diagnostics are quoted line by line: {rendered}"
+        );
+        assert!(
+            rendered.contains("no snapshot was compared or written"),
+            "{rendered}"
+        );
+    }
+}

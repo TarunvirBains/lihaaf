@@ -28,6 +28,7 @@
 //! parallel [`dispatch_pool`] uses `std::thread` with a bounded
 //! channel.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,9 +36,11 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
 use crate::config::Suite;
 use crate::discovery::{Fixture, FixtureKind};
-use crate::dylib::DependencyArtifacts;
+use crate::dylib::FixtureDependencies;
 use crate::freshness::{self, FreshnessFailure, FreshnessSnapshot};
 use crate::normalize::{self, NormalizationContext};
 use crate::snapshot;
@@ -51,15 +54,17 @@ pub struct WorkerContext {
     pub crate_root: PathBuf,
     /// Path to the lihaaf-managed dylib (the policy).
     pub managed_dylib: PathBuf,
-    /// Rust libraries reported by this suite's Cargo invocation.
-    pub dependencies: DependencyArtifacts,
+    /// The suite build's dependency graph as each fixture's rustc sees
+    /// it: the search-path argument file, the resolved `--extern`
+    /// entries, and the extra dynamic-loader directories.
+    pub dependencies: FixtureDependencies,
+    /// Crate names (rustc spelling) lihaaf supplies to every fixture:
+    /// the dylib crate plus `extern_crates` and `dev_deps`. rustc failing
+    /// to load one of these is an environment failure, never a fixture
+    /// diagnostic — see [`crate_load_failure_diagnostics`].
+    pub provided_crates: BTreeSet<String>,
     /// `dylib_crate` from the metadata.
     pub dylib_crate: String,
-    /// `extern_crates` from the metadata, sans `dylib_crate` (which is
-    /// linked separately via the managed dylib).
-    pub extra_extern_crates: Vec<String>,
-    /// `dev_deps` from the metadata.
-    pub dev_deps: Vec<String>,
     /// `features` from the metadata. Each becomes a `--cfg
     /// feature="<f>"` flag.
     pub features: Vec<String>,
@@ -98,7 +103,7 @@ pub struct WorkerContext {
 
 impl WorkerContext {
     /// Build a context from the validated suite + global dylib_crate +
-    /// dylib build output + session-startup state.
+    /// resolved suite dependencies + session-startup state.
     ///
     /// `dylib_crate` is owned by the top-level [`Config`] (one per
     /// session), not the suite — see `config::Config` rustdoc for why
@@ -106,7 +111,10 @@ impl WorkerContext {
     /// else (`features`, `extern_crates`, `edition`, `dev_deps`,
     /// timeout, memory ceiling, `allow_lints`, `extra_substitutions`,
     /// `strip_lines`, `strip_line_prefixes`) is per-suite and read
-    /// from `suite`.
+    /// from `suite`. `extern_crates` and `dev_deps` arrive already
+    /// resolved in `dependencies` (see
+    /// [`crate::dylib::DependencyArtifacts::fixture_dependencies`]); the
+    /// suite's raw lists only seed [`Self::provided_crates`].
     ///
     /// The three adopter-defined normalizer override fields
     /// (`extra_substitutions`, `strip_lines`, `strip_line_prefixes`)
@@ -121,7 +129,7 @@ impl WorkerContext {
     pub fn new(
         crate_root: PathBuf,
         managed_dylib: PathBuf,
-        dependencies: DependencyArtifacts,
+        dependencies: FixtureDependencies,
         dylib_crate: &str,
         suite: &Suite,
         bless: bool,
@@ -132,12 +140,11 @@ impl WorkerContext {
         sysroot: &Path,
         freshness_snapshot: FreshnessSnapshot,
     ) -> Self {
-        let extra_extern_crates = suite
-            .extern_crates
-            .iter()
-            .skip(1)
-            .cloned()
-            .collect::<Vec<_>>();
+        let provided_crates = std::iter::once(dylib_crate)
+            .chain(suite.extern_crates.iter().map(String::as_str))
+            .chain(suite.dev_deps.iter().map(String::as_str))
+            .map(|name| name.replace('-', "_"))
+            .collect();
         let norm_ctx = norm_ctx
             .with_extra_substitutions(suite.extra_substitutions.clone())
             .with_strip_lines(
@@ -159,9 +166,8 @@ impl WorkerContext {
             crate_root,
             managed_dylib,
             dependencies,
+            provided_crates,
             dylib_crate: dylib_crate.to_string(),
-            extra_extern_crates,
-            dev_deps: suite.dev_deps.clone(),
             features: suite.features.clone(),
             allow_lints: suite.allow_lints.clone(),
             edition: suite.edition.clone(),
@@ -188,11 +194,34 @@ impl WorkerContext {
 #[derive(Debug)]
 pub struct DispatchOutcome {
     /// Per-fixture results in deterministic (lexicographic) order.
-    /// Will be a partial set if `freshness_failure` is Some.
+    /// Will be a partial set if `freshness_failure` or
+    /// `crate_load_failure` is Some.
     pub results: Vec<FixtureResult>,
     /// `Some` if a per-dispatch the policy invariant drifted; `None` on a
     /// clean run.
     pub freshness_failure: Option<FreshnessFailure>,
+    /// `Some` if a fixture's rustc could not load a crate lihaaf supplies
+    /// (the first one observed); `None` on a clean run. Like a freshness
+    /// failure, it stops new dispatches: every later fixture would see the
+    /// same broken environment.
+    pub crate_load_failure: Option<CrateLoadFailure>,
+}
+
+/// A fixture whose rustc run could not load a crate lihaaf supplies to
+/// every fixture (the dylib crate, an `extern_crates` / `dev_deps` entry,
+/// one of their dependencies, or a sysroot crate).
+///
+/// This is an environment failure, not a fixture verdict: the rest of
+/// that rustc output describes the broken search environment instead of
+/// the code under test, so it is never compared against a snapshot and
+/// never blessed. [`crate::session::run`] reports it as
+/// [`crate::error::Outcome::CrateLoadFailed`].
+#[derive(Debug, Clone)]
+pub struct CrateLoadFailure {
+    /// Fixture path relative to the crate root, forward slashes.
+    pub fixture: String,
+    /// The rendered rustc diagnostics that identified the failure.
+    pub diagnostics: String,
 }
 
 /// Permit pool for the policy dynamic-parallelism rule.
@@ -343,15 +372,27 @@ pub fn dispatch_serial(
             return DispatchOutcome {
                 results,
                 freshness_failure: Some(failure),
+                crate_load_failure: None,
             };
         }
-        let outcome = run_one(fx, ctx);
-        progress(&outcome.result);
-        results.push(outcome.result);
+        match run_one(fx, ctx).completion {
+            RunCompletion::Finished(result) => {
+                progress(&result);
+                results.push(result);
+            }
+            RunCompletion::CrateLoadFailed(failure) => {
+                return DispatchOutcome {
+                    results,
+                    freshness_failure: None,
+                    crate_load_failure: Some(failure),
+                };
+            }
+        }
     }
     DispatchOutcome {
         results,
         freshness_failure: None,
+        crate_load_failure: None,
     }
 }
 
@@ -369,6 +410,10 @@ pub fn dispatch_serial(
 /// In-flight rustc invocations are NOT cancelled (their results are
 /// reported normally); the contract is "no NEW dispatches once the
 /// drift is detected."
+///
+/// A [`CrateLoadFailure`] stops dispatch the same way: the first one
+/// observed is recorded, the queue is drained, and in-flight fixtures
+/// finish normally.
 ///
 /// the policy dynamic-parallelism reduction: the pool is governed by an
 /// internal permit gate. On every harness-attributed OOM kill (the
@@ -393,6 +438,7 @@ pub fn dispatch_pool(
     let queue: Arc<Mutex<std::collections::VecDeque<Fixture>>> =
         Arc::new(Mutex::new(fixtures.iter().cloned().collect()));
     let freshness_failure: Arc<Mutex<Option<FreshnessFailure>>> = Arc::new(Mutex::new(None));
+    let crate_load_failure: Arc<Mutex<Option<CrateLoadFailure>>> = Arc::new(Mutex::new(None));
     let gate = Arc::new(ParallelismGate::new(parallelism));
     let ctx = Arc::new(ctx.clone());
     let mut handles = Vec::with_capacity(parallelism);
@@ -401,6 +447,7 @@ pub fn dispatch_pool(
         let c = Arc::clone(&ctx);
         let t = tx.clone();
         let ff = Arc::clone(&freshness_failure);
+        let clf = Arc::clone(&crate_load_failure);
         let g = Arc::clone(&gate);
         let h = thread::spawn(move || {
             loop {
@@ -415,7 +462,7 @@ pub fn dispatch_pool(
                 // the policy: re-check before pulling. If a peer worker
                 // already recorded a failure, exit promptly without
                 // pulling more work.
-                if ff.lock().unwrap().is_some() {
+                if ff.lock().unwrap().is_some() || clf.lock().unwrap().is_some() {
                     g.release();
                     break;
                 }
@@ -443,11 +490,28 @@ pub fn dispatch_pool(
                         if outcome.harness_oom_observed {
                             g.reduce();
                         }
-                        if t.send(outcome.result).is_err() {
-                            g.release();
-                            break;
+                        match outcome.completion {
+                            RunCompletion::Finished(result) => {
+                                if t.send(result).is_err() {
+                                    g.release();
+                                    break;
+                                }
+                                g.release();
+                            }
+                            RunCompletion::CrateLoadFailed(failure) => {
+                                let mut slot = clf.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(failure);
+                                }
+                                drop(slot);
+                                // Same drain as a freshness failure: no
+                                // fixture dispatched after this point
+                                // could run in a working environment.
+                                q.lock().unwrap().clear();
+                                g.release();
+                                break;
+                            }
                         }
-                        g.release();
                     }
                     None => {
                         g.release();
@@ -473,18 +537,20 @@ pub fn dispatch_pool(
         let _ = h.join();
     }
     results.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    let failure = freshness_failure.lock().unwrap().take();
+    let freshness_failure = freshness_failure.lock().unwrap().take();
+    let crate_load_failure = crate_load_failure.lock().unwrap().take();
     DispatchOutcome {
         results,
-        freshness_failure: failure,
+        freshness_failure,
+        crate_load_failure,
     }
 }
 
-/// Per-fixture run outcome — the published `FixtureResult` plus an
-/// internal `harness_oom_observed` flag the dispatch loop consumes to
-/// drive the policy dynamic-parallelism reduction.
+/// Per-fixture run outcome — what the run produced plus an internal
+/// `harness_oom_observed` flag the dispatch loop consumes to drive the
+/// policy dynamic-parallelism reduction.
 struct RunOneOutcome {
-    result: FixtureResult,
+    completion: RunCompletion,
     /// True iff the harness initiated an OOM kill on this fixture (on
     /// either the initial attempt or the serial retry). the policy
     /// requires parallelism to drop by 1 (floor: 1) on EVERY OOM-
@@ -495,6 +561,25 @@ struct RunOneOutcome {
     harness_oom_observed: bool,
 }
 
+/// What one fixture run produced.
+enum RunCompletion {
+    /// A verdict — the normal case.
+    Finished(FixtureResult),
+    /// rustc could not load a crate lihaaf supplies; there is no verdict
+    /// to report, and the dispatch loop stops.
+    CrateLoadFailed(CrateLoadFailure),
+}
+
+/// A finished rustc run, classified.
+#[derive(Debug)]
+enum Classified {
+    /// The fixture's verdict plus any non-fatal warning.
+    Verdict(Verdict, Option<FixtureWarning>),
+    /// rustc could not load a crate lihaaf supplies; carries the
+    /// rendered diagnostics that showed it.
+    CrateLoadFailed(String),
+}
+
 /// Run one fixture: spawn rustc, monitor RSS + timeout, capture
 /// stderr, classify, normalize, diff, optionally bless. Cleanup is
 /// unconditional (the policy) unless `keep_output` is set.
@@ -503,7 +588,7 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
     let workdir = ctx.session_temp.join(fixture_workdir_name(fx));
     if let Err(e) = std::fs::create_dir_all(&workdir) {
         return RunOneOutcome {
-            result: FixtureResult {
+            completion: RunCompletion::Finished(FixtureResult {
                 relative_path: fx.relative_path.clone(),
                 verdict: Verdict::WorkerCrashed {
                     cause: format!("could not create workdir: {e}"),
@@ -511,62 +596,50 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
                 cleanup_failure: None,
                 wall_ms: 0,
                 warning: None,
-            },
+            }),
             harness_oom_observed: false,
         };
     }
 
     // First attempt.
     let outcome = spawn_and_monitor(fx, ctx, &workdir, false);
-    let mut wall_ms = started.elapsed().as_millis() as u64;
-    let mut harness_oom_observed = false;
-    let (mut verdict, mut warning) = match outcome.kind {
-        MonitorKind::Exited { ok, stderr } => classify_exit(fx, ctx, ok, &stderr),
+    let (final_kind, harness_oom_observed) = match outcome.kind {
         MonitorKind::HarnessKilledMemory => {
-            // the policy first OOM. Mark the OOM observation BEFORE
-            // the retry so the dispatch loop reduces parallelism
-            // regardless of whether the retry succeeds, fails, or
+            // the policy first OOM. The OOM observation is reported
+            // regardless of how the retry ends, so the dispatch loop
+            // reduces parallelism whether the retry succeeds, fails, or
             // double-OOMs. The reduction is on the first OOM, not the
             // double-OOM case.
-            harness_oom_observed = true;
+            //
             // Per the policy, retry serially once before declaring
-            // MEMORY_EXHAUSTED.
+            // MEMORY_EXHAUSTED. The workdir reset is best-effort: a
+            // leftover file from the killed attempt cannot change the
+            // retry's verdict, and a missing workdir makes rustc's own
+            // output step fail loudly.
             let _ = std::fs::remove_dir_all(&workdir);
             let _ = std::fs::create_dir_all(&workdir);
-            let retry = spawn_and_monitor(fx, ctx, &workdir, true);
-            wall_ms = started.elapsed().as_millis() as u64;
-            match retry.kind {
-                MonitorKind::HarnessKilledMemory => (Verdict::MemoryExhausted, None),
-                MonitorKind::Exited { ok, stderr } => classify_exit(fx, ctx, ok, &stderr),
-                MonitorKind::Timeout => (Verdict::Timeout, None),
-                MonitorKind::ExternalKill { cause } => (Verdict::WorkerCrashed { cause }, None),
-            }
+            (spawn_and_monitor(fx, ctx, &workdir, true).kind, true)
         }
-        MonitorKind::Timeout => (Verdict::Timeout, None),
-        MonitorKind::ExternalKill { cause } => (Verdict::WorkerCrashed { cause }, None),
+        kind => (kind, false),
     };
+    let wall_ms = started.elapsed().as_millis() as u64;
 
-    // Bless path: a SnapshotDiff verdict with bless on causes
-    // overwrite and Blessed emission. The bless transition does not affect
-    // any LARGE_SNAPSHOT warning that may already be attached — the
-    // warning is about the input shape, not the verdict.
-    if ctx.bless {
-        if let Verdict::SnapshotDiff { .. } = &verdict
-            && let Some(actual) = compute_actual_normalized(fx, ctx)
-            && let Ok(p) = snapshot::write(&fx.path, &actual)
-        {
-            verdict = Verdict::Blessed { snapshot_path: p };
+    let (verdict, warning) = match classify_monitor(fx, ctx, final_kind) {
+        Classified::Verdict(verdict, warning) => bless_if_requested(fx, ctx, verdict, warning),
+        Classified::CrateLoadFailed(diagnostics) => {
+            // No verdict, no bless, no per-fixture cleanup record: the
+            // session ends with CRATE_LOAD_FAILED, and the session-temp
+            // directory holding this workdir is removed as the session
+            // unwinds, as on every other session-level failure.
+            return RunOneOutcome {
+                completion: RunCompletion::CrateLoadFailed(CrateLoadFailure {
+                    fixture: fx.relative_path.clone(),
+                    diagnostics,
+                }),
+                harness_oom_observed,
+            };
         }
-        if let Verdict::SnapshotMissing { actual } = &verdict
-            && let Ok(p) = snapshot::write(&fx.path, actual)
-        {
-            verdict = Verdict::Blessed { snapshot_path: p };
-            // SnapshotMissing carries no LARGE_SNAPSHOT signal — drop
-            // any incidental warning the prior path may have produced
-            // (in practice none is set on the SnapshotMissing branch).
-            warning = None;
-        }
-    }
+    };
 
     // Cleanup. Per the policy + cleanup-failure policy.
     let cleanup_failure = if ctx.keep_output {
@@ -582,24 +655,87 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
     };
 
     RunOneOutcome {
-        result: FixtureResult {
+        completion: RunCompletion::Finished(FixtureResult {
             relative_path: fx.relative_path.clone(),
             verdict,
             cleanup_failure,
             wall_ms,
             warning,
-        },
+        }),
         harness_oom_observed,
     }
 }
 
+/// Map a finished rustc spawn to a [`Classified`] result.
+///
+/// The crate-load check runs before [`classify_exit`] — and therefore
+/// before any snapshot comparison — so an environment failure can never
+/// be reported as `OK` because a snapshot happens to contain the same
+/// broken output, nor reach the bless path. `HarnessKilledMemory` here is
+/// the retry's second OOM (the first is handled by [`run_one`]).
+fn classify_monitor(fx: &Fixture, ctx: &WorkerContext, kind: MonitorKind) -> Classified {
+    match kind {
+        MonitorKind::Exited { ok, stderr } => {
+            if !ok
+                && let Ok(text) = std::str::from_utf8(&stderr)
+                && let Some(diagnostics) =
+                    crate_load_failure_diagnostics(text, &ctx.provided_crates)
+            {
+                return Classified::CrateLoadFailed(diagnostics);
+            }
+            let (verdict, warning) = classify_exit(fx, ctx, ok, &stderr);
+            Classified::Verdict(verdict, warning)
+        }
+        MonitorKind::HarnessKilledMemory => Classified::Verdict(Verdict::MemoryExhausted, None),
+        MonitorKind::Timeout => Classified::Verdict(Verdict::Timeout, None),
+        MonitorKind::ExternalKill { cause } => {
+            Classified::Verdict(Verdict::WorkerCrashed { cause }, None)
+        }
+    }
+}
+
+/// Bless path: with `--bless`, a `SnapshotDiff` or `SnapshotMissing`
+/// verdict overwrites the snapshot and becomes `Blessed`. The bless
+/// transition does not affect any LARGE_SNAPSHOT warning that may
+/// already be attached — the warning is about the input shape, not the
+/// verdict.
+fn bless_if_requested(
+    fx: &Fixture,
+    ctx: &WorkerContext,
+    mut verdict: Verdict,
+    mut warning: Option<FixtureWarning>,
+) -> (Verdict, Option<FixtureWarning>) {
+    if !ctx.bless {
+        return (verdict, warning);
+    }
+    if let Verdict::SnapshotDiff { .. } = &verdict
+        && let Some(actual) = compute_actual_normalized(fx, ctx)
+        && let Ok(p) = snapshot::write(&fx.path, &actual)
+    {
+        verdict = Verdict::Blessed { snapshot_path: p };
+    }
+    if let Verdict::SnapshotMissing { actual } = &verdict
+        && let Ok(p) = snapshot::write(&fx.path, actual)
+    {
+        verdict = Verdict::Blessed { snapshot_path: p };
+        // SnapshotMissing carries no LARGE_SNAPSHOT signal — drop
+        // any incidental warning the prior path may have produced
+        // (in practice none is set on the SnapshotMissing branch).
+        warning = None;
+    }
+    (verdict, warning)
+}
+
 /// Recompute the normalized stderr for the bless path. Returns `None`
 /// if rustc surprisingly succeeded between the first run and now (the
-/// adopter's source changed between runs) or if the rustc output
-/// failed UTF-8 validation — in either case the verdict is left alone
-/// rather than blessing whatever bytes happened to land.
+/// adopter's source changed between runs), if the rustc output failed
+/// UTF-8 validation, or if this second run could not load a crate
+/// lihaaf supplies — in each case the verdict is left alone rather than
+/// blessing whatever bytes happened to land.
 fn compute_actual_normalized(fx: &Fixture, ctx: &WorkerContext) -> Option<String> {
     let workdir = ctx.session_temp.join(fixture_workdir_name(fx));
+    // Best-effort: if the directory cannot be created, rustc fails to
+    // write its output and the run below returns no blessable stderr.
     let _ = std::fs::create_dir_all(&workdir);
     let outcome = spawn_and_monitor(fx, ctx, &workdir, false);
     if let MonitorKind::Exited { stderr, .. } = outcome.kind {
@@ -608,10 +744,119 @@ fn compute_actual_normalized(fx: &Fixture, ctx: &WorkerContext) -> Option<String
         // file with replacement characters that no rerun would ever
         // match — refuse to bless if the diagnostic stream is malformed.
         let s = std::str::from_utf8(&stderr).ok()?;
+        if crate_load_failure_diagnostics(s, &ctx.provided_crates).is_some() {
+            return None;
+        }
         Some(normalize_stderr(s, fx, ctx))
     } else {
         None
     }
+}
+
+/// rustc crate-locator errors other than E0463. Each describes a search
+/// environment rustc cannot load from — a stale, foreign, duplicated, or
+/// corrupt library — and fixture code cannot provoke one: lihaaf adds no
+/// search path that a fixture's own `extern crate` could reach (the
+/// `-L dependency=` paths are only searched for dependencies of loaded
+/// crates).
+const CRATE_LOADER_ERROR_CODES: &[&str] = &[
+    "E0460", // found a possibly newer version of a dependency's dependency
+    "E0461", // found a crate compiled for a different target
+    "E0462", // found a staticlib where an rlib or dylib was required
+    "E0464", // multiple candidates for one crate
+    "E0514", // found a crate compiled by an incompatible rustc
+    "E0519", // the fixture crate is indistinguishable from a dependency
+    "E0523", // two crates share a name and `-C metadata`
+    "E0786", // found invalid metadata files for a crate
+];
+
+/// Crates every fixture loads from the toolchain's sysroot. An E0463 for
+/// one of them means the toolchain installation is incomplete.
+const SYSROOT_CRATES: &[&str] = &["alloc", "core", "proc_macro", "std", "test"];
+
+/// The parts of one rustc `--error-format=json` diagnostic the crate-load
+/// check reads.
+#[derive(Debug, Deserialize)]
+struct RustcDiagnostic {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    code: Option<RustcDiagnosticCode>,
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    rendered: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RustcDiagnosticCode {
+    code: String,
+}
+
+/// Return the rendered rustc diagnostics showing that rustc could not
+/// load a crate lihaaf supplies to every fixture, or `None` when the
+/// run's errors are ordinary fixture diagnostics.
+///
+/// `provided` holds the crate names (rustc spelling) lihaaf passes to
+/// every fixture: the dylib crate plus `extern_crates` and `dev_deps`.
+/// An error-level diagnostic counts when it is:
+///
+/// - E0463 ("can't find crate") naming a provided or sysroot crate, or
+///   naming more than one crate — rustc's form for a missing transitive
+///   dependency ("... for `x` which `y` depends on"). rustc 1.100 also
+///   reports a missing transitive dependency of a provided crate as E0463
+///   for the provided crate itself;
+/// - any of [`CRATE_LOADER_ERROR_CODES`]; or
+/// - rustc's code-less `extern location for <crate> ...` error, meaning an
+///   `--extern` path lihaaf passed is missing or not a file.
+///
+/// An E0463 naming only a crate lihaaf does not supply stays an ordinary
+/// diagnostic: it is what a fixture's own `extern crate missing;`
+/// produces, and a compile_fail fixture may assert exactly that.
+fn crate_load_failure_diagnostics(
+    json_stderr: &str,
+    provided: &BTreeSet<String>,
+) -> Option<String> {
+    let mut rendered = String::new();
+    for line in json_stderr.lines() {
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(diagnostic) = serde_json::from_str::<RustcDiagnostic>(line) else {
+            continue;
+        };
+        if diagnostic.level != "error" || !is_crate_load_failure(&diagnostic, provided) {
+            continue;
+        }
+        match &diagnostic.rendered {
+            Some(text) => rendered.push_str(text),
+            None => rendered.push_str(&diagnostic.message),
+        }
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+    }
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+/// The per-diagnostic rule behind [`crate_load_failure_diagnostics`].
+fn is_crate_load_failure(diagnostic: &RustcDiagnostic, provided: &BTreeSet<String>) -> bool {
+    match diagnostic.code.as_ref().map(|code| code.code.as_str()) {
+        Some("E0463") => {
+            let named: Vec<&str> = backticked(&diagnostic.message).collect();
+            named.len() > 1
+                || named
+                    .iter()
+                    .any(|name| provided.contains(*name) || SYSROOT_CRATES.contains(name))
+        }
+        Some(code) => CRATE_LOADER_ERROR_CODES.contains(&code),
+        None => diagnostic.message.starts_with("extern location for "),
+    }
+}
+
+/// The backtick-quoted spans of a rustc message, in order.
+fn backticked(message: &str) -> impl Iterator<Item = &str> {
+    message.split('`').skip(1).step_by(2)
 }
 
 fn fixture_workdir_name(fx: &Fixture) -> String {
@@ -823,10 +1068,14 @@ enum MonitorKind {
 ///
 /// * **`LD_LIBRARY_PATH`** — the dylib is linked with `-C
 ///   prefer-dynamic`, so the loader needs the directory holding the
-///   managed dylib, Cargo library directories, and the sysroot's
-///   `rustlib/<host>/lib` (for `libstd-<hash>.so`). Pre-existing
-///   `LD_LIBRARY_PATH` entries are preserved at the back so the parent
-///   process's env is not lost.
+///   managed dylib, the directories of any dependencies built as Rust
+///   `dylib`s, and the sysroot's `rustlib/<host>/lib` (for
+///   `libstd-<hash>.so`). rlib and proc-macro directories are left out:
+///   rlibs are static archives and rustc opens proc macros by absolute
+///   path, and under Cargo's per-unit layout listing every library
+///   directory would grow the variable with the dependency graph.
+///   Pre-existing `LD_LIBRARY_PATH` entries are preserved at the back so
+///   the parent process's env is not lost.
 ///
 /// * **`CARGO_MANIFEST_DIR`** — proc macros that call
 ///   [`proc_macro_crate::crate_name`] read this at expansion time to
@@ -857,7 +1106,7 @@ fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
         .map(|s| std::env::split_paths(&s).collect::<Vec<_>>())
         .unwrap_or_default();
     ld_paths.insert(0, host_lib);
-    ld_paths.splice(0..0, ctx.dependencies.dirs.iter().cloned());
+    ld_paths.splice(0..0, ctx.dependencies.loader_dirs.iter().cloned());
     if let Some(parent) = ctx.managed_dylib.parent() {
         ld_paths.insert(0, parent.to_path_buf());
     }
@@ -891,20 +1140,24 @@ fn apply_allow_lints(cmd: &mut Command, lints: &[String]) {
     }
 }
 
-fn apply_dependency_args(cmd: &mut Command, ctx: &WorkerContext) {
-    for dir in &ctx.dependencies.dirs {
-        let mut path = OsString::from("dependency=");
-        path.push(dir);
-        cmd.arg("-L").arg(path);
+/// Append the suite build's dependency graph to a fixture's rustc
+/// command: the `@<file>` argument file carrying every
+/// `-L dependency=<dir>` search path, then one `--extern <name>=<path>`
+/// per resolved `extern_crates[1..]` / `dev_deps` entry.
+///
+/// Arguments are built as `OsString`s so non-UTF-8 extern paths reach
+/// rustc unchanged.
+fn apply_dependency_args(cmd: &mut Command, deps: &FixtureDependencies) {
+    if let Some(args_file) = &deps.search_path_args_file {
+        let mut arg = OsString::from("@");
+        arg.push(args_file);
+        cmd.arg(arg);
     }
-    for name in ctx.extra_extern_crates.iter().chain(&ctx.dev_deps) {
-        let name = name.replace('-', "_");
-        if let Some(path) = ctx.dependencies.by_name.get(&name) {
-            let mut arg = OsString::from(name);
-            arg.push("=");
-            arg.push(path);
-            cmd.arg("--extern").arg(arg);
-        }
+    for resolved in &deps.externs {
+        let mut arg = OsString::from(&resolved.name);
+        arg.push("=");
+        arg.push(&resolved.path);
+        cmd.arg("--extern").arg(arg);
     }
 }
 
@@ -934,7 +1187,7 @@ fn spawn_and_monitor(
             ctx.managed_dylib.display()
         ));
 
-    apply_dependency_args(&mut cmd, ctx);
+    apply_dependency_args(&mut cmd, &ctx.dependencies);
 
     // Features as `--cfg feature="<f>"`. Extracted helper so the
     // multi-suite regression guard (the `suite_demo` fixture and
@@ -1467,10 +1720,9 @@ plain text line
         WorkerContext {
             crate_root: PathBuf::from("/p"),
             managed_dylib: PathBuf::from("/p/target/lihaaf/lib.so"),
-            dependencies: DependencyArtifacts::default(),
+            dependencies: FixtureDependencies::default(),
+            provided_crates: BTreeSet::from(["consumer".to_string()]),
             dylib_crate: "consumer".into(),
-            extra_extern_crates: vec![],
-            dev_deps: vec![],
             features: vec![],
             allow_lints: vec![],
             edition: "2021".into(),
@@ -1775,7 +2027,7 @@ plain text line
         WorkerContext::new(
             PathBuf::from("/p"),
             PathBuf::from("/p/target/lihaaf/lib.so"),
-            DependencyArtifacts::default(),
+            FixtureDependencies::default(),
             "consumer",
             suite,
             false,
@@ -1851,6 +2103,332 @@ plain text line
         assert!(
             !out.contains("pub struct Vec"),
             "body source text must be gone; got: {out:?}"
+        );
+    }
+
+    // -- crate-load guard --
+
+    /// One error-level diagnostic in rustc's `--error-format=json` shape.
+    fn rustc_error(code: Option<&str>, message: &str) -> String {
+        let prefix = code.map_or_else(|| "error".to_string(), |c| format!("error[{c}]"));
+        serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": message,
+            "code": code.map(|c| serde_json::json!({"code": c, "explanation": null})),
+            "level": "error",
+            "spans": [],
+            "children": [],
+            "rendered": format!("{prefix}: {message}\n"),
+        })
+        .to_string()
+    }
+
+    fn provided(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn crate_load_guard_flags_supplied_transitive_and_sysroot_crates() {
+        let supplied = provided(&["consumer", "serde"]);
+        let flagged = [
+            // rustc 1.100 reports a missing transitive dependency of a
+            // supplied crate as E0463 for the supplied crate itself.
+            rustc_error(Some("E0463"), "can't find crate for `consumer`"),
+            rustc_error(Some("E0463"), "can't find crate for `serde`"),
+            rustc_error(
+                Some("E0463"),
+                "can't find crate for `leaf` which `consumer` depends on",
+            ),
+            rustc_error(Some("E0463"), "can't find crate for `std`"),
+            rustc_error(
+                Some("E0514"),
+                "found crate `consumer` compiled by an incompatible version of rustc",
+            ),
+            rustc_error(
+                Some("E0464"),
+                "multiple candidates for `rlib` dependency `leaf` found",
+            ),
+            rustc_error(
+                Some("E0786"),
+                "found invalid metadata files for crate `consumer`",
+            ),
+            rustc_error(
+                None,
+                "extern location for serde does not exist: /gone/libserde.rlib",
+            ),
+        ];
+        for line in flagged {
+            assert!(
+                crate_load_failure_diagnostics(&line, &supplied).is_some(),
+                "must be an environment failure: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn crate_load_guard_leaves_fixture_diagnostics_alone() {
+        let supplied = provided(&["consumer", "serde"]);
+        let mut warning_e0463 = rustc_error(Some("E0463"), "can't find crate for `consumer`");
+        warning_e0463 = warning_e0463.replace("\"level\":\"error\"", "\"level\":\"warning\"");
+        let ordinary = [
+            // A fixture's own `extern crate missing;` is a legitimate
+            // compile_fail expectation.
+            rustc_error(Some("E0463"), "can't find crate for `not_a_real_crate`"),
+            rustc_error(
+                Some("E0433"),
+                "failed to resolve: use of unresolved module or unlinked crate `foo`",
+            ),
+            rustc_error(Some("E0308"), "mismatched types"),
+            rustc_error(None, "aborting due to 1 previous error"),
+            warning_e0463,
+            "plain text rustc sometimes interleaves".to_string(),
+            "{not json".to_string(),
+        ];
+        for line in ordinary {
+            assert!(
+                crate_load_failure_diagnostics(&line, &supplied).is_none(),
+                "must stay an ordinary diagnostic: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn crate_load_guard_keeps_only_the_offending_rendered_text() {
+        let supplied = provided(&["consumer"]);
+        let stderr = [
+            rustc_error(Some("E0463"), "can't find crate for `consumer`"),
+            rustc_error(Some("E0308"), "mismatched types"),
+            rustc_error(
+                Some("E0786"),
+                "found invalid metadata files for crate `consumer`",
+            ),
+            rustc_error(None, "aborting due to 3 previous errors"),
+        ]
+        .join("\n");
+        let rendered = crate_load_failure_diagnostics(&stderr, &supplied).unwrap();
+        assert_eq!(
+            rendered,
+            "error[E0463]: can't find crate for `consumer`\n\
+             error[E0786]: found invalid metadata files for crate `consumer`\n"
+        );
+    }
+
+    #[test]
+    fn crate_load_failure_wins_over_a_snapshot_that_recorded_it() {
+        // The false-green this guard exists for: a compile_fail snapshot
+        // blessed while the environment was broken matches the broken
+        // output byte for byte, so snapshot comparison alone says OK.
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = unit_test_ctx();
+        let fx = Fixture {
+            path: tmp.path().join("compile_fail/uses_consumer.rs"),
+            relative_path: "tests/compile_fail/uses_consumer.rs".into(),
+            stem: "uses_consumer".into(),
+            kind: FixtureKind::CompileFail,
+        };
+        std::fs::create_dir_all(fx.path.parent().unwrap()).unwrap();
+        let stderr = [
+            rustc_error(Some("E0463"), "can't find crate for `consumer`"),
+            rustc_error(None, "aborting due to 1 previous error"),
+        ]
+        .join("\n");
+        snapshot::write(&fx.path, &normalize_stderr(&stderr, &fx, &ctx)).unwrap();
+
+        let (verdict, _) = classify_exit(&fx, &ctx, false, stderr.as_bytes());
+        assert!(
+            matches!(verdict, Verdict::Ok),
+            "precondition: the poisoned snapshot matches, got {verdict:?}"
+        );
+        let kind = MonitorKind::Exited {
+            ok: false,
+            stderr: stderr.clone().into_bytes(),
+        };
+        match classify_monitor(&fx, &ctx, kind) {
+            Classified::CrateLoadFailed(diagnostics) => {
+                assert!(diagnostics.contains("E0463"), "{diagnostics}")
+            }
+            other => panic!("expected CrateLoadFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ordinary_failures_still_reach_snapshot_comparison() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = unit_test_ctx();
+        let fx = Fixture {
+            path: tmp.path().join("bad_attr.rs"),
+            relative_path: "tests/compile_fail/bad_attr.rs".into(),
+            stem: "bad_attr".into(),
+            kind: FixtureKind::CompileFail,
+        };
+        let kind = MonitorKind::Exited {
+            ok: false,
+            stderr: rustc_error(Some("E0463"), "can't find crate for `not_a_real_crate`")
+                .into_bytes(),
+        };
+        match classify_monitor(&fx, &ctx, kind) {
+            Classified::Verdict(Verdict::SnapshotMissing { actual }, _) => {
+                assert!(actual.contains("not_a_real_crate"), "{actual}")
+            }
+            other => panic!("expected SnapshotMissing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn successful_runs_are_never_crate_load_failures() {
+        let ctx = unit_test_ctx();
+        let fx = Fixture {
+            path: PathBuf::from("/p/tests/compile_pass/ok.rs"),
+            relative_path: "tests/compile_pass/ok.rs".into(),
+            stem: "ok".into(),
+            kind: FixtureKind::CompilePass,
+        };
+        let kind = MonitorKind::Exited {
+            ok: true,
+            stderr: rustc_error(Some("E0463"), "can't find crate for `consumer`").into_bytes(),
+        };
+        assert!(matches!(
+            classify_monitor(&fx, &ctx, kind),
+            Classified::Verdict(Verdict::Ok, None)
+        ));
+    }
+
+    /// End to end through the real rustc: a managed dylib rustc cannot
+    /// load stops dispatch with a crate-load failure, even under
+    /// `--bless`, and neither rewrites an existing snapshot nor creates a
+    /// missing one.
+    #[test]
+    fn dispatch_stops_on_crate_load_failure_and_never_blesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A file with the platform's dylib name that is not a dylib:
+        // rustc accepts the name, then rejects the metadata (E0786).
+        let managed = tmp.path().join(format!(
+            "lihaaf/libconsumer-current-0.{}",
+            crate::dylib::dylib_extensions()[0]
+        ));
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"not a dylib").unwrap();
+        let toolchain = crate::toolchain::capture().unwrap();
+        let session_temp = tmp.path().join("session");
+        std::fs::create_dir_all(&session_temp).unwrap();
+
+        let mut ctx = unit_test_ctx();
+        ctx.crate_root = tmp.path().to_path_buf();
+        ctx.managed_dylib = managed.clone();
+        ctx.session_temp = session_temp;
+        ctx.sysroot_lib_dir = toolchain.sysroot.join("lib");
+        ctx.bless = true;
+        ctx.freshness_snapshot = FreshnessSnapshot {
+            managed_dylib_path: managed.clone(),
+            original_mtime_unix_secs: crate::dylib::mtime_unix_secs(&managed).unwrap(),
+            original_sha256: crate::util::sha256_file(&managed).unwrap(),
+            original_toolchain: toolchain,
+        };
+
+        let fixture_dir = tmp.path().join("tests/compile_fail");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let fixture = |stem: &str| {
+            let path = fixture_dir.join(format!("{stem}.rs"));
+            std::fs::write(&path, "use consumer::Thing;\nfn main() {}\n").unwrap();
+            Fixture {
+                path,
+                relative_path: format!("tests/compile_fail/{stem}.rs"),
+                stem: stem.into(),
+                kind: FixtureKind::CompileFail,
+            }
+        };
+        let with_snapshot = fixture("a_with_snapshot");
+        let snapshot_path = snapshot::snapshot_path(&with_snapshot.path);
+        std::fs::write(&snapshot_path, "error[E0786]: recorded while broken\n").unwrap();
+        let without_snapshot = fixture("b_without_snapshot");
+
+        for fixtures in [vec![with_snapshot.clone()], vec![without_snapshot.clone()]] {
+            let outcome = dispatch_serial(&fixtures, &ctx, |r| panic!("unexpected verdict {r:?}"));
+            assert!(outcome.results.is_empty());
+            assert!(outcome.freshness_failure.is_none());
+            let failure = outcome.crate_load_failure.expect("crate-load failure");
+            assert_eq!(failure.fixture, fixtures[0].relative_path);
+            assert!(
+                failure.diagnostics.contains("E0786"),
+                "{}",
+                failure.diagnostics
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&snapshot_path).unwrap(),
+            "error[E0786]: recorded while broken\n"
+        );
+        assert!(!snapshot::snapshot_path(&without_snapshot.path).exists());
+
+        // The parallel pool stops the same way and drains the queue.
+        let outcome = dispatch_pool(&[with_snapshot, without_snapshot], &ctx, 2, |_| {});
+        assert!(outcome.results.is_empty());
+        assert!(outcome.crate_load_failure.is_some());
+    }
+
+    #[test]
+    fn dependency_args_use_the_argument_file_and_resolved_externs() {
+        let deps = FixtureDependencies {
+            search_path_args_file: Some(PathBuf::from("/t/lihaaf/rustc-dependency-paths.args")),
+            externs: vec![crate::dylib::ResolvedExtern {
+                name: "leaf".into(),
+                path: PathBuf::from("/t/build/leaf/1/out/libleaf-1.rlib"),
+            }],
+            loader_dirs: vec![],
+        };
+        let mut cmd = Command::new("rustc");
+        apply_dependency_args(&mut cmd, &deps);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "@/t/lihaaf/rustc-dependency-paths.args",
+                "--extern",
+                "leaf=/t/build/leaf/1/out/libleaf-1.rlib",
+            ]
+        );
+
+        let mut empty = Command::new("rustc");
+        apply_dependency_args(&mut empty, &FixtureDependencies::default());
+        assert_eq!(empty.get_args().count(), 0);
+    }
+
+    #[test]
+    fn loader_path_holds_rust_dylib_dirs_ahead_of_the_sysroot() {
+        let mut ctx = unit_test_ctx();
+        ctx.dependencies.loader_dirs = vec![PathBuf::from("/t/build/shared/1/out")];
+        let mut cmd = Command::new("rustc");
+        apply_rustc_env(&mut cmd, &ctx);
+        let value = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "LD_LIBRARY_PATH").then_some(v))
+            .flatten()
+            .expect("LD_LIBRARY_PATH is set");
+        let entries: Vec<PathBuf> = std::env::split_paths(value).collect();
+        assert_eq!(
+            entries[..3],
+            [
+                PathBuf::from("/p/target/lihaaf"),
+                PathBuf::from("/t/build/shared/1/out"),
+                PathBuf::from("/r/lib/rustlib")
+                    .join(host_triple_or_default())
+                    .join("lib"),
+            ]
+        );
+    }
+
+    #[test]
+    fn provided_crates_cover_dylib_extern_crates_and_dev_deps() {
+        let mut suite = plumbing_suite(false);
+        suite.extern_crates = vec!["consumer".into(), "consumer-macros".into()];
+        suite.dev_deps = vec!["serde_json".into()];
+        let ctx = worker_ctx_for_suite(&suite);
+        assert_eq!(
+            ctx.provided_crates,
+            provided(&["consumer", "consumer_macros", "serde_json"])
         );
     }
 }

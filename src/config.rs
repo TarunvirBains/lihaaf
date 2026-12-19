@@ -157,9 +157,12 @@ pub struct Suite {
     pub edition: String,
 
     /// Extra crates beyond `extern_crates` that fixtures import directly
-    /// (e.g., serde, serde_json). Resolved via the suite's deps dir and
-    /// forwarded as `--extern` flags. Inherits from the default suite if
-    /// omitted on a named suite.
+    /// (e.g., serde, serde_json). Each entry is resolved to a library in
+    /// the dependency graph Cargo reports for the suite build and
+    /// forwarded as an `--extern` flag; an entry the graph does not
+    /// contain stops the session with `CONFIG_INVALID` instead of
+    /// leaving fixtures to fail on an unresolved crate. Inherits from the
+    /// default suite if omitted on a named suite.
     pub dev_deps: Vec<String>,
 
     /// Optional suite-level build targets that ask lihaaf to prebuild

@@ -46,13 +46,19 @@ pub enum ExitCode {
     DylibNotFound = 66,
     /// rustc release drifted between dylib build and fixture dispatch.
     ToolchainDrift = 67,
+    /// A fixture's rustc could not load a crate lihaaf supplies (the
+    /// dylib crate, an `extern_crates` / `dev_deps` entry, one of their
+    /// dependencies, or a sysroot crate). The fixture environment is
+    /// broken, so dispatch stopped and nothing was compared or blessed.
+    CrateLoadFailed = 68,
 }
 
 impl ExitCode {
     /// Take the maximum (most severe) of two exit codes.
     ///
     /// The ordering is the explicit numeric ordering: `1 < 2 < 3 < 4 <
-    /// 5 < 6 < 7 < 8 < 64 < 65 < 66 < 67`. `Ok` (`0`) is the identity.
+    /// 5 < 6 < 7 < 8 < 64 < 65 < 66 < 67 < 68`. `Ok` (`0`) is the
+    /// identity.
     pub fn merge(self, other: ExitCode) -> ExitCode {
         if (self as u8) >= (other as u8) {
             self
@@ -79,6 +85,7 @@ impl ExitCode {
             Self::DylibBuildFailed => "DYLIB_BUILD_FAILED",
             Self::DylibNotFound => "DYLIB_NOT_FOUND",
             Self::ToolchainDrift => "TOOLCHAIN_DRIFT",
+            Self::CrateLoadFailed => "CRATE_LOAD_FAILED",
         }
     }
 }
@@ -104,6 +111,8 @@ mod tests {
         assert_eq!(ExitCode::DylibBuildFailed as u8, 65);
         assert_eq!(ExitCode::DylibNotFound as u8, 66);
         assert_eq!(ExitCode::ToolchainDrift as u8, 67);
+        assert_eq!(ExitCode::CrateLoadFailed as u8, 68);
+        assert_eq!(ExitCode::CrateLoadFailed.name(), "CRATE_LOAD_FAILED");
     }
 
     #[test]
