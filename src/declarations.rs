@@ -298,7 +298,9 @@ impl PackageDeclarations {
     /// feature enables the features it lists, `dep:<key>` and
     /// `<key>/<feature>` enable the dependency (`<key>?/<feature>` does
     /// not), and so does the implicit feature named `<key>` unless some
-    /// feature uses the `dep:` syntax for it.
+    /// feature uses the `dep:` syntax for it. `features` are what lihaaf
+    /// passes as `--features`, read the same way: a feature name, or
+    /// `<key>/<feature>`, which also enables the dependency.
     pub(crate) fn features_reach(&self, features: &[String], key: &str) -> bool {
         let explicit = format!("dep:{key}");
         let implicit = !self
@@ -306,11 +308,13 @@ impl PackageDeclarations {
             .values()
             .flatten()
             .any(|item| item == &explicit);
-        let mut pending: Vec<&str> = features
+        let mut pending: Vec<&str> = vec!["default"];
+        if features
             .iter()
-            .map(String::as_str)
-            .chain(std::iter::once("default"))
-            .collect();
+            .any(|feature| enables_dependency(feature, key, &explicit, &mut pending))
+        {
+            return true;
+        }
         let mut seen = std::collections::BTreeSet::new();
         while let Some(feature) = pending.pop() {
             if !seen.insert(feature) {
@@ -319,19 +323,42 @@ impl PackageDeclarations {
             if implicit && feature == key {
                 return true;
             }
-            for item in self.features.get(feature).into_iter().flatten() {
-                if item == &explicit {
-                    return true;
-                }
-                match item.split_once('/') {
-                    Some((dependency, _)) if dependency == key => return true,
-                    Some(_) => {}
-                    None if !item.starts_with("dep:") => pending.push(item),
-                    None => {}
-                }
+            if self
+                .features
+                .get(feature)
+                .into_iter()
+                .flatten()
+                .any(|item| enables_dependency(item, key, &explicit, &mut pending))
+            {
+                return true;
             }
         }
         false
+    }
+}
+
+/// Whether `item` — a feature-table entry or a `--features` value —
+/// enables the dependency `key` by itself (`dep:<key>`, `<key>/<feature>`).
+/// A plain feature name is queued on `pending` for the caller to follow;
+/// `<other>/<feature>`, `<key>?/<feature>`, and `dep:<other>` enable
+/// nothing here.
+fn enables_dependency<'a>(
+    item: &'a str,
+    key: &str,
+    explicit: &str,
+    pending: &mut Vec<&'a str>,
+) -> bool {
+    if item == explicit {
+        return true;
+    }
+    match item.split_once('/') {
+        Some((dependency, _)) => dependency == key,
+        None => {
+            if !item.starts_with("dep:") {
+                pending.push(item);
+            }
+            false
+        }
     }
 }
 
@@ -797,6 +824,16 @@ mod tests {
             .features
             .insert("default".into(), vec!["full".into()]);
         assert!(defaulted.features_reach(&[], "extra"), "`default` is on");
+        // The suite's own features are `--features` values: a
+        // `<key>/<feature>` there enables the dependency as well, a weak
+        // one does not, and another dependency's feature is not `key`'s.
+        assert!(
+            reach(&["extra/std"], "extra"),
+            "`--features extra/std` enables `extra`"
+        );
+        assert!(!reach(&["extra?/std"], "extra"));
+        assert!(!reach(&["other/std"], "extra"));
+        assert!(reach(&["weak", "extra/std"], "extra"));
     }
 
     #[test]

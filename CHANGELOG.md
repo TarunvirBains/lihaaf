@@ -406,8 +406,10 @@ existing setup.
   Errors for `extern_crates`, named-suite `fixture_dirs`, a
   `build_targets` suite without `dev_deps`, and fixture directories now
   carry a `Fix:` line. Dependency advice follows what keeps a crate out of
-  the build: an optional dependency the suite's features do turn on is
-  explained as declared for another platform, one that needs a feature and
+  the build: an optional dependency the suite's features do turn on
+  (through the feature table, or a `<dependency>/<feature>` entry in the
+  suite's own `features`, as Cargo reads `--features`) is explained as
+  declared for another platform, one that needs a feature and
   a platform names both, and a library built only as `cdylib` /
   `staticlib` is named as such. Advice that moves or removes a staged
   suite's only `dev_deps` entry also says to drop `build_targets`; advice
