@@ -283,6 +283,10 @@ existing setup.
   `-L dependency=` argument, where 0.2 showed Cargo's `deps` directory.
   `--no-cache` removes these directories too; its `--help` text and its
   progress line now name everything it removes.
+- **The specification is `docs/spec/lihaaf.md`.** It was
+  `docs/spec/lihaaf-v0.2.md`. Configuration diagnostics, `--help`, and the
+  docs cite the new path. The specification now describes behavior without
+  release labels; this changelog records which release changed what.
 
 ## [0.2.0] — 2026-06-17
 
