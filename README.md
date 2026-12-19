@@ -17,7 +17,7 @@ crate as a dynamic library once per session, then dispatches each fixture to
 fixture suites this usually means seconds instead of minutes, because fixtures
 share that one build.
 
-There's a short companion document in [`docs/spec/lihaaf-v0.2.md`](docs/spec/lihaaf-v0.2.md).
+There's a short companion document in [`docs/spec/lihaaf.md`](docs/spec/lihaaf.md).
 Most of the code aims to stay readable first, not process-centric.
 
 ## lihaaf vs trybuild
@@ -313,7 +313,7 @@ Constraints (validated at config parse time):
   `per_fixture_memory_mb`, `allow_lints`) inherit from the top-level
   table when omitted on a named suite.
 
-See `docs/spec/lihaaf-v0.2.md` §3.6 for the full design.
+See `docs/spec/lihaaf.md` §3.6 for the full design.
 
 The spec companion documents every flag's behavior.
 

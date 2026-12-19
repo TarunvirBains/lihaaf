@@ -441,7 +441,7 @@ PR #68) with disjoint path-shape and banner-shape allowlists.
   Validation order across both paths now matches: `from` presence →
   `to` presence → `from` shape → newline-in-`to`.
 
-- **Spec amendments** to `docs/spec/lihaaf-v0.1.md`: §3.2 (schema), §3.4
+- **Spec amendments** to `docs/spec/lihaaf.md`: §3.2 (schema), §3.4
   (validation rules), §3.6 (per-suite inheritance non-list), §6.2
   (adopter extras bullet), §6.5 (determinism tuple), and new §6.6
   (~120 lines covering adopter-facing predicate contracts, per-suite
@@ -486,7 +486,7 @@ patch rejection.
 
 - Compat-mode `--package <pkg>` / `-p <pkg>` flag for workspace-member entry (PR #61). When `--compat-root` points at a workspace root, `--package` resolves the upstream manifest to the named workspace member. The workspace's `[workspace.*]`, ALL `[patch.<registry>]` subtables (crates-io and alt registries), `[replace]`, and `[profile.*]` tables are carried down into the staged overlay so the member's `{ workspace = true }` references and patch resolution match baseline cargo's behavior. Closes #53. Also includes: 12-site resolver path normalization, workspace-root non-table `[patch.<registry>]` hard rejection at 8 sites, multi-registry carry-down for all `[patch.<registry>]` subtables, and non-table member-local patch rejection for all registries.
 
-  See `docs/compatibility-plan.md` §3.2.3 ("Workspace-member entry via `--package`") and `docs/spec/lihaaf-v0.1.md` §8.2 for the adopter-facing surface. v0.1.0 scope is virtual workspaces only (workspace root declares `[workspace]` without `[package]`); the package+workspace shape is presently not supported and is rejected with a directed REJECT diagnostic.
+  See `docs/compatibility-plan.md` §3.2.3 ("Workspace-member entry via `--package`") and `docs/spec/lihaaf.md` §8.2 for the adopter-facing surface. v0.1.0 scope is virtual workspaces only (workspace root declares `[workspace]` without `[package]`); the package+workspace shape is presently not supported and is rejected with a directed REJECT diagnostic.
 
 ## [0.1.0-beta.8] — 2026-05-18
 
@@ -1200,7 +1200,7 @@ should subprocess-spawn `cargo lihaaf` rather than depend on
 `lihaaf::*` paths from Rust.
 
 ### Added
-- Initial v0.1 implementation per `docs/spec/lihaaf-v0.1.md`:
+- Initial v0.1 implementation per `docs/spec/lihaaf.md`:
   cargo subcommand `cargo-lihaaf`, session-startup dylib build via
   `cargo rustc --crate-type=dylib --message-format=json-render-diagnostics`,
   per-fixture rustc dispatch with `--extern` linking, hand-rolled
@@ -1209,7 +1209,7 @@ should subprocess-spawn `cargo lihaaf` rather than depend on
   sampling), snapshot bless mode, `[package.metadata.lihaaf]` config
   parsing, fixture discovery with `compile_fail_marker` directory
   classification, full rustdoc on every public item.
-- The full v0.1 specification at `docs/spec/lihaaf-v0.1.md`. The
+- The full v0.1 specification at `docs/spec/lihaaf.md`. The
   underlying mechanism (inventory propagation across the dylib
   boundary) was validated end-to-end in a research spike before any
   v0.1 code was written; outcome `GO_NATIVE`. The spec's §13 appendix
