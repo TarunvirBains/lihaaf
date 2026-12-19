@@ -297,6 +297,103 @@ fixture_dirs = ["fixtures/compile_pass"]
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
 }
 
+/// A staged dev-dependency that depends on the dylib crate makes rustc
+/// load the dylib crate as a dependency of that library, not through its
+/// `--extern`. Every copy rustc can find must be lihaaf's: the managed
+/// dylib in the fixture dependency directory, never Cargo's own build
+/// output. The fixture that names only the helper exercises that path.
+#[test]
+fn fixtures_load_only_lihaafs_copies_of_the_dylib_and_its_dependencies() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+helper = { path = "helper" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["helper"]
+build_targets = ["tests"]
+fixture_dirs = ["staged"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "helper/Cargo.toml",
+        "[package]\nname = 'helper'\nversion = '0.0.0'\nedition = '2021'\n\n\
+         [dependencies]\nconsumer = { path = '..' }\n",
+    );
+    write(
+        root,
+        "helper/src/lib.rs",
+        "pub fn make() -> consumer::Marker { consumer::Marker }",
+    );
+    write(
+        root,
+        "staged/helper_only.rs",
+        "fn main() { let _m = helper::make(); }",
+    );
+    write(
+        root,
+        "staged/uses_both.rs",
+        "fn main() { let _m: consumer::Marker = helper::make(); }",
+    );
+
+    let output = run_lihaaf(root, &["--verbose", "-j", "1"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+
+    let dependency_dir = root.join("target/lihaaf/deps");
+    let invocations: Vec<&str> = stderr
+        .lines()
+        .skip_while(|line| !line.contains("rustc invocation"))
+        .filter(|line| line.contains("\"rustc\""))
+        .collect();
+    assert_eq!(invocations.len(), 2, "{stderr}");
+    for invocation in invocations {
+        assert!(
+            invocation.contains(&format!("dependency={}", dependency_dir.display())),
+            "{invocation}"
+        );
+        assert_eq!(
+            invocation.matches("dependency=").count(),
+            1,
+            "the dependency directory is the only search path: {invocation}"
+        );
+        assert!(
+            !invocation.contains("lihaaf-build"),
+            "no Cargo build directory may reach a fixture: {invocation}"
+        );
+    }
+    let managed = dependency_dir.join(format!("libconsumer.{}", dylib_extension()));
+    assert!(managed.is_file(), "{}", managed.display());
+}
+
+/// The platform dynamic-library extension.
+fn dylib_extension() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "dylib"
+    } else if cfg!(windows) {
+        "dll"
+    } else {
+        "so"
+    }
+}
+
 /// A `dev_deps` entry the build graph does not contain stops the session
 /// with CONFIG_INVALID before any fixture runs, instead of handing
 /// fixtures a crate-resolution error to compare or bless.

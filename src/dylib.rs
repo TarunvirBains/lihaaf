@@ -34,6 +34,16 @@
 //!   is acceptable; the v0.2 reflink optimization is
 //!   anchored deferral.
 //!
+//! - **Fixture dependency directory**: fixtures never see Cargo's own
+//!   directories. Each suite gets one lihaaf-owned directory,
+//!   `target/lihaaf/deps[-<suite>]`, holding the managed dylib copy and
+//!   a hard link (or, where the filesystem cannot link, a copy) of every
+//!   other library a fixture may load. It is the only `-L dependency=`
+//!   search path, so a library that depends on the dylib crate resolves
+//!   to the managed copy too — Cargo's directories, which hold its own
+//!   copies of the dylib crate, are never searched. See
+//!   [`DependencyArtifacts::fixture_dependencies`].
+//!
 //! - **Dedicated `CARGO_TARGET_DIR`** (spike note): `RUSTFLAGS=
 //!   "-C prefer-dynamic"` is part of cargo's fingerprint hash, so
 //!   alternating between a normal `cargo build` and the lihaaf dylib
@@ -184,16 +194,6 @@ impl LayoutRoots {
 /// [`Self::fixture_dependencies`].
 #[derive(Debug, Clone, Default)]
 pub struct DependencyArtifacts {
-    /// Every directory holding a library from the graph, plus the
-    /// primary dylib's directory. Each becomes a `-L dependency=<dir>`
-    /// search path: that is how rustc locates the transitive
-    /// dependencies of the crates lihaaf passes explicitly.
-    search_dirs: BTreeSet<PathBuf>,
-    /// Directories of dependencies built as Rust `dylib`s. Only these
-    /// (plus the managed dylib and the sysroot) need to be visible to the
-    /// dynamic linker: rlibs are static archives, and rustc opens
-    /// proc-macro libraries by absolute path.
-    loader_dirs: BTreeSet<PathBuf>,
     /// One entry per linkable library unit, in Cargo's message order.
     libraries: Vec<LibraryArtifact>,
     /// Library files Cargo reported that lihaaf refused to use.
@@ -219,6 +219,10 @@ struct LibraryArtifact {
     /// The file `--extern` points at: the unit's `.rlib` when it has
     /// one, otherwise its proc-macro or Rust dylib file.
     path: PathBuf,
+    /// The unit's Rust dynamic library (proc macro or `dylib` crate
+    /// type), when it has one. A unit with both `rlib` and `dylib` crate
+    /// types has both files.
+    dynamic: Option<PathBuf>,
 }
 
 impl LibraryArtifact {
@@ -228,6 +232,28 @@ impl LibraryArtifact {
     /// dependency the dylib does not link.
     fn usable_by_fixtures(&self) -> bool {
         self.is_proc_macro || self.side == Side::Target
+    }
+
+    /// The files of this unit a fixture's rustc may load, through an
+    /// `--extern` or as a dependency of another library: everything of a
+    /// target-side unit, and the dynamic library of a host-side unit —
+    /// a proc macro, which rustc opens itself, or a Rust `dylib` a proc
+    /// macro needs when the dynamic loader opens it. A host-side rlib is
+    /// only ever linked into a proc macro or build script, never into a
+    /// fixture.
+    fn fixture_files(&self) -> Vec<&Path> {
+        match self.side {
+            Side::Target => {
+                let mut files = vec![self.path.as_path()];
+                if let Some(dynamic) = &self.dynamic
+                    && dynamic != &self.path
+                {
+                    files.push(dynamic);
+                }
+                files
+            }
+            Side::Host => self.dynamic.iter().map(PathBuf::as_path).collect(),
+        }
     }
 
     /// `(name, version)` from the package id, when it parses.
@@ -275,21 +301,18 @@ pub struct ResolvedExtern {
 /// besides the managed dylib itself.
 #[derive(Debug, Clone, Default)]
 pub struct FixtureDependencies {
-    /// rustc argument file (passed as `@<path>`) holding one
-    /// `-L dependency=<dir>` pair per library directory of the build
-    /// graph. An argument file keeps the command line short however large
-    /// the graph is: under Cargo's per-unit layout the directory count
-    /// grows with the graph, and Windows caps a command line at 32,767
-    /// characters. `None` when the build reported no library directories.
-    pub search_path_args_file: Option<PathBuf>,
+    /// The suite's fixture dependency directory: the only
+    /// `-L dependency=<dir>` search path, and the first entry of the
+    /// dynamic loader's search path. It holds the managed dylib and a
+    /// link to every library a fixture may load (see
+    /// [`DependencyArtifacts::fixture_dependencies`]). `None` only for
+    /// contexts built without a suite build.
+    pub dependency_dir: Option<PathBuf>,
     /// One entry per `extern_crates[1..]` / `dev_deps` crate, in
     /// configuration order, without duplicates or the dylib crate (which
-    /// always resolves to the managed dylib).
+    /// always resolves to the managed dylib). Paths point into
+    /// [`Self::dependency_dir`].
     pub externs: Vec<ResolvedExtern>,
-    /// Directories of dependencies built as Rust `dylib`s. The dynamic
-    /// linker needs these in addition to the managed dylib's directory
-    /// and the sysroot.
-    pub loader_dirs: Vec<PathBuf>,
 }
 
 /// [`FixtureDependencies`] plus the non-fatal notes resolution produced.
@@ -297,8 +320,9 @@ pub struct FixtureDependencies {
 pub struct ResolvedDependencies {
     /// What each fixture's rustc invocation receives.
     pub fixture: FixtureDependencies,
-    /// Human-readable warnings (artifacts lihaaf refused to use). The
-    /// session prints each one; none of them stops the run.
+    /// Human-readable warnings (artifacts lihaaf refused to use,
+    /// libraries copied because the filesystem could not hard-link
+    /// them). The session prints each one; none of them stops the run.
     pub warnings: Vec<String>,
 }
 
@@ -376,31 +400,39 @@ impl DependencyArtifacts {
                 }
             };
             side = Some(file_side);
-            if let Some(dir) = path.parent() {
-                self.search_dirs.insert(dir.to_path_buf());
-                if kind == LibraryFile::RustDylib {
-                    self.loader_dirs.insert(dir.to_path_buf());
-                }
-            }
             match kind {
                 LibraryFile::Rlib => rlib = Some(path),
                 LibraryFile::ProcMacro | LibraryFile::RustDylib => dynamic = Some(path),
             }
         }
-        if let (Some(path), Some(side)) = (rlib.or(dynamic), side) {
+        if let (Some(path), Some(side)) = (rlib.or_else(|| dynamic.clone()), side) {
             self.libraries.push(LibraryArtifact {
                 crate_name,
                 package_id: artifact.package_id,
                 side,
                 is_proc_macro,
                 path,
+                dynamic,
             });
         }
     }
 
     /// Resolve `suite`'s `extern_crates[1..]` and `dev_deps` against the
-    /// build graph and write the search-path argument file to
-    /// `args_file`.
+    /// build graph, then recreate the suite's fixture dependency
+    /// directory `dir`.
+    ///
+    /// `dir` receives a hard link (or, where the filesystem cannot link,
+    /// a copy) of every library a fixture's rustc may load — every unit
+    /// compiled for the target, every proc macro, and every Rust `dylib`
+    /// a proc macro needs at load time — and nothing of Cargo's own
+    /// builds of the dylib crate. The caller adds the managed dylib copy
+    /// under the name `primary_file_name`, which is reserved here. `dir`
+    /// is then the only dependency search path: every library a fixture
+    /// loads, directly or as a dependency of another library, is one of
+    /// lihaaf's copies, and the only build of the dylib crate rustc can
+    /// find is the managed one. Hard links also pin the bytes: a later
+    /// Cargo build that replaces a file in its own directories cannot
+    /// change what the session links.
     ///
     /// Resolution is deterministic and depends only on the graph:
     ///
@@ -427,16 +459,18 @@ impl DependencyArtifacts {
     ///   Proceeding would make every fixture that uses the crate fail
     ///   with crate-resolution or type errors that `--bless` could record
     ///   as snapshots.
-    /// - [`Error::Io`] when the argument file cannot be written or a
-    ///   directory path cannot be represented in it (non-UTF-8, or
-    ///   containing a line break).
+    /// - [`Outcome::ConfigInvalid`] when two libraries of the graph share
+    ///   a file name, so one directory cannot hold both.
+    /// - [`Error::Io`] when `dir` cannot be recreated or a library can be
+    ///   neither linked nor copied into it.
     pub fn fixture_dependencies(
         &self,
         dylib_crate: &str,
         suite: &Suite,
-        args_file: &Path,
+        dir: &Path,
+        primary_file_name: &std::ffi::OsStr,
     ) -> Result<ResolvedDependencies, Error> {
-        let warnings: Vec<String> = self
+        let mut warnings: Vec<String> = self
             .rejected
             .iter()
             .map(|r| {
@@ -456,7 +490,8 @@ impl DependencyArtifacts {
             .skip(1)
             .map(|entry| ("extern_crates", entry))
             .chain(suite.dev_deps.iter().map(|entry| ("dev_deps", entry)));
-        let mut externs: Vec<ResolvedExtern> = Vec::new();
+        // (extern name, index into `self.libraries`)
+        let mut externs: Vec<(String, usize)> = Vec::new();
         for (key, entry) in requests {
             let spec = CrateSpec::parse(entry).map_err(|reason| {
                 config_invalid(format!(
@@ -474,9 +509,9 @@ impl DependencyArtifacts {
             let chosen = self.select_library(&spec).map_err(|error| {
                 self.selection_error(suite, key, entry, dylib_crate, &spec, error)
             })?;
-            match externs.iter().find(|e| e.name == crate_name) {
-                Some(existing) if existing.path == chosen.path => {}
-                Some(existing) => {
+            match externs.iter().find(|(name, _)| *name == crate_name) {
+                Some((_, existing)) if *existing == chosen => {}
+                Some((_, existing)) => {
                     return Err(config_invalid(format!(
                         "suite \"{suite_name}\": {key} entry \"{entry}\" resolves to {chosen}, but \
                          another entry already passes {existing} as `{crate_name}`.\n\
@@ -485,70 +520,146 @@ impl DependencyArtifacts {
                          arbitrarily.\n\
                          Fix: keep one entry for `{crate_name}`.",
                         suite_name = suite.name,
-                        chosen = describe_library(chosen),
-                        existing = existing.path.display(),
+                        chosen = describe_library(&self.libraries[chosen]),
+                        existing = describe_library(&self.libraries[*existing]),
                     )));
                 }
-                None => externs.push(ResolvedExtern {
-                    name: crate_name,
-                    path: chosen.path.clone(),
-                }),
+                None => externs.push((crate_name, chosen)),
             }
         }
 
-        let search_path_args_file = if self.search_dirs.is_empty() {
-            None
-        } else {
-            write_search_path_args(args_file, &self.search_dirs)?;
-            Some(args_file.to_path_buf())
-        };
+        let linked = self.materialize(dir, primary_file_name, &mut warnings, &suite.name)?;
+        let externs = externs
+            .into_iter()
+            .map(|(name, index)| ResolvedExtern {
+                name,
+                path: linked[index]
+                    .clone()
+                    .unwrap_or_else(|| self.libraries[index].path.clone()),
+            })
+            .collect();
 
         Ok(ResolvedDependencies {
             fixture: FixtureDependencies {
-                search_path_args_file,
+                dependency_dir: Some(dir.to_path_buf()),
                 externs,
-                loader_dirs: self.loader_dirs.iter().cloned().collect(),
             },
             warnings,
         })
     }
 
+    /// Recreate `dir` with every library's [`LibraryArtifact::fixture_files`].
+    /// Returns, per library, the path of its `--extern` file inside `dir`
+    /// (`None` for a library with no file there, which only a host-side
+    /// rlib can be — never a fixture's `--extern`).
+    fn materialize(
+        &self,
+        dir: &Path,
+        primary_file_name: &std::ffi::OsStr,
+        warnings: &mut Vec<String>,
+        suite_name: &str,
+    ) -> Result<Vec<Option<PathBuf>>, Error> {
+        crate::util::remove_path_race_free(dir, "fixture dependency directory")?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            Error::io(
+                e,
+                "creating the fixture dependency directory",
+                Some(dir.to_path_buf()),
+            )
+        })?;
+
+        // File name in `dir` → the file it came from, so two different
+        // libraries can never silently share a name.
+        let mut placed: std::collections::BTreeMap<std::ffi::OsString, PathBuf> =
+            std::collections::BTreeMap::new();
+        let mut copied = 0usize;
+        let mut first_link_error: Option<std::io::Error> = None;
+        let mut linked = Vec::with_capacity(self.libraries.len());
+        for library in &self.libraries {
+            let mut extern_path = None;
+            for file in library.fixture_files() {
+                let Some(name) = file.file_name() else {
+                    continue;
+                };
+                let destination = dir.join(name);
+                if name == primary_file_name {
+                    return Err(file_name_clash(dir, name, file, "the managed dylib"));
+                }
+                match placed.get(name) {
+                    Some(source) if source == file => {}
+                    Some(source) => {
+                        return Err(file_name_clash(
+                            dir,
+                            name,
+                            file,
+                            &source.display().to_string(),
+                        ));
+                    }
+                    None => {
+                        if let Some(link_error) = link_or_copy(file, &destination)? {
+                            copied += 1;
+                            first_link_error.get_or_insert(link_error);
+                        }
+                        placed.insert(name.to_os_string(), file.to_path_buf());
+                    }
+                }
+                if file == library.path {
+                    extern_path = Some(destination);
+                }
+            }
+            linked.push(extern_path);
+        }
+        if let Some(error) = first_link_error {
+            warnings.push(format!(
+                "suite \"{suite_name}\": could not hard-link {copied} libraries into {} \
+                 (first error: {error}); copied them instead, which costs disk space and time \
+                 on every run",
+                dir.display()
+            ));
+        }
+        Ok(linked)
+    }
+
     /// Apply the selection rules documented on
     /// [`Self::fixture_dependencies`] to one entry.
-    fn select_library(&self, spec: &CrateSpec) -> Result<&LibraryArtifact, SelectionError<'_>> {
+    fn select_library(&self, spec: &CrateSpec) -> Result<usize, SelectionError<'_>> {
         let crate_name = spec.crate_name();
-        let named: Vec<&LibraryArtifact> = self
+        let named: Vec<(usize, &LibraryArtifact)> = self
             .libraries
             .iter()
-            .filter(|library| library.crate_name == crate_name)
+            .enumerate()
+            .filter(|(_, library)| library.crate_name == crate_name)
             .collect();
-        let usable: Vec<&LibraryArtifact> = named
+        let usable: Vec<(usize, &LibraryArtifact)> = named
             .iter()
             .copied()
-            .filter(|library| library.usable_by_fixtures())
+            .filter(|(_, library)| library.usable_by_fixtures())
             .collect();
         if usable.is_empty() {
-            return Err(SelectionError::Missing { host_only: named });
+            return Err(SelectionError::Missing {
+                host_only: named.into_iter().map(|(_, library)| library).collect(),
+            });
         }
-        let mut matching: Vec<&LibraryArtifact> = match &spec.version {
-            Some(selector) => usable
-                .iter()
-                .copied()
-                .filter(|library| {
-                    library
-                        .package()
-                        .is_some_and(|(_, version)| selector.matches(version))
-                })
-                .collect(),
-            None => usable.clone(),
-        };
-        // One unit reported twice (identical package and file) is one
-        // library.
-        matching.dedup_by(|a, b| a.path == b.path && a.package_id == b.package_id);
-        match matching.len() {
-            1 => Ok(matching[0]),
-            0 => Err(SelectionError::NoVersionMatch(usable)),
-            _ => Err(SelectionError::Ambiguous(matching)),
+        let mut matching: Vec<(usize, &LibraryArtifact)> = Vec::new();
+        for (index, library) in usable.iter().copied() {
+            let version_ok = spec.version.as_ref().is_none_or(|selector| {
+                library
+                    .package()
+                    .is_some_and(|(_, version)| selector.matches(version))
+            });
+            // One unit reported twice (same file) is one library.
+            if version_ok && !matching.iter().any(|(_, kept)| kept.path == library.path) {
+                matching.push((index, library));
+            }
+        }
+        match matching.as_slice() {
+            [(index, _)] => Ok(*index),
+            [] => Err(SelectionError::NoVersionMatch(
+                usable.into_iter().map(|(_, library)| library).collect(),
+            )),
+            _ => Err(SelectionError::Ambiguous(
+                matching.into_iter().map(|(_, library)| library).collect(),
+            )),
         }
     }
 
@@ -563,6 +674,19 @@ impl DependencyArtifacts {
         spec: &CrateSpec,
         error: SelectionError<'_>,
     ) -> Error {
+        // Cargo reports units in build order, which varies between runs;
+        // list candidates in version order so the message is stable.
+        let error = match error {
+            SelectionError::Missing { host_only } => SelectionError::Missing {
+                host_only: in_version_order(host_only),
+            },
+            SelectionError::Ambiguous(libraries) => {
+                SelectionError::Ambiguous(in_version_order(libraries))
+            }
+            SelectionError::NoVersionMatch(libraries) => {
+                SelectionError::NoVersionMatch(in_version_order(libraries))
+            }
+        };
         let suite_name = &suite.name;
         let crate_name = spec.crate_name();
         let why = format!(
@@ -688,6 +812,43 @@ impl DependencyArtifacts {
     }
 }
 
+/// `libraries` sorted by package name, then semantic version (a
+/// pre-release before its release), then file path.
+fn in_version_order(mut libraries: Vec<&LibraryArtifact>) -> Vec<&LibraryArtifact> {
+    libraries.sort_by_cached_key(|library| {
+        let (name, version) = library.package().unwrap_or(("", ""));
+        (
+            name.to_string(),
+            version_precedence(version),
+            library.path.clone(),
+        )
+    });
+    libraries
+}
+
+/// `(major, minor, patch, is_release, pre-release text)` for ordering;
+/// a version that does not parse sorts first.
+fn version_precedence(version: &str) -> Option<(u64, u64, u64, bool, String)> {
+    let version = version.split('+').next()?;
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some((
+        major,
+        minor,
+        patch,
+        pre.is_none(),
+        pre.unwrap_or_default().to_string(),
+    ))
+}
+
 /// `"name@x.y", "name@z.w"` — one example selector per listed library,
 /// at the precision that tells them apart.
 fn version_examples(name: &str, libraries: &[&LibraryArtifact]) -> String {
@@ -730,6 +891,43 @@ fn version_examples(name: &str, libraries: &[&LibraryArtifact]) -> String {
 
 fn config_invalid(message: String) -> Error {
     Error::Session(Outcome::ConfigInvalid { message })
+}
+
+/// Two different files would need the same name in the fixture
+/// dependency directory.
+fn file_name_clash(dir: &Path, name: &std::ffi::OsStr, file: &Path, other: &str) -> Error {
+    config_invalid(format!(
+        "two libraries of the build graph need the name {} in {}: {} and {other}.\n\
+         Why this matters: fixtures find every library through that one directory; one of \
+         the two would be hidden, and rustc would load the wrong crate.\n\
+         Fix: give the two packages' libraries distinct names.",
+        name.to_string_lossy(),
+        dir.display(),
+        file.display(),
+    ))
+}
+
+/// Hard-link `source` at `destination`, or copy it when the filesystem
+/// cannot link (another device, no hard-link support). Returns the link
+/// error when it fell back to copying.
+fn link_or_copy(source: &Path, destination: &Path) -> Result<Option<std::io::Error>, Error> {
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => Ok(None),
+        Err(link_error) => {
+            std::fs::copy(source, destination).map_err(|e| {
+                Error::io(
+                    e,
+                    format!(
+                        "copying {} into the fixture dependency directory (hard link failed: \
+                         {link_error})",
+                        source.display()
+                    ),
+                    Some(destination.to_path_buf()),
+                )
+            })?;
+            Ok(Some(link_error))
+        }
+    }
 }
 
 /// Accept a Cargo-reported library file only when it is a regular file
@@ -778,46 +976,18 @@ fn package_name_and_version(package_id: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
-/// Write the rustc argument file holding one `-L dependency=<dir>` pair
-/// per directory, one argument per line.
-///
-/// rustc reads `@<path>` files as UTF-8 and takes every line verbatim as
-/// one argument, so a directory that is not valid UTF-8 or that contains
-/// a line break cannot be represented; both are reported as I/O errors
-/// rather than written in a mangled form.
-fn write_search_path_args(path: &Path, dirs: &BTreeSet<PathBuf>) -> Result<(), Error> {
-    let mut contents = String::new();
-    for dir in dirs {
-        let text = dir.to_str().filter(|text| !text.contains(['\n', '\r']));
-        let Some(text) = text else {
-            return Err(Error::io(
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "dependency directory is not valid UTF-8 or contains a line break",
-                ),
-                "writing the rustc dependency argument file",
-                Some(dir.clone()),
-            ));
-        };
-        contents.push_str("-L\ndependency=");
-        contents.push_str(text);
-        contents.push('\n');
-    }
-    crate::util::write_file_atomic(path, contents.as_bytes())
-}
-
-/// Where a suite's rustc dependency argument file lives:
-/// `<workspace_target>/lihaaf/rustc-dependency-paths.args` for the
-/// default suite, `rustc-dependency-paths-<suite>.args` for named suites
-/// (mirroring the manifest naming). The file sits beside the manifest
-/// rather than in the per-session temp directory so a `--verbose` rustc
-/// command line stays re-runnable after the session ends.
-pub fn dependency_args_path_for_suite(workspace_target: &Path, suite_name: &str) -> PathBuf {
+/// A suite's fixture dependency directory:
+/// `<workspace_target>/lihaaf/deps` for the default suite,
+/// `deps-<suite>` for named suites (mirroring the manifest naming). It
+/// lives beside the manifest rather than in the per-session temp
+/// directory so a `--verbose` rustc command line stays re-runnable after
+/// the session ends; the next session recreates it.
+pub fn fixture_dependency_dir(workspace_target: &Path, suite_name: &str) -> PathBuf {
     let lihaaf_dir = workspace_target.join("lihaaf");
     if suite_name == crate::config::DEFAULT_SUITE_NAME {
-        lihaaf_dir.join("rustc-dependency-paths.args")
+        lihaaf_dir.join("deps")
     } else {
-        lihaaf_dir.join(format!("rustc-dependency-paths-{suite_name}.args"))
+        lihaaf_dir.join(format!("deps-{suite_name}"))
     }
 }
 
@@ -977,10 +1147,9 @@ struct ArtifactTarget {
 /// build. The primary is the one target-side `compiler-artifact` message
 /// whose package name equals `crate_name` exactly and whose crate types
 /// include `dylib`. Messages for fresh units are recorded like any other:
-/// rustc still needs those libraries. The primary's own directory joins
-/// the search paths, which keeps parity with the shared `deps/` layout
-/// (where the dylib sat beside its dependencies) for dependencies that
-/// link the dylib crate in turn.
+/// rustc still needs those libraries. The primary's own files are not
+/// recorded: fixtures get the managed copy instead, also when a library
+/// that depends on the dylib crate is loaded.
 ///
 /// # Errors
 ///
@@ -1040,11 +1209,6 @@ pub fn parse_build_output(
             crate_name: crate_name.to_string(),
         }));
     };
-    for file in &primary.filenames {
-        if let Some(dir) = file.parent() {
-            dependencies.search_dirs.insert(dir.to_path_buf());
-        }
-    }
     let dylib_lib_name = primary.target.name.replace('-', "_");
     dependencies.primary_names = vec![dylib_lib_name.clone(), crate_name.replace('-', "_")];
     Ok(BuildOutput {
@@ -1090,31 +1254,16 @@ pub fn dylib_extensions() -> &'static [&'static str] {
     }
 }
 
-/// Where the lihaaf-managed copy lives.
-///
-/// `target/lihaaf/lib<crate>-current-<hash>.so` per the policy, with
-/// `<hash>` recovered from the cargo-emitted filename
-/// (`lib<crate>-<hash>.so`). If the filename doesn't carry a hash
-/// (synthetic test paths), `0` is substituted.
-pub fn managed_dylib_path(workspace_target: &Path, cargo_dylib: &Path) -> PathBuf {
-    let lihaaf_dir = workspace_target.join("lihaaf");
-    let stem = cargo_dylib
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("lib");
-    let ext = cargo_dylib
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("so");
-    // `lib<crate>-<hash>` → `<crate>` + `<hash>`.
-    let (crate_part, hash_part) = match stem.strip_prefix("lib") {
-        Some(rest) => match rest.rfind('-') {
-            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-            None => (rest, "0"),
-        },
-        None => (stem, "0"),
-    };
-    lihaaf_dir.join(format!("lib{crate_part}-current-{hash_part}.{ext}"))
+/// Where the lihaaf-managed copy of `cargo_dylib` lives: in the suite's
+/// fixture dependency directory `dependency_dir` (see
+/// [`fixture_dependency_dir`]), under Cargo's file name. A library that
+/// depends on the dylib crate finds this copy there.
+pub fn managed_dylib_path(dependency_dir: &Path, cargo_dylib: &Path) -> PathBuf {
+    match cargo_dylib.file_name() {
+        Some(name) => dependency_dir.join(name),
+        // Cargo always reports a file; keep a deterministic name anyway.
+        None => dependency_dir.join(format!("libdylib.{}", dylib_extensions()[0])),
+    }
 }
 
 /// Copy the cargo-emitted dylib to the lihaaf-managed location.
@@ -1238,6 +1387,12 @@ mod tests {
 
     /// The host triple the synthetic layouts below use.
     const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+    /// The managed dylib's file name, reserved in the dependency
+    /// directory (the synthetic graphs use a name no unit has).
+    fn managed_name() -> &'static std::ffi::OsStr {
+        std::ffi::OsStr::new("managed-consumer-dylib")
+    }
 
     /// One `compiler-artifact` line in Cargo's shape. Cargo also reports
     /// a `profile` object; lihaaf ignores it, so the lines carry one that
@@ -1388,37 +1543,57 @@ mod tests {
         );
         assert_eq!(output.dylib_lib_name, "consumer");
 
-        let args = tempfile::tempdir().unwrap();
-        let args_file = args.path().join("lihaaf/rustc-dependency-paths.args");
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("lihaaf/deps");
         let resolved = output
             .dependencies
             .fixture_dependencies(
                 "consumer",
                 &suite(&["consumer", "macros"], &["leaf"]),
-                &args_file,
+                &dir,
+                managed_name(),
             )
             .unwrap();
         assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        let name = |path: &Path| path.file_name().unwrap().to_os_string();
         assert_eq!(
             resolved.fixture.externs,
             vec![
                 ResolvedExtern {
                     name: "macros".into(),
-                    path: graph.macros.canonicalize().unwrap(),
+                    path: dir.join(name(&graph.macros)),
                 },
                 ResolvedExtern {
                     name: "leaf".into(),
-                    path: graph.target_leaf.canonicalize().unwrap(),
+                    path: dir.join(name(&graph.target_leaf)),
                 },
             ],
             "the target copy of `leaf` must win over the host copy at {}",
             graph.host_leaf.display()
         );
-        assert!(resolved.fixture.loader_dirs.is_empty());
         assert_eq!(
-            resolved.fixture.search_path_args_file.as_deref(),
-            Some(args_file.as_path())
+            resolved.fixture.dependency_dir.as_deref(),
+            Some(dir.as_path())
         );
+        // The directory holds exactly the files a fixture may load: the
+        // target copy of `leaf` and the proc macro — not the host copy of
+        // `leaf`, and nothing of Cargo's copy of the dylib.
+        assert_eq!(
+            dir_entries(&dir),
+            BTreeSet::from([name(&graph.target_leaf), name(&graph.macros)])
+        );
+        assert_eq!(
+            std::fs::read(dir.join(name(&graph.target_leaf))).unwrap(),
+            std::fs::read(&graph.target_leaf).unwrap()
+        );
+    }
+
+    /// File names in `dir`.
+    fn dir_entries(dir: &Path) -> BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
     }
 
     #[test]
@@ -1518,7 +1693,8 @@ mod tests {
             deps.fixture_dependencies(
                 "consumer",
                 &suite(&["consumer"], &["stray"]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap_err(),
         );
@@ -1578,19 +1754,23 @@ mod tests {
             .fixture_dependencies(
                 "consumer",
                 &suite(&["consumer", "macros"], &[]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap();
         assert_eq!(
             resolved.fixture.externs[0].path,
-            macros.canonicalize().unwrap()
+            tmp.path()
+                .join("fixture-deps")
+                .join(macros.file_name().unwrap())
         );
 
         let message = config_invalid_message(
             deps.fixture_dependencies(
                 "consumer",
                 &suite(&["consumer"], &["syn"]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap_err(),
         );
@@ -1655,15 +1835,14 @@ mod tests {
         assert_eq!(names, ["wasm", "shared"]);
         // The cdylib `.so` is not a Rust library; the rlib is what links.
         assert_eq!(deps.libraries[0].path, wasm_rlib.canonicalize().unwrap());
-        // Only Rust dylib dependencies need the dynamic linker's help.
-        let canonical_unit = |name: &str| unit(name).canonicalize().unwrap();
-        assert_eq!(deps.loader_dirs, BTreeSet::from([canonical_unit("shared")]));
+        let dir = tmp.path().join("deps");
+        deps.fixture_dependencies("consumer", &suite(&["consumer"], &[]), &dir, managed_name())
+            .unwrap();
         assert_eq!(
-            deps.search_dirs,
+            dir_entries(&dir),
             BTreeSet::from([
-                primary.parent().unwrap().canonicalize().unwrap(),
-                canonical_unit("wasm"),
-                canonical_unit("shared")
+                std::ffi::OsString::from("libwasm.rlib"),
+                std::ffi::OsString::from(format!("libshared.{ext}")),
             ])
         );
     }
@@ -1715,11 +1894,16 @@ mod tests {
     fn several_versions_need_a_version_selector() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, deps, old, new) = two_versions(tmp.path());
-        let args = tmp.path().join("args");
+        let dir = tmp.path().join("fixture-deps");
 
         let message = config_invalid_message(
-            deps.fixture_dependencies("consumer", &suite(&["consumer"], &["rand_core"]), &args)
-                .unwrap_err(),
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &["rand_core"]),
+                &dir,
+                managed_name(),
+            )
+            .unwrap_err(),
         );
         assert!(
             message.contains("dev_deps entry \"rand_core\" matches 2 different libraries"),
@@ -1728,10 +1912,17 @@ mod tests {
         assert!(message.contains("rand_core@0.10.1"), "{message}");
         assert!(message.contains("rand_core@0.6.4"), "{message}");
         assert!(
-            message.contains("\"rand_core@0.10\" or \"rand_core@0.6\""),
+            message.contains("\"rand_core@0.6\" or \"rand_core@0.10\""),
+            "candidates are listed in version order: {message}"
+        );
+        assert!(
+            message.find("rand_core@0.6.4").unwrap() < message.find("rand_core@0.10.1").unwrap(),
             "{message}"
         );
-        assert!(!args.exists(), "nothing is written for a failed resolution");
+        assert!(
+            !dir.exists(),
+            "the dependency directory is not touched for a failed resolution"
+        );
 
         for (entry, expected) in [
             ("rand_core@0.6", &old),
@@ -1740,13 +1931,18 @@ mod tests {
             ("rand-core@0.10.1", &new),
         ] {
             let resolved = deps
-                .fixture_dependencies("consumer", &suite(&["consumer"], &[entry]), &args)
+                .fixture_dependencies(
+                    "consumer",
+                    &suite(&["consumer"], &[entry]),
+                    &dir,
+                    managed_name(),
+                )
                 .unwrap();
             assert_eq!(
                 resolved.fixture.externs,
                 vec![ResolvedExtern {
                     name: "rand_core".into(),
-                    path: expected.canonicalize().unwrap(),
+                    path: dir.join(expected.file_name().unwrap()),
                 }],
                 "{entry}"
             );
@@ -1761,7 +1957,8 @@ mod tests {
             deps.fixture_dependencies(
                 "consumer",
                 &suite(&["consumer"], &["rand_core@0.7"]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap_err(),
         );
@@ -1780,7 +1977,8 @@ mod tests {
             deps.fixture_dependencies(
                 "consumer",
                 &suite(&["consumer", "rand_core@0.6"], &["rand_core@0.10"]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap_err(),
         );
@@ -1791,6 +1989,29 @@ mod tests {
     }
 
     #[test]
+    fn candidates_sort_by_semantic_version() {
+        let library = |id: &str| LibraryArtifact {
+            crate_name: "x".into(),
+            package_id: Some(id.into()),
+            side: Side::Target,
+            is_proc_macro: false,
+            path: PathBuf::from(format!("/x/{id}")),
+            dynamic: None,
+        };
+        let (a, b, c, d) = (
+            library("r#x@0.10.1"),
+            library("r#x@0.6.4"),
+            library("r#x@1.0.0"),
+            library("r#x@1.0.0-rc.1"),
+        );
+        let sorted: Vec<&str> = in_version_order(vec![&a, &b, &c, &d])
+            .iter()
+            .map(|library| library.package().unwrap().1)
+            .collect();
+        assert_eq!(sorted, ["0.6.4", "0.10.1", "1.0.0-rc.1", "1.0.0"]);
+    }
+
+    #[test]
     fn version_examples_use_the_shortest_distinguishing_prefix() {
         let library = |id: &str| LibraryArtifact {
             crate_name: "x".into(),
@@ -1798,6 +2019,7 @@ mod tests {
             side: Side::Target,
             is_proc_macro: false,
             path: PathBuf::from(format!("/x/{id}")),
+            dynamic: None,
         };
         let a = library("r#x@1.2.3");
         let b = library("r#x@1.4.0");
@@ -1827,12 +2049,13 @@ mod tests {
         let deps = parse_build_output(&graph.stream, "consumer", String::new(), &layout)
             .unwrap()
             .dependencies;
-        let args_file = tmp.path().join("args");
+        let dir = tmp.path().join("fixture-deps");
         let err = deps
             .fixture_dependencies(
                 "consumer",
                 &suite(&["consumer"], &["leaf", "absent"]),
-                &args_file,
+                &dir,
+                managed_name(),
             )
             .unwrap_err();
         let message = config_invalid_message(err);
@@ -1844,8 +2067,8 @@ mod tests {
         assert!(message.contains("Why this matters:"), "{message}");
         assert!(message.contains("build_targets = [\"tests\"]"), "{message}");
         assert!(
-            !args_file.exists(),
-            "nothing is written for a failed resolution"
+            !dir.exists(),
+            "the dependency directory is not touched for a failed resolution"
         );
     }
 
@@ -1866,7 +2089,8 @@ mod tests {
             .fixture_dependencies(
                 "consumer",
                 &suite(&["consumer", "consumer-derive"], &[]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap_err();
         let message = config_invalid_message(err);
@@ -1918,8 +2142,13 @@ mod tests {
         let mut staged = suite(&["consumer"], &["md-5"]);
         staged.build_targets = crate::config::BuildTargets::try_from(vec!["tests".into()]).unwrap();
         let message = config_invalid_message(
-            deps.fixture_dependencies("consumer", &staged, &tmp.path().join("args"))
-                .unwrap_err(),
+            deps.fixture_dependencies(
+                "consumer",
+                &staged,
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
+            )
+            .unwrap_err(),
         );
         assert!(
             message.contains("package `md-5` provides the library `md5`"),
@@ -1949,7 +2178,8 @@ mod tests {
                     &["consumer", "leaf"],
                     &["consumer", "leaf", "leaf", "leaf@0.3"],
                 ),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap();
         let names: Vec<_> = resolved
@@ -1993,14 +2223,14 @@ mod tests {
             .unwrap()
             .dependencies;
         assert!(deps.libraries.is_empty());
-        assert!(!deps.search_dirs.contains(&deps_dir));
 
         // Not requested: the run continues with a warning.
         let resolved = deps
             .fixture_dependencies(
                 "consumer",
                 &suite(&["consumer"], &[]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap();
         assert_eq!(resolved.warnings.len(), 1);
@@ -2015,38 +2245,13 @@ mod tests {
             deps.fixture_dependencies(
                 "consumer",
                 &suite(&["consumer"], &["demo"]),
-                &tmp.path().join("args"),
+                &tmp.path().join("fixture-deps"),
+                managed_name(),
             )
             .unwrap_err(),
         );
         assert!(message.contains("could not use it"), "{message}");
         assert!(message.contains("symbolic link"), "{message}");
-    }
-
-    #[test]
-    fn empty_graph_writes_no_argument_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let args_file = tmp.path().join("args");
-        let resolved = DependencyArtifacts::default()
-            .fixture_dependencies("consumer", &suite(&["consumer"], &[]), &args_file)
-            .unwrap();
-        assert!(resolved.fixture.search_path_args_file.is_none());
-        assert!(resolved.fixture.externs.is_empty());
-        assert!(!args_file.exists());
-    }
-
-    #[test]
-    fn argument_file_rejects_paths_rustc_cannot_read_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        let args_file = tmp.path().join("args");
-        let dirs = BTreeSet::from([PathBuf::from("/tmp/line\nbreak")]);
-        match write_search_path_args(&args_file, &dirs) {
-            Err(Error::Io { context, .. }) => {
-                assert!(context.contains("argument file"), "{context}")
-            }
-            other => panic!("expected an I/O error, got {other:?}"),
-        }
-        assert!(!args_file.exists());
     }
 
     #[test]
@@ -2079,20 +2284,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dependency_args_paths_mirror_manifest_naming() {
-        let target = Path::new("/p/target");
-        assert_eq!(
-            dependency_args_path_for_suite(target, crate::config::DEFAULT_SUITE_NAME),
-            PathBuf::from("/p/target/lihaaf/rustc-dependency-paths.args")
-        );
-        assert_eq!(
-            dependency_args_path_for_suite(target, "spatial"),
-            PathBuf::from("/p/target/lihaaf/rustc-dependency-paths-spatial.args")
-        );
-    }
-
-    /// The layout the synthetic `/p/target` streams below assume.
+    /// The layout the synthetic `/p/lihaaf-build` streams below assume.
     fn synthetic_layout() -> BuildLayout {
         BuildLayout::new(Path::new("/p/lihaaf-build"), TRIPLE)
     }
@@ -2296,22 +2488,17 @@ mod tests {
     }
 
     #[test]
-    fn managed_dylib_path_preserves_hash() {
-        let p = managed_dylib_path(
-            Path::new("/p/target"),
-            Path::new("/p/target/release/deps/libconsumer-abc123.so"),
+    fn managed_dylib_lives_in_the_dependency_directory_under_cargos_name() {
+        let dir = fixture_dependency_dir(Path::new("/p/target"), "spatial");
+        assert_eq!(dir, PathBuf::from("/p/target/lihaaf/deps-spatial"));
+        assert_eq!(
+            managed_dylib_path(&dir, Path::new("/p/b/x86_64/release/libconsumer.so")),
+            PathBuf::from("/p/target/lihaaf/deps-spatial/libconsumer.so")
         );
-        assert!(p.ends_with("libconsumer-current-abc123.so"));
-        assert!(p.starts_with("/p/target/lihaaf"));
-    }
-
-    #[test]
-    fn managed_dylib_path_handles_missing_hash() {
-        let p = managed_dylib_path(
-            Path::new("/p/target"),
-            Path::new("/p/target/release/deps/libconsumer.so"),
+        assert_eq!(
+            fixture_dependency_dir(Path::new("/p/target"), crate::config::DEFAULT_SUITE_NAME),
+            PathBuf::from("/p/target/lihaaf/deps")
         );
-        assert!(p.ends_with("libconsumer-current-0.so"));
     }
 
     #[test]
@@ -2354,5 +2541,192 @@ mod tests {
             "{env_fragment}"
         );
         assert_eq!(target_fragment, format!("--target {TRIPLE}"));
+    }
+
+    /// A small graph for the dependency-directory tests: a target-side
+    /// rlib, a host-side rlib, a proc macro, and a host-side Rust dylib
+    /// the proc macro loads.
+    fn mixed_graph(tmp: &Path) -> (DependencyArtifacts, PathBuf, BuildLayout) {
+        let layout = BuildLayout::new(&tmp.join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let target = layout.build_dir().join(TRIPLE).join("release/deps");
+        let host = layout.build_dir().join("release/deps");
+        let leaf = touch(target.join("libleaf-1.rlib"));
+        let host_leaf = touch(host.join("libleaf-2.rlib"));
+        let macros = touch(host.join(format!("libmacros-3.{ext}")));
+        let helper = touch(host.join(format!("libhelper-4.{ext}")));
+        let primary = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let stream = [
+            artifact_line("path+file:///w/leaf#0.1.0", "leaf", &["lib"], &[host_leaf]),
+            artifact_line("path+file:///w/leaf#0.1.0", "leaf", &["lib"], &[leaf]),
+            artifact_line(
+                "path+file:///w/helper#0.1.0",
+                "helper",
+                &["dylib"],
+                &[helper],
+            ),
+            artifact_line(
+                "path+file:///w/macros#0.1.0",
+                "macros",
+                &["proc-macro"],
+                &[macros],
+            ),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                std::slice::from_ref(&primary),
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        (deps, primary, layout)
+    }
+
+    #[test]
+    fn dependency_directory_holds_what_fixtures_and_proc_macros_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (deps, _, _) = mixed_graph(tmp.path());
+        let ext = dylib_extensions()[0];
+        let dir = tmp.path().join("lihaaf/deps");
+        // A leftover from an earlier session must not survive.
+        touch(dir.join("libstale-0.rlib"));
+        let resolved = deps
+            .fixture_dependencies(
+                "consumer",
+                &suite(&["consumer", "macros"], &["leaf"]),
+                &dir,
+                managed_name(),
+            )
+            .unwrap();
+        assert_eq!(
+            dir_entries(&dir),
+            BTreeSet::from([
+                std::ffi::OsString::from("libleaf-1.rlib"),
+                std::ffi::OsString::from(format!("libmacros-3.{ext}")),
+                std::ffi::OsString::from(format!("libhelper-4.{ext}")),
+            ]),
+            "the host-side rlib and the stale file are absent"
+        );
+        for resolved_extern in &resolved.fixture.externs {
+            assert!(
+                resolved_extern.path.starts_with(&dir),
+                "{resolved_extern:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_directory_entries_are_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (deps, _, layout) = mixed_graph(tmp.path());
+        let dir = tmp.path().join("lihaaf/deps");
+        let resolved = deps
+            .fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &["leaf"]),
+                &dir,
+                managed_name(),
+            )
+            .unwrap();
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        let source = layout
+            .build_dir()
+            .join(TRIPLE)
+            .join("release/deps/libleaf-1.rlib");
+        assert_eq!(
+            std::fs::metadata(dir.join("libleaf-1.rlib")).unwrap().ino(),
+            std::fs::metadata(source).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn a_library_named_like_the_managed_dylib_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (deps, _, _) = mixed_graph(tmp.path());
+        let message = config_invalid_message(
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &[]),
+                &tmp.path().join("deps"),
+                std::ffi::OsStr::new("libleaf-1.rlib"),
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("libleaf-1.rlib"), "{message}");
+        assert!(message.contains("the managed dylib"), "{message}");
+    }
+
+    #[test]
+    fn two_libraries_with_one_file_name_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let ext = dylib_extensions()[0];
+        let a = touch(layout.build_dir().join(TRIPLE).join("a/libsame.rlib"));
+        let b = touch(layout.build_dir().join(TRIPLE).join("b/libsame.rlib"));
+        let primary_file = touch(
+            layout
+                .target_dir
+                .join(TRIPLE)
+                .join(format!("release/libconsumer.{ext}")),
+        );
+        let stream = [
+            artifact_line("path+file:///w/a#same@0.1.0", "same", &["lib"], &[a]),
+            artifact_line("path+file:///w/b#same@0.2.0", "same", &["lib"], &[b]),
+            artifact_line(
+                "path+file:///w/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                &[primary_file],
+            ),
+        ]
+        .join("\n");
+        let deps = parse_build_output(&stream, "consumer", String::new(), &layout)
+            .unwrap()
+            .dependencies;
+        let message = config_invalid_message(
+            deps.fixture_dependencies(
+                "consumer",
+                &suite(&["consumer"], &[]),
+                &tmp.path().join("deps"),
+                managed_name(),
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("libsame.rlib"), "{message}");
+    }
+
+    /// When a hard link cannot be made, the file is copied and the link
+    /// error is reported for the warning. (Linking onto a taken name is a
+    /// portable way to make `hard_link` fail.)
+    #[test]
+    fn link_or_copy_copies_when_linking_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src/liba.rlib");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"new bytes").unwrap();
+        let destination = touch(tmp.path().join("dst/liba.rlib"));
+        let link_error = link_or_copy(&source, &destination)
+            .unwrap()
+            .expect("linking onto a taken name fails");
+        assert_eq!(link_error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new bytes");
+
+        let fresh = tmp.path().join("dst/libb.rlib");
+        assert!(
+            link_or_copy(&source, &fresh).unwrap().is_none(),
+            "a fresh name on the same filesystem links"
+        );
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new bytes");
     }
 }

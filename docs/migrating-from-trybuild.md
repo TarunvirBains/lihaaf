@@ -589,9 +589,10 @@ that the environment lihaaf built is unusable: it could not load a crate lihaaf
 supplies, saw two different builds of one crate, or failed before reporting any
 diagnostic. That is a broken build environment, not a fixture result: that
 fixture's output was neither compared nor blessed. The message names the cause
-and what to do; `--verbose` prints the rustc invocation (its `@...args` file
-lists the dependency search paths), and `--no-cache` rebuilds the suite from
-scratch.
+and what to do; `--verbose` prints the rustc invocation (its only
+`-L dependency=` path is the suite's fixture dependency directory,
+`target/lihaaf/deps` or `target/lihaaf/deps-<suite>`), and `--no-cache` rebuilds
+the suite from scratch.
 
 ## Troubleshooting and Debugging with `--keep-output`
 

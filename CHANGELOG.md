@@ -61,6 +61,12 @@ existing setup.
   `dev_deps` entry that is not a crate name (ASCII letters, digits, `-`, `_`)
   with an optional `@<version>` is `CONFIG_INVALID` when the configuration
   loads.
+- **The managed dylib copy moved.** It now lives in the suite's fixture
+  dependency directory under Cargo's file name
+  (`target/lihaaf/deps[-<suite>]/libconsumer.so`) instead of
+  `target/lihaaf/lib<crate>-current-<hash>.so`; the manifest's
+  `managed_dylib_path` and `--verbose` invocations show the new path. Copies at
+  the old path are no longer used and can be deleted.
 - **New exit code 68, `CRATE_LOAD_FAILED`.** A run that hits an unusable
   fixture environment ends with 68 instead of comparing the output against a
   snapshot (see Added). CI scripts that map exit codes should handle it;
@@ -133,13 +139,16 @@ existing setup.
 - An `extern_crates` or `dev_deps` entry with no library in the suite's build
   graph is now `CONFIG_INVALID`, naming the entry and the fix. It used to be
   skipped silently, leaving fixtures to fail on an unresolved crate.
-- Library search paths reach rustc through an argument file,
-  `target/lihaaf/rustc-dependency-paths.args` (or
-  `rustc-dependency-paths-<suite>.args`), so the command line stays short
-  however many units the build graph has.
-- `LD_LIBRARY_PATH` for fixture rustc invocations lists only the managed dylib's
-  directory, directories of dependencies built as Rust `dylib`s, and the
-  sysroot — not every library directory of the graph.
+- **Fixture dependency directory.** Each suite gets one lihaaf-owned
+  directory, `target/lihaaf/deps` (named suites: `target/lihaaf/deps-<suite>`),
+  holding the managed dylib copy and a hard link to every library a fixture
+  may load (a copy where the filesystem cannot hard-link, with a warning). It
+  is the only `-L dependency=` path and the first `LD_LIBRARY_PATH` entry of a
+  fixture's rustc, so no Cargo directory is searched: a library that depends on
+  the dylib crate now resolves to the managed copy instead of Cargo's own build
+  output, and a later Cargo build cannot change what the session links. The
+  command line stays short however large the dependency graph is.
+  `--no-cache` removes these directories too.
 
 ## [0.2.0] — 2026-06-17
 

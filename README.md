@@ -163,7 +163,7 @@ You can use the `--filter` flag to select a subset of fixtures to run by path su
 
 ## Symlink execution and safety (`--use-symlink`)
 
-By default, `lihaaf` copies the prebuilt dynamic library (dylib) of the consumer crate into a dedicated temporary directory before running the per-fixture test loop. This isolates test execution from concurrent modifications in your target directory.
+By default, `lihaaf` copies the prebuilt dynamic library (dylib) of the consumer crate into the suite's fixture dependency directory (`target/lihaaf/deps`, or `target/lihaaf/deps-<suite>` for a named suite) before running the per-fixture test loop, next to hard links of every other library fixtures may load. This isolates test execution from concurrent modifications in your target directory.
 
 Setting the `--use-symlink` flag replaces this copy operation with a symbolic link:
 

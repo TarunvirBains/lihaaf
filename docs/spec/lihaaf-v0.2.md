@@ -163,7 +163,7 @@ user → cargo lihaaf
    │  2. Capture rustc --version, sysroot, host triple    │
    │  3. Build suite dylib (and collector if opted in)    │
    │     Parse --message-format=json → dylib path         │
-   │  4. Copy dylib → target/lihaaf/lib<crate>-current-*  │
+   │  4. Copy dylib + link libraries → target/lihaaf/deps │
    │     (--use-symlink: symlink instead; see §4.3)       │
    │  5. Refresh target/lihaaf/manifest.json              │
    │  6. Enumerate fixture .rs files                      │
@@ -637,17 +637,18 @@ failure is terminal — lihaaf does not skip ahead.
    message stream so `compiler-artifact` messages can be parsed to
    recover the dylib path and the library files of every unit in the
    graph. lihaaf then resolves `extern_crates[1..]` and `dev_deps`
-   against that record and writes the rustc argument file listing its
-   library search paths (Section 5.3); an entry with no library in the
-   graph is `CONFIG_INVALID`. See Section 4.2 for behavioral
-   requirements; Section 13 records the spike-validated default
-   invocation.
-4. **Dylib copy** — copy the cargo-emitted dylib (the path its
-   `compiler-artifact` message names) to a
-   lihaaf-managed stable path `target/lihaaf/lib<crate>-current-<hash>.so`.
-   See Section 4.3 for the full rationale and behavioral requirements.
-   All subsequent fixture workers reference the COPY, never the
-   cargo-managed original.
+   against that record (Section 5.3); an entry that resolves to no
+   library, or to several, is `CONFIG_INVALID`. See Section 4.2 for
+   behavioral requirements; Section 13 records the spike-validated
+   default invocation.
+4. **Dylib copy and fixture dependency directory** — recreate the
+   suite's fixture dependency directory `target/lihaaf/deps` (named
+   suites: `deps-<suite>`), hard-link into it every library a fixture
+   may load, and copy the cargo-emitted dylib (the path its
+   `compiler-artifact` message names) into it. See Section 4.3 for the
+   full rationale and behavioral requirements. All subsequent fixture
+   workers reference the COPY and the links, never Cargo's own
+   directories.
 5. **Manifest refresh** — write `target/lihaaf/manifest.json`
    atomically (write `.tmp`, rename) capturing both the cargo dylib
    path and the lihaaf-managed copy path, SHA-256, mtime, rustc
@@ -767,13 +768,30 @@ original gets a torn read or a load-time error. A copy isolates the
 session completely: lihaaf's fixture workers all reference the same
 stable bytes regardless of what cargo does to its own artifacts.
 
-**Copy mechanics.** The copy destination is
-`target/lihaaf/lib<crate>-current-<hash>.so` where `<hash>` is the
-filename hash cargo embedded in the artifact name. The destination
-directory is `target/lihaaf/`, created if absent. The copy is
-unconditional on every session start — lihaaf does not check whether
-the file at the destination is already identical. The implementer
-chooses the file-copy primitive.
+**Copy mechanics.** The copy destination is the suite's fixture
+dependency directory — `target/lihaaf/deps/` for the default suite,
+`target/lihaaf/deps-<suite>/` for a named suite — under the file name
+Cargo gave the dylib (for example `libconsumer.so`). Each suite has its
+own directory, so suites never overwrite each other's copy. The
+directory is recreated and the copy made unconditionally on every
+session start — lihaaf does not check whether the file at the
+destination is already identical. The implementer chooses the file-copy
+primitive.
+
+**The fixture dependency directory.** Besides the managed dylib, the
+directory holds a hard link to every other library a fixture's rustc may
+load: every unit the dylib links (compiled for the target), every proc
+macro, and every Rust `dylib` a proc macro needs when rustc loads it.
+Where the filesystem cannot hard-link, the file is copied instead and
+the session warns once. Nothing of Cargo's own builds of the dylib crate
+is linked in. The directory is the fixtures' only dependency search path
+(Section 5.3), so every library rustc can find — including the dylib
+crate, when another library depends on it and rustc loads it as that
+library's dependency — is lihaaf's. Hard links also pin the bytes: a
+later Cargo build that replaces a file in its own directories cannot
+change what the session links. Two different libraries that would need
+the same file name in the directory stop the session with
+`CONFIG_INVALID`.
 
 **Cost.** For a typical release dylib, the copy cost is on the order
 of a few hundred milliseconds on a laptop with a warm page cache, and
@@ -807,7 +825,10 @@ v0.2 may detect CoW support and use it when available.
 the cargo-managed dylib, because cargo does not honor advisory flock
 for its output files on Linux. The copy-default architecture makes the
 lock approach unnecessary — the session's fixture workers never touch
-the cargo-managed original after the copy completes.
+the cargo-managed original after the copy completes: the fixture
+dependency directory is their only search path, so even a library that
+depends on the dylib crate resolves to the managed copy. (`--use-symlink`
+opts out: the managed entry is then a link to the original.)
 
 ### 4.4 Manifest schema
 
@@ -822,7 +843,7 @@ the cargo-managed original after the copy completes.
   "sysroot": "/home/u/.rustup/toolchains/1.85.0-x86_64-unknown-linux-gnu",
   "dylib_crate": "consumer",
   "cargo_dylib_path": "/path/to/target/release/deps/libconsumer-abc123.so",
-  "managed_dylib_path": "/path/to/target/lihaaf/libconsumer-current-abc123.so",
+  "managed_dylib_path": "/path/to/target/lihaaf/deps/libconsumer.so",
   "dylib_sha256": "abc123...",
   "dylib_mtime_unix_secs": 1746883200,
   "use_symlink": false,
@@ -965,7 +986,7 @@ rustc
     --error-format=json
     -o <per_fixture_workdir>/<fixture_stem>
     --extern <crate1>=<managed_dylib_path>
-    @<dependency_args_file>
+    -L dependency=<fixture_dependency_dir>
     --extern <crate2>=<rlib_or_dylib_path>
     [--cfg feature="<feat1>"]
     [--cfg feature="<feat2>"]
@@ -991,20 +1012,15 @@ Where:
   affecting any in-progress fixture.
 - `<per_fixture_workdir>` is a per-fixture subdirectory under a
   per-session temporary directory, created before the rustc spawn.
-- `<dependency_args_file>` is a rustc argument file
-  (`target/lihaaf/rustc-dependency-paths.args`, or
-  `rustc-dependency-paths-<suite>.args` for a named suite) holding one
-  `-L dependency=<dir>` pair per directory in the suite's recorded
-  dependency graph (Section 4.2), plus the primary dylib's directory.
-  These search paths are how rustc finds the transitive dependencies of
-  the crates passed with `--extern`. They live in a file because under
-  Cargo's per-unit layout their count grows with the dependency graph,
-  and Windows caps a command line at 32,767 characters. The file sits
-  beside the manifest so a `--verbose` rustc command stays re-runnable
-  after the session ends. On `build_targets = ["tests"]`, the staged
-  suite workspace build also compiles the collector package into the
-  same graph, so explicit `dev_deps` have libraries before fixture
-  dispatch.
+- `<fixture_dependency_dir>` is the suite's fixture dependency
+  directory (Section 4.3), the only `-L dependency=` search path. rustc
+  searches it for the transitive dependencies of the crates passed with
+  `--extern`; because it holds only lihaaf's copies, no Cargo directory —
+  and no Cargo-built copy of the dylib crate — is ever searched. One
+  directory also keeps the command line short however large the
+  dependency graph is. On `build_targets = ["tests"]`, the staged suite
+  workspace build also compiles the collector package into the same
+  graph, so explicit `dev_deps` have libraries before fixture dispatch.
 - Each `--extern` after the first resolves one entry of
   `extern_crates[1..] ++ dev_deps` (duplicates and the dylib crate
   skipped) against the recorded graph, deterministically and never by
@@ -1026,11 +1042,10 @@ Where:
   failing on crate-resolution or type errors that `--bless` could
   record. The dylib crate itself always uses `<managed_dylib_path>` so
   fixture workers never link the cargo-managed original.
-- The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the managed
-  dylib's directory, the directories of dependencies built as Rust
-  `dylib`s, and the sysroot's target library directory. rlib and
-  proc-macro directories are not added: rlibs are static archives and
-  rustc opens proc macros by absolute path.
+- The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the fixture
+  dependency directory (the managed dylib and every Rust `dylib`
+  dependency) and the sysroot's library directory for the host triple
+  `rustc -vV` reported.
 - **Environment failures are not fixture diagnostics.** lihaaf supplies
   every crate a fixture can see. When a failed rustc run shows that
   this environment is unusable, the fixture's output describes the

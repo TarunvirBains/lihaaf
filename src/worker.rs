@@ -1182,13 +1182,10 @@ enum MonitorKind {
 /// Two variables are propagated:
 ///
 /// * **`LD_LIBRARY_PATH`** — the dylib is linked with `-C
-///   prefer-dynamic`, so the loader needs the directory holding the
-///   managed dylib, the directories of any dependencies built as Rust
-///   `dylib`s, and the sysroot's `rustlib/<host>/lib` (for
-///   `libstd-<hash>.so`). rlib and proc-macro directories are left out:
-///   rlibs are static archives and rustc opens proc macros by absolute
-///   path, and under Cargo's per-unit layout listing every library
-///   directory would grow the variable with the dependency graph.
+///   prefer-dynamic`, so the loader needs the fixture dependency
+///   directory (the managed dylib and every Rust `dylib` dependency,
+///   including those a proc macro needs when rustc loads it) and the
+///   sysroot's `rustlib/<host>/lib` (for `libstd-<hash>.so`).
 ///   Pre-existing `LD_LIBRARY_PATH` entries are preserved at the back so
 ///   the parent process's env is not lost.
 ///
@@ -1224,9 +1221,15 @@ fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
         .map(|s| std::env::split_paths(&s).collect::<Vec<_>>())
         .unwrap_or_default();
     ld_paths.insert(0, host_lib);
-    ld_paths.splice(0..0, ctx.dependencies.loader_dirs.iter().cloned());
-    if let Some(parent) = ctx.managed_dylib.parent() {
-        ld_paths.insert(0, parent.to_path_buf());
+    // The fixture dependency directory holds the managed dylib and every
+    // Rust dylib it or a proc macro loads.
+    let dependency_dir = ctx
+        .dependencies
+        .dependency_dir
+        .clone()
+        .or_else(|| ctx.managed_dylib.parent().map(Path::to_path_buf));
+    if let Some(dir) = dependency_dir {
+        ld_paths.insert(0, dir);
     }
     if let Ok(joined) = std::env::join_paths(ld_paths) {
         cmd.env("LD_LIBRARY_PATH", joined);
@@ -1259,17 +1262,17 @@ fn apply_allow_lints(cmd: &mut Command, lints: &[String]) {
 }
 
 /// Append the suite build's dependency graph to a fixture's rustc
-/// command: the `@<file>` argument file carrying every
+/// command: the fixture dependency directory as the only
 /// `-L dependency=<dir>` search path, then one `--extern <name>=<path>`
 /// per resolved `extern_crates[1..]` / `dev_deps` entry.
 ///
-/// Arguments are built as `OsString`s so non-UTF-8 extern paths reach
-/// rustc unchanged.
+/// Arguments are built as `OsString`s so non-UTF-8 paths reach rustc
+/// unchanged.
 fn apply_dependency_args(cmd: &mut Command, deps: &FixtureDependencies) {
-    if let Some(args_file) = &deps.search_path_args_file {
-        let mut arg = OsString::from("@");
-        arg.push(args_file);
-        cmd.arg(arg);
+    if let Some(dir) = &deps.dependency_dir {
+        let mut arg = OsString::from("dependency=");
+        arg.push(dir);
+        cmd.arg("-L").arg(arg);
     }
     for resolved in &deps.externs {
         let mut arg = OsString::from(&resolved.name);
@@ -2803,15 +2806,16 @@ plain text line
         assert!(!snapshot::snapshot_path(&without_snapshot.path).exists());
     }
 
+    /// The fixture dependency directory is the only dependency search
+    /// path a fixture's rustc receives; no Cargo directory is searched.
     #[test]
-    fn dependency_args_use_the_argument_file_and_resolved_externs() {
+    fn dependency_args_use_only_the_dependency_directory_and_resolved_externs() {
         let deps = FixtureDependencies {
-            search_path_args_file: Some(PathBuf::from("/t/lihaaf/rustc-dependency-paths.args")),
+            dependency_dir: Some(PathBuf::from("/t/lihaaf/deps")),
             externs: vec![crate::dylib::ResolvedExtern {
                 name: "leaf".into(),
-                path: PathBuf::from("/t/build/leaf/1/out/libleaf-1.rlib"),
+                path: PathBuf::from("/t/lihaaf/deps/libleaf-1.rlib"),
             }],
-            loader_dirs: vec![],
         };
         let mut cmd = Command::new("rustc");
         apply_dependency_args(&mut cmd, &deps);
@@ -2822,9 +2826,10 @@ plain text line
         assert_eq!(
             args,
             [
-                "@/t/lihaaf/rustc-dependency-paths.args",
+                "-L",
+                "dependency=/t/lihaaf/deps",
                 "--extern",
-                "leaf=/t/build/leaf/1/out/libleaf-1.rlib",
+                "leaf=/t/lihaaf/deps/libleaf-1.rlib",
             ]
         );
 
@@ -2833,14 +2838,15 @@ plain text line
         assert_eq!(empty.get_args().count(), 0);
     }
 
-    /// The sysroot library directory comes from the host triple rustc
-    /// reported, not from the triple lihaaf itself was compiled for: a
+    /// The loader searches the dependency directory (the managed dylib and
+    /// every Rust dylib) and then the sysroot of the host triple rustc
+    /// reported — not the triple lihaaf itself was compiled for: a
     /// toolchain for another host must still find its own `libstd`.
     #[test]
-    fn loader_path_holds_rust_dylib_dirs_ahead_of_the_reported_hosts_sysroot() {
+    fn loader_path_holds_the_dependency_dir_ahead_of_the_reported_hosts_sysroot() {
         let mut ctx = unit_test_ctx();
         ctx.host_triple = "riscv64gc-unknown-linux-gnu".into();
-        ctx.dependencies.loader_dirs = vec![PathBuf::from("/t/build/shared/1/out")];
+        ctx.dependencies.dependency_dir = Some(PathBuf::from("/t/lihaaf/deps"));
         let mut cmd = Command::new("rustc");
         apply_rustc_env(&mut cmd, &ctx);
         let value = cmd
@@ -2850,10 +2856,9 @@ plain text line
             .expect("LD_LIBRARY_PATH is set");
         let entries: Vec<PathBuf> = std::env::split_paths(value).collect();
         assert_eq!(
-            entries[..3],
+            entries[..2],
             [
-                PathBuf::from("/p/target/lihaaf"),
-                PathBuf::from("/t/build/shared/1/out"),
+                PathBuf::from("/t/lihaaf/deps"),
                 PathBuf::from("/r/lib/rustlib/riscv64gc-unknown-linux-gnu/lib"),
             ]
         );

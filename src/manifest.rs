@@ -66,9 +66,10 @@ pub struct Manifest {
     /// may freely replace this between fixture dispatches.
     pub cargo_dylib_path: PathBuf,
 
-    /// The lihaaf-managed copy path
-    /// (`target/lihaaf/lib<crate>-current-<hash>.so`). Fixture workers
-    /// link against this, never the cargo-managed original.
+    /// The lihaaf-managed copy path, in the suite's fixture dependency
+    /// directory (`target/lihaaf/deps[-<suite>]/<cargo's file name>`).
+    /// Fixture workers link against this, never the cargo-managed
+    /// original.
     pub managed_dylib_path: PathBuf,
 
     /// SHA-256 of the managed dylib at the moment of copy. The freshness

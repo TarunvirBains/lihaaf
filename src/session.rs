@@ -177,6 +177,8 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
             util::remove_path_race_free(&manifest_dest, "prior session cache manifest")?;
             let build_dir = dylib::build_dir_for_suite(&workspace_target, &suite.name);
             util::remove_path_race_free(&build_dir, "prior session cache build dir")?;
+            let dependency_dir = dylib::fixture_dependency_dir(&workspace_target, &suite.name);
+            util::remove_path_race_free(&dependency_dir, "prior fixture dependency directory")?;
         }
         if !cli.quiet {
             let n = config.suites.len();
@@ -355,22 +357,24 @@ fn run_one_suite(input: SuiteRunInput<'_>) -> Result<Vec<FixtureResult>, Error> 
     }
 
     // Resolve the suite's extern crates against the graph Cargo just
-    // reported, and write the rustc argument file carrying its library
-    // search paths. Resolution failures stop the session here, before
-    // any fixture can turn a missing crate into a blessable diagnostic.
-    // Warnings print even under `--quiet`: each one describes a
-    // dependency choice the adopter cannot otherwise see.
+    // reported, and recreate the suite's fixture dependency directory.
+    // Resolution failures stop the session here, before any fixture can
+    // turn a missing crate into a blessable diagnostic. Warnings print
+    // even under `--quiet`: each one describes a dependency choice the
+    // adopter cannot otherwise see.
+    let dependency_dir = dylib::fixture_dependency_dir(workspace_target, &suite.name);
+    let managed_path = dylib::managed_dylib_path(&dependency_dir, &build_out.cargo_dylib_path);
     let resolved = build_out.dependencies.fixture_dependencies(
         &config.dylib_crate,
         suite,
-        &dylib::dependency_args_path_for_suite(workspace_target, &suite.name),
+        &dependency_dir,
+        managed_path.file_name().unwrap_or_default(),
     )?;
     for warning in &resolved.warnings {
         eprintln!("lihaaf: warning: {warning}");
     }
 
-    // Stage 4b — dylib copy (or symlink).
-    let managed_path = dylib::managed_dylib_path(workspace_target, &build_out.cargo_dylib_path);
+    // Stage 4b — dylib copy (or symlink) into the dependency directory.
     if cli.use_symlink {
         dylib::symlink_dylib(&build_out.cargo_dylib_path, &managed_path)?;
     } else {
