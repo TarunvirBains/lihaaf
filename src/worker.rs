@@ -57,8 +57,8 @@ pub struct WorkerContext {
     /// Path to the lihaaf-managed dylib (the policy).
     pub managed_dylib: PathBuf,
     /// The suite build's dependency graph as each fixture's rustc sees
-    /// it: the search-path argument file, the resolved `--extern`
-    /// entries, and the extra dynamic-loader directories.
+    /// it: the fixture dependency directory (the only dependency search
+    /// path) and the resolved `--extern` entries.
     pub dependencies: FixtureDependencies,
     /// Crate names (rustc spelling) lihaaf supplies to every fixture:
     /// the dylib crate plus `extern_crates` and `dev_deps`. rustc failing

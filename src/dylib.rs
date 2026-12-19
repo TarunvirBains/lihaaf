@@ -1421,8 +1421,14 @@ pub(crate) fn apply_layout(cmd: &mut Command, layout: &BuildLayout) -> (String, 
 /// Build the consumer crate as a release-mode dylib.
 ///
 /// Returns the path of the cargo-emitted artifact in the dedicated
-/// lihaaf target dir. The caller copies (or symlinks) this artifact to
-/// `target/lihaaf/lib<crate>-current-<hash>.so` per the policy.
+/// lihaaf target dir and the dependency graph of the build. The caller
+/// copies (or symlinks) the artifact into the suite's fixture dependency
+/// directory (see [`managed_dylib_path`]).
+///
+/// # Errors
+///
+/// [`Outcome::DylibBuildFailed`] when Cargo fails, [`Error::SubprocessSpawn`]
+/// when it cannot be run, and the errors of [`parse_build_output`].
 pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     std::fs::create_dir_all(params.target_dir).map_err(|e| {
         Error::io(

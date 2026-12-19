@@ -17,9 +17,11 @@ existing setup.
 ### Breaking changes and upgrade notes
 
 - **Public enums are `#[non_exhaustive]`.** `Error`, `Outcome`, `ExitCode`,
-  `Verdict`, `FixtureWarning`, and `MalformedSource` gain variants in this
-  release and may gain more within the 0.3 series, so a `match` on one of them
-  needs a wildcard arm. `ExitCode` values still convert with `code as u8`.
+  `Verdict`, `FixtureWarning`, and `MalformedSource` may gain variants within
+  the 0.3 series, so a `match` on one of them needs a wildcard arm. `ExitCode`
+  values still convert with `code as u8`. New in this release:
+  `Error::Interrupted`, `Outcome::CrateLoadFailed`, `Outcome::DylibAmbiguous`,
+  `ExitCode::CrateLoadFailed`, and the `CrateLoadCause` enum.
 - **Public structs are `#[non_exhaustive]`.** `Cli`, `Config`, `Suite`,
   `Report`, `FixtureResult`, and `CleanupFailure` can no longer be built with a
   struct literal outside lihaaf. Build a `Cli` with `lihaaf::cli::parse_from`
@@ -39,9 +41,13 @@ existing setup.
   dispatch stops on `CRATE_LOAD_FAILED`, `TOOLCHAIN_DRIFT`, or a freshness
   drift. `report` holds the verdicts already reached (including snapshots
   already blessed) and `report.suites_run` the suites that finished. 0.2
-  returned `Err(Error::Session(..))` for the drift outcomes, and the
-  `CRATE_LOAD_FAILED` outcome is new. Outcomes reached before any fixture
-  runs stay `Error::Session`. The binary prints the partial aggregate and a
+  returned `Err(Error::Session(..))` for the drift outcomes and dropped the
+  verdicts, and a fixture whose rustc could not load the supplied crates ended
+  as a failing verdict inside `Ok(Report)`; it is now
+  `Err(Error::Interrupted { outcome: Outcome::CrateLoadFailed { .. }, .. })`.
+  Outcomes reached before any fixture runs stay `Error::Session`. A `rustc`
+  that can no longer report its version when a suite's dispatch starts is now
+  `TOOLCHAIN_DRIFT` (exit 67) rather than exit 64. The binary prints the partial aggregate and a
   line naming the interrupted suite, the finished suites, and how many
   snapshots were blessed; `Error::exit_code` covers every variant.
 - **Every selected suite is checked and built before any fixture runs.** A
@@ -100,6 +106,13 @@ existing setup.
   `target/lihaaf/lib<crate>-current-<hash>.so`; the manifest's
   `managed_dylib_path` and `--verbose` invocations show the new path. Copies at
   the old path are no longer used and can be deleted.
+- **`lihaaf: warning:` lines print even under `--quiet`.** Two new warnings
+  describe dependency choices that are otherwise invisible: a library Cargo
+  reported is ignored because lihaaf cannot use it (for example it lies outside
+  the directories lihaaf gave Cargo; the line names the file and the reason),
+  and libraries were copied into the fixture dependency directory because the
+  filesystem could not hard-link them. Scripts that expect `--quiet` to print
+  only failing verdicts and the summary should tolerate these lines.
 - **New exit code 68, `CRATE_LOAD_FAILED`.** A run that hits an unusable
   fixture environment ends with 68 instead of comparing the output against a
   snapshot (see Added). CI scripts that map exit codes should handle it;
@@ -107,9 +120,9 @@ existing setup.
 
 ### Fixed
 
-- **No partial runs on a misconfigured later suite.** See the upgrade note on
-  suite phases: no fixture runs, and nothing is blessed, until every selected
-  suite has passed its checks and built.
+- **No partial runs on a misconfigured later suite.** No fixture runs, and
+  nothing is blessed, until every selected suite has passed its checks and
+  built (see the upgrade notes).
 - **`--bless` records the classified run.** A drifted snapshot used to be
   blessed from a second rustc run, whose output nobody had classified; if that
   run saw a different environment its output was written anyway. The snapshot
@@ -123,17 +136,18 @@ existing setup.
 - **Rust 1.100 build-dir layout.** Cargo 1.100 gives every compilation unit its
   own `<profile>/build/<package>/<hash>/out/` directory instead of a shared
   `<profile>/deps/`, so fixtures failed with `error[E0463]: can't find crate for
-  <dylib_crate>`. Dependency search paths and `--extern` files now come from
-  Cargo's `compiler-artifact` messages, which describe every unit under the
-  shared, per-unit, and relocated (`build-dir`) layouts alike.
+  <dylib_crate>`. The libraries fixtures receive now come from Cargo's
+  `compiler-artifact` messages, which describe every unit under the shared,
+  per-unit, and relocated (`build-dir`) layouts alike.
 - **Fixtures receive the dylib's copy of a crate built twice.** When Cargo
   compiles a crate both for the dylib and, as a build-time dependency, for a
-  proc macro or build script, fixtures now always receive the copy the dylib
-  links. The choice used to depend on file timestamps and could hand fixtures
-  the other copy, producing "multiple different versions of crate" type
-  mismatches. The copies are told apart by where Cargo puts them under the
-  explicit host `--target`, so per-package profile overrides (for example
-  `[profile.release.package.<name>] debug = 2`) cannot misdirect the choice.
+  proc macro or build script, fixtures now receive the copy compiled for the
+  target — the one the dylib links. The choice used to depend on file
+  timestamps and could hand fixtures the other copy, producing "multiple
+  different versions of crate" type mismatches. The copies are told apart by
+  where Cargo puts them under the explicit host `--target`, so per-package
+  profile overrides (for example `[profile.release.package.<name>] debug = 2`)
+  cannot misdirect the choice.
 - **The dylib is identified by its exact package name.** A package whose
   source directory or library merely carries the `dylib_crate` name is no
   longer mistaken for it, and when Cargo reports several matching dylibs
@@ -190,7 +204,9 @@ existing setup.
   fixture's rustc, so no Cargo directory is searched: a library that depends on
   the dylib crate now resolves to the managed copy instead of Cargo's own build
   output, and a later Cargo build cannot change what the session links. The
-  command line stays short however large the dependency graph is.
+  command line stays short however large the dependency graph is: the rustc
+  invocation `--verbose` prints shows this directory as its one
+  `-L dependency=` argument, where 0.2 showed Cargo's `deps` directory.
   `--no-cache` removes these directories too.
 
 ## [0.2.0] — 2026-06-17

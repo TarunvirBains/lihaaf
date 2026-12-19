@@ -130,15 +130,15 @@ impl Report {
 ///    and the manifest.
 /// 3. **Dispatch** — suite by suite, in declared order, the fixtures.
 ///
-/// Only phase 3 can fail after fixtures ran: a toolchain or freshness
+/// Only dispatch can fail after fixtures ran: a toolchain or freshness
 /// drift, or a fixture environment failure (`CRATE_LOAD_FAILED`).
 ///
 /// # Errors
 ///
-/// - [`Error::Session`] for a session-level failure in phases 1 and 2
-///   (configuration invalid, dylib build failed, ...): no fixture ran and
-///   no snapshot was written.
-/// - [`Error::Interrupted`] for a session-level failure in phase 3. It
+/// - [`Error::Session`] for a session-level failure during the checks or
+///   builds (configuration invalid, dylib build failed, ...): no fixture
+///   ran and no snapshot was written.
+/// - [`Error::Interrupted`] for a session-level failure during dispatch. It
 ///   carries the outcome and a [`Report`] of every verdict reached
 ///   before the failure (including snapshots already blessed); the
 ///   session prints that partial summary before returning.
@@ -234,19 +234,19 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         multi_suite,
     };
 
-    // Phase 1 — checks for every selected suite.
+    // Checks for every selected suite.
     let prepared = selected_indexes
         .iter()
         .map(|&idx| prepare_suite(&context, &config.suites[idx]))
         .collect::<Result<Vec<_>, Error>>()?;
 
-    // Phase 2 — build and resolve every selected suite.
+    // Build and resolve every selected suite.
     let built = prepared
         .into_iter()
         .map(|prepared| build_suite(&context, prepared))
         .collect::<Result<Vec<_>, Error>>()?;
 
-    // Phase 3 — dispatch. The per-session temp dir (shared across
+    // Dispatch. The per-session temp dir (shared across
     // suites) holds each fixture's workdir; cleanup-residue /
     // --keep-output behavior applies to the whole session-temp parent.
     let session_temp = create_session_temp_dir(&workspace_target)?;
@@ -432,7 +432,7 @@ struct Stopped {
     results: Vec<FixtureResult>,
 }
 
-/// Phase 1 for one suite: everything that needs no Cargo build.
+/// The checks for one suite: everything that needs no Cargo build.
 ///
 /// Fixture discovery (a suite whose `fixture_dirs` resolve to no
 /// directory is `CONFIG_INVALID`), the staged suite workspace of a
@@ -467,7 +467,7 @@ fn prepare_suite<'a>(
     })
 }
 
-/// Phase 2 for one suite: the Cargo build, resolution of `extern_crates`
+/// The build for one suite: the Cargo build, resolution of `extern_crates`
 /// / `dev_deps`, the fixture dependency directory with the managed dylib,
 /// and the manifest. Resolution failures stop the session here, before
 /// any suite's fixtures run, so a missing crate can never become a
@@ -613,7 +613,7 @@ fn build_suite<'a>(
     })
 }
 
-/// Phase 3 for one suite: the toolchain drift check, then the fixtures.
+/// Dispatch for one suite: the toolchain drift check, then the fixtures.
 /// A session-level failure comes back as [`Stopped`] with the verdicts
 /// this suite reached before it.
 fn dispatch_suite(

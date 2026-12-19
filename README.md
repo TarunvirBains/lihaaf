@@ -137,7 +137,7 @@ laptop).
 | `--list` | Print the fixtures that would run and exit, without building the dylib. Composable with `--filter`; for CI sharding. |
 | `--no-cache` | Force a fresh dylib build, ignoring any existing manifest (across every suite). |
 | `--manifest-path <path>` | Override the consumer `Cargo.toml` location. |
-| `--quiet` / `-q` | Suppress per-fixture progress; only show non-OK verdicts. |
+| `--quiet` / `-q` | Suppress per-fixture progress; only show non-OK verdicts, warnings, and the summary. |
 | `--verbose` / `-v` | Print each fixture's `rustc` command + captured stderr. |
 | `--use-symlink` | Skip the lihaaf-managed dylib copy; symlink instead. Saves disk + time, but unsafe under concurrent cargo activity. |
 | `--keep-output` | Preserve per-fixture work directories after verdict capture. Local-development debugging only — never set in CI. |

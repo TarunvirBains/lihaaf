@@ -72,7 +72,8 @@ pub struct Cli {
     pub manifest_path: Option<PathBuf>,
     /// `--list`: print the selected fixtures without building or running.
     pub list: bool,
-    /// `--quiet` / `-q`: print only non-OK verdicts and the summary.
+    /// `--quiet` / `-q`: print only non-OK verdicts, warnings, and the
+    /// summary.
     pub quiet: bool,
     /// `--verbose` / `-v`: print each fixture's rustc command and stderr.
     pub verbose: bool,
@@ -270,8 +271,8 @@ struct Args {
     #[arg(long)]
     list: bool,
 
-    /// Suppress per-fixture progress; only the aggregate report and
-    /// non-OK verdict lines print.
+    /// Suppress per-fixture progress; only the aggregate report,
+    /// non-OK verdict lines, and warnings print.
     #[arg(short = 'q', long)]
     quiet: bool,
 
