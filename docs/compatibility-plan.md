@@ -326,7 +326,7 @@ Write one deterministic JSON envelope:
 **Fields the §5 gate reads.**
 
 - `errors` length (gate: `errors == []`)
-- `results.baseline.exit_code` and `results.lihaaf.exit_code` (gate: both `0`, or both equal and documented as expected-fail in the crate's matrix entry)
+- `results.baseline.exit_code` and `results.lihaaf.exit_code` (gate: each agrees with its own side's `fixtures` entries — lihaaf's is the exit code its verdicts imply, the baseline's is `0` exactly when trybuild failed no recognized fixture; the two need not be equal)
 - `results.baseline.pass + results.baseline.fail` and the matching `results.lihaaf.*` totals (gate: equal unless `excluded_fixtures` accounts for the delta)
 - `fixtures` (gate: at least one fixture compared, none `incomplete`, none listed twice, and every count, `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` exactly what the entries show)
 - `results.mismatch_count` (gate: `<= N_<crate>`, see §5)
@@ -470,7 +470,7 @@ Add a dedicated job (not merged into default quick checks):
 Initial gating thresholds (per pilot crate, all expressed as concrete fields in the §3.3 envelope):
 
 - `errors == []` — no infra or command failures
-- `results.baseline.exit_code == 0 AND results.lihaaf.exit_code == 0` — or both equal and documented as expected-fail in the crate's matrix entry
+- each exit code agrees with its own side's per-fixture results: `results.lihaaf.exit_code` is the most severe exit code of the run fixtures' lihaaf verdicts (`0` exactly when every one is `OK` or `BLESSED`; a session that ended for a reason its verdicts do not show, such as a cleanup residue, cannot score), and `results.baseline.exit_code` is `0` exactly when trybuild failed no recognized fixture (a baseline that failed with every fixture passing failed elsewhere — another test, its build — and cannot score). The two exit codes need not be equal: a fixture both sides fail is a match, and one only lihaaf fails is a mismatch that counts against `N_<crate>` below. `compat/baseline.toml` rows carry no exit-code expectation (`expected_exit_code` is refused).
 - `results.mismatch_count <= N_<crate>` — `N_<crate>` is a concrete integer per pilot crate, frozen at pilot-merge time at the value the first stable run produced
 - `results.baseline.pass + results.baseline.fail == results.lihaaf.pass + results.lihaaf.fail` — or the delta is accounted for by entries in `excluded_fixtures`
 - the per-fixture evidence (`fixtures`) shows a complete comparison: at least one fixture compared, none `incomplete`, none listed twice, and the counts, `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` exactly what it shows — so an empty, listed-only, interrupted, or partly unrecognized run, or an envelope written without evidence, cannot score

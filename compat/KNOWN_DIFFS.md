@@ -84,9 +84,10 @@ baseline.toml with keys from a newer schema would parse successfully
 on an older binary, losing the new keys' enforcement without operator
 warning.
 
-**Affects:** Any schema extension (e.g., asymmetric
-per-side `expected_exit_code`, wrapper-aware totals rules, per-crate
-exclusion rules, fixture-level mismatch ceiling overrides).
+**Affects:** Any schema extension (e.g., wrapper-aware totals rules,
+per-crate exclusion rules, fixture-level mismatch ceiling overrides).
+The one key the gate retired, `expected_exit_code`, is refused by name
+rather than ignored.
 
 **Workaround:** Not needed — table is empty; no
 enrolled pilots. The current toolchain rev moves forward in lockstep

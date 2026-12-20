@@ -164,6 +164,26 @@ impl Verdict {
     }
 }
 
+/// The exit code of the verdict whose [`Verdict::label`] is `label`, or
+/// `None` for a label no verdict has: what a report that records verdicts
+/// by label (the compat envelope's per-fixture evidence) implies about the
+/// session's exit code.
+pub(crate) fn exit_code_of_label(label: &str) -> Option<ExitCode> {
+    Some(match label {
+        "OK" | "BLESSED" => ExitCode::Ok,
+        "EXPECTED_FAIL_BUT_PASSED" | "EXPECTED_PASS_BUT_FAILED" | "SNAPSHOT_DIFF" => {
+            ExitCode::SnapshotDiffOrUnexpected
+        }
+        "SNAPSHOT_MISSING" => ExitCode::SnapshotMissing,
+        "TIMEOUT" => ExitCode::Timeout,
+        "MEMORY_EXHAUSTED" => ExitCode::MemoryExhausted,
+        "WORKER_CRASHED" => ExitCode::WorkerCrashed,
+        "SNAPSHOT_DIFF_TOO_LARGE" => ExitCode::SnapshotDiffTooLarge,
+        "MALFORMED_DIAGNOSTIC" => ExitCode::MalformedDiagnostic,
+        _ => return None,
+    })
+}
+
 /// One fixture's complete result, including any cleanup-failure
 /// diagnostic appended after the fact.
 ///
@@ -325,4 +345,79 @@ pub struct CleanupFailure {
     pub path: PathBuf,
     /// The OS error.
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One value of every verdict. The `match` below has no wildcard, so a
+    /// verdict added later fails to compile here until it is listed.
+    fn every_verdict() -> Vec<Verdict> {
+        let all = vec![
+            Verdict::Ok,
+            Verdict::ExpectedFailButPassed,
+            Verdict::ExpectedPassButFailed {
+                stderr: String::new(),
+            },
+            Verdict::SnapshotDiff {
+                diff: String::new(),
+            },
+            Verdict::SnapshotMissing {
+                actual: String::new(),
+            },
+            Verdict::Blessed {
+                snapshot_path: PathBuf::new(),
+            },
+            Verdict::Timeout,
+            Verdict::MemoryExhausted,
+            Verdict::WorkerCrashed {
+                cause: String::new(),
+            },
+            Verdict::SnapshotDiffTooLarge {
+                actual_lines: 0,
+                expected_lines: 0,
+                actual_head: String::new(),
+                expected_head: String::new(),
+            },
+            Verdict::MalformedDiagnostic {
+                byte_offset: 0,
+                source: MalformedSource::RustcJson,
+                total_bytes: 0,
+            },
+        ];
+        for verdict in &all {
+            match verdict {
+                Verdict::Ok
+                | Verdict::ExpectedFailButPassed
+                | Verdict::ExpectedPassButFailed { .. }
+                | Verdict::SnapshotDiff { .. }
+                | Verdict::SnapshotMissing { .. }
+                | Verdict::Blessed { .. }
+                | Verdict::Timeout
+                | Verdict::MemoryExhausted
+                | Verdict::WorkerCrashed { .. }
+                | Verdict::SnapshotDiffTooLarge { .. }
+                | Verdict::MalformedDiagnostic { .. } => {}
+            }
+        }
+        all
+    }
+
+    /// Every verdict's label maps back to its own exit code, so a report
+    /// that records verdicts by label implies the exit code the session
+    /// computed from them.
+    #[test]
+    fn every_label_maps_to_its_verdicts_exit_code() {
+        for verdict in every_verdict() {
+            assert_eq!(
+                exit_code_of_label(verdict.label()),
+                Some(verdict.exit_code()),
+                "{verdict:?}"
+            );
+        }
+        for not_a_verdict in ["", "ok", "not_run", "unfinished", "CLEANUP_RESIDUE"] {
+            assert_eq!(exit_code_of_label(not_a_verdict), None, "{not_a_verdict}");
+        }
+    }
 }

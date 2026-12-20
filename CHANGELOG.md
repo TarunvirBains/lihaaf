@@ -513,6 +513,24 @@ existing setup.
   lihaaf, which has no `fixtures`, cannot score. `excluded_fixtures`
   reasons, mismatch notes, and evidence details lose the absolute compat
   root like `errors[].detail`.
+- **The §5 gate checks each exit code against its own side's results.**
+  The gate required both exit codes to be `0`, or both to equal a
+  `compat/baseline.toml` row's `expected_exit_code`. trybuild's
+  `cargo test` exits 101 when a fixture fails, while lihaaf exits with
+  its most severe verdict's code (`1` for `SNAPSHOT_DIFF`), so a pilot
+  with any failing fixture could not score at all (issue #80). Now
+  `results.lihaaf.exit_code` must be the code the run fixtures' verdicts
+  imply (`0` exactly when every one is `OK` or `BLESSED`), and
+  `results.baseline.exit_code` must be `0` exactly when trybuild failed
+  no recognized fixture; the two may differ. A fixture both sides fail
+  is a match, and a fixture only lihaaf fails is a mismatch that counts
+  against `n_max`. Upgrade notes: remove `expected_exit_code` from
+  `compat/baseline.toml` rows — the gate (`compat_parse_baseline`) and
+  the gate workflow now reject the key instead of reading it; an envelope
+  whose lihaaf exit code says more than its verdicts (a cleanup residue)
+  or whose baseline failed with every fixture passing (another test, its
+  build) cannot score — run only the trybuild test with
+  `--compat-cargo-test-argv`.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.
@@ -961,15 +979,14 @@ existing setup.
   and uploaded. It then checks the envelope's shape and per-fixture
   evidence as the §5 gate does: a missing, stale, malformed, or
   incomplete envelope fails the job, and the stage-3 `compat/baseline.toml`
-  row (with `expected_exit_code` when both exit codes are the same
-  non-zero value) is proposed only for a run the gate could score. Its
+  row (`n_max` alone) is proposed only for a run the gate could score,
+  including that each exit code agrees with its own side's results. Its
   default `lihaaf_version`, and the pilot orchestrator's, is now `0.3.0`,
   the first release that records that evidence. The gate workflow's
   `compat/baseline.toml` check now accepts exactly what the gate's parser
-  accepts — it passed an `n_max` beyond the u32 range and an
-  `expected_exit_code` that is not an integer or does not fit an i32 — and
-  its log no longer prints a gate verdict for the envelope it never
-  evaluates.
+  accepts — it passed an `n_max` beyond the u32 range, and it refuses
+  `expected_exit_code` as the parser does — and its log no longer prints
+  a gate verdict for the envelope it never evaluates.
 - **`--compat` names the normalization keys it ignores.** Compat mode runs
   lihaaf with synthetic metadata, so an upstream manifest's
   `extra_substitutions`, `strip_lines`, `strip_line_prefixes`, and

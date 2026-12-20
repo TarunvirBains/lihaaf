@@ -77,12 +77,32 @@ fn neutral_envelope(crate_name: &str) -> CompatEnvelope {
     env
 }
 
-/// Add one fixture's evidence to `env`, with the counts and lists it
-/// implies.
+/// The exit code lihaaf gives a verdict label, as `lihaaf::ExitCode`
+/// numbers it.
+fn verdict_exit_code(label: &str) -> i32 {
+    match label {
+        "OK" | "BLESSED" => 0,
+        "EXPECTED_FAIL_BUT_PASSED" | "EXPECTED_PASS_BUT_FAILED" | "SNAPSHOT_DIFF" => 1,
+        "SNAPSHOT_MISSING" => 2,
+        "TIMEOUT" => 3,
+        "MEMORY_EXHAUSTED" => 4,
+        "WORKER_CRASHED" => 5,
+        "SNAPSHOT_DIFF_TOO_LARGE" => 6,
+        "MALFORMED_DIAGNOSTIC" => 7,
+        other => panic!("not a verdict label: {other}"),
+    }
+}
+
+/// Add one fixture's evidence to `env`, with the counts, lists, and exit
+/// codes it implies: a trybuild failure fails `cargo test` (101), and
+/// lihaaf's exit code is its most severe run verdict's.
 fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &str, outcome: &str) {
     match baseline {
         "pass" => env.results.baseline.pass += 1,
-        "fail" => env.results.baseline.fail += 1,
+        "fail" => {
+            env.results.baseline.fail += 1;
+            env.results.baseline.exit_code = 101;
+        }
         _ => {}
     }
     match (outcome, lihaaf) {
@@ -93,6 +113,9 @@ fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &st
         (_, "OK" | "BLESSED") => env.results.lihaaf.pass += 1,
         (_, "not_run" | "unfinished") => {}
         _ => env.results.lihaaf.fail += 1,
+    }
+    if outcome != "excluded" && !matches!(lihaaf, "not_run" | "unfinished") {
+        env.results.lihaaf.exit_code = env.results.lihaaf.exit_code.max(verdict_exit_code(lihaaf));
     }
     if outcome == "mismatch" {
         env.results.mismatch_count += 1;
@@ -126,34 +149,7 @@ fn add_mismatches(env: &mut CompatEnvelope, count: u32) {
 }
 
 fn one_crate_baseline(name: &str, n_max: u32) -> BTreeMap<String, CompatGateCeiling> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        name.to_string(),
-        CompatGateCeiling {
-            n_max,
-            expected_exit_code: None,
-        },
-    );
-    m
-}
-
-/// Variant with an explicit `expected_exit_code` — used by the §5
-/// expected-fail tests below to exercise the documented-non-zero exit
-/// path through the re-exported gate surface.
-fn one_crate_baseline_with_expected_exit(
-    name: &str,
-    n_max: u32,
-    expected_exit_code: i32,
-) -> BTreeMap<String, CompatGateCeiling> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        name.to_string(),
-        CompatGateCeiling {
-            n_max,
-            expected_exit_code: Some(expected_exit_code),
-        },
-    );
-    m
+    BTreeMap::from([(name.to_string(), CompatGateCeiling { n_max })])
 }
 
 #[test]
@@ -198,11 +194,15 @@ fn unenrolled_crate_is_noop() {
     );
 }
 
+/// Fixtures only lihaaf fails count against `n_max`: lihaaf's exit code,
+/// `1` because its verdicts include `SNAPSHOT_DIFF`, does not make the run
+/// unscorable.
 #[test]
 fn under_ceiling_allows() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
     add_mismatches(&mut env, 3);
+    assert_eq!(env.results.lihaaf.exit_code, 1);
     assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow,);
 }
 
@@ -253,40 +253,75 @@ fn envelope_errors_block() {
     }
 }
 
+/// A baseline `cargo test` that failed while trybuild passed every
+/// recognized fixture failed for a reason its results do not show, and one
+/// that passed beside a failing fixture contradicts them: neither scores.
 #[test]
-fn baseline_exit_code_nonzero_blocks() {
+fn a_baseline_exit_code_its_results_do_not_explain_blocks() {
     let baseline = one_crate_baseline("demo", 5);
-    let mut env = neutral_envelope("demo");
-    env.results.baseline.exit_code = 101;
-    match compat_check_gate(&baseline, &env) {
+    let mut other_failure = neutral_envelope("demo");
+    other_failure.results.baseline.exit_code = 101;
+    match compat_check_gate(&baseline, &other_failure) {
         CompatGateOutcome::Block(msg) => {
-            assert!(msg.contains("baseline.exit_code"), "diagnostic: {msg}");
-            assert!(msg.contains("101"), "diagnostic: {msg}");
+            assert!(
+                msg.contains("baseline.exit_code = 101"),
+                "diagnostic: {msg}"
+            );
+            assert!(
+                msg.contains("failed no recognized fixture"),
+                "diagnostic: {msg}"
+            );
+        }
+        other => panic!("expected Block, got {other:?}"),
+    }
+
+    let mut hidden_failure = neutral_envelope("demo");
+    add_fixture(
+        &mut hidden_failure,
+        "tests/ui/f.rs",
+        "fail",
+        "SNAPSHOT_DIFF",
+        "match",
+    );
+    hidden_failure.results.baseline.exit_code = 0;
+    match compat_check_gate(&baseline, &hidden_failure) {
+        CompatGateOutcome::Block(msg) => {
+            assert!(msg.contains("baseline.exit_code = 0"), "diagnostic: {msg}");
+            assert!(msg.contains("tests/ui/f.rs"), "diagnostic: {msg}");
         }
         other => panic!("expected Block, got {other:?}"),
     }
 }
 
+/// lihaaf's exit code must be the one its verdicts imply.
 #[test]
-fn lihaaf_exit_code_nonzero_blocks() {
+fn a_lihaaf_exit_code_its_verdicts_do_not_imply_blocks() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
     env.results.lihaaf.exit_code = 1;
     match compat_check_gate(&baseline, &env) {
         CompatGateOutcome::Block(msg) => {
-            assert!(msg.contains("lihaaf.exit_code"), "diagnostic: {msg}");
+            assert!(msg.contains("lihaaf.exit_code = 1"), "diagnostic: {msg}");
+            assert!(msg.contains("imply 0"), "diagnostic: {msg}");
         }
         other => panic!("expected Block, got {other:?}"),
     }
 }
 
+/// An excluded fixture without a baseline result leaves the per-side
+/// totals apart.
 #[test]
 fn totals_divergence_without_excluded_blocks() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
-    env.results.baseline.pass = 10;
-    env.results.lihaaf.pass = 8;
-    // 10 != 8 + 0 — no excluded_fixtures to account for the delta.
+    add_fixture(
+        &mut env,
+        "tests/ui/skip.rs",
+        "unknown",
+        "not_run",
+        "excluded",
+    );
+    // baseline 1 != lihaaf 1 + excluded 1.
     match compat_check_gate(&baseline, &env) {
         CompatGateOutcome::Block(msg) => {
             assert!(msg.contains("per-side totals"), "diagnostic: {msg}");
@@ -373,47 +408,34 @@ fn parse_baseline_rejects_non_table_entry() {
     assert!(msg.contains("must be a table"), "diagnostic: {msg}");
 }
 
+/// A row that still documents an exit code is refused through the
+/// re-exported parser, naming the key, rather than silently ignored.
 #[test]
-fn parse_baseline_reads_expected_exit_code_through_reexport() {
-    // The integration boundary asserts the new field flows through the
-    // re-exported parser. A missing field on the CompatGateCeiling
-    // re-export or a serialization break in `parse_baseline` would
-    // bite here without needing to dig into the in-crate unit suite.
+fn parse_baseline_refuses_expected_exit_code_through_reexport() {
     let toml = b"[fixture-crate]\nn_max = 0\nexpected_exit_code = 101\n";
-    let map = compat_parse_baseline(toml, Path::new("baseline.toml"))
-        .expect("expected_exit_code must parse via re-export");
-    assert_eq!(map["fixture-crate"].n_max, 0);
-    assert_eq!(map["fixture-crate"].expected_exit_code, Some(101));
+    let err = compat_parse_baseline(toml, Path::new("baseline.toml"))
+        .expect_err("expected_exit_code must be refused");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("expected_exit_code"), "diagnostic: {msg}");
+    assert!(msg.contains("no longer read"), "diagnostic: {msg}");
 }
 
+/// A fixture both sides fail is a match: a pilot whose baseline `cargo
+/// test` exits 101 and whose lihaaf session exits 1 for the same failing
+/// fixture scores through the re-exported gate, though the two exit
+/// codes differ.
 #[test]
-fn check_gate_allows_matching_expected_nonzero_exit_through_reexport() {
-    // §5 expected-fail surface: both sides exit at the documented
-    // value, the gate allows. Mirrors the unit test in `src/compat/gate.rs`
-    // but exercises the re-exported `compat_check_gate` and
-    // `CompatGateCeiling` so out-of-tree CI runners depending on the
-    // re-export surface get the same regression bite.
-    let baseline = one_crate_baseline_with_expected_exit("demo", 5, 101);
+fn a_pilot_whose_fixtures_fail_on_both_sides_scores_through_reexport() {
+    let baseline = one_crate_baseline("demo", 0);
     let mut env = neutral_envelope("demo");
-    env.results.baseline.exit_code = 101;
-    env.results.lihaaf.exit_code = 101;
+    add_fixture(
+        &mut env,
+        "tests/ui/both.rs",
+        "fail",
+        "SNAPSHOT_DIFF",
+        "match",
+    );
+    assert_eq!(env.results.baseline.exit_code, 101);
+    assert_eq!(env.results.lihaaf.exit_code, 1);
     assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow);
-}
-
-#[test]
-fn check_gate_blocks_mismatched_expected_nonzero_exit_through_reexport() {
-    // Baseline matches the documented expected_exit_code but lihaaf
-    // exits 0 — the two sides disagree, gate blocks. The diagnostic
-    // must surface the required value so the operator understands why.
-    let baseline = one_crate_baseline_with_expected_exit("demo", 5, 101);
-    let mut env = neutral_envelope("demo");
-    env.results.baseline.exit_code = 101;
-    env.results.lihaaf.exit_code = 0;
-    match compat_check_gate(&baseline, &env) {
-        CompatGateOutcome::Block(msg) => {
-            assert!(msg.contains("lihaaf.exit_code"), "diagnostic: {msg}");
-            assert!(msg.contains("must be 101"), "diagnostic: {msg}");
-        }
-        other => panic!("expected Block, got {other:?}"),
-    }
 }

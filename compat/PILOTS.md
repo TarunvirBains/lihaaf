@@ -225,9 +225,13 @@ After a fork produces a clean envelope:
    - `results.baseline.pass + .fail` should equal
      `results.lihaaf.pass + .fail` (or the delta accounted for by
      `excluded_fixtures` — see `compat/KNOWN_DIFFS.md`).
-   - `results.baseline.exit_code` and `results.lihaaf.exit_code` must
-     both be `0`, or equal and recorded as the row's
-     `expected_exit_code`.
+   - Each exit code must agree with its own side's `fixtures` entries:
+     `results.lihaaf.exit_code` is the one lihaaf's verdicts imply (the
+     most severe verdict's code, `0` exactly when every run fixture is
+     `OK` or `BLESSED`), and `results.baseline.exit_code` is `0` exactly
+     when trybuild failed no recognized fixture. The two need not be
+     equal: a fixture both sides fail is a match, and one only lihaaf
+     fails is a mismatch that counts against `n_max`.
    - `commit` should be the fork's HEAD SHA at the time of the run
      (passed to lihaaf via `--compat-commit`). This is the SHA
      reviewers reproduce against.
@@ -242,8 +246,6 @@ After a fork produces a clean envelope:
    ```toml
    [<crate-name>]
    n_max = <chosen-count>
-   # only when both exit codes are the same non-zero value:
-   expected_exit_code = <exit-code>
    ```
 
    Use the upstream crate's `[package].name` exactly as it appears in
@@ -286,8 +288,8 @@ TOML row for the stage-3 PR only when the envelope is from that run,
 shows a complete comparison, and has exit codes the gate accepts, so a
 missing, stale, or incomplete envelope never produces a TOML row. A run
 whose envelope is missing, stale, malformed, or incomplete fails its
-job; a complete one whose exit codes differ passes with a warning and
-no row.
+job; a complete one with an exit code that disagrees with its own side's
+per-fixture results passes with a warning and no row.
 
 ### Auth
 
@@ -308,6 +310,16 @@ governance does not apply.
 - **Aggregated summary**: a downstream summarize job could re-download
   each pilot's envelope artifact and emit a single-page summary,
   designed around the Actions matrix-output limits.
-- **Asymmetric `expected_exit_code`**: a per-side baseline/lihaaf exit
-  code expectation is not supported (see the `KNOWN_DIFFS.md`
-  schema-version section).
+
+### Exit codes no longer need to agree (issue #80)
+
+The gate used to require both exit codes to be `0`, or both to equal a
+row's `expected_exit_code`. trybuild's `cargo test` exits 101 when a
+fixture fails while lihaaf exits with the code of its most severe
+verdict (`1` for `SNAPSHOT_DIFF`), so a pilot with any failing fixture
+could not score at all, and per-side expectations were not supported
+(issue #80). The gate now checks each side's exit code against that
+side's own per-fixture results instead, so fixture-level differences
+count against `n_max`. `compat/baseline.toml` no longer accepts
+`expected_exit_code`; a row that sets it is rejected with a message
+saying to remove it.

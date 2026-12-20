@@ -203,8 +203,8 @@ jobs:
         # `--compat-report <PATH>` is REQUIRED — no default exists.
         # `cargo lihaaf --compat` exits 0 exactly when it wrote the
         # envelope, whatever the comparison found (failing fixtures,
-        # `errors[]` entries, an `expected_exit_code` pilot): the envelope
-        # is the result, and the parse step judges it. A non-zero exit
+        # `errors[]` entries): the envelope is the result, and the parse
+        # step judges it. A non-zero exit
         # means no envelope was written — an early-stage failure (overlay,
         # discovery, baseline, conversion) or a failed write — so this
         # step fails the job, and the parse step, which runs regardless,
@@ -264,9 +264,9 @@ jobs:
         # (`fixtures`) that shows a complete comparison the counts,
         # `mismatch_count`, `mismatch_examples`, and `excluded_fixtures`
         # match exactly. A missing, stale, malformed, or incomplete
-        # envelope fails the job. A complete one whose exit codes the
-        # gate would not accept (they differ) passes with a warning and
-        # no stage-3 row.
+        # envelope fails the job. A complete one whose exit code
+        # disagrees with its own side's per-fixture results (which the
+        # gate does not accept) passes with a warning and no stage-3 row.
         #
         # Python 3.11+ stdlib `json` only — no `jq` dep — to keep parse
         # behavior deterministic across runner image upgrades. Outputs
@@ -292,7 +292,6 @@ jobs:
               "lihaaf_exit_code": "",
               "scoreable": "false",
               "enrollable": "false",
-              "expected_exit_code": "",
           }
 
 
@@ -481,18 +480,53 @@ jobs:
               )
           outputs["scoreable"] = "true"
 
-          # The §5 gate accepts both exit codes at 0, or both at a value
-          # the crate's row documents as `expected_exit_code`.
-          if baseline_exit == lihaaf_exit:
-              outputs["enrollable"] = "true"
-              if baseline_exit != 0:
-                  outputs["expected_exit_code"] = str(baseline_exit)
+          # The §5 gate checks each side's exit code against that side's
+          # own per-fixture results (`src/compat/gate.rs`, rule 4): lihaaf's
+          # is its most severe run verdict's exit code, and trybuild's
+          # `cargo test` fails exactly when a recognized fixture failed. The
+          # two need not be equal; mismatches count against `n_max`.
+          verdict_exit_codes = {
+              "OK": 0,
+              "BLESSED": 0,
+              "EXPECTED_FAIL_BUT_PASSED": 1,
+              "EXPECTED_PASS_BUT_FAILED": 1,
+              "SNAPSHOT_DIFF": 1,
+              "SNAPSHOT_MISSING": 2,
+              "TIMEOUT": 3,
+              "MEMORY_EXHAUSTED": 4,
+              "WORKER_CRASHED": 5,
+              "SNAPSHOT_DIFF_TOO_LARGE": 6,
+              "MALFORMED_DIAGNOSTIC": 7,
+          }
+          problems = []
+          unknown = sorted({e["lihaaf"] for e in run if e["lihaaf"] not in verdict_exit_codes})
+          if unknown:
+              problems.append(f"lihaaf verdicts the gate does not know: {', '.join(unknown)}")
           else:
+              implied = max(verdict_exit_codes[e["lihaaf"]] for e in run)
+              if lihaaf_exit != implied:
+                  problems.append(
+                      f"lihaaf exited {lihaaf_exit}, but its per-fixture verdicts imply {implied}"
+                  )
+          failed = [e["fixture"] for e in fixtures if e["baseline"] == "fail"]
+          if baseline_exit == 0 and failed:
+              problems.append(
+                  f"the baseline exited 0, but trybuild failed {len(failed)} recognized fixture(s)"
+              )
+          if baseline_exit != 0 and not failed:
+              problems.append(
+                  f"the baseline exited {baseline_exit}, but trybuild failed no recognized "
+                  "fixture (another test or the build failed; narrow --compat-cargo-test-argv "
+                  "to the trybuild test)"
+              )
+          if problems:
               annotate(
                   "warning",
-                  f"no stage-3 row: the exit codes differ (baseline {baseline_exit}, lihaaf "
-                  f"{lihaaf_exit}), which the §5 gate does not accept for any row",
+                  "no stage-3 row: " + "; ".join(problems) + ". The §5 gate scores only exit "
+                  "codes that agree with their own side's per-fixture results",
               )
+          else:
+              outputs["enrollable"] = "true"
           finish(0)
           PY
 
@@ -576,7 +610,6 @@ jobs:
           LIHAAF_EXIT: ${{ steps.parse.outputs.lihaaf_exit_code }}
           SCOREABLE: ${{ steps.parse.outputs.scoreable }}
           ENROLLABLE: ${{ steps.parse.outputs.enrollable }}
-          EXPECTED_EXIT: ${{ steps.parse.outputs.expected_exit_code }}
           ARTIFACT_NAME: ${{ steps.artifact-name.outputs.name }}
         run: |
           set -euo pipefail
@@ -605,12 +638,9 @@ jobs:
               echo "\`\`\`toml"
               echo "[$CRATE_NAME]"
               echo "n_max = $MISMATCH_COUNT"
-              if [ -n "$EXPECTED_EXIT" ]; then
-                echo "expected_exit_code = $EXPECTED_EXIT"
-              fi
               echo "\`\`\`"
             elif [ "$SCOREABLE" = "true" ]; then
-              echo "Stage-3 enrollment row NOT generated: the comparison is complete, but its exit codes differ, which the §5 gate does not accept. See the parse step's warning."
+              echo "Stage-3 enrollment row NOT generated: the comparison is complete, but an exit code disagrees with its own side's per-fixture results, which the §5 gate does not accept. See the parse step's warning."
             else
               echo "Stage-3 enrollment row NOT generated: there is no envelope from this run, or it was rejected or cannot score. See the parse step's annotations."
             fi
