@@ -193,11 +193,19 @@ struct ManifestDoc {
     table: toml::value::Table,
 }
 
+/// The root manifest of the workspace Cargo puts the configuration
+/// package in — for a package outside any workspace, the package's own
+/// manifest, which is then its own root. Its root-only settings (the
+/// resolver, `[profile.*]`, `[patch.*]`, `[replace]`) are the staged
+/// workspace's, because the staged root replaces it.
 #[derive(Debug, Clone)]
 struct WorkspaceContext {
     manifest: PathBuf,
     dir: PathBuf,
     table: toml::value::Table,
+    /// Whether the manifest declares `[workspace]`: a virtual workspace
+    /// or a package+workspace root, rather than a lone package.
+    declares_workspace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +218,14 @@ struct StagedMember {
 
 struct SynthesisContext {
     dylib_crate: String,
+    /// The root directory of the workspace Cargo reports for the
+    /// configuration package, for messages.
+    workspace_root: PathBuf,
+    /// The manifests of that workspace's members, canonicalized: a
+    /// package among them inherits (`workspace = true`) from the tables
+    /// the staged root carries; any other belongs to another workspace,
+    /// or to none.
+    member_manifests: BTreeSet<PathBuf>,
     /// The dylib package's manifest, canonicalized: a path dependency on
     /// it — this very package, not another of its name — is rewritten to
     /// the staged dylib.
@@ -249,6 +265,12 @@ fn synthesize_workspace(
     let workspace_context = workspace_context(workspace)?;
     let dylib_manifest =
         resolve_dylib_manifest(dylib_crate, &metadata, &workspace_context, workspace)?;
+    // Every member manifest, canonicalized: Cargo reports existing files.
+    let member_manifests = workspace
+        .members
+        .values()
+        .map(|manifest| canonical_manifest_key(manifest))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let workspace_name = std::ffi::OsStr::new("lihaaf-suite-workspace");
     let workspace_dir = build_dir.path().join(workspace_name);
     build_dir
@@ -269,6 +291,8 @@ fn synthesize_workspace(
 
     let mut ctx = SynthesisContext {
         dylib_crate: dylib_crate.to_string(),
+        workspace_root: workspace.root.clone(),
+        member_manifests,
         dylib_manifest: canonical_manifest_key(&dylib_manifest.path)?,
         workspace_dir: workspace_dir.clone(),
         workspace: staged,
@@ -280,21 +304,23 @@ fn synthesize_workspace(
         staged_path_dep_manifests: Vec::new(),
     };
 
-    if workspace_context
-        .as_ref()
-        .is_none_or(|workspace| workspace.manifest != dylib_manifest.path)
-    {
+    // The root manifest's `[patch]` and `[replace]` are the staged root's
+    // (carried below); any other manifest's would be ignored as a member's.
+    if canonical_manifest_key(&workspace_context.manifest)? != ctx.dylib_manifest {
         reject_member_local_overrides(&dylib_manifest.table, &dylib_manifest.dir)?;
     }
     let mut dylib_table = stage_manifest_table(&dylib_manifest, StageKind::Dylib)?;
     if metadata_package != dylib_crate {
         reject_package_workspace_split_roots(&metadata, &workspace_context)?;
     }
+    // The dylib package is a member of the workspace (`dylib_crate` must
+    // name one), so it inherits from the tables the staged root carries.
     ctx.rewrite_dependency_sections(
         &mut dylib_table,
         &dylib_manifest.dir,
         &workspace_dir.join("dylib"),
         CurrentPackage::Dylib,
+        Inheritance::FromWorkspace,
     )?;
 
     let collector_dependencies =
@@ -391,6 +417,63 @@ enum CurrentPackage {
     Other,
 }
 
+/// Where the `workspace = true` values of a manifest being staged come
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inheritance {
+    /// The configuration package's workspace, whose tables the staged
+    /// root carries: the manifest of one of its members (the dylib and
+    /// configuration packages are), or a `[workspace.dependencies]` entry.
+    FromWorkspace,
+    /// Another workspace, or none: a path dependency that is no member.
+    /// Its manifest may not inherit anything.
+    Foreign,
+}
+
+/// What `manifest` (a package's `Cargo.toml`) inherits from its workspace
+/// with `workspace = true`, as messages name it: `[package]` fields, the
+/// `[lints]` table, and the dependencies of the tables a staged package
+/// keeps (`[dependencies]`, `[build-dependencies]`, and their
+/// platform-specific forms; staging drops `[dev-dependencies]`).
+fn inherited_values(manifest: &toml::value::Table) -> Vec<String> {
+    let inherits =
+        |value: &toml::Value| value.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+    let mut found = Vec::new();
+    if let Some(package) = manifest.get("package").and_then(toml::Value::as_table) {
+        for (key, value) in package {
+            if inherits(value) {
+                found.push(format!("`package.{key}`"));
+            }
+        }
+    }
+    if manifest.get("lints").is_some_and(inherits) {
+        found.push("`[lints]`".to_string());
+    }
+    let mut tables: Vec<(String, &toml::value::Table)> = Vec::new();
+    for section in ["dependencies", "build-dependencies"] {
+        if let Some(deps) = manifest.get(section).and_then(toml::Value::as_table) {
+            tables.push((format!("[{section}]"), deps));
+        }
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (platform, target) in targets {
+            for section in ["dependencies", "build-dependencies"] {
+                if let Some(deps) = target.get(section).and_then(toml::Value::as_table) {
+                    tables.push((format!("[target.'{platform}'.{section}]"), deps));
+                }
+            }
+        }
+    }
+    for (table, deps) in tables {
+        for (key, spec) in deps {
+            if inherits(spec) {
+                found.push(format!("`{key}` in {table}"));
+            }
+        }
+    }
+    found
+}
+
 impl SynthesisContext {
     fn rewrite_dependency_sections(
         &mut self,
@@ -398,6 +481,7 @@ impl SynthesisContext {
         source_dir: &Path,
         staged_dir: &Path,
         current: CurrentPackage,
+        inheritance: Inheritance,
     ) -> Result<(), Error> {
         reject_member_local_overrides(manifest, source_dir)?;
         for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -405,7 +489,7 @@ impl SynthesisContext {
                 .get_mut(section)
                 .and_then(toml::Value::as_table_mut)
             {
-                self.rewrite_dependency_table(deps, source_dir, staged_dir, current)?;
+                self.rewrite_dependency_table(deps, source_dir, staged_dir, current, inheritance)?;
             }
         }
 
@@ -422,7 +506,13 @@ impl SynthesisContext {
                         .get_mut(section)
                         .and_then(toml::Value::as_table_mut)
                     {
-                        self.rewrite_dependency_table(deps, source_dir, staged_dir, current)?;
+                        self.rewrite_dependency_table(
+                            deps,
+                            source_dir,
+                            staged_dir,
+                            current,
+                            inheritance,
+                        )?;
                     }
                 }
             }
@@ -436,17 +526,30 @@ impl SynthesisContext {
         source_dir: &Path,
         staged_dir: &Path,
         current: CurrentPackage,
+        inheritance: Inheritance,
     ) -> Result<(), Error> {
         let keys = deps.keys().cloned().collect::<Vec<_>>();
         for key in keys {
             let Some(value) = deps.get_mut(&key) else {
                 continue;
             };
-            self.rewrite_dependency_value(&key, value, source_dir, staged_dir, current)?;
+            self.rewrite_dependency_value(
+                &key,
+                value,
+                source_dir,
+                staged_dir,
+                current,
+                inheritance,
+            )?;
         }
         Ok(())
     }
 
+    /// Rewrite the dependency `key` (`value`, declared in the manifest in
+    /// `source_dir`) for the staged manifest in `staged_dir`: stage a path
+    /// dependency, and carry the `[workspace.dependencies]` entry a
+    /// `{ workspace = true }` one inherits — only for a manifest whose
+    /// workspace the staged root stands for (`inheritance`).
     fn rewrite_dependency_value(
         &mut self,
         key: &str,
@@ -454,6 +557,7 @@ impl SynthesisContext {
         source_dir: &Path,
         staged_dir: &Path,
         current: CurrentPackage,
+        inheritance: Inheritance,
     ) -> Result<(), Error> {
         match value {
             toml::Value::String(_) => {
@@ -465,6 +569,12 @@ impl SynthesisContext {
             }
             toml::Value::Table(spec) => {
                 if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                    if inheritance == Inheritance::Foreign {
+                        return Err(self.foreign_inheritance_error(
+                            &source_dir.join("Cargo.toml"),
+                            &[format!("the dependency `{key}`")],
+                        ));
+                    }
                     self.select_workspace_dependency(key)?;
                     return Ok(());
                 }
@@ -586,6 +696,7 @@ format!("declare `{key}` under [workspace.dependencies] of the workspace root, o
             &workspace_dir,
             &workspace_dir,
             CurrentPackage::Other,
+            Inheritance::FromWorkspace,
         )?;
         self.workspace_dependencies.insert(key.to_string(), value);
         Ok(())
@@ -625,6 +736,21 @@ format!("declare `{key}` under [workspace.dependencies] of the workspace root, o
             ));
         }
 
+        // A package of the workspace inherits from the tables the staged
+        // root carries. Any other belongs to another workspace, or to none:
+        // its `workspace = true` values come from that workspace's tables,
+        // which the staged workspace does not have — resolving them
+        // against this one's would build another package.
+        let inheritance = if self.member_manifests.contains(&canonical) {
+            Inheritance::FromWorkspace
+        } else {
+            let inherited = inherited_values(&dep.table);
+            if !inherited.is_empty() {
+                return Err(self.foreign_inheritance_error(&dep.path, &inherited));
+            }
+            Inheritance::Foreign
+        };
+
         // A directory named after the package and its source manifest:
         // two packages never share one, even where the filesystem folds
         // letter case or the name sanitizes to the same characters.
@@ -644,7 +770,13 @@ format!("declare `{key}` under [workspace.dependencies] of the workspace root, o
 
         reject_member_local_overrides(&dep.table, &dep.dir)?;
         let mut table = stage_manifest_table(&dep, StageKind::PathDep)?;
-        self.rewrite_dependency_sections(&mut table, &dep.dir, &member_dir, CurrentPackage::Other)?;
+        self.rewrite_dependency_sections(
+            &mut table,
+            &dep.dir,
+            &member_dir,
+            CurrentPackage::Other,
+            inheritance,
+        )?;
         write_manifest(&self.workspace, &member_relative.join("Cargo.toml"), &table)?;
         self.staged_path_dep_manifests.push(manifest_path);
 
@@ -653,6 +785,28 @@ format!("declare `{key}` under [workspace.dependencies] of the workspace root, o
 
     fn dylib_dir(&self) -> PathBuf {
         self.workspace_dir.join("dylib")
+    }
+
+    /// The `CONFIG_INVALID` error for the manifest `manifest`, which is no
+    /// member of the configuration package's workspace, inheriting
+    /// `inherited` (`workspace = true`) from a workspace of its own.
+    fn foreign_inheritance_error(&self, manifest: &Path, inherited: &[String]) -> Error {
+        config_invalid(
+            format!(
+                "the staged suite would stage the path dependency at `{}`, which inherits {} \
+                 (`workspace = true`) but is not a member of the workspace at `{}`.",
+                manifest.display(),
+                inherited.join(", "),
+                self.workspace_root.display(),
+            ),
+            "a package inherits from its own workspace's tables; the staged workspace carries \
+             only the configuration package's workspace, so it would resolve those values \
+             against another workspace's tables — another dependency, edition, or lint level \
+             than the package's own build.",
+            "make the package a member of that workspace, give it its own values instead of \
+             `workspace = true`, or remove build_targets from the suite to use the ordinary \
+             build, which keeps it where it is.",
+        )
     }
 
     /// The `CONFIG_INVALID` error for a `source` (registry or git)
@@ -774,12 +928,14 @@ format!("Cargo reports the [dev-dependencies] entry `{}` of `{}`, but its manife
             }
             let mut spec = dev_deps[&key].clone();
             reject_optional_dev_dep(&key, &spec)?;
+            // The configuration package is a member of the workspace.
             ctx.rewrite_dependency_value(
                 &key,
                 &mut spec,
                 &metadata.dir,
                 &ctx.workspace_dir.join("collector"),
                 CurrentPackage::Other,
+                Inheritance::FromWorkspace,
             )?;
             out.insert(key, spec);
         }
@@ -1100,12 +1256,17 @@ fn ensure_dylib_crate_types(lib: &mut toml::value::Table) {
     lib.insert("crate-type".to_string(), toml::Value::Array(values));
 }
 
+/// The staged root's `[workspace]` table, before its members and rewritten
+/// dependencies: the root manifest's inheritable tables, with their paths
+/// absolute, and the resolver the root's workspace builds with, written
+/// out (see [`effective_resolver`]) — the staged root is a virtual
+/// workspace, whose own default would be resolver 1.
 fn build_root_workspace_table(
-    ctx: &Option<WorkspaceContext>,
+    ctx: &WorkspaceContext,
     _dylib_crate: &str,
 ) -> Result<toml::value::Table, Error> {
     let mut workspace = toml::value::Table::new();
-    if let Some(ctx) = ctx {
+    if ctx.declares_workspace {
         let source_ws = ctx
             .table
             .get("workspace")
@@ -1135,17 +1296,89 @@ format!("`{}` was identified as a workspace root but has no [workspace] table.",
             absolutize_dependency_table_paths(deps, &ctx.dir)?;
         }
     }
+    workspace.insert(
+        "resolver".to_string(),
+        toml::Value::String(effective_resolver(ctx)?),
+    );
     Ok(workspace)
 }
 
+/// The feature resolver the workspace whose root manifest is `ctx`
+/// builds with, as Cargo picks it: `[workspace] resolver`, else for a
+/// root that is a package its `[package] resolver` or the one its edition
+/// implies (`1` for 2015 and 2018, `2` for 2021, `3` for 2024), else —
+/// a virtual workspace that names none — `1`.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] when the resolver is not a string, or the
+/// edition is not one whose resolver lihaaf knows: the staged root must
+/// name the resolver explicitly, and a guess could change the features
+/// every package is built with.
+fn effective_resolver(ctx: &WorkspaceContext) -> Result<String, Error> {
+    let not_a_string = |key: &str| {
+        config_invalid(
+            format!("`{key}` in `{}` is not a string.", ctx.manifest.display()),
+            "the staged workspace builds with the resolver the workspace builds with, so lihaaf \
+             reads it there.",
+            format!("write `{key}` as a string, such as \"2\"."),
+        )
+    };
+    let workspace = ctx.table.get("workspace").and_then(toml::Value::as_table);
+    if let Some(resolver) = workspace.and_then(|ws| ws.get("resolver")) {
+        return resolver
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| not_a_string("workspace.resolver"));
+    }
+    let Some(package) = ctx.table.get("package").and_then(toml::Value::as_table) else {
+        return Ok("1".to_string());
+    };
+    if let Some(resolver) = package.get("resolver") {
+        return resolver
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| not_a_string("package.resolver"));
+    }
+    let edition = match package.get("edition") {
+        None => toml::Value::String("2015".to_string()),
+        Some(edition) if edition.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+            workspace
+                .and_then(|ws| ws.get("package"))
+                .and_then(|package| package.get("edition"))
+                .cloned()
+                .unwrap_or_else(|| toml::Value::String("2015".to_string()))
+        }
+        Some(edition) => edition.clone(),
+    };
+    match edition.as_str() {
+        Some("2015" | "2018") => Ok("1".to_string()),
+        Some("2021") => Ok("2".to_string()),
+        Some("2024") => Ok("3".to_string()),
+        _ => Err(config_invalid(
+            format!(
+                "the root package of the workspace at `{}` has the edition {edition}, whose \
+                 resolver lihaaf does not know, and names no resolver.",
+                ctx.dir.display()
+            ),
+            "the staged workspace builds with the resolver the workspace builds with, which \
+             Cargo takes from the root package's edition when nothing names it; a guess could \
+             change the features every package is built with.",
+            "set `resolver` in the root manifest's [workspace] or [package] table, or remove \
+             build_targets from the suite to use the ordinary build.",
+        )),
+    }
+}
+
+/// Carry the root manifest's root-only tables — `[replace]`,
+/// `[profile.*]`, and `[patch.*]`, paths made absolute — into the staged
+/// root, which replaces it: for a lone package its own, which Cargo
+/// applies because it is its own workspace root.
 fn carry_workspace_root_top_level(
     staged_root: &mut toml::value::Table,
-    ctx: &Option<WorkspaceContext>,
+    ctx: &WorkspaceContext,
     dylib_crate: &str,
 ) -> Result<(), Error> {
-    let Some(ctx) = ctx else {
-        return Ok(());
-    };
     if let Some(mut replace) = ctx.table.get("replace").cloned() {
         absolutize_replace_paths(&mut replace, &ctx.dir)?;
         staged_root.insert("replace".to_string(), replace);
@@ -1440,13 +1673,13 @@ fn target_specific_dev_dep_exists(root: &toml::value::Table, dep: &str) -> bool 
 fn resolve_dylib_manifest(
     dylib_crate: &str,
     metadata: &ManifestDoc,
-    workspace_context: &Option<WorkspaceContext>,
+    context: &WorkspaceContext,
     workspace: &WorkspaceLayout,
 ) -> Result<ManifestDoc, Error> {
     if package_name(metadata)? == dylib_crate {
         return Ok(metadata.clone());
     }
-    let Some(context) = workspace_context else {
+    if !context.declares_workspace {
         return Err(config_invalid(
             format!(
                 "dylib_crate `{dylib_crate}` differs from metadata package `{}`, but Cargo places that package in no workspace (its workspace root is {}), so lihaaf cannot find the dylib crate for the split-crate shape.",
@@ -1480,11 +1713,10 @@ format!("dylib_crate `{dylib_crate}` is not a member of the workspace at `{}`; i
 
 fn reject_package_workspace_split_roots(
     metadata: &ManifestDoc,
-    workspace_context: &Option<WorkspaceContext>,
+    workspace: &WorkspaceContext,
 ) -> Result<(), Error> {
-    if let Some(workspace) = workspace_context
-        && workspace.manifest == metadata.path
-        && metadata.table.contains_key("workspace")
+    if metadata.table.contains_key("workspace")
+        && canonical_manifest_key(&workspace.manifest)? == canonical_manifest_key(&metadata.path)?
     {
         return Err(config_invalid(
             format!(
@@ -1499,20 +1731,18 @@ fn reject_package_workspace_split_roots(
 }
 
 /// The root manifest of the workspace Cargo puts the configuration
-/// package in, when that manifest declares `[workspace]` — `None` for a
-/// package outside any workspace (Cargo then reports the package's own
-/// directory as the root).
-fn workspace_context(workspace: &WorkspaceLayout) -> Result<Option<WorkspaceContext>, Error> {
+/// package in — for a package outside any workspace, Cargo reports the
+/// package's own directory as the root, and the context is its manifest
+/// (see [`WorkspaceContext`]).
+fn workspace_context(workspace: &WorkspaceLayout) -> Result<WorkspaceContext, Error> {
     let manifest = workspace.root.join("Cargo.toml");
     let doc = read_manifest(&manifest)?;
-    Ok(doc
-        .table
-        .contains_key("workspace")
-        .then(|| WorkspaceContext {
-            manifest,
-            dir: workspace.root.clone(),
-            table: doc.table,
-        }))
+    Ok(WorkspaceContext {
+        manifest,
+        dir: workspace.root.clone(),
+        declares_workspace: doc.table.contains_key("workspace"),
+        table: doc.table,
+    })
 }
 
 /// Copy the workspace's `Cargo.lock` — Cargo keeps it at the workspace
@@ -3247,5 +3477,283 @@ alias = { package = "pkg-a", path = "pkg-a" }
             "{message}"
         );
         assert!(message.contains("\nFix: rename the package."), "{message}");
+    }
+
+    /// A path dependency from another workspace inherits from that
+    /// workspace's tables, which the staged workspace does not have: here
+    /// workspace `b`'s `leaf`, while the configuration package's workspace
+    /// `a` declares a different `leaf` under the same key. Staging resolved
+    /// it against `a`'s table and built `a`'s leaf in its place; such a
+    /// manifest is now `CONFIG_INVALID` naming every inherited value — its
+    /// dependencies of any table, its `[package]` fields, its `[lints]`.
+    #[test]
+    fn a_path_dependency_inheriting_from_another_workspace_is_config_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        write(
+            &a.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\"]\n\n[workspace.dependencies]\n\
+             leaf = { path = \"leaf\" }\n",
+        );
+        package_at(
+            &a,
+            "consumer",
+            "core",
+            "\n[dependencies]\nleaf = { workspace = true }\n\n\
+             [dev-dependencies]\nhelper = { path = \"../../b/helper\" }\n",
+        );
+        package_at(&a, "leaf", "leaf", "");
+        write(
+            &b.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"helper\"]\n\n[workspace.package]\nversion = \"2.0.0\"\n\n\
+             [workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n\
+             [workspace.dependencies]\nleaf = { path = \"leaf\" }\n",
+        );
+        write(
+            &b.join("helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion.workspace = true\nedition = \"2021\"\n\n\
+             [lints]\nworkspace = true\n\n[dependencies]\nleaf = { workspace = true }\n\n\
+             [target.'cfg(unix)'.build-dependencies]\nleaf = { workspace = true }\n",
+        );
+        write(&b.join("helper/src/lib.rs"), "");
+        package_at(&b, "leaf", "leaf", "");
+
+        let message = config_invalid_message(
+            synthesize(
+                "core",
+                &suite(&["helper"]),
+                &a.join("consumer/Cargo.toml"),
+                tmp.path(),
+            )
+            .unwrap_err(),
+        );
+        for needle in [
+            "b/helper/Cargo.toml`, which inherits `package.version`, `[lints]`, `leaf` in \
+             [dependencies], `leaf` in [target.'cfg(unix)'.build-dependencies]",
+            "is not a member of the workspace at",
+            "\nFix: make the package a member of that workspace",
+        ] {
+            assert!(message.contains(needle), "{needle:?} not in: {message}");
+        }
+    }
+
+    /// Inheriting is fine for a package of the configuration package's
+    /// own workspace — the staged root carries its tables — and a path
+    /// dependency from elsewhere stages as before when it inherits
+    /// nothing.
+    #[test]
+    fn workspace_members_inherit_and_foreign_packages_need_not() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        write(
+            &a.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"consumer\", \"leaf\"]\n\n[workspace.dependencies]\n\
+             leaf = { path = \"leaf\" }\n",
+        );
+        package_at(
+            &a,
+            "consumer",
+            "core",
+            "\n[dev-dependencies]\nhelper = { path = \"../../elsewhere/helper\" }\n\
+             member-dep = { path = \"../member-dep\" }\n",
+        );
+        package_at(&a, "leaf", "leaf", "");
+        // An implicit member (a path dependency under the root) that
+        // inherits, and a package of no workspace that does not.
+        package_at(
+            &a,
+            "member-dep",
+            "member-dep",
+            "\n[dependencies]\nleaf = { workspace = true }\n",
+        );
+        package_at(tmp.path(), "elsewhere/helper", "helper", "");
+        let out = synthesize(
+            "core",
+            &suite(&["helper", "member-dep"]),
+            &a.join("consumer/Cargo.toml"),
+            tmp.path(),
+        )
+        .unwrap();
+        let root = read_toml(&out.root_manifest);
+        assert_staged_dir(
+            root["workspace"]["dependencies"]["leaf"]["path"].as_str(),
+            "staged-path-deps/leaf-",
+        );
+        assert_eq!(staged_dirs(&out).len(), 3, "{:?}", staged_dirs(&out));
+    }
+
+    /// The staged root is a virtual workspace, whose default resolver is
+    /// 1, so it names the resolver the configuration package's workspace
+    /// builds with: `[workspace] resolver`, else a root package's
+    /// `[package] resolver` or the one its edition implies. A root package
+    /// (on its own, or with `[workspace]`) used to stage under resolver 1
+    /// whatever its edition.
+    #[test]
+    fn the_staged_root_names_the_workspaces_resolver() {
+        let resolver = |manifest: &str, member: Option<&str>| {
+            let tmp = TempDir::new().unwrap();
+            write(&tmp.path().join("Cargo.toml"), manifest);
+            write(&tmp.path().join("src/lib.rs"), "");
+            let config = match member {
+                Some(dir) => {
+                    package_at(
+                        tmp.path(),
+                        dir,
+                        "core",
+                        "\n[dev-dependencies]\nhelper = \"1\"\n",
+                    );
+                    tmp.path().join(dir).join("Cargo.toml")
+                }
+                None => tmp.path().join("Cargo.toml"),
+            };
+            let out = synthesize("core", &suite(&["helper"]), &config, tmp.path()).unwrap();
+            read_toml(&out.root_manifest)["workspace"]["resolver"]
+                .as_str()
+                .map(str::to_string)
+        };
+        let package = |extra: &str| {
+            format!(
+                "[package]\nname = \"core\"\nversion = \"0.1.0\"\n{extra}\n\
+                 [dev-dependencies]\nhelper = \"1\"\n"
+            )
+        };
+        let cases: [(String, Option<&str>, &str); 8] = [
+            (package("edition = \"2021\"\n"), None, "2"),
+            (package("edition = \"2024\"\n"), None, "3"),
+            (package("edition = \"2018\"\n"), None, "1"),
+            (package(""), None, "1"),
+            (package("edition = \"2021\"\nresolver = \"1\"\n"), None, "1"),
+            (package("edition = \"2021\"\n\n[workspace]\n"), None, "2"),
+            (
+                "[workspace]\nmembers = [\"core\"]\n".to_string(),
+                Some("core"),
+                "1",
+            ),
+            (
+                "[workspace]\nmembers = [\"core\"]\nresolver = \"2\"\n".to_string(),
+                Some("core"),
+                "2",
+            ),
+        ];
+        for (manifest, member, expected) in cases {
+            assert_eq!(
+                resolver(&manifest, member).as_deref(),
+                Some(expected),
+                "{manifest}"
+            );
+        }
+    }
+
+    /// An edition whose resolver lihaaf does not know, with no resolver
+    /// named, is refused rather than guessed (Cargo rejects such an
+    /// edition first today, so this checks the root context directly).
+    #[test]
+    fn an_edition_without_a_known_resolver_is_config_invalid() {
+        let context = |manifest: &str| super::WorkspaceContext {
+            manifest: PathBuf::from("/w/Cargo.toml"),
+            dir: PathBuf::from("/w"),
+            table: toml::from_str(manifest).unwrap(),
+            declares_workspace: false,
+        };
+        let message = config_invalid_message(
+            super::effective_resolver(&context("[package]\nname = \"core\"\nedition = \"2031\"\n"))
+                .unwrap_err(),
+        );
+        assert!(message.contains("the edition \"2031\""), "{message}");
+        assert_eq!(
+            super::effective_resolver(&context(
+                "[package]\nname = \"core\"\nedition.workspace = true\n\n\
+                 [workspace.package]\nedition = \"2024\"\n",
+            ))
+            .unwrap(),
+            "3",
+            "an inherited edition is the workspace's"
+        );
+    }
+
+    /// A package outside any workspace is its own root: its
+    /// `[profile.*]`, `[patch.*]`, and `[replace]` apply, so the staged
+    /// root carries them (paths made absolute). They used to be dropped —
+    /// the profile — or refused as a member's — the patch and replacement.
+    /// A patch of the dylib package itself is still refused.
+    #[test]
+    fn a_lone_packages_root_settings_are_carried() {
+        // Cargo takes `[patch]` or `[replace]` in one manifest, not both.
+        for (overrides, table, key) in [
+            (
+                "[patch.crates-io]\nhelper = { path = \"vendor/helper\" }\n",
+                "patch",
+                "crates-io",
+            ),
+            (
+                "[replace]\n\"other:1.0.0\" = { path = \"vendor/other\" }\n",
+                "replace",
+                "other:1.0.0",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            package_at(
+                tmp.path(),
+                ".",
+                "core",
+                &format!(
+                    "\n[dev-dependencies]\nhelper = \"1\"\n\n[profile.release]\n\
+                     debug-assertions = true\n\n{overrides}"
+                ),
+            );
+            package_at(tmp.path(), "vendor/helper", "helper", "");
+            package_at(tmp.path(), "vendor/other", "other", "");
+            let out = synthesize(
+                "core",
+                &suite(&["helper"]),
+                &tmp.path().join("Cargo.toml"),
+                tmp.path(),
+            )
+            .unwrap();
+            let root = read_toml(&out.root_manifest);
+            assert_eq!(
+                root["profile"]["release"]["debug-assertions"].as_bool(),
+                Some(true),
+                "{table}"
+            );
+            let entry = &root[table][key];
+            let path = entry
+                .get("path")
+                .or_else(|| entry.get("helper").and_then(|helper| helper.get("path")))
+                .and_then(toml::Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("{table}: {root:#?}"));
+            assert!(path.is_absolute(), "{table}: {path:?}");
+            assert!(
+                path.canonicalize()
+                    .unwrap()
+                    .starts_with(tmp.path().canonicalize().unwrap()),
+                "{table}: {path:?}"
+            );
+            let dylib = read_toml(&out.staged_dylib_manifest);
+            assert!(dylib.get("patch").is_none() && dylib.get("replace").is_none());
+        }
+
+        let self_patch = TempDir::new().unwrap();
+        package_at(
+            self_patch.path(),
+            ".",
+            "core",
+            "\n[dev-dependencies]\nhelper = \"1\"\n\n[patch.crates-io]\ncore = { path = \".\" }\n",
+        );
+        let message = config_invalid_message(
+            synthesize(
+                "core",
+                &suite(&["helper"]),
+                &self_patch.path().join("Cargo.toml"),
+                self_patch.path(),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("[patch] entry `core` names dylib_crate `core`"),
+            "{message}"
+        );
     }
 }

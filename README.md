@@ -310,8 +310,12 @@ crates listed in `dev_deps` directly. For that suite, lihaaf synthesizes
 a temporary isolated suite workspace: the staged dylib package points at
 the real source with an absolute `[lib].path` and emits both `rlib` and
 `dylib`, while a synthetic collector package depends on the explicit
-`dev_deps`. This is one Cargo resolver graph per suite. Suites that omit
-`build_targets` keep the default dylib-only build path.
+`dev_deps`. This is one Cargo resolver graph per suite, built with the
+feature resolver, profiles, and patches of the workspace it stages (for
+a package outside any workspace, its own). A path dependency from another
+workspace that inherits values from it (`workspace = true`) cannot be
+staged faithfully and is rejected. Suites that omit `build_targets` keep
+the default dylib-only build path.
 
 Constraints (validated before anything is built):
 - Suite names must be `[A-Za-z0-9_-]` and not equal to `default`, and

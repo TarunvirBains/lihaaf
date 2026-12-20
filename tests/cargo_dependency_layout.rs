@@ -171,6 +171,93 @@ fixture_dirs = ["staged"]
     );
 }
 
+/// A staged suite builds with the feature resolver and the release
+/// profile of the workspace it stages, which here is `consumer` itself:
+/// on its own (no `[workspace]` table, so its `[profile.release]` and its
+/// edition's resolver are the root's) and as a package+workspace root
+/// that names no resolver. The staged virtual root dropped the lone
+/// package's profile and, for both, defaulted to resolver 1, which turns
+/// on a feature a Windows-only declaration asks for on every host. One
+/// fixture checks the dylib was built with the profile's debug
+/// assertions, the other that the Windows-only feature stayed off.
+#[test]
+fn a_staged_suite_builds_with_the_root_packages_resolver_and_profile() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    for workspace_table in ["", "\n[workspace]\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            &format!(
+                r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = {{ path = "leaf" }}
+
+[target.'cfg(windows)'.dependencies]
+leaf = {{ path = "leaf", features = ["windows-only"] }}
+
+[dev-dependencies]
+fixture-helper = {{ path = "helper" }}
+
+[profile.release]
+debug-assertions = true
+{workspace_table}
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+build_targets = ["tests"]
+dev_deps = ["fixture-helper"]
+fixture_dirs = ["fixtures"]
+"#
+            ),
+        );
+        write(
+            root,
+            "src/lib.rs",
+            "pub const DEBUG_ASSERTIONS: bool = cfg!(debug_assertions);\n\
+             pub const LEAF_WINDOWS_ONLY: bool = leaf::WINDOWS_ONLY;\n",
+        );
+        write(
+            root,
+            "leaf/Cargo.toml",
+            "[package]\nname = 'leaf'\nversion = '0.0.0'\nedition = '2021'\n\n\
+             [features]\nwindows-only = []\n",
+        );
+        write(
+            root,
+            "leaf/src/lib.rs",
+            "pub const WINDOWS_ONLY: bool = cfg!(feature = \"windows-only\");",
+        );
+        write_marker_package(root, "helper", "fixture-helper");
+        write(
+            root,
+            "fixtures/profile.rs",
+            "const _: () = assert!(consumer::DEBUG_ASSERTIONS, \"built without the profile\");\n\
+             fn main() {}\n",
+        );
+        write(
+            root,
+            "fixtures/resolver.rs",
+            "const _: () = assert!(!consumer::LEAF_WINDOWS_ONLY, \"built under resolver 1\");\n\
+             fn main() {}\n",
+        );
+        let output = run_lihaaf(root, &[], &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{workspace_table:?}: {stderr}");
+        assert!(
+            stderr.contains("2 ok, 0 failed"),
+            "{workspace_table:?}: {stderr}"
+        );
+    }
+}
+
 /// The probe shape that makes Cargo build a crate twice: `consumer`
 /// (dylib) depends on `leaf` and on the proc macro `consumer-macros`,
 /// which depends on `leaf` too — once compiled for the target (the copy

@@ -330,6 +330,28 @@ existing setup.
   dependencies move to `staged-path-deps/<name>-<hash>`, which no two
   packages share (the first run rebuilds them), and the messages for
   unsupported shapes say how to fix them.
+- **Staged suites keep the workspace semantics of what they stage.** A
+  `build_targets = ["tests"]` suite's staged root is a virtual workspace,
+  whose default resolver is `1`, and it named none, so a lone package or
+  a package+workspace root whose edition implies resolver 2 or 3 was
+  staged under resolver 1 — which, among other differences, turns on the
+  features of declarations for other platforms. A package outside any
+  workspace also lost its `[profile.*]` (and its `[patch.*]` /
+  `[replace]` were refused as a member's), and a path dependency from
+  another workspace resolved its `workspace = true` values against the
+  configuration package's workspace, building another dependency,
+  edition, or lint level than its own. The staged root now names the
+  resolver the workspace builds with (`[workspace] resolver`, else a root
+  package's `[package] resolver` or its edition's, else `1`) and carries
+  a lone package's profiles, patches, and replacements as its root's.
+  Upgrade notes: a staged suite of a package whose edition implies a
+  newer resolver than `1` now builds with it, as the package's own builds
+  do, which can change the features its dependencies are compiled with; a
+  staged path dependency that is no member of the configuration package's
+  workspace and inherits a `[package]` field, `[lints]`, or a dependency
+  is now `CONFIG_INVALID` (make it a member, give it its own values, or
+  use the ordinary build); and an edition whose resolver lihaaf does not
+  know, with no resolver named, is `CONFIG_INVALID`.
 - **Every selector a message offers resolves to the build it names.** The
   version advice cut each version to the shortest prefix no other offered
   version shared, after leaving out builds that share a version, so with

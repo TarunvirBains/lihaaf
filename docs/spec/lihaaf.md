@@ -998,6 +998,13 @@ suite workspace under the suite target dir:
   path, so no two packages share a directory, even on a filesystem that
   folds letter case; staged packages keep no `[dev-dependencies]`, top
   level or platform-specific;
+- a staged path dependency that is a member of the configuration
+  package's workspace inherits (`workspace = true`) from the tables the
+  staged root carries; one that is not belongs to another workspace, or
+  to none, and its inherited values — a `[package]` field, `[lints]`, or
+  a dependency of a table staging keeps — would resolve against the
+  wrong workspace's tables, so such a path dependency is
+  `CONFIG_INVALID`;
 - shapes the staged workspace cannot build as the adopter's graph are
   `CONFIG_INVALID` with a fix, before Cargo runs: a staged package with
   a build script, two path dependencies that are packages of one name, a
@@ -1020,13 +1027,20 @@ into the staged manifests must be valid UTF-8 — Cargo reads manifest
 paths as UTF-8 strings — so a project or path dependency at a path that
 is not is `CONFIG_INVALID` rather than written lossily. lihaaf does not force `--offline`, `--frozen`, or `--locked`;
 ambient Cargo configuration remains the source of truth. Member-local
-`[patch.*]` and `[replace]` tables are rejected. Workspace root
-inheritance carries down `[workspace.dependencies]`,
-`[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`,
-`[workspace.resolver]`, `[replace]`, `[profile.*]`, and root
-`[patch.*]` tables with path fields absolutized. A root patch whose key
-or package names `dylib_crate` is rejected rather than
-rewritten through compat-mode self-patch policy.
+`[patch.*]` and `[replace]` tables are rejected. The staged root
+replaces the root manifest of that workspace — for a package outside any
+workspace, the package's own manifest, which is then its own root — and
+carries down `[workspace.dependencies]`, `[workspace.package]`,
+`[workspace.lints]`, `[workspace.metadata]`, `[replace]`,
+`[profile.*]`, and root `[patch.*]` tables with path fields absolutized.
+The staged root is a virtual workspace, whose default resolver would be
+`1`, so it names the resolver the workspace builds with: `[workspace]
+resolver`, else for a root that is a package its `[package] resolver`
+or its edition's (`1` for 2015 and 2018, `2` for 2021, `3` for 2024),
+else `1`; an edition whose resolver lihaaf does not know, with none
+named, is `CONFIG_INVALID`. A root patch whose key or package names
+`dylib_crate` is rejected rather than rewritten through compat-mode
+self-patch policy.
 
 Release profile is non-negotiable. Debug-mode dylibs are
 faster on first build but slower on every steady-state run because of
