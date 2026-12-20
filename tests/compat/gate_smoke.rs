@@ -14,8 +14,8 @@
 //! exercises [`lihaaf::compat_load_baseline`].
 //!
 //! Spec references:
-//! - `docs/compatibility-plan.md:239-244` — the four field groups the
-//!   gate reads.
+//! - `docs/compatibility-plan.md` §3.3 ("Fields the §5 gate reads") and
+//!   §5 — the field groups the gate reads.
 //! - `compat/baseline.toml` and `.github/workflows/lihaaf-compat-gate.yml`
 //!   — where the baseline lives, where the gate runs, and its dry-run
 //!   shape.
@@ -25,16 +25,17 @@ use std::path::Path;
 
 use lihaaf::{
     CompatBaselineCounts, CompatCommands, CompatEnvelope, CompatEnvelopeError,
-    CompatExcludedFixture, CompatGateCeiling, CompatGateOutcome, CompatLihaafCounts,
-    CompatOverlayMetadata, CompatResults, compat_check_gate, compat_load_baseline,
-    compat_parse_baseline,
+    CompatExcludedFixture, CompatFixtureEvidence, CompatGateCeiling, CompatGateOutcome,
+    CompatLihaafCounts, CompatMismatchExample, CompatOverlayMetadata, CompatResults,
+    compat_check_gate, compat_load_baseline, compat_parse_baseline,
 };
 
 /// Build a §3.3 envelope with the named `crate_name` and otherwise
-/// neutral defaults (all counts zero, no errors, no excluded fixtures).
-/// Tests mutate the relevant fields after construction.
+/// neutral defaults: one fixture that matched, with the counts its
+/// evidence implies, no errors, no excluded fixtures. Tests add fixtures
+/// with [`add_fixture`] or mutate fields after construction.
 fn neutral_envelope(crate_name: &str) -> CompatEnvelope {
-    CompatEnvelope {
+    let mut env = CompatEnvelope {
         schema_version: 1,
         mode: "compat".into(),
         crate_name: crate_name.into(),
@@ -70,6 +71,57 @@ fn neutral_envelope(crate_name: &str) -> CompatEnvelope {
             upstream_already_has_dylib: false,
         },
         toolchain: "rustc 1.95.0".into(),
+        fixtures: Vec::new(),
+    };
+    add_fixture(&mut env, "tests/ui/match.rs", "pass", "OK", "match");
+    env
+}
+
+/// Add one fixture's evidence to `env`, with the counts and lists it
+/// implies.
+fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &str, outcome: &str) {
+    match baseline {
+        "pass" => env.results.baseline.pass += 1,
+        "fail" => env.results.baseline.fail += 1,
+        _ => {}
+    }
+    match (outcome, lihaaf) {
+        ("excluded", _) => env.excluded_fixtures.push(CompatExcludedFixture {
+            fixture: name.into(),
+            reason: "not selected by --compat-filter".into(),
+        }),
+        (_, "OK" | "BLESSED") => env.results.lihaaf.pass += 1,
+        (_, "not_run" | "unfinished") => {}
+        _ => env.results.lihaaf.fail += 1,
+    }
+    if outcome == "mismatch" {
+        env.results.mismatch_count += 1;
+        env.mismatch_examples.push(CompatMismatchExample {
+            fixture: name.into(),
+            mismatch_type: "snapshot_mismatch".into(),
+            notes: String::new(),
+        });
+    }
+    env.fixtures.push(CompatFixtureEvidence {
+        fixture: name.into(),
+        kind: "compile_fail".into(),
+        baseline: baseline.into(),
+        lihaaf: lihaaf.into(),
+        outcome: outcome.into(),
+        detail: String::new(),
+    });
+}
+
+/// `count` mismatching fixtures added to `env`.
+fn add_mismatches(env: &mut CompatEnvelope, count: u32) {
+    for n in 0..count {
+        add_fixture(
+            env,
+            &format!("tests/ui/m{n}.rs"),
+            "pass",
+            "SNAPSHOT_DIFF",
+            "mismatch",
+        );
     }
 }
 
@@ -150,7 +202,7 @@ fn unenrolled_crate_is_noop() {
 fn under_ceiling_allows() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
-    env.results.mismatch_count = 3;
+    add_mismatches(&mut env, 3);
     assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow,);
 }
 
@@ -158,7 +210,7 @@ fn under_ceiling_allows() {
 fn at_ceiling_allows() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
-    env.results.mismatch_count = 5;
+    add_mismatches(&mut env, 5);
     assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow,);
 }
 
@@ -166,7 +218,7 @@ fn at_ceiling_allows() {
 fn over_ceiling_blocks() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
-    env.results.mismatch_count = 6;
+    add_mismatches(&mut env, 6);
     match compat_check_gate(&baseline, &env) {
         CompatGateOutcome::Block(msg) => {
             assert!(msg.contains("mismatch_count"), "diagnostic: {msg}");
@@ -247,18 +299,51 @@ fn totals_divergence_without_excluded_blocks() {
 fn totals_divergence_with_matching_excluded_allows() {
     let baseline = one_crate_baseline("demo", 5);
     let mut env = neutral_envelope("demo");
-    env.results.baseline.pass = 10;
-    env.results.lihaaf.pass = 8;
-    env.excluded_fixtures.push(CompatExcludedFixture {
-        fixture: "tests/ui/a.rs".into(),
-        reason: "compat limitation".into(),
-    });
-    env.excluded_fixtures.push(CompatExcludedFixture {
-        fixture: "tests/ui/b.rs".into(),
-        reason: "compat limitation".into(),
-    });
-    // 10 == 8 + 2 — delta accounted for.
+    add_fixture(&mut env, "tests/ui/a.rs", "pass", "not_run", "excluded");
+    add_fixture(&mut env, "tests/ui/b.rs", "pass", "not_run", "excluded");
+    // 3 == 1 + 2 — delta accounted for.
     assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow,);
+}
+
+/// Equal totals cannot hide two fixtures whose results swapped: the
+/// evidence names both as mismatches, and an envelope claiming none is
+/// refused.
+#[test]
+fn equal_totals_with_swapped_results_are_mismatches() {
+    let baseline = one_crate_baseline("demo", 5);
+    let mut env = neutral_envelope("demo");
+    add_fixture(&mut env, "tests/ui/a.rs", "fail", "OK", "mismatch");
+    add_fixture(
+        &mut env,
+        "tests/ui/b.rs",
+        "pass",
+        "SNAPSHOT_DIFF",
+        "mismatch",
+    );
+    assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow);
+    assert_eq!(env.results.mismatch_count, 2);
+
+    env.results.mismatch_count = 0;
+    env.mismatch_examples.clear();
+    match compat_check_gate(&baseline, &env) {
+        CompatGateOutcome::Block(msg) => assert!(msg.contains("mismatch_count"), "{msg}"),
+        other => panic!("expected Block, got {other:?}"),
+    }
+}
+
+/// An envelope that shows no comparison — no per-fixture evidence, as an
+/// older lihaaf wrote — cannot score.
+#[test]
+fn an_envelope_without_evidence_is_refused() {
+    let baseline = one_crate_baseline("demo", 5);
+    let mut env = neutral_envelope("demo");
+    env.fixtures.clear();
+    env.results.baseline.pass = 0;
+    env.results.lihaaf.pass = 0;
+    match compat_check_gate(&baseline, &env) {
+        CompatGateOutcome::Block(msg) => assert!(msg.contains("no per-fixture evidence"), "{msg}"),
+        other => panic!("expected Block, got {other:?}"),
+    }
 }
 
 #[test]

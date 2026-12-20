@@ -422,7 +422,7 @@ impl VersionSelection {
 
 impl CrateLoadCause {
     /// One-line description used as the outcome's headline.
-    fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         match self {
             Self::MissingCrate => "rustc could not find a crate lihaaf supplies to fixtures".into(),
             Self::MissingStandardLibrary => {

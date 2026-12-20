@@ -225,7 +225,7 @@ cargo lihaaf --bless
 Compat mode runs both halves of the comparison:
 - **Baseline capture:** It runs the existing trybuild suite via `cargo test` and captures the outcome.
 - **lihaaf execution:** It discovers the trybuild fixtures from the AST — resolving each registration as trybuild does — creates an overlay manifest under `target/` without touching your code or `Cargo.toml`, runs lihaaf on exactly those fixtures, and captures the verdicts. Each fixture compiles where it lives, so its relative `mod` and `include!` files resolve as they do under trybuild; the snapshots it is compared with, and the ones `--bless` writes, are copies staged under `target/lihaaf-overlay/target/lihaaf-compat-converted/`, never your `.stderr` files. `--compat-filter <substr>` selects fixtures by their path in the checkout (`tests/ui/`); the others are listed in the report's `excluded_fixtures`.
-- **Parity comparison:** It aggregates the results and outputs a byte-deterministic comparison report (`compat-report.json`) detailing matching outcomes, mismatches, errors, and exclusions.
+- **Parity comparison:** It joins the two results fixture by fixture and writes a byte-deterministic report (`compat-report.json`): one `fixtures` entry per recognized fixture with trybuild's result, lihaaf's verdict, and the outcome (`match`, `mismatch`, `excluded`, or `incomplete`), and the totals, `mismatch_examples`, `excluded_fixtures`, and `errors` derived from those entries. Two fixtures whose results swapped are two mismatches even when the totals agree. Any `errors` entry — a fixture without a result on either side, a run that only listed fixtures, a fixture compat cannot run one-to-one — means the comparison is incomplete.
 
 ### When to use it
 
@@ -250,11 +250,13 @@ Compat mode runs both halves of the comparison:
      --package my-crate \
      --compat-report compat-report.json
    ```
-3. **Inspect the comparison report:** Parse and inspect the generated `compat-report.json`. Check for any entries in `mismatch_examples` or `errors` to see if there are minor formatting differences or unrecognized AST patterns.
-4. **Iterate:** If there are accepted diagnostic differences, you can use the standard `--bless` flag in combination with `--compat` to update or record them:
+3. **Inspect the comparison report:** Parse and inspect the generated `compat-report.json`. Check `errors` first: an entry there means the comparison is incomplete, whatever the totals say. Then `mismatch_examples` (or the `fixtures` entries) show which fixtures differ and how. `cargo lihaaf --compat` exits 0 whenever it writes the report — the report is the result — so a script should delete an earlier report before the run and read the one the run wrote.
+4. **Iterate:** `--bless` with `--compat` writes the compiler's output into the staged snapshot copies, never your `.stderr` files, so you can compare the two:
    ```bash
    cargo lihaaf --compat --compat-root . --compat-report compat-report.json --bless
+   diff -r tests/ui target/lihaaf-overlay/target/lihaaf-compat-converted/tests/ui
    ```
+   A blessed fixture still counts as a `snapshot_mismatch` when trybuild passed it, so blessing cannot turn a difference into a match, and the next run stages fresh copies of your snapshots.
 
 See `docs/compatibility-plan.md` for the full compat-mode design.
 

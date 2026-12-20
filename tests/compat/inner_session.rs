@@ -1,16 +1,13 @@
-//! A compat run reaches its inner lihaaf session's fixtures.
+//! End-to-end compat runs: the inner lihaaf session runs exactly the
+//! recognized trybuild fixtures, where they live and in the compat root,
+//! and the report joins its verdicts with the baseline's results fixture
+//! by fixture.
 //!
-//! The compat driver writes the converted trybuild fixtures where the
-//! inner session — whose crate root is the staged overlay package — can
-//! discover them. Discovery accepts fixture directories only inside the
-//! crate root, and the converted tree used to sit beside the overlay
-//! (`<crate>/target/lihaaf-compat-converted/`), so every inner session
-//! stopped with `CONFIG_INVALID` ("zero existing directories") and the
-//! report counted no lihaaf verdicts at all.
-//!
-//! Runs real compat sessions (the baseline step is a no-op command, so
-//! no trybuild install is needed); like the other end-to-end tests they
-//! run only when `LIHAAF_RUN_CARGO_BUILD_TESTS` is set.
+//! Runs real compat sessions. The baseline step is a scripted command
+//! printing the per-fixture result lines trybuild prints, so no trybuild
+//! build is needed and each test fixes the baseline side exactly. Like the
+//! other end-to-end tests they run only when `LIHAAF_RUN_CARGO_BUILD_TESTS`
+//! is set.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,6 +52,49 @@ fn read_envelope(report: &Path) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap()
 }
 
+/// A baseline argv that prints `lines` to stderr as trybuild prints its
+/// per-fixture results, and exits 0: the comparison under test is lihaaf's
+/// side, not trybuild's (which would need trybuild built).
+fn scripted_baseline(lines: &[&str]) -> String {
+    let script = lines
+        .iter()
+        .map(|line| format!("printf '%s\\n' '{line}' >&2"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    serde_json::to_string(&["sh", "-c", script.as_str()]).unwrap()
+}
+
+/// `(fixture, baseline, lihaaf, outcome)` of every evidence entry.
+fn outcomes(envelope: &serde_json::Value) -> Vec<(String, String, String, String)> {
+    envelope["fixtures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let field = |name: &str| f[name].as_str().unwrap_or_default().to_string();
+            (
+                field("fixture"),
+                field("baseline"),
+                field("lihaaf"),
+                field("outcome"),
+            )
+        })
+        .collect()
+}
+
+fn owned(entries: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, String)> {
+    entries
+        .iter()
+        .map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), d.to_string()))
+        .collect()
+}
+
+/// The comparison runs exactly the recognized fixtures and reports each
+/// by its path in the checkout, with both sides' results and the exact
+/// status: here a compile_fail fixture without a snapshot (lihaaf
+/// `SNAPSHOT_MISSING`, trybuild `wip`: both fail, a match) and a passing
+/// one. The report used to count only `OK` verdicts, synthesize exit 0
+/// or 1, and accept any inner failure but `CONFIG_INVALID`.
 #[test]
 fn compat_inner_session_runs_the_converted_fixtures() {
     if !enabled() {
@@ -75,8 +115,6 @@ fn compat_inner_session_runs_the_converted_fixtures() {
         "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
          t.compile_fail(\"tests/ui/*.rs\");\n    t.pass(\"tests/pass/*.rs\");\n}\n",
     );
-    // No snapshot: the inner session reports SNAPSHOT_MISSING, a failing
-    // verdict, which is enough to show the fixture ran.
     write(
         root,
         "tests/ui/mismatch.rs",
@@ -90,35 +128,90 @@ fn compat_inner_session_runs_the_converted_fixtures() {
     write(root, ".gitignore", "target/\n");
     commit_all(root);
 
-    let report = root.join("target/compat-report.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
-        .current_dir(root)
-        .env("CARGO_NET_OFFLINE", "true")
-        .env_remove("CARGO_TARGET_DIR")
-        .args(["lihaaf", "--compat", "--compat-root"])
-        .arg(root)
-        .arg("--compat-report")
-        .arg(&report)
-        // The baseline (`cargo test` with trybuild) is not under test.
-        .args(["--compat-cargo-test-argv", r#"["true"]"#])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-
-    let envelope = read_envelope(&report);
-    let lihaaf = &envelope["results"]["lihaaf"];
-    let errors = &envelope["errors"];
+    let baseline = scripted_baseline(&[
+        "test tests/pass/uses_marker.rs [should pass] ... ok",
+        "test tests/ui/mismatch.rs [should fail to compile] ... wip",
+    ]);
+    let envelope = run_compat(root, &["--compat-cargo-test-argv", &baseline]);
     assert_eq!(
-        (lihaaf["pass"].as_u64(), lihaaf["fail"].as_u64()),
-        (Some(1), Some(1)),
-        "both converted fixtures ran: {lihaaf}\nerrors: {errors}\n{stderr}"
+        outcomes(&envelope),
+        owned(&[
+            ("tests/pass/uses_marker.rs", "pass", "OK", "match"),
+            ("tests/ui/mismatch.rs", "fail", "SNAPSHOT_MISSING", "match"),
+        ]),
+        "{envelope}"
     );
-    assert_ne!(lihaaf["exit_code"].as_i64(), Some(64), "{errors}");
+    let results = &envelope["results"];
+    assert_eq!(results["baseline"]["pass"], 1);
+    assert_eq!(results["baseline"]["fail"], 1);
+    assert_eq!(results["lihaaf"]["pass"], 1);
+    assert_eq!(results["lihaaf"]["fail"], 1);
+    // SNAPSHOT_MISSING: the session's own exit code, not a 0/1 summary.
+    assert_eq!(results["lihaaf"]["exit_code"], 2);
+    assert_eq!(results["mismatch_count"], 0);
+    assert_eq!(envelope["errors"], serde_json::json!([]), "{envelope}");
+}
+
+/// `--list` runs no fixture: the envelope is written (the process exits 0,
+/// as for every written envelope) but cannot score — an error says the
+/// run only listed, and every fixture is incomplete. A list used to look
+/// like a clean comparison of nothing.
+#[test]
+fn compat_list_mode_cannot_score() {
+    if !enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    two_checks(root);
+    let baseline = scripted_baseline(&[
+        "test tests/a/check.rs [should pass] ... ok",
+        "test tests/b/check.rs [should fail to compile] ... mismatch",
+    ]);
+    let envelope = run_compat(root, &["--list", "--compat-cargo-test-argv", &baseline]);
+    let types: Vec<&str> = envelope["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["error_type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(types, ["lihaaf_list_mode"], "{envelope}");
     assert_eq!(
-        errors.as_array().map(Vec::len),
-        Some(0),
-        "no inner-session failure: {errors}"
+        outcomes(&envelope),
+        owned(&[
+            ("tests/a/check.rs", "pass", "not_run", "incomplete"),
+            ("tests/b/check.rs", "fail", "not_run", "incomplete"),
+        ])
+    );
+}
+
+/// A checkout with no trybuild fixture runs no session; the envelope says
+/// why, with the inner exit code a session selecting nothing ends with
+/// (`CONFIG_INVALID`), and the process still exits 0 because the envelope
+/// was written.
+#[cfg(unix)]
+#[test]
+fn compat_with_nothing_to_compare_writes_an_unscoreable_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"compatnone\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", "\n");
+    let envelope = run_compat(root, &["--compat-cargo-test-argv", r#"["true"]"#]);
+    assert_eq!(envelope["results"]["lihaaf"]["exit_code"], 64);
+    assert_eq!(envelope["fixtures"], serde_json::json!([]));
+    let errors = envelope["errors"].as_array().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e["error_type"] == "lihaaf_session_failed"
+                && e["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("recognized no trybuild fixture"))),
+        "{envelope}"
     );
 }
 
@@ -320,8 +413,9 @@ fn compat_inner_session_runs_in_the_compat_root() {
     }
 }
 
-/// Run `cargo lihaaf --compat` on `root` with a no-op baseline and
-/// `extra` arguments; the envelope it wrote.
+/// Run `cargo lihaaf --compat` on `root` with `extra` arguments (a
+/// baseline argv among them); the envelope it wrote. The process exits 0
+/// whenever it wrote the envelope, whatever the comparison found.
 fn run_compat(root: &Path, extra: &[&str]) -> serde_json::Value {
     let report = root.join("target/compat-report.json");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
@@ -332,13 +426,21 @@ fn run_compat(root: &Path, extra: &[&str]) -> serde_json::Value {
         .arg(root)
         .arg("--compat-report")
         .arg(&report)
-        .args(["--compat-cargo-test-argv", r#"["true"]"#])
         .args(extra)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     read_envelope(&report)
+}
+
+/// trybuild's results for [`two_checks`]: `tests/a/check.rs` passes, and
+/// `tests/b/check.rs` does not match its snapshot.
+fn two_checks_baseline() -> String {
+    scripted_baseline(&[
+        "test tests/a/check.rs [should pass] ... ok",
+        "test tests/b/check.rs [should fail to compile] ... mismatch",
+    ])
 }
 
 /// A crate whose two trybuild fixtures share the file name `check.rs`:
@@ -392,13 +494,21 @@ fn compat_fixtures_compile_where_they_live() {
     let root = dir.path();
     two_checks(root);
 
-    let envelope = run_compat(root, &["--bless"]);
-    let lihaaf = &envelope["results"]["lihaaf"];
+    let baseline = two_checks_baseline();
+    let envelope = run_compat(root, &["--bless", "--compat-cargo-test-argv", &baseline]);
+    // `BLESSED` passes (and against trybuild's failure it agrees); its
+    // staged snapshot holds rustc's real output.
     assert_eq!(
-        lihaaf["pass"].as_u64().unwrap_or(0) + lihaaf["fail"].as_u64().unwrap_or(0),
-        2,
-        "both check.rs fixtures ran: {envelope}"
+        outcomes(&envelope),
+        owned(&[
+            ("tests/a/check.rs", "pass", "OK", "match"),
+            ("tests/b/check.rs", "fail", "BLESSED", "match"),
+        ]),
+        "{envelope}"
     );
+    assert_eq!(envelope["results"]["lihaaf"]["pass"], 2);
+    assert_eq!(envelope["results"]["lihaaf"]["exit_code"], 0);
+    assert_eq!(envelope["errors"], serde_json::json!([]), "{envelope}");
     assert_eq!(
         fs::read_to_string(root.join("tests/b/check.stderr")).unwrap(),
         "error: not what rustc says\n",
@@ -408,14 +518,6 @@ fn compat_fixtures_compile_where_they_live() {
         root.join("target/lihaaf-overlay/target/lihaaf-compat-converted/tests/b/check.stderr");
     let blessed = fs::read_to_string(&staged).unwrap();
     assert!(blessed.contains("E0308"), "{blessed}");
-    assert!(
-        !envelope["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["error_type"] == "lihaaf_session_failed"),
-        "{envelope}"
-    );
 }
 
 /// `--compat-filter` selects fixtures by their path in the checkout, and
@@ -431,14 +533,27 @@ fn compat_filter_selects_by_the_fixture_path() {
     let root = dir.path();
     two_checks(root);
 
-    let envelope = run_compat(root, &["--compat-filter", "tests/b/"]);
-    let lihaaf = &envelope["results"]["lihaaf"];
-    assert_ne!(lihaaf["exit_code"].as_i64(), Some(64), "{envelope}");
-    assert_eq!(
-        lihaaf["pass"].as_u64().unwrap_or(0) + lihaaf["fail"].as_u64().unwrap_or(0),
-        1,
-        "only tests/b/check.rs ran: {envelope}"
+    let baseline = two_checks_baseline();
+    let envelope = run_compat(
+        root,
+        &[
+            "--compat-filter",
+            "tests/b/",
+            "--compat-cargo-test-argv",
+            &baseline,
+        ],
     );
+    assert_eq!(
+        outcomes(&envelope),
+        owned(&[
+            ("tests/a/check.rs", "pass", "not_run", "excluded"),
+            ("tests/b/check.rs", "fail", "SNAPSHOT_DIFF", "match"),
+        ]),
+        "{envelope}"
+    );
+    // SNAPSHOT_DIFF: exit 1; the excluded fixture accounts for the totals.
+    assert_eq!(envelope["results"]["lihaaf"]["exit_code"], 1);
+    assert_eq!(envelope["errors"], serde_json::json!([]), "{envelope}");
     assert_eq!(
         envelope["excluded_fixtures"],
         serde_json::json!([{

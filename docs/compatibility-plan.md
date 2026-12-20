@@ -101,9 +101,9 @@ When `--compat` is unset, every `--compat-*` flag is rejected as a mode error. T
 |---|---|---|
 | `--filter <substr>` | shadowed by `--compat-filter` (parse error if used) | filter target is fixture path; compat run owns the surface |
 | `--manifest-path <path>` | shadowed by `--compat-manifest` (parse error if used) | user-facing manifest surface is compat-prefixed |
-| `--bless` | pass-through, meaningful | compat mode runs the same comparison; re-blessing a Trybuild fixture is the natural way to record an accepted divergence; resulting bless writes still land in the §3.3 envelope as `blessed` outcomes |
+| `--bless` | pass-through, staged copies only | a differing fixture's output is written to its staged snapshot copy (§3.2), never the checkout's `.stderr`, so the operator can compare the two; the fixture's verdict is `BLESSED`, which counts as a lihaaf pass but, against a trybuild pass, as a `snapshot_mismatch` (§3.3) — blessing cannot turn a divergence into a match, and the next run stages fresh copies |
 | `--no-cache` | pass-through | stage-3 dylib build runs the same way; useful when pilot crate changes between runs |
-| `--list` | pass-through | useful for sharding pilot runs across CI workers |
+| `--list` | pass-through, unscoreable | the inner session lists the fixtures it would run and compiles none; the envelope is still written, with every fixture `incomplete` and a `lihaaf_list_mode` error, so it cannot pass for a comparison |
 | `--quiet` / `-q` | pass-through | formatting only |
 | `--verbose` / `-v` | pass-through | formatting only |
 | `--use-symlink` | pass-through | runner-internal dylib placement; orthogonal to compat |
@@ -255,53 +255,81 @@ Write one deterministic JSON envelope:
 {
   "schema_version": 1,
   "mode": "compat",
-  "crate": "serde-json",
+  "crate_name": "serde-json",
   "commit": "abcdef123",
   "commands": {
     "baseline": "cargo test --test trybuild_tests",
     "lihaaf": "cargo lihaaf --compat --compat-root ."
   },
   "results": {
-    "baseline": {"pass": 120, "fail": 5, "exit_code": 0, "dur_ms": 42000},
-    "lihaaf": {"pass": 120, "fail": 5, "exit_code": 0, "dur_ms": 9000, "toolchain": "stable-x86_64-unknown-linux-gnu"},
-    "mismatch_count": 0
+    "baseline": {"pass": 125, "fail": 0, "unknown_count": 1, "exit_code": 0, "dur_ms": 42000},
+    "lihaaf": {"pass": 123, "fail": 1, "exit_code": 1, "dur_ms": 9000, "toolchain": "stable-x86_64-unknown-linux-gnu"},
+    "mismatch_count": 1
   },
   "mismatch_examples": [
     {
-      "fixture": "tests/trybuild/compile_fail/foo.rs",
-      "type": "baseline_only_fail|lihaaf_only_fail|verdict_mismatch|snapshot_mismatch|infra_error",
-      "notes": "..."
+      "fixture": "tests/ui/bar.rs",
+      "mismatch_type": "snapshot_mismatch",
+      "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"
     }
   ],
-  "errors": [
-    {
-      "type": "discovery_unrecognized|toolchain_drift|manifest_overlay_failed|...",
-      "fixture": "tests/...",
-      "file": "tests/foo.rs",
-      "line": 42,
-      "detail": "..."
-    }
-  ],
+  "errors": [],
   "excluded_fixtures": [
-    {"fixture": "tests/...", "reason": "..."}
+    {"fixture": "tests/ui/skip.rs", "reason": "not selected by --compat-filter"}
+  ],
+  "generated_paths": [
+    {"path": "target/lihaaf-overlay", "class": "generated_dir"}
+  ],
+  "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+  "toolchain": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "fixtures": [
+    {"fixture": "tests/ui/bar.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+    {"fixture": "tests/ui/foo.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+    {"fixture": "tests/ui/skip.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
   ]
 }
 ```
 
+(The example is abridged: its counts stand for more fixtures than it lists.)
+
+**One comparison, per fixture.** Every recognized fixture has one `fixtures` entry, and every other field is derived from those entries:
+
+- `baseline` is the fixture's trybuild result (§1): `pass`, `fail`, or `unknown` when trybuild printed no result for it, or more than one, or one compat cannot read.
+- `lihaaf` is the fixture's lihaaf verdict label, `unfinished` when the session reported it without a verdict (it stopped first, or the fixture's compiler found its environment unusable), or `not_run` when it is excluded or no session reported it.
+- `outcome` is `excluded` for a fixture compat did not run (it is listed in `excluded_fixtures` with the same reason in `detail`); `incomplete` when either side has no result (an `errors` entry says why); otherwise `match` or `mismatch` (listed in `mismatch_examples`). An infrastructure verdict (`TIMEOUT`, `MEMORY_EXHAUSTED`, `WORKER_CRASHED`, `MALFORMED_DIAGNOSTIC`) is a mismatch of type `infra_error`. Otherwise lihaaf `OK` against a trybuild pass is a match, and against a trybuild failure a `baseline_only_fail` mismatch; any other lihaaf verdict against a trybuild failure is a match, and against a trybuild pass a mismatch: `snapshot_mismatch` (`SNAPSHOT_DIFF`, `SNAPSHOT_DIFF_TOO_LARGE`, `BLESSED`), `verdict_mismatch` (`EXPECTED_FAIL_BUT_PASSED`, `EXPECTED_PASS_BUT_FAILED`), or `lihaaf_only_fail` (`SNAPSHOT_MISSING`). `BLESSED` means the output differed from the snapshot, so a run with `--bless` cannot turn a divergence into a match.
+- `results.baseline.pass` / `fail` count the fixtures, excluded ones included, whose `baseline` is `pass` / `fail`; `results.lihaaf.pass` counts the run fixtures whose verdict passes (`OK`, `BLESSED`) and `results.lihaaf.fail` those with any other verdict; `mismatch_count` counts the `mismatch` outcomes. Two fixtures whose results swapped therefore show as two mismatches, even though every total agrees.
+- `results.baseline.unknown_count` is diagnostic only: the result lines compat could not assign to a recognized fixture (the trybuild `#[test]` wrapper's own line among them) plus recognized fixtures without a single result.
+- `results.lihaaf.exit_code` is the exit code the inner session ended with, as `cargo lihaaf` would exit for it: the most severe verdict (`SNAPSHOT_MISSING` exits 2, a snapshot diff 1), an unfinished fixture as `WORKER_CRASHED`, cleanup residue, or the session outcome that stopped it. It is `64` when compat had no fixture to run.
+
+**What makes a report unscoreable.** Each of these adds an `errors` entry, so the §5 gate refuses the report:
+
+- `fixture_unsupported`: a selected fixture compat cannot run one-to-one (§3.2.1).
+- `discovery_unrecognized`: a registration discovery cannot read.
+- `baseline_fixture_unknown`: a run fixture without one readable trybuild result.
+- `baseline_fixture_unrecognized`: trybuild ran a fixture discovery did not recognize.
+- `lihaaf_fixture_unfinished` / `lihaaf_fixture_missing`: a run fixture without a lihaaf verdict (the session stopped, was interrupted, or did not report it).
+- `lihaaf_result_unexpected`: the session reported a fixture compat did not give it, or one fixture twice.
+- `lihaaf_list_mode`: `--list` lists the fixtures and compiles none, so nothing was compared.
+- `lihaaf_session_failed`: the session did not run (for example, compat recognized no fixture to run), or stopped.
+- `toolchain_capture_failed`, `cleanup_kept`, `cleanup_failed`.
+
+`cargo lihaaf --compat` exits 0 whenever it writes the envelope, whatever the comparison found; the envelope is the result. A consumer must therefore read the envelope it just wrote (delete any earlier one first) and judge it by its fields, as the §5 gate does.
+
 **Stability rules.**
 
-- `schema_version` is the integer envelope schema version (currently `1`). A breaking change to the envelope shape increments this; additive fields do not.
-- `mismatch_examples` is sorted by `fixture` (repo-relative, forward-slash, ASCII byte order). `errors` is sorted by `file` then `line`. `excluded_fixtures` is sorted by `fixture`.
+- `schema_version` is the integer envelope schema version (currently `1`). A breaking change to the envelope shape increments this; additive fields do not. `fixtures` is such an addition: an envelope without it reads back with no evidence, which the §5 gate refuses to score.
+- `mismatch_examples` is sorted by `fixture` (repo-relative, forward-slash, ASCII byte order). `errors` is sorted by `file` then `line`. `excluded_fixtures` and `fixtures` are sorted by `fixture`.
 - All `fixture` and `file` paths are repo-relative, forward-slash, never absolute. The target crate's repo root is the relative root. Structured path conversion uses a fallible prefix strip; an out-of-root absolute trybuild literal is rendered with an explicit non-absolute `outside-base/...` diagnostic prefix rather than serializing the runner's absolute path.
-- `errors[].detail` free-text strings are normalized: the absolute `compat_root` prefix is stripped from any embedded path before serialization. Infrastructure errors (e.g. `DylibBuildFailed`) embed the cargo invocation, which uses absolute `--manifest-path` and `--target-dir` values. The normalization is applied at the envelope write boundary via the same prefix-stripping mechanism as `commands.lihaaf`. Local terminal output from `cargo lihaaf --compat` still shows absolute paths; only the §3.3 envelope artifact is normalized.
+- Free-text strings (`errors[].detail`, `excluded_fixtures[].reason`, `mismatch_examples[].notes`, `fixtures[].detail`) are normalized: the absolute `compat_root` prefix is stripped from any embedded path before serialization. Infrastructure errors (e.g. `DylibBuildFailed`) embed the cargo invocation, which uses absolute `--manifest-path` and `--target-dir` values. The normalization is applied at the envelope write boundary via the same prefix-stripping mechanism as `commands.lihaaf`. Local terminal output from `cargo lihaaf --compat` still shows absolute paths; only the §3.3 envelope artifact is normalized.
 - `dur_ms` fields are non-deterministic and explicitly excluded from determinism checks (per §2 item 4, Determinism). Every other field is part of the determinism guarantee.
 
 **Fields the §5 gate reads.**
 
 - `errors` length (gate: `errors == []`)
-- `results.mismatch_count` (gate: `<= N_<crate>`, see §5)
-- `results.baseline.pass + results.baseline.fail` and the matching `results.lihaaf.*` totals (gate: equal unless `excluded_fixtures` accounts for the delta)
 - `results.baseline.exit_code` and `results.lihaaf.exit_code` (gate: both `0`, or both equal and documented as expected-fail in the crate's matrix entry)
+- `results.baseline.pass + results.baseline.fail` and the matching `results.lihaaf.*` totals (gate: equal unless `excluded_fixtures` accounts for the delta)
+- `fixtures` (gate: at least one fixture compared, none `incomplete`, none listed twice, and every count, `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` exactly what the entries show)
+- `results.mismatch_count` (gate: `<= N_<crate>`, see §5)
 
 ### 3.4 Toolchain resolution in compat mode
 
@@ -445,6 +473,7 @@ Initial gating thresholds (per pilot crate, all expressed as concrete fields in 
 - `results.baseline.exit_code == 0 AND results.lihaaf.exit_code == 0` — or both equal and documented as expected-fail in the crate's matrix entry
 - `results.mismatch_count <= N_<crate>` — `N_<crate>` is a concrete integer per pilot crate, frozen at pilot-merge time at the value the first stable run produced
 - `results.baseline.pass + results.baseline.fail == results.lihaaf.pass + results.lihaaf.fail` — or the delta is accounted for by entries in `excluded_fixtures`
+- the per-fixture evidence (`fixtures`) shows a complete comparison: at least one fixture compared, none `incomplete`, none listed twice, and the counts, `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` exactly what it shows — so an empty, listed-only, interrupted, or partly unrecognized run, or an envelope written without evidence, cannot score
 
 **`N_<crate>` shrinking process.** Each `N_<crate>` lives in a tracked file (`compat/baseline.toml`) keyed by crate name. The CI gate reads the value from that file. Decrementing `N_<crate>` is a PR that touches `compat/baseline.toml` — the gate continues to pass at the new lower N because the bug that caused the prior mismatch was fixed. CI does not enforce a trend; it enforces the value committed at the time the run executes. The shrinking trajectory is enforced by review (PRs only ever decrement `N_<crate>`, never increment).
 

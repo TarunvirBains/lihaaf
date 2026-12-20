@@ -677,11 +677,11 @@ fn resolve_file(on_disk: &Path, canonical_repo: &Path) -> ResolvedFile {
         },
         Err(_) => (
             util::non_absolute_outside_base_path(&source),
-            Some(format!(
-                "it lies outside the repository root `{}`, so the report has no stable name \
-                 for it",
-                canonical_repo.display()
-            )),
+            Some(
+                "it lies outside the repository root (`--compat-root`), so the report has no \
+                 stable name for it"
+                    .to_string(),
+            ),
         ),
     };
     if problem.is_none() {
@@ -2352,6 +2352,7 @@ mod tests {
                 upstream_already_has_dylib: false,
             },
             toolchain: "rustc 1.95.0 (abc 2026-01-01)".into(),
+            fixtures: Vec::new(),
         }
     }
 

@@ -23,6 +23,7 @@ pub(crate) mod cli;
 pub(crate) mod discovery;
 pub(crate) mod fixture_convert;
 pub(crate) mod gate;
+pub(crate) mod join;
 pub(crate) mod overlay;
 pub(crate) mod report;
 pub(crate) mod rustup;
@@ -231,9 +232,8 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // lives, its snapshot staged. With none to run, there is no session:
     // the comparison has nothing to compare.
     let units = converted.units();
-    let inner_result = if units.is_empty() {
-        Err(nothing_to_run(&converted))
-    } else {
+    let started_session = !units.is_empty();
+    let inner_result = if started_session {
         crate::session::run_with(
             inner_cli,
             crate::session::SessionInputs {
@@ -241,14 +241,30 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
                 fixtures: Some(units),
             },
         )
+    } else {
+        Err(nothing_to_run(&converted))
     };
     let lihaaf_dur_ms = u64::try_from(lihaaf_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let InnerSummary {
-        pass: lihaaf_pass,
-        fail: lihaaf_fail,
-        exit_code: lihaaf_exit_code,
-        session_error: inner_session_error,
-    } = summarize_inner_result(&inner_result);
+    // The session's own exit code (the one `cargo lihaaf` would exit
+    // with), and its error for the envelope's `errors[]`.
+    let lihaaf_exit_code = inner_exit_code(&inner_result);
+    let inner_session_error = inner_result.as_ref().err().map(|e| format!("{e}"));
+    let inner_run = if !started_session {
+        join::InnerRun::NotStarted
+    } else if args.inner_cli.list && inner_result.is_ok() {
+        join::InnerRun::Listed
+    } else {
+        join::InnerRun::Ran(&inner_result)
+    };
+    // Every count, mismatch, exclusion, and per-fixture entry comes from
+    // one join of the manifest's fixtures with both sides' results.
+    let joined = join::join(
+        &converted,
+        &baseline_result,
+        &inner_run,
+        &member_root,
+        &compat_root,
+    );
 
     // Active-toolchain capture (§3.4). A failure here must NOT
     // short-circuit the envelope write — §3.3 requires the envelope to
@@ -267,8 +283,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         Err(e) => (String::new(), Some(format!("{e}"))),
     };
 
-    let mismatch_examples = build_mismatch_examples(&baseline_result, &converted);
-    let mismatch_count = u32::try_from(mismatch_examples.len()).unwrap_or(u32::MAX);
+    let mismatch_count = u32::try_from(joined.mismatch_examples.len()).unwrap_or(u32::MAX);
 
     let mut envelope_errors = assemble_diagnostic_errors(
         toolchain_capture_error,
@@ -276,6 +291,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         inner_session_error,
         &compat_root,
     );
+    envelope_errors.extend(joined.errors);
     for fixture in &discovery_output.fixtures {
         // An unsupported fixture the adopter's filter selected leaves the
         // comparison incomplete; one outside the selection is only excluded.
@@ -330,8 +346,6 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         }
     };
 
-    let baseline_pass = baseline_result.pass.unwrap_or(0);
-    let baseline_fail = baseline_result.fail.unwrap_or(0);
     let baseline_dur_ms = baseline_result.dur_ms;
 
     let mut envelope = report::CompatEnvelope {
@@ -345,36 +359,24 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         },
         results: report::Results {
             baseline: report::BaselineCounts {
-                pass: baseline_pass,
-                fail: baseline_fail,
+                pass: joined.baseline_pass,
+                fail: joined.baseline_fail,
                 unknown_count: baseline_result.unknown_count,
                 exit_code: baseline_result.exit_code,
                 dur_ms: baseline_dur_ms,
             },
             lihaaf: report::LihaafCounts {
-                pass: lihaaf_pass,
-                fail: lihaaf_fail,
+                pass: joined.lihaaf_pass,
+                fail: joined.lihaaf_fail,
                 exit_code: lihaaf_exit_code,
                 dur_ms: lihaaf_dur_ms,
                 toolchain: toolchain.clone(),
             },
             mismatch_count,
         },
-        mismatch_examples,
+        mismatch_examples: joined.mismatch_examples,
         errors: envelope_errors,
-        excluded_fixtures: converted
-            .fixtures
-            .iter()
-            .filter_map(|fixture| {
-                fixture
-                    .excluded
-                    .as_ref()
-                    .map(|exclusion| report::ExcludedFixture {
-                        fixture: fixture.fixture.clone(),
-                        reason: exclusion.reason(),
-                    })
-            })
-            .collect(),
+        excluded_fixtures: joined.excluded_fixtures,
         generated_paths: generated_paths_envelope,
         overlay: report::OverlayMetadata {
             generated: true,
@@ -382,6 +384,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
             upstream_already_has_dylib: overlay_plan.upstream_already_has_dylib,
         },
         toolchain,
+        fixtures: joined.fixtures,
     };
 
     // Normalize absolute `compat_root` prefixes in `errors[].detail`
@@ -756,35 +759,6 @@ fn render_argv(argv: &[String]) -> String {
     argv.join(" ")
 }
 
-/// Build the §3.3 envelope's `mismatch_examples` list from the
-/// baseline-side mismatch entries.
-///
-/// The comparison surface is conservative: each
-/// baseline-side `BaselineMismatch` becomes one `MismatchExample` with
-/// `mismatch_type = "baseline_only_fail"` / `"baseline_only_pass"`
-/// derived from the baseline verdict alone. The lihaaf-side outcome is
-/// not joined yet. The §5 gate reads only `results.mismatch_count`.
-fn build_mismatch_examples(
-    baseline_result: &baseline::BaselineResult,
-    _converted: &fixture_convert::ConversionManifest,
-) -> Vec<report::MismatchExample> {
-    baseline_result
-        .mismatch_entries
-        .iter()
-        .map(|m| {
-            let mismatch_type = match m.baseline_verdict {
-                baseline::BaselineVerdict::Pass => "baseline_only_pass",
-                baseline::BaselineVerdict::Fail => "baseline_only_fail",
-            };
-            report::MismatchExample {
-                fixture: m.fixture.clone(),
-                mismatch_type: mismatch_type.into(),
-                notes: String::new(),
-            }
-        })
-        .collect()
-}
-
 /// The inner session's error when the manifest leaves it nothing to run:
 /// `CONFIG_INVALID`, as a session that selects no fixture ends, naming
 /// what was recognized and why none of it runs.
@@ -814,94 +788,31 @@ fn nothing_to_run(converted: &fixture_convert::ConversionManifest) -> Error {
     .into_error()
 }
 
-/// The inner session as the envelope's `results.lihaaf` reports it.
-#[derive(Debug, PartialEq, Eq)]
-struct InnerSummary {
-    /// Fixtures with an `OK` verdict.
-    pass: u32,
-    /// Fixtures with any other verdict.
-    fail: u32,
-    /// `0` when every verdict passed, `1` when one failed, or the
-    /// session outcome's exit code (see [`inner_error_exit_code`]).
-    exit_code: i32,
-    /// The rendered session error, recorded in the envelope's `errors[]`.
-    session_error: Option<String>,
-}
-
-/// Summarize an inner [`crate::session::run`] result for the envelope.
-///
-/// A session interrupted while fixtures ran ([`Error::Interrupted`])
-/// still counts the verdicts it reached, so the envelope shows how far
-/// the run got; its exit code and error text come from the outcome. Any
-/// other error happened before a fixture ran and reports no verdicts.
-fn summarize_inner_result(result: &Result<crate::session::Report, Error>) -> InnerSummary {
-    let count = |results: &[crate::verdict::FixtureResult]| {
-        let pass = results
-            .iter()
-            .filter(|r| matches!(r.verdict, crate::verdict::Verdict::Ok))
-            .count();
-        (
-            u32::try_from(pass).unwrap_or(u32::MAX),
-            u32::try_from(results.len() - pass).unwrap_or(u32::MAX),
-        )
+/// The exit code the inner session ends with, as `cargo lihaaf` would
+/// exit: a report's most severe verdict or outcome
+/// ([`crate::session::Report::exit_code`] — an unfinished fixture is
+/// `WORKER_CRASHED`, cleanup residue `CLEANUP_RESIDUE`), or the error's
+/// ([`Error::exit_code`] — an interrupted session's outcome, a session
+/// that stopped before any fixture its outcome's, any other error
+/// `CONFIG_INVALID`).
+fn inner_exit_code(result: &Result<crate::session::Report, Error>) -> i32 {
+    let code = match result {
+        Ok(report) => report.exit_code(),
+        Err(error) => error.exit_code(),
     };
-    match result {
-        Ok(report) => {
-            let (pass, fail) = count(&report.results);
-            InnerSummary {
-                pass,
-                fail,
-                exit_code: if fail == 0 { 0 } else { 1 },
-                session_error: None,
-            }
-        }
-        Err(error) => {
-            let (pass, fail) = match error {
-                Error::Interrupted { report, .. } => count(&report.results),
-                _ => (0, 0),
-            };
-            InnerSummary {
-                pass,
-                fail,
-                exit_code: inner_error_exit_code(error),
-                session_error: Some(format!("{error}")),
-            }
-        }
-    }
-}
-
-/// Map an inner [`crate::session::run`] error to the §3.3 envelope's
-/// `results.lihaaf.exit_code` integer.
-///
-/// `Error::Session(outcome)` and `Error::Interrupted { outcome, .. }` map
-/// through [`crate::error::Outcome::exit_code`]
-/// (the same mapping the `cargo-lihaaf` binary uses for non-compat
-/// runs). Any other variant maps to `CONFIG_INVALID` (`64`); the
-/// compat driver records the full `Display` body in the envelope's
-/// `errors[]` for diagnosis.
-fn inner_error_exit_code(e: &Error) -> i32 {
-    match e {
-        Error::Session(outcome) | Error::Interrupted { outcome, .. } => {
-            i32::from(outcome.exit_code() as u8)
-        }
-        _ => i32::from(crate::exit::ExitCode::ConfigInvalid as u8),
-    }
+    i32::from(code as u8)
 }
 
 /// Assemble the “diagnostic side-channel” entries for the §3.3 envelope's
 /// `errors[]` field — toolchain-capture failure, discovery-unrecognized
 /// items, and the inner-session error (if any).
 ///
-/// Deliberately does NOT take `baseline_result.unknown_count`. The
-/// baseline parser's `unknown_count` is a diagnostic counter that lives
-/// in `results.baseline.unknown_count` for the operator to inspect; it
-/// is NOT an envelope-level error condition. Pushing a `baseline_unknown`
-/// entry into `errors[]` from a positive `unknown_count` would
-/// recreate the unwanted §5 gate coupling: every trybuild adopter run
-/// produces `unknown_count >= 1` (the libtest wrapper line), so making
-/// the gate key off `errors.is_empty()` would always block. Encoding the
-/// invariant in the function signature ensures that future edits to
-/// the envelope-construction path cannot reintroduce the coupling.
+/// Deliberately does NOT take `baseline_result.unknown_count`. That
+/// counter (`results.baseline.unknown_count`) includes every libtest
+/// result line — the `#[test]` wrapper's, present on every trybuild run —
+/// so an error per unknown line would make every run unscoreable. A
+/// recognized fixture without a baseline result is reported per fixture
+/// by the join instead (`baseline_fixture_unknown`), with the reason.
 ///
 /// Cleanup-finalize errors are appended by the caller — `finalize`
 /// consumes the [`cleanup::CleanupGuard`] and its result is bound up
@@ -964,66 +875,91 @@ mod tests {
         }
     }
 
+    /// The inner exit code is the one `cargo lihaaf` would exit with —
+    /// the most severe verdict or outcome — not a 0/1 summary: the driver
+    /// reported a crashed or timed-out fixture as 1, a blessed one as a
+    /// failure (1), and a report with cleanup residue as 0.
     #[test]
-    fn inner_summary_counts_verdicts_of_a_completed_session() {
-        let report = report_with(vec![
-            result_with(crate::verdict::Verdict::Ok),
-            result_with(crate::verdict::Verdict::ExpectedFailButPassed),
-        ]);
+    fn the_inner_exit_code_keeps_the_report_severity() {
+        use crate::exit::ExitCode;
+        let code = |verdicts: Vec<crate::verdict::Verdict>, residue: bool| {
+            let mut report = report_with(verdicts.into_iter().map(result_with).collect());
+            report.cleanup_residue = residue;
+            inner_exit_code(&Ok(report))
+        };
+        let blessed = crate::verdict::Verdict::Blessed {
+            snapshot_path: "/staged/x.stderr".into(),
+        };
+        assert_eq!(code(vec![blessed], false), 0);
         assert_eq!(
-            summarize_inner_result(&Ok(report)),
-            InnerSummary {
-                pass: 1,
-                fail: 1,
-                exit_code: 1,
-                session_error: None,
-            }
+            code(
+                vec![
+                    crate::verdict::Verdict::Ok,
+                    crate::verdict::Verdict::WorkerCrashed {
+                        cause: "signal: 9".into()
+                    }
+                ],
+                false
+            ),
+            i32::from(ExitCode::WorkerCrashed as u8)
+        );
+        assert_eq!(
+            code(vec![crate::verdict::Verdict::Timeout], false),
+            i32::from(ExitCode::Timeout as u8)
+        );
+        assert_eq!(
+            code(vec![crate::verdict::Verdict::Ok], true),
+            i32::from(ExitCode::CleanupResidue as u8)
+        );
+        let mut unfinished = report_with(Vec::new());
+        unfinished
+            .unfinished
+            .push(crate::verdict::UnfinishedFixture {
+                suite: "default".into(),
+                relative_path: "tests/ui/x.rs".into(),
+                reason: crate::verdict::Unfinished::NotStarted,
+                cleanup_failure: None,
+            });
+        assert_eq!(
+            inner_exit_code(&Ok(unfinished)),
+            i32::from(ExitCode::WorkerCrashed as u8)
         );
     }
 
+    /// An interrupted session's exit code is its outcome's; a session that
+    /// never ran a fixture exits with its outcome's code, or
+    /// `CONFIG_INVALID` for any other error.
     #[test]
-    fn inner_summary_keeps_the_verdicts_of_an_interrupted_session() {
+    fn the_inner_exit_code_of_a_failed_session_is_its_error_code() {
+        use crate::exit::ExitCode;
         let outcome = crate::error::Outcome::CrateLoadFailed {
             suite: "default".to_string(),
             fixture: "tests/ui/y.rs".to_string(),
             cause: crate::error::CrateLoadCause::MissingCrate,
             diagnostics: "error[E0463]: can't find crate for `consumer`".to_string(),
         };
-        let error = Error::Interrupted {
+        let interrupted = Error::Interrupted {
             outcome,
-            report: Box::new(report_with(vec![
-                result_with(crate::verdict::Verdict::Ok),
-                result_with(crate::verdict::Verdict::Ok),
-            ])),
+            report: Box::new(report_with(vec![result_with(crate::verdict::Verdict::Ok)])),
             concurrent: None,
         };
-        let summary = summarize_inner_result(&Err(error));
-        assert_eq!((summary.pass, summary.fail), (2, 0));
         assert_eq!(
-            summary.exit_code,
-            i32::from(crate::exit::ExitCode::CrateLoadFailed as u8)
+            inner_exit_code(&Err(interrupted)),
+            i32::from(ExitCode::CrateLoadFailed as u8)
         );
-        assert!(
-            summary
-                .session_error
-                .as_deref()
-                .is_some_and(|e| e.contains("CRATE_LOAD_FAILED")),
-            "{summary:?}"
-        );
-    }
-
-    #[test]
-    fn inner_summary_reports_no_verdicts_for_a_session_that_never_ran_fixtures() {
-        let error = Error::Session(crate::error::Outcome::ConfigInvalid {
-            message: "bad".to_string(),
+        let drift = Error::Session(crate::error::Outcome::ToolchainDrift {
+            original: "a".into(),
+            current: "b".into(),
         });
-        let summary = summarize_inner_result(&Err(error));
-        assert_eq!((summary.pass, summary.fail), (0, 0));
         assert_eq!(
-            summary.exit_code,
-            i32::from(crate::exit::ExitCode::ConfigInvalid as u8)
+            inner_exit_code(&Err(drift)),
+            i32::from(ExitCode::ToolchainDrift as u8)
         );
-        assert!(summary.session_error.is_some());
+        let io = Error::io(std::io::Error::other("gone"), "reading", None);
+        assert_eq!(
+            inner_exit_code(&Err(io)),
+            i32::from(ExitCode::ConfigInvalid as u8)
+        );
     }
 
     /// Build a minimal `CompatArgs` with the inner Cli `compat` flag set

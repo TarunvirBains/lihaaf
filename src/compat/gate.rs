@@ -26,7 +26,8 @@
 //! ## Pilot gate (§5) rules
 //!
 //! The gate accepts an envelope when EVERY rule below is satisfied,
-//! mirroring the field list in `docs/compatibility-plan.md:239-244`:
+//! mirroring the gate field list in `docs/compatibility-plan.md` §3.3
+//! and §5:
 //!
 //! 1. `crate_name` exists in `baseline.toml` (otherwise the pilot is not
 //!    enrolled and the gate is a NO-OP — the workflow shows a "no
@@ -44,16 +45,24 @@
 //! 5. `baseline.pass + baseline.fail == lihaaf.pass + lihaaf.fail +
 //!    excluded_fixtures.len()` (§5: the per-side totals must match
 //!    unless the `excluded_fixtures` set accounts for the delta).
+//! 6. The per-fixture evidence (`fixtures`) shows a complete comparison
+//!    the totals above stand for: at least one fixture compared, none
+//!    incomplete, no fixture listed twice, and every count,
+//!    `mismatch_count`, `mismatch_examples`, and `excluded_fixtures`
+//!    exactly what the evidence says. Totals alone can hide two fixtures
+//!    whose results swapped, or a fixture no side ran; an envelope
+//!    without evidence (from a lihaaf that did not record it), or whose
+//!    fields disagree with it, cannot score.
 //!
 //! Any rule violation produces [`GateOutcome::Block`] with a directed
 //! diagnostic naming the offending field and threshold; otherwise
 //! [`GateOutcome::Allow`].
 //!
 //! `results.baseline.unknown_count` is **not** a gate input — the spec
-//! at `docs/compatibility-plan.md:239-244` lists only the four field
-//! groups above, and trybuild's wrapper pattern (one libtest test for N
-//! fixtures) makes `unknown_count >= 1` the common case for trybuild
-//! adopters. The field is still serialized in the envelope as a
+//! lists only the field groups above, and trybuild's wrapper pattern
+//! (one libtest test for N fixtures) makes `unknown_count >= 1` the
+//! common case for trybuild adopters. A recognized fixture without a
+//! baseline result is caught by rules 2 and 6 instead. The field is still serialized in the envelope as a
 //! diagnostic signal so adopters can inspect parser-correlation issues;
 //! the gate just does not enforce it.
 //!
@@ -305,7 +314,147 @@ pub fn check_gate(baseline: &BTreeMap<String, Ceiling>, envelope: &CompatEnvelop
         ));
     }
 
+    if let Some(problem) = evidence_problem(envelope) {
+        return GateOutcome::Block(problem);
+    }
+
     GateOutcome::Allow
+}
+
+/// What, if anything, keeps `envelope`'s per-fixture evidence from
+/// standing for a complete comparison its counts describe (rule 6 of the
+/// module docs).
+fn evidence_problem(envelope: &CompatEnvelope) -> Option<String> {
+    let fixtures = &envelope.fixtures;
+    if fixtures.is_empty() {
+        return Some(
+            "the envelope lists no per-fixture evidence (`fixtures`), so it shows no \
+             comparison: it compared no fixture, or was written by a lihaaf that does not record \
+             the comparison"
+                .to_string(),
+        );
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for fixture in fixtures {
+        if !names.insert(fixture.fixture.as_str()) {
+            return Some(format!(
+                "fixture `{}` is listed twice in `fixtures`",
+                fixture.fixture
+            ));
+        }
+        match fixture.outcome.as_str() {
+            "match" | "mismatch" | "excluded" => {}
+            "incomplete" => {
+                return Some(format!(
+                    "fixture `{}` was not compared ({}): an incomplete comparison cannot score",
+                    fixture.fixture, fixture.detail
+                ));
+            }
+            other => {
+                return Some(format!(
+                    "fixture `{}` has an outcome the gate does not know (`{other}`)",
+                    fixture.fixture
+                ));
+            }
+        }
+    }
+    if fixtures.iter().all(|f| f.outcome == "excluded") {
+        return Some(
+            "every recognized fixture is excluded, so the envelope compares no fixture".to_string(),
+        );
+    }
+
+    let count = |keep: &dyn Fn(&crate::compat::report::FixtureEvidence) -> bool| {
+        u32::try_from(fixtures.iter().filter(|f| keep(f)).count()).unwrap_or(u32::MAX)
+    };
+    let run = |f: &crate::compat::report::FixtureEvidence| f.outcome != "excluded";
+    let lihaaf_passed =
+        |f: &crate::compat::report::FixtureEvidence| matches!(f.lihaaf.as_str(), "OK" | "BLESSED");
+    // `not_run` and `unfinished` are not verdicts: neither total counts
+    // them.
+    let lihaaf_failed = |f: &crate::compat::report::FixtureEvidence| {
+        !lihaaf_passed(f) && !matches!(f.lihaaf.as_str(), "not_run" | "unfinished")
+    };
+    let expected = [
+        (
+            "results.baseline.pass",
+            envelope.results.baseline.pass,
+            count(&|f| f.baseline == "pass"),
+        ),
+        (
+            "results.baseline.fail",
+            envelope.results.baseline.fail,
+            count(&|f| f.baseline == "fail"),
+        ),
+        (
+            "results.lihaaf.pass",
+            envelope.results.lihaaf.pass,
+            count(&|f| run(f) && lihaaf_passed(f)),
+        ),
+        (
+            "results.lihaaf.fail",
+            envelope.results.lihaaf.fail,
+            count(&|f| run(f) && lihaaf_failed(f)),
+        ),
+        (
+            "results.mismatch_count",
+            envelope.results.mismatch_count,
+            count(&|f| f.outcome == "mismatch"),
+        ),
+    ];
+    for (field, claimed, evidenced) in expected {
+        if claimed != evidenced {
+            return Some(format!(
+                "{field} = {claimed}, but the per-fixture evidence shows {evidenced}"
+            ));
+        }
+    }
+
+    fn listed(names: Vec<&str>) -> std::collections::BTreeSet<&str> {
+        names.into_iter().collect()
+    }
+    let mismatched = listed(
+        fixtures
+            .iter()
+            .filter(|f| f.outcome == "mismatch")
+            .map(|f| f.fixture.as_str())
+            .collect(),
+    );
+    let examples = listed(
+        envelope
+            .mismatch_examples
+            .iter()
+            .map(|m| m.fixture.as_str())
+            .collect(),
+    );
+    if examples != mismatched || envelope.mismatch_examples.len() != mismatched.len() {
+        return Some(
+            "mismatch_examples does not name exactly the fixtures the evidence shows as \
+             mismatches"
+                .to_string(),
+        );
+    }
+    let excluded = listed(
+        fixtures
+            .iter()
+            .filter(|f| f.outcome == "excluded")
+            .map(|f| f.fixture.as_str())
+            .collect(),
+    );
+    let excluded_listed = listed(
+        envelope
+            .excluded_fixtures
+            .iter()
+            .map(|e| e.fixture.as_str())
+            .collect(),
+    );
+    if excluded_listed != excluded || envelope.excluded_fixtures.len() != excluded.len() {
+        return Some(
+            "excluded_fixtures does not name exactly the fixtures the evidence shows as excluded"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// Read a `baseline.toml` file from disk and call [`parse_baseline`].
@@ -322,9 +471,13 @@ pub fn load_baseline(path: &Path) -> Result<BTreeMap<String, Ceiling>, Error> {
 mod tests {
     use super::*;
     use crate::compat::report::{
-        BaselineCounts, Commands, CompatEnvelope, LihaafCounts, OverlayMetadata, Results,
+        BaselineCounts, Commands, CompatEnvelope, ExcludedFixture, FixtureEvidence, LihaafCounts,
+        MismatchExample, OverlayMetadata, Results,
     };
 
+    /// A consistent envelope for `crate_name`: one fixture that matches,
+    /// `mismatch_count` that do not (baseline pass, lihaaf
+    /// `SNAPSHOT_DIFF`), with the counts and lists their evidence implies.
     fn envelope_with(
         crate_name: &str,
         mismatch_count: u32,
@@ -332,7 +485,7 @@ mod tests {
         baseline_exit: i32,
         lihaaf_exit: i32,
     ) -> CompatEnvelope {
-        CompatEnvelope {
+        let mut env = CompatEnvelope {
             schema_version: 1,
             mode: "compat".into(),
             crate_name: crate_name.into(),
@@ -356,7 +509,7 @@ mod tests {
                     dur_ms: 0,
                     toolchain: "rustc 1.95.0".into(),
                 },
-                mismatch_count,
+                mismatch_count: 0,
             },
             mismatch_examples: Vec::new(),
             errors: Vec::new(),
@@ -368,7 +521,60 @@ mod tests {
                 upstream_already_has_dylib: false,
             },
             toolchain: "rustc 1.95.0".into(),
+            fixtures: Vec::new(),
+        };
+        add_fixture(&mut env, "tests/ui/match.rs", "pass", "OK", "match");
+        for n in 0..mismatch_count {
+            add_fixture(
+                &mut env,
+                &format!("tests/ui/m{n}.rs"),
+                "pass",
+                "SNAPSHOT_DIFF",
+                "mismatch",
+            );
         }
+        env
+    }
+
+    /// Add one fixture's evidence to `env`, with the counts and lists it
+    /// implies.
+    fn add_fixture(
+        env: &mut CompatEnvelope,
+        name: &str,
+        baseline: &str,
+        lihaaf: &str,
+        outcome: &str,
+    ) {
+        match baseline {
+            "pass" => env.results.baseline.pass += 1,
+            "fail" => env.results.baseline.fail += 1,
+            _ => {}
+        }
+        match outcome {
+            "excluded" => env.excluded_fixtures.push(ExcludedFixture {
+                fixture: name.into(),
+                reason: "not selected by --compat-filter".into(),
+            }),
+            _ if matches!(lihaaf, "OK" | "BLESSED") => env.results.lihaaf.pass += 1,
+            _ if matches!(lihaaf, "not_run" | "unfinished") => {}
+            _ => env.results.lihaaf.fail += 1,
+        }
+        if outcome == "mismatch" {
+            env.results.mismatch_count += 1;
+            env.mismatch_examples.push(MismatchExample {
+                fixture: name.into(),
+                mismatch_type: "snapshot_mismatch".into(),
+                notes: String::new(),
+            });
+        }
+        env.fixtures.push(FixtureEvidence {
+            fixture: name.into(),
+            kind: "compile_fail".into(),
+            baseline: baseline.into(),
+            lihaaf: lihaaf.into(),
+            outcome: outcome.into(),
+            detail: String::new(),
+        });
     }
 
     #[test]
@@ -575,22 +781,136 @@ mod tests {
             },
         );
         let mut env = envelope_with("demo", 0, 0, 0, 0);
-        env.results.baseline.pass = 10;
-        env.results.baseline.fail = 0;
-        env.results.lihaaf.pass = 8;
-        env.results.lihaaf.fail = 0;
-        env.excluded_fixtures
-            .push(crate::compat::report::ExcludedFixture {
-                fixture: "tests/ui/skip_a.rs".into(),
-                reason: "compat limitation".into(),
-            });
-        env.excluded_fixtures
-            .push(crate::compat::report::ExcludedFixture {
-                fixture: "tests/ui/skip_b.rs".into(),
-                reason: "compat limitation".into(),
-            });
-        // 10 == 8 + 2 — divergence accounted for.
+        add_fixture(
+            &mut env,
+            "tests/ui/skip_a.rs",
+            "pass",
+            "not_run",
+            "excluded",
+        );
+        add_fixture(
+            &mut env,
+            "tests/ui/skip_b.rs",
+            "pass",
+            "not_run",
+            "excluded",
+        );
+        // baseline 3 == lihaaf 1 + excluded 2 — divergence accounted for.
         assert_eq!(check_gate(&baseline, &env), GateOutcome::Allow);
+    }
+
+    /// Totals alone can hide two fixtures that swapped results: the
+    /// evidence shows two mismatches, so an envelope claiming none is
+    /// refused even though every total agrees.
+    #[test]
+    fn check_gate_blocks_counts_the_evidence_contradicts() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert(
+            "demo".into(),
+            Ceiling {
+                n_max: 5,
+                expected_exit_code: None,
+            },
+        );
+        let mut env = envelope_with("demo", 0, 0, 0, 0);
+        add_fixture(&mut env, "tests/ui/a.rs", "fail", "OK", "mismatch");
+        add_fixture(
+            &mut env,
+            "tests/ui/b.rs",
+            "pass",
+            "SNAPSHOT_DIFF",
+            "mismatch",
+        );
+        assert_eq!(check_gate(&baseline, &env), GateOutcome::Allow);
+
+        let mut hidden = env.clone();
+        hidden.results.mismatch_count = 0;
+        hidden.mismatch_examples.clear();
+        match check_gate(&baseline, &hidden) {
+            GateOutcome::Block(msg) => assert!(msg.contains("mismatch_count"), "{msg}"),
+            other => panic!("expected Block, got {other:?}"),
+        }
+
+        let mut swapped = env.clone();
+        swapped.mismatch_examples[0].fixture = "tests/ui/other.rs".into();
+        match check_gate(&baseline, &swapped) {
+            GateOutcome::Block(msg) => assert!(msg.contains("mismatch_examples"), "{msg}"),
+            other => panic!("expected Block, got {other:?}"),
+        }
+
+        let mut miscounted = env.clone();
+        miscounted.results.lihaaf.pass += 1;
+        miscounted.results.lihaaf.fail -= 1;
+        match check_gate(&baseline, &miscounted) {
+            GateOutcome::Block(msg) => assert!(msg.contains("results.lihaaf.pass"), "{msg}"),
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    /// An envelope without evidence, one whose every fixture is excluded,
+    /// one with an incomplete or twice-listed fixture, and one whose
+    /// exclusions disagree with the evidence cannot score.
+    #[test]
+    fn check_gate_blocks_missing_or_incomplete_evidence() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert(
+            "demo".into(),
+            Ceiling {
+                n_max: 5,
+                expected_exit_code: None,
+            },
+        );
+        let block = |env: &CompatEnvelope, needle: &str| match check_gate(&baseline, env) {
+            GateOutcome::Block(msg) => assert!(msg.contains(needle), "{needle}: {msg}"),
+            other => panic!("{needle}: expected Block, got {other:?}"),
+        };
+
+        let mut empty = envelope_with("demo", 0, 0, 0, 0);
+        empty.fixtures.clear();
+        empty.results.baseline.pass = 0;
+        empty.results.lihaaf.pass = 0;
+        block(&empty, "no per-fixture evidence");
+
+        let mut all_excluded = envelope_with("demo", 0, 0, 0, 0);
+        all_excluded.fixtures.clear();
+        all_excluded.results.baseline.pass = 0;
+        all_excluded.results.lihaaf.pass = 0;
+        add_fixture(
+            &mut all_excluded,
+            "tests/ui/x.rs",
+            "pass",
+            "not_run",
+            "excluded",
+        );
+        all_excluded.results.baseline.pass = 0;
+        all_excluded.fixtures[0].baseline = "unknown".into();
+        all_excluded.excluded_fixtures.clear();
+        block(&all_excluded, "every recognized fixture is excluded");
+
+        let mut incomplete = envelope_with("demo", 0, 0, 0, 0);
+        add_fixture(
+            &mut incomplete,
+            "tests/ui/late.rs",
+            "unknown",
+            "not_run",
+            "incomplete",
+        );
+        block(&incomplete, "tests/ui/late.rs");
+
+        let mut twice = envelope_with("demo", 0, 0, 0, 0);
+        twice.fixtures.push(twice.fixtures[0].clone());
+        block(&twice, "listed twice");
+
+        let mut excluded = envelope_with("demo", 0, 0, 0, 0);
+        add_fixture(
+            &mut excluded,
+            "tests/ui/skip.rs",
+            "pass",
+            "not_run",
+            "excluded",
+        );
+        excluded.excluded_fixtures[0].fixture = "tests/ui/elsewhere.rs".into();
+        block(&excluded, "excluded_fixtures");
     }
 
     #[test]

@@ -466,6 +466,32 @@ existing setup.
   `fixture_unsupported` errors instead of being run, and a `.pass()` /
   `.compile_fail()` call on a `TestCases` function parameter is reported
   as `discovery_unrecognized`.
+- **Compat reports compare fixture by fixture.** The §3.3 envelope has a
+  new `fixtures` list (added under `schema_version` 1): one entry per
+  recognized fixture with trybuild's result, lihaaf's verdict, and the
+  outcome — `match`, `mismatch`, `excluded`, or `incomplete`. Every count,
+  `mismatch_examples`, and `excluded_fixtures` is now derived from those
+  entries. The mismatches used to come from the baseline lines alone, so
+  two fixtures that swapped results, or a fixture lihaaf never ran, could
+  leave a clean report; they are now mismatches (or `incomplete`, with an
+  `errors` entry). `results.lihaaf.pass` counts `BLESSED` with `OK` (it
+  counted only `OK`), and a blessed fixture trybuild passed is a
+  `snapshot_mismatch`, so `--bless` cannot turn a difference into a
+  match. `results.lihaaf.exit_code` is the exit code the inner session
+  ended with — `2` for `SNAPSHOT_MISSING`, `3` for `TIMEOUT`, and so on —
+  instead of `1` for any failure. A run with `--list`, one
+  with no recognized fixture to run, an interrupted one, and one in which
+  trybuild ran a fixture discovery did not recognize each record an
+  `errors` entry (`lihaaf_list_mode`, `lihaaf_session_failed`,
+  `lihaaf_fixture_unfinished`, `baseline_fixture_unrecognized`, ...), so
+  none reads as a clean comparison; `docs/compatibility-plan.md` §3.3
+  lists them. The §5 gate (`compat_check_gate` and the gate workflow) now
+  also requires the `fixtures` entries to show a complete comparison that
+  the counts, `mismatch_count`, `mismatch_examples`, and
+  `excluded_fixtures` match exactly, so an envelope written by an earlier
+  lihaaf, which has no `fixtures`, cannot score. `excluded_fixtures`
+  reasons, mismatch notes, and evidence details lose the absolute compat
+  root like `errors[].detail`.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.

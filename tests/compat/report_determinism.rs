@@ -61,7 +61,8 @@ use std::path::PathBuf;
 use lihaaf::{
     CompatBaselineCounts as BaselineCounts, CompatCommands as Commands, CompatEnvelope,
     CompatEnvelopeError as EnvelopeError, CompatEnvelopeGeneratedPath as GeneratedPath,
-    CompatExcludedFixture as ExcludedFixture, CompatGeneratedPath as CleanupGeneratedPath,
+    CompatExcludedFixture as ExcludedFixture, CompatFixtureEvidence as FixtureEvidence,
+    CompatGeneratedPath as CleanupGeneratedPath,
     CompatGeneratedPathClass as CleanupGeneratedPathClass, CompatLihaafCounts as LihaafCounts,
     CompatMismatchExample as MismatchExample, CompatOverlayMetadata as OverlayMetadata,
     CompatResults as Results, compat_envelope_generated_path_from_cleanup as from_cleanup,
@@ -109,6 +110,7 @@ fn empty_envelope() -> CompatEnvelope {
             upstream_already_has_dylib: false,
         },
         toolchain: "rustc 1.95.0 (abc 2026-01-01)".into(),
+        fixtures: Vec::new(),
     }
 }
 
@@ -656,6 +658,7 @@ fn field_declaration_order_matches_on_disk_layout() {
         "\n  \"generated_paths\":",
         "\n  \"overlay\":",
         "\n  \"toolchain\":",
+        "\n  \"fixtures\":",
     ];
     let mut last_pos = 0usize;
     for field in expected {
@@ -882,4 +885,78 @@ fn error_detail_paths_cross_root_byte_determinism() {
         !text_b.contains("/workspace/local/my-crate"),
         "runner-B root must not appear in serialized envelope; got:\n{text_b}"
     );
+}
+
+/// The per-fixture evidence is sorted by fixture whatever order it was
+/// built in, and an empty `detail` is left out.
+#[test]
+fn fixture_evidence_sorted_by_fixture() {
+    let entry = |fixture: &str, detail: &str| FixtureEvidence {
+        fixture: fixture.into(),
+        kind: "compile_fail".into(),
+        baseline: "pass".into(),
+        lihaaf: "OK".into(),
+        outcome: "match".into(),
+        detail: detail.into(),
+    };
+    let mut env = empty_envelope();
+    env.fixtures = vec![entry("tests/ui/z.rs", ""), entry("tests/ui/a.rs", "why")];
+    let (_tmp, _path, bytes) = write_to_tmp(&mut env);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let a = text.find("tests/ui/a.rs").unwrap();
+    let z = text.find("tests/ui/z.rs").unwrap();
+    assert!(a < z, "{text}");
+    assert_eq!(text.matches("\"detail\":").count(), 1, "{text}");
+}
+
+/// An envelope written without per-fixture evidence (by an older lihaaf)
+/// still reads back, with no fixtures: the gate then refuses to score it.
+#[test]
+fn an_envelope_without_fixture_evidence_reads_back_empty() {
+    let mut env = empty_envelope();
+    let (_tmp, _path, bytes) = write_to_tmp(&mut env);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let without = text.replacen(",\n  \"fixtures\": []", "", 1);
+    assert_ne!(without, text);
+    let parsed: CompatEnvelope = serde_json::from_str(&without).unwrap();
+    assert!(parsed.fixtures.is_empty());
+}
+
+/// An exclusion reason, a mismatch's notes, and a fixture's evidence
+/// detail lose the absolute compat root like an error's detail, so two
+/// checkouts at different paths write the same bytes.
+#[test]
+fn every_free_text_field_loses_the_compat_root() {
+    let root = PathBuf::from("/home/runner/work/my-crate");
+    let quoted = format!(
+        "`{}/tests/ui/a.rs` and `{}`",
+        root.display(),
+        root.display()
+    );
+    let mut env = empty_envelope();
+    env.excluded_fixtures = vec![ExcludedFixture {
+        fixture: "tests/ui/a.rs".into(),
+        reason: quoted.clone(),
+    }];
+    env.mismatch_examples = vec![MismatchExample {
+        fixture: "tests/ui/a.rs".into(),
+        mismatch_type: "infra_error".into(),
+        notes: quoted.clone(),
+    }];
+    env.fixtures = vec![FixtureEvidence {
+        fixture: "tests/ui/a.rs".into(),
+        kind: "pass".into(),
+        baseline: "pass".into(),
+        lihaaf: "TIMEOUT".into(),
+        outcome: "mismatch".into(),
+        detail: quoted,
+    }];
+    normalize_error_detail_paths(&mut env, &root);
+    for text in [
+        &env.excluded_fixtures[0].reason,
+        &env.mismatch_examples[0].notes,
+        &env.fixtures[0].detail,
+    ] {
+        assert_eq!(text, "`tests/ui/a.rs` and ``");
+    }
 }

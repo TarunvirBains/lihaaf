@@ -259,6 +259,8 @@ pub use compat::report::EnvelopeError as CompatEnvelopeError;
 #[doc(hidden)]
 pub use compat::report::ExcludedFixture as CompatExcludedFixture;
 #[doc(hidden)]
+pub use compat::report::FixtureEvidence as CompatFixtureEvidence;
+#[doc(hidden)]
 pub use compat::report::GeneratedPath as CompatEnvelopeGeneratedPath;
 #[doc(hidden)]
 pub use compat::report::LihaafCounts as CompatLihaafCounts;
