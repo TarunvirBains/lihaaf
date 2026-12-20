@@ -423,12 +423,27 @@ existing setup.
   paths as UTF-8 strings, and lihaaf no longer writes a lossily converted one.
   A workspace `Cargo.lock` that is not a regular file is now an error instead
   of being skipped.
-- **Compat mode refuses what it used to overwrite or guess at.** Two
-  recognized trybuild fixtures that convert to the same file (same basename
-  and kind) now stop the run naming both instead of one silently replacing the
-  other; a symbolic link at `target/lihaaf-overlay` stops the run; and a
-  generated path git cannot classify inside a repository is kept and reported
-  (`cleanup_kept`) instead of removed.
+- **Compat mode refuses what it used to overwrite or guess at.** A symbolic
+  link at `target/lihaaf-overlay` stops the run, and a generated path git
+  cannot classify inside a repository is kept and reported (`cleanup_kept`)
+  instead of removed.
+- **Compat compiles each trybuild fixture where it lives.** Conversion used
+  to copy every fixture into one `compile_pass/` or `compile_fail/`
+  directory by file name: a fixture's relative `mod` and `include!` inputs
+  were missing there, so it failed to compile, and two fixtures with one
+  name replaced each other (one kept the other's snapshot). The inner
+  session is now given exactly the recognized fixtures and compiles each
+  from its own path; the snapshot it is compared with, and the one
+  `--bless` writes, is a copy staged at the fixture's path under
+  `target/lihaaf-overlay/target/lihaaf-compat-converted/`, so `--bless`
+  never writes the checkout's `.stderr` files and two fixtures named
+  `check.rs` in different directories both run against their own
+  snapshots. `--compat-filter` now matches the fixtures' paths in the
+  checkout (`tests/ui/`); it matched the staged copies' paths, so a
+  filter naming a test directory selected nothing. Every recognized
+  fixture the run does not compile — unsupported, or not selected by the
+  filter — is listed in the report's `excluded_fixtures` with the reason
+  (that list was always empty).
 - **Compat discovery finds the fixtures trybuild runs, by trybuild's
   rules.** A relative registered path is resolved against the package root
   only (discovery also looked beside the test file, naming files trybuild
@@ -676,8 +691,9 @@ existing setup.
   `--compat` inner session stopped with `CONFIG_INVALID` ("zero existing
   directories"), and compat reports counted no lihaaf verdicts: the
   converted trybuild fixtures sat beside the staged overlay package
-  (`target/lihaaf-compat-converted/`) rather than inside it. They now live
-  in the overlay's own `target/`, at
+  (`target/lihaaf-compat-converted/`) rather than inside it. The inner
+  session is now given its fixtures directly (see the upgrade notes), and
+  their staged snapshots live in the overlay's own `target/`, at
   `target/lihaaf-overlay/target/lihaaf-compat-converted/` from the crate
   root, which the envelope's `generated_paths` report.
 - **The staged build's offline note fires only for download failures.** A

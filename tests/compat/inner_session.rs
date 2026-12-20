@@ -319,3 +319,131 @@ fn compat_inner_session_runs_in_the_compat_root() {
         );
     }
 }
+
+/// Run `cargo lihaaf --compat` on `root` with a no-op baseline and
+/// `extra` arguments; the envelope it wrote.
+fn run_compat(root: &Path, extra: &[&str]) -> serde_json::Value {
+    let report = root.join("target/compat-report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["lihaaf", "--compat", "--compat-root"])
+        .arg(root)
+        .arg("--compat-report")
+        .arg(&report)
+        .args(["--compat-cargo-test-argv", r#"["true"]"#])
+        .args(extra)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    read_envelope(&report)
+}
+
+/// A crate whose two trybuild fixtures share the file name `check.rs`:
+/// `tests/a/check.rs` passes only when its `mod helper;` and
+/// `include!("../common/body.rs")` resolve beside it, and
+/// `tests/b/check.rs` fails to compile against a snapshot that does not
+/// match.
+fn two_checks(root: &Path) {
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"compattwo\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;\n");
+    write(
+        root,
+        "tests/trybuild.rs",
+        "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+         t.pass(\"tests/a/check.rs\");\n    t.compile_fail(\"tests/b/check.rs\");\n}\n",
+    );
+    write(
+        root,
+        "tests/a/check.rs",
+        "mod helper;\ninclude!(\"../common/body.rs\");\n\
+         fn main() { helper::f(); body(); let _ = compattwo::Marker; }\n",
+    );
+    write(root, "tests/a/helper.rs", "pub fn f() {}\n");
+    write(root, "tests/common/body.rs", "fn body() {}\n");
+    write(
+        root,
+        "tests/b/check.rs",
+        "fn main() { let _: u8 = compattwo::Marker; }\n",
+    );
+    write(root, "tests/b/check.stderr", "error: not what rustc says\n");
+    write(root, ".gitignore", "target/\n");
+    commit_all(root);
+}
+
+/// Each fixture compiles where it lives, so its relative `mod` and
+/// `include!` inputs resolve as under trybuild; two fixtures named
+/// `check.rs` both run, each against its own snapshot; and `--bless`
+/// writes only the staged snapshot, never the checkout's. Conversion used
+/// to copy fixtures into one flat directory by file name, so the relative
+/// inputs were missing and the second `check.rs` stopped the run.
+#[test]
+fn compat_fixtures_compile_where_they_live() {
+    if !enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    two_checks(root);
+
+    let envelope = run_compat(root, &["--bless"]);
+    let lihaaf = &envelope["results"]["lihaaf"];
+    assert_eq!(
+        lihaaf["pass"].as_u64().unwrap_or(0) + lihaaf["fail"].as_u64().unwrap_or(0),
+        2,
+        "both check.rs fixtures ran: {envelope}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("tests/b/check.stderr")).unwrap(),
+        "error: not what rustc says\n",
+        "--bless never writes the checkout's snapshot"
+    );
+    let staged =
+        root.join("target/lihaaf-overlay/target/lihaaf-compat-converted/tests/b/check.stderr");
+    let blessed = fs::read_to_string(&staged).unwrap();
+    assert!(blessed.contains("E0308"), "{blessed}");
+    assert!(
+        !envelope["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["error_type"] == "lihaaf_session_failed"),
+        "{envelope}"
+    );
+}
+
+/// `--compat-filter` selects fixtures by their path in the checkout, and
+/// every other fixture is excluded with that reason. It used to be
+/// matched against the converted copies' paths, so `tests/b/` selected
+/// nothing and the inner session stopped with `CONFIG_INVALID`.
+#[test]
+fn compat_filter_selects_by_the_fixture_path() {
+    if !enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    two_checks(root);
+
+    let envelope = run_compat(root, &["--compat-filter", "tests/b/"]);
+    let lihaaf = &envelope["results"]["lihaaf"];
+    assert_ne!(lihaaf["exit_code"].as_i64(), Some(64), "{envelope}");
+    assert_eq!(
+        lihaaf["pass"].as_u64().unwrap_or(0) + lihaaf["fail"].as_u64().unwrap_or(0),
+        1,
+        "only tests/b/check.rs ran: {envelope}"
+    );
+    assert_eq!(
+        envelope["excluded_fixtures"],
+        serde_json::json!([{
+            "fixture": "tests/a/check.rs",
+            "reason": "not selected by --compat-filter"
+        }])
+    );
+}

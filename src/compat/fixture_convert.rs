@@ -1,56 +1,51 @@
-//! Trybuild → lihaaf fixture conversion for compat mode.
+//! Trybuild → lihaaf fixture conversion for compat mode: the conversion
+//! manifest.
 //!
-//! Walks the [`crate::compat::discovery::DiscoveryOutput`] produced by
-//! the syn-AST discovery pass and copies each fixture (`.rs` file plus
-//! matching `.stderr` snapshot if present) into the converted-fixtures
-//! tree under
-//! `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/{compile_pass,
-//! compile_fail}/` (see [`converted_fixtures_root`]). The destination
-//! directory lives under the cargo-owned `target/` so the dirty-worktree
-//! rule (§3.2.3) never fires, and inside the staged overlay package, the
-//! inner session's crate root, whose discovery accepts fixtures only
-//! inside the crate it runs on.
+//! Discovery ([`crate::compat::discovery`]) lists every fixture file
+//! trybuild runs, named relative to the compat root. Conversion decides,
+//! for each, whether the inner lihaaf session runs it, and stages what a
+//! run needs; the resulting [`ConversionManifest`] is the one list the
+//! compat driver filters, hands to the inner session, joins with the
+//! baseline, and reports.
 //!
-//! ## Why `target/`?
+//! ## Fixtures compile where they live
 //!
-//! `<compat_root>/target/` is the cargo-owned directory cargo itself
-//! treats as transient. Placing the converted-fixtures tree there means:
+//! A trybuild fixture compiles as the crate root of its own binary, at
+//! its own path: its `mod helper;` declarations, `include!` /
+//! `include_str!` files, and `#[path]` modules resolve beside it. Compat
+//! compiles each fixture from the same path — its directory resolved, as
+//! discovery names it — so every relative input resolves as it does under
+//! trybuild, and `$DIR` in its normalized output is that directory.
 //!
-//! 1. The dirty-worktree rule (§3.2.3) never fires — cargo's own
-//!    `.gitignore` semantics cover the directory.
-//! 2. The cleanup classifier (`classify` in `compat::cleanup`)
-//!    reports the path as `Ignored` without invoking git, so the §3.3
-//!    envelope's `generated_paths` entry is uniform across fork-CI
-//!    environments that may or may not have git available.
-//! 3. The directory is removed by the usual `cargo clean` workflow,
-//!    matching adopter expectations for build-artifact cleanup.
+//! ## Snapshots are staged
 //!
-//! ## What gets copied
+//! The snapshot a fixture is compared with, and the one `--bless` writes,
+//! live in the staged tree, never in the adopter's checkout:
+//! `<member_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`
+//! (see [`converted_fixtures_root`]) holds, at each fixture's report path,
+//! a copy of the fixture (the file its snapshot belongs to) and a copy of
+//! its `.stderr` snapshot when it has one. Two fixtures with one file name
+//! in different directories stay apart, each with its own snapshot.
 //!
-//! For each `DiscoveredFixture`:
+//! The tree lives under the cargo-owned `target/` of the staged overlay
+//! package (the inner session's crate root), so the dirty-worktree rule
+//! (§3.2.3) never fires, the cleanup classifier reports it `ignored`
+//! without asking git, and `cargo clean` removes it. It is removed and
+//! recreated on every run, so a snapshot whose source is gone never
+//! survives into the next comparison.
 //!
-//! - `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/<subdir>/<basename>.rs` —
-//!   the fixture's `.rs` source. `<subdir>` is `compile_pass` or
-//!   `compile_fail` depending on the fixture's
-//!   [`crate::compat::discovery::FixtureKind`].
-//! - `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/<subdir>/<basename>.stderr` —
-//!   only present if the source fixture had a matching `.stderr`
-//!   sibling. Snapshots are needed for `compile_fail` fixtures; the
-//!   conversion still copies a `.stderr` for `compile_pass` if the
-//!   adopter happened to ship one.
+//! ## What is not run
 //!
-//! ## Determinism
-//!
-//! The output list is sorted by `dest_path` ASCII byte order before
-//! being returned. Two runs from clean state produce the same vector.
+//! A fixture discovery marked unsupported, and one no `--compat-filter`
+//! substring selects (filters match the fixture's report name), is
+//! excluded: listed in the manifest with the reason, and not staged.
 //!
 //! ## Errors
 //!
-//! Returns `Error::Io` on the first filesystem failure (mkdir / copy).
-//! Partial state may remain on disk — the cleanup guard's Drop safety
-//! net removes whatever was tracked before the failure, so the
-//! adopter's converted-fixtures tree stays consistent
-//! with the on-exit envelope.
+//! Returns `Error::Io` on the first filesystem failure (directory
+//! creation, a read, a copy). Partial state may remain on disk — the
+//! cleanup guard's Drop safety net handles whatever was tracked before
+//! the failure.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -58,99 +53,153 @@ use std::path::{Path, PathBuf};
 use crate::compat::cleanup::CleanupGuard;
 use crate::compat::discovery::{DiscoveredFixture, FixtureKind};
 use crate::error::Error;
+use crate::managed_fs::{FileIdentity, ManagedDir};
 
-/// Where converted fixtures live for the package rooted at `member_root`:
+/// Where staged snapshots live for the package rooted at `member_root`:
 /// `<member_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`.
 ///
 /// The directory sits inside the staged overlay package (the inner
-/// session's crate root), because the inner session's discovery accepts
-/// only fixture directories inside its crate root: fixtures and the
-/// snapshots written beside them must not escape the package lihaaf
-/// runs on. Inside the overlay it lives under `target/`, which the overlay
-/// mirror never reconciles against the upstream tree and no upstream
-/// entry can shadow.
+/// session's crate root). Inside the overlay it lives under `target/`,
+/// which the overlay mirror never reconciles against the upstream tree
+/// and no upstream entry can shadow.
 pub(crate) fn converted_fixtures_root(member_root: &Path) -> PathBuf {
     crate::compat::overlay::staged_overlay_dir(member_root)
         .join("target")
         .join("lihaaf-compat-converted")
 }
 
-/// One converted fixture entry. The pair `(src_path, dest_path)` is
-/// preserved so the §3.3 envelope's `fixture` field can render the
-/// adopter-facing source path while lihaaf's per-fixture worker reads
-/// from `dest_path`.
-#[derive(Debug, Clone)]
-// `src_path`, `dest_stderr`, and `kind` are not consumed by the
-// in-tree compat driver (which only reads `dest_path`), but the
-// `#[doc(hidden)]` re-export makes the full struct available to
-// integration tests and out-of-tree CI runners. Kept on the struct so
-// downstream envelope-consumers and any surface that joins per-fixture
-// verdicts have the data they need without a re-walk.
-#[allow(dead_code)]
-pub struct ConvertedFixture {
-    /// Absolute path to the original trybuild fixture (the
-    /// [`DiscoveredFixture::fixture_path`] verbatim).
-    pub src_path: PathBuf,
-    /// Absolute path to the copied fixture under
-    /// `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/<subdir>/`.
-    pub dest_path: PathBuf,
-    /// `Some(absolute path)` when a matching `.stderr` snapshot was
-    /// also copied; `None` otherwise. Compile_fail fixtures typically
-    /// have one; compile_pass typically do not.
-    pub dest_stderr: Option<PathBuf>,
-    /// Pass / compile_fail classification, preserved from the discovery
-    /// output so the [`crate::discovery`] walker can re-classify
-    /// the copied fixture against its parent directory's name
-    /// (`compile_pass/` vs `compile_fail/`) without re-running the syn
-    /// visitor.
-    pub kind: FixtureKind,
+/// Why a recognized fixture is not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Exclusion {
+    /// No `--compat-filter` substring matches its report name: the
+    /// adopter selected other fixtures.
+    NotSelected,
+    /// Compat cannot run it one-to-one (see
+    /// [`DiscoveredFixture::unsupported`]); the reason.
+    Unsupported(String),
 }
 
-/// Convert every fixture in `fixtures` into the lihaaf-compatible
-/// `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/{compile_pass,
-/// compile_fail}/` tree.
+impl Exclusion {
+    /// The reason, as the report's `excluded_fixtures` entry states it.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::NotSelected => "not selected by --compat-filter".to_string(),
+            Self::Unsupported(why) => format!("unsupported: {why}"),
+        }
+    }
+}
+
+/// One recognized fixture, as compat runs it or excludes it. `pub` (with
+/// the parent module pinned at `pub(crate)`) so the crate root can
+/// `#[doc(hidden)]` re-export it for the integration tests; not part of
+/// any stability contract.
+#[derive(Debug, Clone)]
+pub struct ConvertedFixture {
+    /// The fixture's report name: its path relative to the compat root,
+    /// forward-slash ([`DiscoveredFixture::relative_path`]).
+    pub fixture: String,
+    /// Pass or compile_fail, as trybuild runs it.
+    pub kind: FixtureKind,
+    /// The file compiled, where it lives.
+    pub source: PathBuf,
+    /// Where it is staged: `None` for an excluded fixture.
+    pub staged: Option<StagedFixture>,
+    /// Why it is not run: `None` for a fixture the inner session runs.
+    pub excluded: Option<Exclusion>,
+}
+
+/// What conversion staged for a fixture it runs.
+#[derive(Debug, Clone)]
+pub struct StagedFixture {
+    /// The staged copy of the fixture: the file its staged snapshot
+    /// belongs to (see [`crate::discovery::SnapshotHome`]).
+    pub anchor: PathBuf,
+    /// The identity of the directory holding the staged copy.
+    dir_identity: Option<FileIdentity>,
+    /// The identity of the directory holding the fixture itself.
+    source_dir_identity: Option<FileIdentity>,
+}
+
+/// Every recognized fixture, run or excluded, sorted by report name.
+#[derive(Debug, Clone, Default)]
+pub struct ConversionManifest {
+    /// The fixtures, sorted by [`ConvertedFixture::fixture`] (ASCII byte
+    /// order).
+    pub fixtures: Vec<ConvertedFixture>,
+}
+
+impl ConversionManifest {
+    /// The fixtures the inner session runs, as the session takes them:
+    /// each compiled where it lives, named by its report name, with its
+    /// snapshot in the staged tree.
+    pub(crate) fn units(&self) -> Vec<crate::discovery::Fixture> {
+        self.fixtures
+            .iter()
+            .filter_map(|fixture| {
+                let staged = fixture.staged.as_ref()?;
+                if fixture.excluded.is_some() {
+                    return None;
+                }
+                Some(crate::discovery::Fixture {
+                    path: fixture.source.clone(),
+                    relative_path: fixture.fixture.clone(),
+                    stem: fixture
+                        .source
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    kind: match fixture.kind {
+                        FixtureKind::Pass => crate::discovery::FixtureKind::CompilePass,
+                        FixtureKind::CompileFail => crate::discovery::FixtureKind::CompileFail,
+                    },
+                    dir_identity: staged.source_dir_identity,
+                    snapshot: crate::discovery::SnapshotHome {
+                        anchor: staged.anchor.clone(),
+                        dir_identity: staged.dir_identity,
+                    },
+                })
+            })
+            .collect()
+    }
+}
+
+/// Build the conversion manifest for `fixtures` (discovery's output for
+/// the package at `member_root`) and stage what the selected, supported
+/// ones need: under [`converted_fixtures_root`], at each fixture's report
+/// path, a copy of the fixture and of its `.stderr` snapshot when it has
+/// one.
 ///
-/// `cleanup` tracks every produced path so the dirty-worktree guard
-/// cleans up the tree on exit (the path lives under `target/` so
-/// classification is `Ignored`; the tracking still produces the
-/// `generated_paths` envelope entry the operator may inspect).
+/// `filters` are the `--compat-filter` substrings: a fixture whose report
+/// name contains none of them is excluded (none given selects every
+/// fixture). `cleanup` tracks every staged path so the envelope's
+/// `generated_paths` lists it.
 ///
-/// The root directory `<compat_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`
-/// is REMOVED at the start of every call and recreated from scratch.
-/// Without this, a previous run's `<basename>.stderr` could outlive
-/// its source: if the adopter deletes or renames the upstream
-/// `.stderr` between runs, the conversion's "source missing → don't
-/// copy" path would leave the stale converted `.stderr` in place, and
-/// the inner `lihaaf::run` would pick it up via `snapshot_path` and
-/// corrupt verdicts. Recreating from scratch every run guarantees
-/// idempotency — the converted tree always matches the current
-/// fixture set.
-///
-/// The tree is removed, recreated, and filled through the staged overlay
+/// The staged tree is removed and recreated through the staged overlay
 /// directory, opened without following links (see
 /// [`crate::compat::overlay::open_staged_overlay`]): a symbolic link at
-/// `target/lihaaf-overlay`, its `target`, or the converted tree is
-/// removed as a link or refused, never followed. Each fixture and snapshot
-/// is opened once as a regular file and copied from that open file into a
-/// new file.
+/// `target/lihaaf-overlay`, its `target`, or the staged tree is removed
+/// as a link or refused, never followed. Each fixture is read from its
+/// directory as a regular file (never through a link); a snapshot is the
+/// adopter's file, read through links as trybuild reads it but required
+/// to be a regular file (a FIFO is never waited on).
 ///
-/// **Errors.** Returns `Error::Io` on the first directory-creation or
-/// file-copy failure; the partial tree is left behind for the cleanup
-/// guard's Drop safety net to remove on exit. Two recognized fixtures (or
-/// snapshots) that would be copied to the same converted file are an
-/// error naming both: neither is overwritten by the other.
+/// # Errors
+///
+/// [`Error::Io`] on the first directory-creation, read, or write failure,
+/// or when two fixtures would be staged at one path (a case-insensitive
+/// filesystem folding two names): the message names both.
 pub fn convert_fixtures(
-    compat_root: &Path,
+    member_root: &Path,
     fixtures: &[DiscoveredFixture],
+    filters: &[String],
     cleanup: &CleanupGuard,
-) -> Result<Vec<ConvertedFixture>, Error> {
-    let converted_root = converted_fixtures_root(compat_root);
-    let compile_pass_dir = converted_root.join("compile_pass");
-    let compile_fail_dir = converted_root.join("compile_fail");
+) -> Result<ConversionManifest, Error> {
+    let converted_root = converted_fixtures_root(member_root);
     let io =
         |e, context: &str, path: &Path| Error::io(e, context.to_string(), Some(path.to_path_buf()));
 
-    let overlay = crate::compat::overlay::open_staged_overlay(compat_root)?;
+    let overlay = crate::compat::overlay::open_staged_overlay(member_root)?;
     let overlay_target = overlay.ensure_dir(OsStr::new("target")).map_err(|e| {
         io(
             e,
@@ -159,14 +208,9 @@ pub fn convert_fixtures(
         )
     })?;
     let converted_name = OsStr::new("lihaaf-compat-converted");
-
-    // Nuke the previous run's converted tree. Idempotency: the new
-    // run rebuilds exactly the fixture set present today, so any
-    // child file/dir that existed before this call must go. Without
-    // this, a `.stderr` whose source was deleted or renamed would
-    // linger and corrupt the inner session's snapshot read. A tree
-    // that is already absent is a no-op, so a clean-state first run
-    // still works.
+    // The previous run's tree goes: the tree holds exactly this run's
+    // fixtures, so a snapshot whose source was deleted or renamed never
+    // reaches the comparison. A tree already absent is a no-op.
     overlay_target.remove(converted_name).map_err(|e| {
         io(
             e,
@@ -177,128 +221,137 @@ pub fn convert_fixtures(
     let converted = overlay_target
         .create_dir_new(converted_name)
         .map_err(|e| io(e, "creating the compat-converted tree", &converted_root))?;
-    let pass_dir = converted
-        .create_dir_new(OsStr::new("compile_pass"))
-        .map_err(|e| {
-            io(
-                e,
-                "creating compat-converted compile_pass directory",
-                &compile_pass_dir,
-            )
-        })?;
-    cleanup.track(compile_pass_dir.clone(), compat_root);
-    let fail_dir = converted
-        .create_dir_new(OsStr::new("compile_fail"))
-        .map_err(|e| {
-            io(
-                e,
-                "creating compat-converted compile_fail directory",
-                &compile_fail_dir,
-            )
-        })?;
-    cleanup.track(compile_fail_dir.clone(), compat_root);
-    cleanup.track(converted_root.clone(), compat_root);
+    cleanup.track(converted_root.clone(), member_root);
 
-    // Converted path → the fixture copied there, to name both when a
-    // second one would need the same file.
-    let mut copied_from: std::collections::BTreeMap<PathBuf, PathBuf> =
-        std::collections::BTreeMap::new();
-    let mut copy_into = |dir: &crate::managed_fs::ManagedDir,
-                         name: &OsStr,
-                         source: &crate::managed_fs::SourceFile,
-                         source_path: &Path|
-     -> Result<PathBuf, Error> {
-        let dest = dir.path().join(name);
-        match dir.copy_new(name, source) {
-            Ok(()) => {
-                copied_from.insert(dest.clone(), source_path.to_path_buf());
-                Ok(dest)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(io(
+    let mut manifest = ConversionManifest::default();
+    for fixture in fixtures {
+        let excluded = match &fixture.unsupported {
+            Some(why) => Some(Exclusion::Unsupported(why.clone())),
+            None if !selected(&fixture.relative_path, filters) => Some(Exclusion::NotSelected),
+            None => None,
+        };
+        let staged = match excluded {
+            Some(_) => None,
+            None => Some(stage(&converted, fixture, cleanup, member_root)?),
+        };
+        manifest.fixtures.push(ConvertedFixture {
+            fixture: fixture.relative_path.clone(),
+            kind: fixture.kind,
+            source: fixture.fixture_path.clone(),
+            staged,
+            excluded,
+        });
+    }
+    manifest
+        .fixtures
+        .sort_by(|a, b| a.fixture.as_bytes().cmp(b.fixture.as_bytes()));
+    Ok(manifest)
+}
+
+/// Whether `fixture` (a report name) is selected by `filters` (the
+/// `--compat-filter` substrings): it contains one of them, or none is
+/// given.
+pub(crate) fn selected(fixture: &str, filters: &[String]) -> bool {
+    filters.is_empty()
+        || filters
+            .iter()
+            .any(|filter| fixture.contains(filter.as_str()))
+}
+
+/// Stage `fixture` under `converted` at its report path: a copy of the
+/// fixture, and of its snapshot when it has one.
+fn stage(
+    converted: &ManagedDir,
+    fixture: &DiscoveredFixture,
+    cleanup: &CleanupGuard,
+    member_root: &Path,
+) -> Result<StagedFixture, Error> {
+    let io =
+        |e, context: &str, path: &Path| Error::io(e, context.to_string(), Some(path.to_path_buf()));
+    let source = &fixture.fixture_path;
+    let (Some(source_dir), Some(name)) = (source.parent(), source.file_name()) else {
+        return Err(io(
+            std::io::Error::other("the fixture path names no file in a directory"),
+            "staging a trybuild fixture",
+            source,
+        ));
+    };
+
+    // The fixture is read from its directory as a regular file; the
+    // directory's identity is what the inner session checks right before
+    // the fixture's rustc runs.
+    let source_dir_handle = ManagedDir::open_root(source_dir)
+        .map_err(|e| io(e, "opening a trybuild fixture's directory", source_dir))?;
+    let bytes = source_dir_handle
+        .read_file(name)
+        .map_err(|e| io(e, "reading a trybuild fixture", source))?
+        .ok_or_else(|| {
+            io(
+                std::io::Error::new(std::io::ErrorKind::NotFound, "the fixture is gone"),
+                "reading a trybuild fixture",
+                source,
+            )
+        })?;
+
+    // The staged directory mirrors the report path's directories, each
+    // created (or opened) without following a link.
+    let mut dir = converted
+        .try_clone()
+        .map_err(|e| io(e, "opening the compat-converted tree", converted.path()))?;
+    let mut components: Vec<&str> = fixture.relative_path.split('/').collect();
+    let staged_name = components.pop().unwrap_or_default();
+    for component in components {
+        dir = dir
+            .ensure_dir(OsStr::new(component))
+            .map_err(|e| io(e, "creating a compat-converted directory", converted.path()))?;
+    }
+    let anchor = dir.path().join(staged_name);
+    match dir.write_file_new(OsStr::new(staged_name), &bytes) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(io(
                 std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!(
-                        "`{}` and `{}` convert to the same file; lihaaf does not overwrite one \
-                         fixture with another",
-                        copied_from
-                            .get(&dest)
-                            .map_or_else(|| "another fixture".into(), |p| p.display().to_string()),
-                        source_path.display()
+                        "`{}` is staged at a path another fixture already took (the \
+                         filesystem folds names that differ only in letter case); lihaaf does \
+                         not overwrite one fixture with another",
+                        fixture.relative_path
                     ),
                 ),
-                "copying trybuild fixture to compat-converted tree",
-                &dest,
-            )),
-            Err(e) => Err(io(
-                e,
-                "copying trybuild fixture to compat-converted tree",
-                source_path,
-            )),
+                "staging a trybuild fixture",
+                &anchor,
+            ));
         }
-    };
+        Err(e) => return Err(io(e, "staging a trybuild fixture", &anchor)),
+    }
+    cleanup.track(anchor.clone(), member_root);
 
-    let mut out: Vec<ConvertedFixture> = Vec::with_capacity(fixtures.len());
-    for fixture in fixtures {
-        let subdir = match fixture.kind {
-            FixtureKind::Pass => &pass_dir,
-            FixtureKind::CompileFail => &fail_dir,
-        };
-        let basename = fixture.fixture_path.file_name().ok_or_else(|| {
-            Error::io(
-                std::io::Error::other("fixture path has no file name"),
-                "deriving fixture basename for compat conversion",
-                Some(fixture.fixture_path.clone()),
-            )
-        })?;
-
-        // The fixture is the adopter's file: a symbolic link to it is
-        // followed, but it must be a regular file (never a FIFO the copy
-        // would wait on).
-        let source =
-            crate::managed_fs::SourceFile::open_following(&fixture.fixture_path).map_err(|e| {
-                io(
-                    e,
-                    "copying trybuild fixture to compat-converted tree",
-                    &fixture.fixture_path,
-                )
-            })?;
-        let dest_path = copy_into(subdir, basename, &source, &fixture.fixture_path)?;
-        cleanup.track(dest_path.clone(), compat_root);
-
-        // Copy the `.stderr` snapshot when present. A missing one is the
-        // expected case for compile_pass fixtures and an acceptable no-op
-        // for compile_fail fixtures whose snapshot was deleted mid-run;
-        // opening (rather than checking first) leaves no window between
-        // the check and the copy.
-        let mut dest_stderr: Option<PathBuf> = None;
-        let src_stderr = fixture.fixture_path.with_extension("stderr");
-        match crate::managed_fs::SourceFile::open_following(&src_stderr) {
-            Ok(source) => {
-                let stderr_name = Path::new(basename).with_extension("stderr");
-                let copied = copy_into(subdir, stderr_name.as_os_str(), &source, &src_stderr)?;
-                cleanup.track(copied.clone(), compat_root);
-                dest_stderr = Some(copied);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(Error::io(
-                    e,
-                    "copying trybuild .stderr snapshot to compat-converted tree",
-                    Some(src_stderr.clone()),
-                ));
-            }
+    // The snapshot trybuild compares with: the fixture's path with the
+    // extension `stderr`. A missing one is the expected case for a pass
+    // fixture; opening (rather than checking first) leaves no window
+    // between the check and the read.
+    let source_snapshot = crate::snapshot::snapshot_path(source);
+    let staged_snapshot = crate::snapshot::snapshot_path(&anchor);
+    match crate::managed_fs::SourceFile::open_following(&source_snapshot) {
+        Ok(file) => {
+            let bytes = file
+                .read_all()
+                .map_err(|e| io(e, "reading a trybuild snapshot", &source_snapshot))?;
+            let snapshot_name = staged_snapshot.file_name().unwrap_or_default();
+            dir.write_file_new(snapshot_name, &bytes)
+                .map_err(|e| io(e, "staging a trybuild snapshot", &staged_snapshot))?;
+            cleanup.track(staged_snapshot, member_root);
         }
-
-        out.push(ConvertedFixture {
-            src_path: fixture.fixture_path.clone(),
-            dest_path,
-            dest_stderr,
-            kind: fixture.kind,
-        });
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e, "reading a trybuild snapshot", &source_snapshot)),
     }
 
-    out.sort_by(|a, b| a.dest_path.cmp(&b.dest_path));
-    Ok(out)
+    Ok(StagedFixture {
+        anchor,
+        dir_identity: dir.identity(),
+        source_dir_identity: source_dir_handle.identity(),
+    })
 }
 
 #[cfg(test)]
@@ -306,221 +359,206 @@ mod tests {
     use super::*;
     use crate::compat::discovery::CallSite;
 
-    fn dummy_call_site(file: PathBuf) -> CallSite {
-        CallSite {
-            file,
+    /// A crate at `root` with `files` (path, contents) and a fixture
+    /// registered for each `(path, kind)` of `fixtures`, as discovery
+    /// reports it.
+    fn discovered(root: &Path, path: &str, kind: FixtureKind) -> DiscoveredFixture {
+        let call_site = CallSite {
+            file: root.join("tests/trybuild.rs"),
             line: 1,
             enclosing_test_fn: None,
+        };
+        DiscoveredFixture {
+            fixture_path: root.join(path).canonicalize().unwrap(),
+            relative_path: path.to_string(),
+            kind,
+            call_site: call_site.clone(),
+            registrations: vec![call_site],
+            trybuild_paths: vec![path.to_string()],
+            unsupported: None,
         }
     }
 
-    #[test]
-    fn convert_copies_pass_fixture_into_compile_pass_subdir() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let compat_root = tmp.path();
-        let src_dir = compat_root.join("tests").join("ui");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
-        let src = src_dir.join("good.rs");
-        std::fs::write(&src, b"fn main() {}").expect("write fixture");
-
-        let cleanup = CleanupGuard::new(false);
-        let fixtures = vec![DiscoveredFixture {
-            fixture_path: src.clone(),
-            relative_path: "tests/ui/good.rs".into(),
-            kind: FixtureKind::Pass,
-            call_site: dummy_call_site(src_dir.join("trybuild.rs")),
-            registrations: Vec::new(),
-            trybuild_paths: Vec::new(),
-            unsupported: None,
-        }];
-
-        let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
-        assert_eq!(out.len(), 1);
-        let dest = converted_fixtures_root(compat_root)
-            .join("compile_pass")
-            .join("good.rs");
-        assert!(
-            dest.exists(),
-            "compile_pass fixture must be copied to {dest:?}"
-        );
-        assert_eq!(out[0].dest_path, dest);
-        assert_eq!(out[0].dest_stderr, None);
+    fn write(root: &Path, path: &str, contents: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
     }
 
+    /// Two fixtures with one file name in different directories are both
+    /// run, each staged at its own report path with its own snapshot (or
+    /// none): conversion used to flatten them by name, so one replaced the
+    /// other, or kept the other's snapshot beside it.
     #[test]
-    fn convert_copies_compile_fail_with_stderr_snapshot() {
+    fn fixtures_with_one_name_stay_apart_with_their_own_snapshots() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let compat_root = tmp.path();
-        let src_dir = compat_root.join("tests").join("ui");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
-        let src_rs = src_dir.join("bad.rs");
-        let src_stderr = src_dir.join("bad.stderr");
-        std::fs::write(&src_rs, b"compile error here").expect("write rs");
-        std::fs::write(&src_stderr, b"expected: error[E0...]").expect("write stderr");
-
-        let cleanup = CleanupGuard::new(false);
-        let fixtures = vec![DiscoveredFixture {
-            fixture_path: src_rs.clone(),
-            relative_path: "tests/ui/bad.rs".into(),
-            kind: FixtureKind::CompileFail,
-            call_site: dummy_call_site(src_dir.join("trybuild.rs")),
-            registrations: Vec::new(),
-            trybuild_paths: Vec::new(),
-            unsupported: None,
-        }];
-
-        let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
-        assert_eq!(out.len(), 1);
-        let dest_rs = converted_fixtures_root(compat_root)
-            .join("compile_fail")
-            .join("bad.rs");
-        let dest_stderr = dest_rs.with_extension("stderr");
-        assert!(
-            dest_rs.exists(),
-            "compile_fail fixture must be copied to {dest_rs:?}"
-        );
-        assert!(
-            dest_stderr.exists(),
-            "stderr snapshot must be copied to {dest_stderr:?}"
-        );
-        assert_eq!(out[0].dest_path, dest_rs);
-        assert_eq!(out[0].dest_stderr.as_ref(), Some(&dest_stderr));
-    }
-
-    #[test]
-    fn convert_sorts_output_by_dest_path() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let compat_root = tmp.path();
-        let src_dir = compat_root.join("tests").join("ui");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
-        let src_z = src_dir.join("z.rs");
-        let src_a = src_dir.join("a.rs");
-        std::fs::write(&src_z, b"").expect("write z");
-        std::fs::write(&src_a, b"").expect("write a");
-
-        let cleanup = CleanupGuard::new(false);
-        let fixtures = vec![
-            DiscoveredFixture {
-                fixture_path: src_z.clone(),
-                relative_path: "tests/ui/z.rs".into(),
-                kind: FixtureKind::Pass,
-                call_site: dummy_call_site(src_dir.join("trybuild.rs")),
-                registrations: Vec::new(),
-                trybuild_paths: Vec::new(),
-                unsupported: None,
-            },
-            DiscoveredFixture {
-                fixture_path: src_a.clone(),
-                relative_path: "tests/ui/a.rs".into(),
-                kind: FixtureKind::Pass,
-                call_site: dummy_call_site(src_dir.join("trybuild.rs")),
-                registrations: Vec::new(),
-                trybuild_paths: Vec::new(),
-                unsupported: None,
-            },
+        let root = tmp.path();
+        write(root, "tests/a/check.rs", "// a\n");
+        write(root, "tests/a/check.stderr", "error: a\n");
+        write(root, "tests/b/check.rs", "// b\n");
+        let fixtures = [
+            discovered(root, "tests/a/check.rs", FixtureKind::CompileFail),
+            discovered(root, "tests/b/check.rs", FixtureKind::CompileFail),
         ];
-
-        let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
-        assert_eq!(out.len(), 2);
-        assert!(
-            out[0].dest_path < out[1].dest_path,
-            "output must be sorted; got {:?} then {:?}",
-            out[0].dest_path,
-            out[1].dest_path,
-        );
-    }
-
-    /// Two recognized fixtures with one basename and kind used to be
-    /// copied to one converted file, the later overwriting the earlier
-    /// (keeping the earlier's snapshot beside it). The conversion now stops
-    /// naming both, and the first copy is left as it was.
-    #[test]
-    fn two_fixtures_converting_to_one_file_are_an_error() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let compat_root = tmp.path();
-        let fixture = |dir: &str, body: &str| {
-            let src_dir = compat_root.join("tests").join(dir);
-            std::fs::create_dir_all(&src_dir).expect("create src dir");
-            let src = src_dir.join("check.rs");
-            std::fs::write(&src, body).expect("write fixture");
-            DiscoveredFixture {
-                fixture_path: src,
-                relative_path: format!("tests/{dir}/check.rs"),
-                kind: FixtureKind::Pass,
-                call_site: dummy_call_site(src_dir.join("trybuild.rs")),
-                registrations: Vec::new(),
-                trybuild_paths: Vec::new(),
-                unsupported: None,
-            }
-        };
-        let fixtures = vec![fixture("a", "// first"), fixture("b", "// second")];
         let cleanup = CleanupGuard::new(false);
-        let error = convert_fixtures(compat_root, &fixtures, &cleanup)
-            .expect_err("two fixtures need one converted file");
-        let rendered = error.to_string();
-        assert!(
-            rendered.contains("tests/a/check.rs") && rendered.contains("tests/b/check.rs"),
-            "{rendered}"
+        let manifest = convert_fixtures(root, &fixtures, &[], &cleanup).expect("convert");
+
+        let staged_root = converted_fixtures_root(root);
+        assert!(manifest.fixtures.iter().all(|f| f.excluded.is_none()));
+        let a = &manifest.fixtures[0];
+        let b = &manifest.fixtures[1];
+        assert_eq!(
+            (a.fixture.as_str(), b.fixture.as_str()),
+            ("tests/a/check.rs", "tests/b/check.rs")
         );
-        let dest = converted_fixtures_root(compat_root)
-            .join("compile_pass")
-            .join("check.rs");
-        assert_eq!(std::fs::read_to_string(dest).unwrap(), "// first");
+        let staged_a = a.staged.as_ref().unwrap();
+        let staged_b = b.staged.as_ref().unwrap();
+        assert_eq!(staged_a.anchor, staged_root.join("tests/a/check.rs"));
+        assert_eq!(std::fs::read_to_string(&staged_a.anchor).unwrap(), "// a\n");
+        assert_eq!(
+            std::fs::read_to_string(staged_root.join("tests/a/check.stderr")).unwrap(),
+            "error: a\n"
+        );
+        assert_eq!(staged_b.anchor, staged_root.join("tests/b/check.rs"));
+        assert!(!staged_root.join("tests/b/check.stderr").exists());
     }
 
+    /// The units the inner session runs compile each fixture where it
+    /// lives, named by its report name, with its snapshot in the staged
+    /// tree.
     #[test]
-    fn convert_removes_stale_stderr_when_source_disappears() {
-        // Setup: a previous run converted `bad.rs` + `bad.stderr` into
-        // the compat-converted tree. The adopter then deletes the
-        // upstream `.stderr` (e.g. expected behavior shifted and the
-        // fixture now compiles cleanly). On rerun, the new conversion
-        // sees no source `.stderr` to copy. Without the recreate-from-
-        // scratch behavior, the old converted `.stderr` lingers and
-        // the inner `lihaaf::run` would pick it up via
-        // `snapshot_path(fixture_path)`, corrupting verdicts.
+    fn units_compile_the_fixture_in_place_with_a_staged_snapshot() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let compat_root = tmp.path();
-        let src_dir = compat_root.join("tests").join("ui");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
-        let src_rs = src_dir.join("bad.rs");
-        let src_stderr = src_dir.join("bad.stderr");
-        std::fs::write(&src_rs, b"compile error here").expect("write rs");
-        std::fs::write(&src_stderr, b"expected: error[E0...]").expect("write stderr");
-
-        // First run: both .rs and .stderr land in the converted tree.
-        let cleanup1 = CleanupGuard::new(false);
-        let fixtures = vec![DiscoveredFixture {
-            fixture_path: src_rs.clone(),
-            relative_path: "tests/ui/bad.rs".into(),
-            kind: FixtureKind::CompileFail,
-            call_site: dummy_call_site(src_dir.join("trybuild.rs")),
-            registrations: Vec::new(),
-            trybuild_paths: Vec::new(),
-            unsupported: None,
-        }];
-        let out1 = convert_fixtures(compat_root, &fixtures, &cleanup1).expect("first convert");
-        let dest_stderr = converted_fixtures_root(compat_root)
-            .join("compile_fail")
-            .join("bad.stderr");
-        assert!(
-            dest_stderr.exists(),
-            "first run must produce converted stderr at {dest_stderr:?}",
+        let root = tmp.path();
+        write(root, "tests/ui/bad.rs", "mod helper;\n");
+        write(root, "tests/ui/bad.stderr", "error\n");
+        let fixtures = [discovered(
+            root,
+            "tests/ui/bad.rs",
+            FixtureKind::CompileFail,
+        )];
+        let cleanup = CleanupGuard::new(false);
+        let manifest = convert_fixtures(root, &fixtures, &[], &cleanup).expect("convert");
+        let units = manifest.units();
+        assert_eq!(units.len(), 1);
+        let unit = &units[0];
+        assert_eq!(
+            unit.path,
+            root.join("tests/ui/bad.rs").canonicalize().unwrap()
         );
-        assert_eq!(out1[0].dest_stderr.as_ref(), Some(&dest_stderr));
+        assert_eq!(unit.relative_path, "tests/ui/bad.rs");
+        assert_eq!(unit.kind, crate::discovery::FixtureKind::CompileFail);
+        assert_eq!(
+            unit.snapshot.anchor,
+            converted_fixtures_root(root).join("tests/ui/bad.rs")
+        );
+        assert_eq!(
+            unit.snapshot_path(),
+            converted_fixtures_root(root).join("tests/ui/bad.stderr")
+        );
+        assert!(unit.dir_identity.is_some() || cfg!(not(unix)));
+    }
 
-        // Adopter deletes the upstream .stderr (e.g. fixture now
-        // compile_pass'es, or the .stderr was renamed). The discovery
-        // pass still sees the .rs and yields the same DiscoveredFixture.
-        std::fs::remove_file(&src_stderr).expect("delete upstream stderr");
+    /// `--compat-filter` selects by report name — the fixture's path in
+    /// the checkout — and every other fixture is excluded, not staged; an
+    /// unsupported fixture is excluded with its reason.
+    #[test]
+    fn filters_and_unsupported_fixtures_exclude_with_a_reason() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write(root, "tests/a/one.rs", "\n");
+        write(root, "tests/b/two.rs", "\n");
+        write(root, "tests/b/three.rs", "\n");
+        let mut unsupported = discovered(root, "tests/b/three.rs", FixtureKind::Pass);
+        unsupported.unsupported = Some("trybuild runs it 2 times".into());
+        let fixtures = [
+            discovered(root, "tests/a/one.rs", FixtureKind::Pass),
+            discovered(root, "tests/b/two.rs", FixtureKind::Pass),
+            unsupported,
+        ];
+        let cleanup = CleanupGuard::new(false);
+        let manifest = convert_fixtures(root, &fixtures, &["tests/b/".to_string()], &cleanup)
+            .expect("convert");
+        let summary: Vec<(&str, Option<String>)> = manifest
+            .fixtures
+            .iter()
+            .map(|f| {
+                (
+                    f.fixture.as_str(),
+                    f.excluded.as_ref().map(Exclusion::reason),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "tests/a/one.rs",
+                    Some("not selected by --compat-filter".to_string())
+                ),
+                (
+                    "tests/b/three.rs",
+                    Some("unsupported: trybuild runs it 2 times".to_string())
+                ),
+                ("tests/b/two.rs", None),
+            ]
+        );
+        let staged_root = converted_fixtures_root(root);
+        assert!(!staged_root.join("tests/a/one.rs").exists());
+        assert!(!staged_root.join("tests/b/three.rs").exists());
+        assert!(staged_root.join("tests/b/two.rs").is_file());
+        assert_eq!(manifest.units().len(), 1);
+    }
 
-        // Second run: dest_stderr must NOT linger.
-        let cleanup2 = CleanupGuard::new(false);
-        let out2 = convert_fixtures(compat_root, &fixtures, &cleanup2).expect("second convert");
-        assert_eq!(out2[0].dest_stderr, None, "no stderr should be tracked");
+    /// A snapshot whose fixture lost it between runs does not survive into
+    /// the next comparison: the staged tree is recreated every run.
+    #[test]
+    fn a_stale_staged_snapshot_is_removed_on_the_next_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write(root, "tests/ui/bad.rs", "\n");
+        write(root, "tests/ui/bad.stderr", "error\n");
+        let fixtures = [discovered(
+            root,
+            "tests/ui/bad.rs",
+            FixtureKind::CompileFail,
+        )];
+        convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)).unwrap();
+        let staged_snapshot = converted_fixtures_root(root).join("tests/ui/bad.stderr");
+        assert!(staged_snapshot.is_file());
+
+        std::fs::remove_file(root.join("tests/ui/bad.stderr")).unwrap();
+        convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)).unwrap();
+        assert!(!staged_snapshot.exists());
+    }
+
+    /// A symbolic link planted at the staged tree's name is removed as a
+    /// link: the tree is recreated in the overlay, and nothing the link
+    /// points at is touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_staged_tree_is_not_followed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        write(root, "tests/ui/ok.rs", "\n");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), "precious").unwrap();
+        let staged_root = converted_fixtures_root(root);
+        std::fs::create_dir_all(staged_root.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &staged_root).unwrap();
+
+        let fixtures = [discovered(root, "tests/ui/ok.rs", FixtureKind::Pass)];
+        convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)).unwrap();
+        assert!(staged_root.join("tests/ui/ok.rs").is_file());
         assert!(
-            !dest_stderr.exists(),
-            "stale converted stderr must be removed when upstream stderr is gone; \
-             {dest_stderr:?} still exists",
+            !std::fs::symlink_metadata(&staged_root)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("sentinel")).unwrap(),
+            "precious"
         );
     }
 }

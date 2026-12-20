@@ -194,7 +194,7 @@ If you pass `--keep-output`, `lihaaf` disables this automatic cleanup:
 
 - **What is preserved:**
   - **Standard Mode:** Each fixture's work directory is preserved in the session's temporary directory under the target directory, `target/lihaaf-session-<random>/<n>-<suite>/<NNNN>-<stem>/`, where `<n>` is the suite's position in the metadata, `<NNNN>` the fixture's position in its suite's run, and `<stem>` the fixture's file stem (characters other than ASCII letters, digits, `-`, and `_` become `_`). Every rustc run compiles into its own `attempt-1/` (and `attempt-2/` after an out-of-memory retry) as the file `fixture`. lihaaf prints the session directory's path when the run ends.
-  - **Compat Mode:** The staged manifest overlay (under `target/lihaaf-overlay/`), sidecar files, and copied/converted test fixtures are preserved in the worktree.
+  - **Compat Mode:** The staged manifest overlay (under `target/lihaaf-overlay/`), sidecar files, and the staged copies of the fixtures and their snapshots (under `target/lihaaf-overlay/target/lihaaf-compat-converted/`) are preserved in the worktree.
 - **Debugging Use Cases:** If a test fails in an unexpected way, you can navigate to the preserved directories, inspect the compiled outputs, check dependency configurations, or manually copy and execute the `rustc` command-line invocation to diagnose the issue.
 
 > [!CAUTION]
@@ -224,7 +224,7 @@ cargo lihaaf --bless
 
 Compat mode runs both halves of the comparison:
 - **Baseline capture:** It runs the existing trybuild suite via `cargo test` and captures the outcome.
-- **lihaaf execution:** It discovers trybuild fixtures from the AST, copies them to a temporary staging area, creates an overlay manifest under `target/` without touching your code or `Cargo.toml`, runs `cargo lihaaf`, and captures the verdicts.
+- **lihaaf execution:** It discovers the trybuild fixtures from the AST — resolving each registration as trybuild does — creates an overlay manifest under `target/` without touching your code or `Cargo.toml`, runs lihaaf on exactly those fixtures, and captures the verdicts. Each fixture compiles where it lives, so its relative `mod` and `include!` files resolve as they do under trybuild; the snapshots it is compared with, and the ones `--bless` writes, are copies staged under `target/lihaaf-overlay/target/lihaaf-compat-converted/`, never your `.stderr` files. `--compat-filter <substr>` selects fixtures by their path in the checkout (`tests/ui/`); the others are listed in the report's `excluded_fixtures`.
 - **Parity comparison:** It aggregates the results and outputs a byte-deterministic comparison report (`compat-report.json`) detailing matching outcomes, mismatches, errors, and exclusions.
 
 ### When to use it

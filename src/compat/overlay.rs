@@ -453,16 +453,17 @@ pub struct SyntheticMetadata {
 /// `allow_lints` list. The compat driver (`src/compat/mod.rs`) calls
 /// this function instead of inlining the struct literal so that:
 ///
-/// 1. A future change to the `allow_lints` default is a one-line edit
-///    in one place.
-/// 2. Test #17 (`synthetic_metadata_default_in_compat_driver`) can call
+/// 1. A change to the `allow_lints` default is a one-line edit in one
+///    place.
+/// 2. The `synthetic_metadata_default_in_compat_driver` test can call
 ///    this same function and assert against an independently written
 ///    literal — any drift between the function and the expected default
 ///    is caught immediately.
 ///
-/// `fixture_dirs` carries the two absolute converted-fixture directories
-/// (`compile_pass` / `compile_fail`); callers compute these before
-/// constructing the metadata.
+/// `fixture_dirs` carries the absolute staged tree
+/// (`target/lihaaf-overlay/target/lihaaf-compat-converted/`): the inner
+/// session is given its fixtures by the compat driver, so the entry only
+/// records where their staged snapshots live.
 pub(crate) fn compat_default_synthetic_metadata(
     name: &str,
     fixture_dirs: Vec<String>,

@@ -53,17 +53,23 @@ use crate::error::Error;
 ///    conservative parser is invoked once with the recognized
 ///    fixture list so the v2 sidecar's `pass` / `fail` /
 ///    `unknown_count` fields are populated.
-/// 6. Convert each recognized fixture to the lihaaf-compatible
-///    directory tree under `<compat_root>/target/lihaaf-compat-
-///    converted/{compile_pass,compile_fail}/`; the conversion tracks
-///    every output path with the cleanup guard and clears the prior
-///    tree on entry so stale snapshots cannot leak across runs.
+/// 6. Build the conversion manifest: every recognized fixture is run or
+///    excluded with a reason (unsupported, or not selected by
+///    `--compat-filter`, which matches the fixture's path in the
+///    checkout). A run fixture's snapshot is staged under
+///    `<member_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`
+///    at the fixture's report path; the staged tree is recreated on every
+///    run so stale snapshots cannot leak across runs, and every staged
+///    path is tracked with the cleanup guard.
 /// 7. Run the inner session in-process with the overlay manifest path
 ///    so it reads the synthetic metadata block, and in the compat root
 ///    — the directory the baseline runs in — so Cargo reads the same
 ///    configuration and a rustup proxy picks the same toolchain. The
-///    inner Cli sets `inner_compat_normalize: true` so the §3.2.2
-///    short-`$CARGO` rewrite fires for compat snapshots.
+///    session is given exactly the manifest's run fixtures, each
+///    compiled where it lives (its relative modules and `include!` files
+///    resolve as under trybuild) and compared with, or blessed into, its
+///    staged snapshot. The inner Cli sets `inner_compat_normalize: true`
+///    so the §3.2.2 short-`$CARGO` rewrite fires for compat snapshots.
 /// 8. Capture the active toolchain via `rustup show active-toolchain`
 ///    (§3.4) in the compat root, with the release line of the compiler
 ///    the inner session runs as the fallback. Failures
@@ -134,23 +140,13 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // is opened once and the synthetic block carries the right name on
     // the same write.
     //
-    // `fixture_dirs` points at the two CHILD directories where the
-    // conversion writes converted fixtures, NOT their parent: lihaaf's
-    // discovery (`src/discovery.rs`) is non-recursive and lists immediate
-    // `.rs` children only, so pointing at the parent would find no
-    // fixtures.
-    //
-    // The converted tree lives inside the staged overlay package
+    // The inner session is given its fixtures (the conversion manifest's
+    // units), so `fixture_dirs` only records where their staged snapshots
+    // live: the staged tree inside the staged overlay package
     // (`<member_root>/target/lihaaf-overlay/target/lihaaf-compat-converted/`,
-    // see `fixture_convert::converted_fixtures_root`). The overlay manifest
-    // is the inner session's manifest, so the overlay directory is its
-    // crate root, and discovery accepts fixture directories only inside
-    // the crate root: fixtures, and the snapshots written beside them,
-    // must not escape the package a session runs on. A tree directly under
-    // `<member_root>/target/` lies outside that root, and every inner
-    // session stopped with CONFIG_INVALID. Within the overlay the tree
-    // sits under `target/`, which the overlay mirror never reconciles
-    // against the upstream tree and no upstream entry can shadow.
+    // see `fixture_convert::converted_fixtures_root`), under its `target/`,
+    // which the overlay mirror never reconciles against the upstream tree
+    // and no upstream entry can shadow.
     //
     // The paths are absolute: they flow into the OVERLAY MANIFEST, not the
     // envelope (`render_inner_command` shows the overlay manifest path but
@@ -160,20 +156,14 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // when no `--package` is given.
     let converted_fixtures_root = fixture_convert::converted_fixtures_root(&member_root);
     overlay::require_utf8(&converted_fixtures_root)?;
-    let abs_compile_pass =
-        overlay::overlay_path_string(&converted_fixtures_root.join("compile_pass"));
-    let abs_compile_fail =
-        overlay::overlay_path_string(&converted_fixtures_root.join("compile_fail"));
+    let staged_root = overlay::overlay_path_string(&converted_fixtures_root);
     let overlay_plan = overlay::materialize_overlay_with_workspace_member_context(
         &upstream_manifest,
         |upstream_name| {
             let name = upstream_name
                 .map(str::to_string)
                 .unwrap_or_else(|| basename_fallback(&member_root));
-            overlay::compat_default_synthetic_metadata(
-                &name,
-                vec![abs_compile_pass.clone(), abs_compile_fail.clone()],
-            )
+            overlay::compat_default_synthetic_metadata(&name, vec![staged_root.clone()])
         },
         dual_root.workspace_member_context.as_ref(),
     )?;
@@ -199,13 +189,6 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // every other path in the report.
     let discovery_output =
         discovery::discover_in(&member_root, &compat_root, &args.compat_trybuild_macro)?;
-    // A fixture compat cannot run one-to-one is reported, not converted.
-    let runnable: Vec<discovery::DiscoveredFixture> = discovery_output
-        .fixtures
-        .iter()
-        .filter(|fixture| fixture.unsupported.is_none())
-        .cloned()
-        .collect();
 
     // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
     // (per the dual-root routing). Cargo writes `Cargo.lock` at the
@@ -230,10 +213,14 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     )?;
     guard.track(baseline_sidecar.clone(), &compat_root);
 
-    // Fixture conversion writes to `<member_root>/target/lihaaf-compat-converted/`
-    // per the routing table; the overlay's `[package.metadata.lihaaf].fixture_dirs`
-    // synthetic block already points there.
-    let converted = fixture_convert::convert_fixtures(&member_root, &runnable, &guard)?;
+    // The conversion manifest: which recognized fixtures run (selected by
+    // `--compat-filter`, supported), staged under the overlay's `target/`.
+    let converted = fixture_convert::convert_fixtures(
+        &member_root,
+        &discovery_output.fixtures,
+        &args.compat_filter,
+        &guard,
+    )?;
 
     let lihaaf_started = Instant::now();
     let inner_cli = build_inner_cli(&args, &overlay_plan.sibling_manifest);
@@ -243,13 +230,22 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // so a session started from the caller's directory could build with
     // other flags or another compiler than the baseline it is compared
     // with.
-    let inner_result = crate::session::run_with(
-        inner_cli,
-        crate::session::SessionInputs {
-            cwd: compat_root.clone(),
-            fixtures: None,
-        },
-    );
+    //
+    // It runs exactly the manifest's units: each fixture compiled where it
+    // lives, its snapshot staged. With none to run, there is no session:
+    // the comparison has nothing to compare.
+    let units = converted.units();
+    let inner_result = if units.is_empty() {
+        Err(nothing_to_run(&converted))
+    } else {
+        crate::session::run_with(
+            inner_cli,
+            crate::session::SessionInputs {
+                cwd: compat_root.clone(),
+                fixtures: Some(units),
+            },
+        )
+    };
     let lihaaf_dur_ms = u64::try_from(lihaaf_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let InnerSummary {
         pass: lihaaf_pass,
@@ -285,7 +281,11 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         &compat_root,
     );
     for fixture in &discovery_output.fixtures {
-        if let Some(reason) = &fixture.unsupported {
+        // An unsupported fixture the adopter's filter selected leaves the
+        // comparison incomplete; one outside the selection is only excluded.
+        if let Some(reason) = &fixture.unsupported
+            && fixture_convert::selected(&fixture.relative_path, &args.compat_filter)
+        {
             envelope_errors.push(report::EnvelopeError {
                 error_type: "fixture_unsupported".into(),
                 fixture: Some(fixture.relative_path.clone()),
@@ -366,7 +366,19 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         },
         mismatch_examples,
         errors: envelope_errors,
-        excluded_fixtures: Vec::new(),
+        excluded_fixtures: converted
+            .fixtures
+            .iter()
+            .filter_map(|fixture| {
+                fixture
+                    .excluded
+                    .as_ref()
+                    .map(|exclusion| report::ExcludedFixture {
+                        fixture: fixture.fixture.clone(),
+                        reason: exclusion.reason(),
+                    })
+            })
+            .collect(),
         generated_paths: generated_paths_envelope,
         overlay: report::OverlayMetadata {
             generated: true,
@@ -637,7 +649,9 @@ fn build_inner_cli(args: &cli::CompatArgs, overlay_manifest: &Path) -> crate::cl
         compat_report: None,
         compat_root: None,
         compat_trybuild_macro: Vec::new(),
-        filter: args.compat_filter.clone(),
+        // Compat applies `--compat-filter` itself, to the fixtures' paths in
+        // the checkout, and gives the session only the selected fixtures.
+        filter: Vec::new(),
         jobs: args.inner_cli.jobs,
         suite: args.inner_cli.suite.clone(),
         no_cache: args.inner_cli.no_cache,
@@ -756,7 +770,7 @@ fn render_argv(argv: &[String]) -> String {
 /// not joined yet. The §5 gate reads only `results.mismatch_count`.
 fn build_mismatch_examples(
     baseline_result: &baseline::BaselineResult,
-    _converted: &[fixture_convert::ConvertedFixture],
+    _converted: &fixture_convert::ConversionManifest,
 ) -> Vec<report::MismatchExample> {
     baseline_result
         .mismatch_entries
@@ -773,6 +787,35 @@ fn build_mismatch_examples(
             }
         })
         .collect()
+}
+
+/// The inner session's error when the manifest leaves it nothing to run:
+/// `CONFIG_INVALID`, as a session that selects no fixture ends, naming
+/// what was recognized and why none of it runs.
+fn nothing_to_run(converted: &fixture_convert::ConversionManifest) -> Error {
+    let recognized = converted.fixtures.len();
+    let unsupported = converted
+        .fixtures
+        .iter()
+        .filter(|f| matches!(f.excluded, Some(fixture_convert::Exclusion::Unsupported(_))))
+        .count();
+    let problem = if recognized == 0 {
+        "compat mode recognized no trybuild fixture to run.".to_string()
+    } else {
+        format!(
+            "none of the {recognized} trybuild fixture{} compat mode recognized runs: {unsupported} \
+             unsupported, {} not selected by --compat-filter.",
+            if recognized == 1 { "" } else { "s" },
+            recognized - unsupported
+        )
+    };
+    crate::error::ConfigDiagnostic::new(
+        problem,
+        "a comparison that runs no fixture would look like one that found no difference.",
+        "check the report's `errors` (unrecognized registrations, unsupported fixtures) and \
+         `excluded_fixtures`, and adjust `--compat-filter`.",
+    )
+    .into_error()
 }
 
 /// The inner session as the envelope's `results.lihaaf` reports it.
