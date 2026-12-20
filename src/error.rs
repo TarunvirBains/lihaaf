@@ -396,16 +396,26 @@ pub struct VersionSelection {
     /// The versions of the crate's other builds in the suite's graph, in
     /// ascending order.
     pub other_versions: Vec<String>,
+    /// Entries that select one of those other builds instead, each checked
+    /// to resolve to it (`leaf@0.2`); empty when no version tells the
+    /// builds apart.
+    pub suggestions: Vec<String>,
 }
 
 impl VersionSelection {
     /// A selection made by `entry`, which picked `version` while the
-    /// graph also held `other_versions`.
-    pub(crate) fn new(entry: String, version: String, other_versions: Vec<String>) -> Self {
+    /// graph also held `other_versions`, which `suggestions` select.
+    pub(crate) fn new(
+        entry: String,
+        version: String,
+        other_versions: Vec<String>,
+        suggestions: Vec<String>,
+    ) -> Self {
         Self {
             entry,
             version,
             other_versions,
+            suggestions,
         }
     }
 }
@@ -472,24 +482,30 @@ impl CrateLoadCause {
                 crate_name,
                 selection: Some(selection),
             } => {
-                let name = selection
-                    .entry
-                    .split_once('@')
-                    .map_or(selection.entry.as_str(), |(name, _)| name);
+                let change = if selection.suggestions.is_empty() {
+                    "No version tells those builds apart, so a selector cannot choose one: \
+                     declare the build that crate links as a dependency of the dylib crate, or \
+                     collect it with build_targets = [\"tests\"], and list its key."
+                        .to_string()
+                } else {
+                    format!(
+                        "Change the entry to the build that crate links, for example {}.",
+                        selection
+                            .suggestions
+                            .iter()
+                            .map(|suggestion| format!("\"{suggestion}\""))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    )
+                };
                 format!(
                     "fixtures received `{crate_name}` {version}, the build the entry \"{entry}\" \
                      selects, but the fixture also uses a crate compiled against another build of \
                      `{crate_name}` in the suite's graph ({others}) — typically the dylib crate. \
-                     Change the entry to the version that crate links, for example {examples}.",
+                     {change}",
                     version = selection.version,
                     entry = selection.entry,
                     others = selection.other_versions.join(", "),
-                    examples = selection
-                        .other_versions
-                        .iter()
-                        .map(|version| format!("\"{name}@{version}\""))
-                        .collect::<Vec<_>>()
-                        .join(" or "),
                 )
             }
             Self::DuplicateCrate { crate_name, .. } => format!(
@@ -773,7 +789,8 @@ impl Error {
 }
 
 /// A `CONFIG_INVALID` message in the one shape every configuration error
-/// takes: what is wrong, a `Why this matters:` line, and a `Fix:` line.
+/// takes: what is wrong, a `Why this matters:` line, and a `Fix:` line,
+/// then any further lines (notes, the spelling rule).
 ///
 /// The constructor takes all three parts, so no message built through it
 /// can lack the reason or the fix. A fix that names a selector, a key, or a
@@ -785,6 +802,7 @@ pub(crate) struct ConfigDiagnostic {
     problem: String,
     why: String,
     fix: String,
+    tail: Vec<String>,
 }
 
 impl ConfigDiagnostic {
@@ -800,15 +818,34 @@ impl ConfigDiagnostic {
             problem: problem.into(),
             why: why.into(),
             fix: fix.into(),
+            tail: Vec::new(),
         }
+    }
+
+    /// Add a `Note: <note>` line after the fix.
+    pub(crate) fn note(mut self, note: impl Into<String>) -> Self {
+        self.tail.push(format!("Note: {}", note.into()));
+        self
+    }
+
+    /// Add `text` as a line of its own after the fix and the lines added
+    /// before it.
+    pub(crate) fn detail(mut self, text: impl Into<String>) -> Self {
+        self.tail.push(text.into());
+        self
     }
 
     /// The rendered message.
     pub(crate) fn message(&self) -> String {
-        format!(
+        let mut message = format!(
             "{}\nWhy this matters: {}\nFix: {}",
             self.problem, self.why, self.fix
-        )
+        );
+        for line in &self.tail {
+            message.push('\n');
+            message.push_str(line);
+        }
+        message
     }
 
     /// The message as an [`Outcome::ConfigInvalid`] error.
@@ -951,6 +988,7 @@ mod tests {
                 "leaf@0.1".into(),
                 "0.1.0".into(),
                 vec!["0.2.0".into()],
+                vec!["leaf@0.2".into()],
             ))),
         });
         assert!(
@@ -958,10 +996,7 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("(0.2.0)"), "{rendered}");
-        assert!(
-            rendered.contains("for example \"leaf@0.2.0\""),
-            "{rendered}"
-        );
+        assert!(rendered.contains("for example \"leaf@0.2\""), "{rendered}");
         assert!(!rendered.contains("--no-cache"), "{rendered}");
     }
 

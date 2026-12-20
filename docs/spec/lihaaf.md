@@ -1467,7 +1467,10 @@ Where:
   `extern_crates`. When several undeclared builds match, the one a
   declaration of the suite build names is marked and its version
   suggested first; builds sharing a version, which no version can tell
-  apart, are explained instead of offered. The dylib crate itself always
+  apart, are explained instead of offered: each selector a message
+  offers is first resolved like the entry it would replace, and offered
+  only when it gives exactly the build it names (with two builds of
+  `1.0.0` and one of `1.1.0`, `x@1.1`, never `x@1`). The dylib crate itself always
   uses `<managed_dylib_path>` so fixture workers never link the
   cargo-managed original, and its name in fixtures — its library name —
   is taken before any entry resolves: an entry naming the dylib crate

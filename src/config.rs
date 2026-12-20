@@ -1949,15 +1949,12 @@ fn validate_crate_entries(
         .chain(dev_deps.iter().map(|entry| ("dev_deps", entry)));
     for (key, entry) in entries {
         if let Err(reason) = CrateSpec::parse(entry) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "suite \"{suite_label}\": {key} entry \"{entry}\" is not a crate name with an \
-                     optional `@<version>`: {reason}.\n\
-                     Why this matters: lihaaf resolves each entry to one library Cargo built for \
-                     the suite and passes it to fixtures as an `--extern` flag; the optional \
-                     version picks one of several versions of a crate."
-                ),
-            }));
+            return Err(crate::dylib::crate_entry_error(
+                suite_label,
+                key,
+                entry,
+                &reason,
+            ));
         }
     }
     Ok(())

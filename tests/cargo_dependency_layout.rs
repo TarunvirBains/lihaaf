@@ -628,15 +628,15 @@ fn a_selected_version_that_meets_the_dylibs_build_names_the_entry() {
     for expected in [
         "two different builds of crate `leaf`",
         "fixtures received `leaf` 0.1.0, the build the entry \"leaf@0.1\" selects",
-        "for example \"leaf@0.2.0\"",
+        "for example \"leaf@0.2\".",
     ] {
         assert!(stderr.contains(expected), "{expected}: {stderr}");
     }
     assert!(!stderr.contains("--no-cache"), "{stderr}");
     assert!(!root.join("fixtures/compile_fail/mix.stderr").exists());
 
-    // Following the advice: the fixture's error is now its own.
-    write_two_versions_through_two_dependencies(root, "leaf@0.2.0", "fixtures/compile_fail");
+    // Following the advice literally: the fixture's error is now its own.
+    write_two_versions_through_two_dependencies(root, "leaf@0.2", "fixtures/compile_fail");
     write(
         root,
         "fixtures/compile_fail/mix.rs",

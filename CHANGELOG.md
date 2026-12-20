@@ -288,6 +288,19 @@ existing setup.
   dependencies move to `staged-path-deps/<name>-<hash>`, which no two
   packages share (the first run rebuilds them), and the messages for
   unsupported shapes say how to fix them.
+- **Every selector a message offers resolves to the build it names.** The
+  version advice cut each version to the shortest prefix no other offered
+  version shared, after leaving out builds that share a version, so with
+  two builds of `1.0.0` and one of `1.1.0` it could offer `foo@1`, which
+  matches all three. lihaaf now tries each selector it would offer through
+  the same resolution and offers only those that give exactly that build
+  (`foo@1.1`); builds no version tells apart are explained instead. "Drop
+  the version" is offered only when the entry then resolves, and when the
+  duplicate-crate advice names another build to select, the entry it
+  suggests is checked the same way (`VersionSelection::suggestions` holds
+  them). A malformed `extern_crates` / `dev_deps` entry's message now
+  says how to write one, and every resolution message has its
+  `Why this matters:` and `Fix:` lines in that order.
 - **The dylib crate's name in fixtures is reserved.** An entry naming the
   dylib crate used to be skipped whatever it said. It still passes nothing
   (fixtures always receive the managed dylib), but `"consumer@2"` for a

@@ -4013,6 +4013,7 @@ mod tests {
             "leaf@0.1".into(),
             "0.1.0".into(),
             vec!["0.2.0".into()],
+            vec!["leaf@0.2".into()],
         );
         let externs = [crate::dylib::ResolvedExtern {
             name: "leaf".into(),

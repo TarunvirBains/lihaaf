@@ -505,6 +505,10 @@ struct Entry<'a> {
     /// The entry as written.
     text: &'a str,
     spec: &'a CrateSpec,
+    /// True while lihaaf tries a selector it would suggest (see
+    /// [`DependencyArtifacts::verified_selectors`]): only whether the
+    /// entry resolves matters, so no advice is composed for it.
+    simulating: bool,
 }
 
 /// How entries may spell a crate; appended to every resolution error.
@@ -895,18 +899,13 @@ impl DependencyArtifacts {
         // (extern name, index into `self.libraries`, version choice)
         let mut externs: Vec<(String, usize, Option<VersionSelection>)> = Vec::new();
         for (key, entry) in requests {
-            let spec = CrateSpec::parse(entry).map_err(|reason| {
-                config_invalid(format!(
-                    "suite \"{}\": {} entry \"{entry}\" is not a crate name with an optional \
-                     `@<version>`: {reason}.",
-                    suite.name,
-                    key.name()
-                ))
-            })?;
+            let spec = CrateSpec::parse(entry)
+                .map_err(|reason| crate_entry_error(&suite.name, key.name(), entry, &reason))?;
             let entry = Entry {
                 key,
                 text: entry,
                 spec: &spec,
+                simulating: false,
             };
             let Some((name, chosen)) = self.resolve_entry(request, &entry)? else {
                 continue;
@@ -923,26 +922,32 @@ impl DependencyArtifacts {
             match externs.iter().find(|(existing, _, _)| *existing == name) {
                 Some((_, existing, _)) if *existing == chosen => {}
                 Some((_, existing, _)) => {
-                    return Err(config_invalid(format!(
-                        "suite \"{suite_name}\": {key} entry \"{text}\" resolves to {chosen}, but \
-                         another entry already passes {existing} as `{name}`.\n\
-                         Why this matters: a fixture sees one crate per name; passing two \
-                         libraries as `--extern {name}` would make rustc pick one \
-                         arbitrarily.\n\
-                         Fix: keep one entry for `{name}`.{note}",
-                        suite_name = suite.name,
-                        key = key.name(),
-                        text = entry.text,
-                        chosen = describe_library(&self.libraries[chosen]),
-                        existing = describe_library(&self.libraries[*existing]),
-                        note = match key {
-                            EntryKey::DevDeps => only_dev_dep_note(suite, entry.text),
-                            EntryKey::ExternCrates => String::new(),
-                        },
-                    )));
+                    let mut message = crate::error::ConfigDiagnostic::new(
+                        format!(
+                            "suite \"{suite_name}\": {key} entry \"{text}\" resolves to {chosen}, \
+                             but another entry already passes {existing} as `{name}`.",
+                            suite_name = suite.name,
+                            key = key.name(),
+                            text = entry.text,
+                            chosen = describe_library(&self.libraries[chosen]),
+                            existing = describe_library(&self.libraries[*existing]),
+                        ),
+                        format!(
+                            "a fixture sees one crate per name; passing two libraries as \
+                             `--extern {name}` would make rustc pick one arbitrarily."
+                        ),
+                        format!("keep one entry for `{name}`."),
+                    );
+                    if key == EntryKey::DevDeps
+                        && let Some(note) =
+                            only_dev_dep_note(suite, entry.text).strip_prefix("\nNote: ")
+                    {
+                        message = message.note(note);
+                    }
+                    return Err(message.into_error());
                 }
                 None => {
-                    let selection = self.version_selection(&entry, chosen);
+                    let selection = self.version_selection(request, &entry, chosen);
                     externs.push((name, chosen, selection));
                 }
             }
@@ -1106,33 +1111,120 @@ impl DependencyArtifacts {
 
     /// The choice the entry's `@<version>` made, when it has one and the
     /// graph holds other builds of the chosen library's crate that
-    /// fixtures could use.
-    fn version_selection(&self, entry: &Entry<'_>, chosen: usize) -> Option<VersionSelection> {
+    /// fixtures could use — with the entries, verified to resolve, that
+    /// would choose each of those builds instead.
+    fn version_selection(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        chosen: usize,
+    ) -> Option<VersionSelection> {
         entry.spec.version.as_ref()?;
         let library = &self.libraries[chosen];
         let version = library.version()?;
-        let mut others: Vec<&LibraryArtifact> = self
-            .libraries
-            .iter()
-            .filter(|other| {
-                other.usable_by_fixtures()
-                    && other.crate_name == library.crate_name
-                    && other.path != library.path
-                    && other.version().is_some_and(|other| other != version)
-            })
-            .collect();
-        others = in_version_order(others);
+        let others: Vec<usize> = self.unique_indexes(|other| {
+            other.usable_by_fixtures()
+                && other.crate_name == library.crate_name
+                && other.path != library.path
+                && other.version().is_some_and(|other| other != version)
+        });
+        let ordered = in_version_order(others.iter().map(|&i| &self.libraries[i]).collect());
         let mut other_versions: Vec<String> = Vec::new();
-        for other in others {
+        for other in ordered {
             if let Some(other) = other.version()
                 && !other_versions.iter().any(|known| known == other)
             {
                 other_versions.push(other.to_string());
             }
         }
+        let suggestions = self
+            .verified_selectors(request, entry, &others)
+            .into_iter()
+            .map(|(_, selector)| selector)
+            .collect();
         (!other_versions.is_empty()).then(|| {
-            VersionSelection::new(entry.text.to_string(), version.to_string(), other_versions)
+            VersionSelection::new(
+                entry.text.to_string(),
+                version.to_string(),
+                other_versions,
+                suggestions,
+            )
         })
+    }
+
+    /// For each library of `targets`, the shortest entry `<name>@<version>`
+    /// — the version cut to `MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`,
+    /// or written in full — that resolves through the same rules as `entry`
+    /// (see [`Self::fixture_dependencies`]) to exactly that library, in
+    /// version order. A library no version reaches (another build shares
+    /// its version) has none. Every selector a message offers comes from
+    /// here, so following the advice gives the build it names.
+    fn verified_selectors(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        targets: &[usize],
+    ) -> Vec<(usize, String)> {
+        if entry.simulating {
+            return Vec::new();
+        }
+        let mut ordered: Vec<usize> = targets.to_vec();
+        ordered.sort_by_cached_key(|&index| {
+            let library = &self.libraries[index];
+            (
+                version_precedence(library.version().unwrap_or("")),
+                library.path.clone(),
+            )
+        });
+        let mut found = Vec::new();
+        for index in ordered {
+            let target = &self.libraries[index];
+            let Some(version) = target.version() else {
+                continue;
+            };
+            let core = version.split(['-', '+']).next().unwrap_or(version);
+            let parts: Vec<&str> = core.split('.').collect();
+            let mut tries: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join(".")).collect();
+            let full = version.split('+').next().unwrap_or(version).to_string();
+            if !tries.contains(&full) {
+                tries.push(full);
+            }
+            for selector in tries {
+                let text = format!("{}@{selector}", entry.spec.name);
+                let Ok(spec) = CrateSpec::parse(&text) else {
+                    continue;
+                };
+                let trial = Entry {
+                    key: entry.key,
+                    text: &text,
+                    spec: &spec,
+                    simulating: true,
+                };
+                if let Ok(Some((_, resolved))) = self.resolve_entry(request, &trial)
+                    && self.libraries[resolved].path == target.path
+                {
+                    found.push((index, text));
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// `"a@1" or "a@2"` for the verified selectors of `targets` (see
+    /// [`Self::verified_selectors`]); `None` when no target has one.
+    fn selector_examples(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        targets: &[usize],
+    ) -> Option<String> {
+        let examples: Vec<String> = self
+            .verified_selectors(request, entry, targets)
+            .into_iter()
+            .map(|(_, selector)| format!("\"{selector}\""))
+            .collect();
+        (!examples.is_empty()).then(|| examples.join(" or "))
     }
 
     /// Resolve one entry to `(extern name, library index)`, or `None` for
@@ -1564,10 +1656,39 @@ impl DependencyArtifacts {
                     |&index| self.libraries[index].crate_name.clone()
                 ),
         );
-        let mut fix = format!(
-            "Fix: drop the version (\"{}\"); the declaration already picks the build.",
-            entry.spec.name
-        );
+        // Dropping the version helps only when the declaration then names
+        // one build; otherwise the versions that do are the fix.
+        let unversioned = CrateSpec {
+            name: entry.spec.name.clone(),
+            version: None,
+        };
+        let without_version = Entry {
+            key: entry.key,
+            text: &entry.spec.name,
+            spec: &unversioned,
+            simulating: true,
+        };
+        let all_built: Vec<usize> = built
+            .iter()
+            .flat_map(|(_, libraries)| libraries.iter().copied())
+            .collect();
+        let mut fix = if entry.simulating {
+            String::new()
+        } else if matches!(self.resolve_entry(request, &without_version), Ok(Some(_))) {
+            format!(
+                "Fix: drop the version (\"{}\"); the declaration already picks the build.",
+                entry.spec.name
+            )
+        } else {
+            match self.selector_examples(request, entry, &all_built) {
+                Some(examples) => format!(
+                    "Fix: name a version the declaration's builds have, for example {examples}."
+                ),
+                None => "Fix: the declaration's builds share a version, so no version tells \
+                         them apart; list the key of the declaration whose build fixtures need."
+                    .to_string(),
+            }
+        };
         // Another declaration of the same package that has the version.
         if let (Some(declarations), Some(selector)) = (request.declarations, &entry.spec.version) {
             let packages: BTreeSet<&str> = built
@@ -1634,11 +1755,17 @@ impl DependencyArtifacts {
             count = candidates.len(),
             listed = self.describe_all(libraries),
         );
-        let fix = format!(
-            "Fix: name the version Cargo resolved `{key}` to, for example {examples}.",
-            key = declaration.dep.key(),
-            examples = version_examples(&entry.spec.name, &candidates),
-        );
+        let fix = match self.selector_examples(request, entry, libraries) {
+            Some(examples) => format!(
+                "Fix: name the version Cargo resolved `{key}` to, for example {examples}.",
+                key = declaration.dep.key(),
+            ),
+            None => format!(
+                "Fix: the builds share a version, so no version tells them apart; give `{key}` a \
+                 requirement only one of them meets.",
+                key = declaration.dep.key(),
+            ),
+        };
         self.entry_error(request, entry, &cause, &fix)
     }
 
@@ -2021,28 +2148,40 @@ impl DependencyArtifacts {
         entry: &Entry<'_>,
         libraries: &[&LibraryArtifact],
     ) -> String {
-        let name = &entry.spec.name;
-        let shares_version = |library: &LibraryArtifact| {
-            libraries
-                .iter()
-                .filter(|other| other.version() == library.version())
-                .count()
-                > 1
-        };
-        let (tied, distinct): (Vec<&LibraryArtifact>, Vec<&LibraryArtifact>) = libraries
+        if entry.simulating {
+            return String::new();
+        }
+        // Each selector offered is checked to resolve to its build, among
+        // every candidate — those sharing a version included — so none
+        // still names several. A build none reaches is explained below.
+        let indexes: Vec<usize> = libraries
+            .iter()
+            .filter_map(|library| self.libraries.iter().position(|l| l.path == library.path))
+            .collect();
+        let mut selected = self.verified_selectors(request, entry, &indexes);
+        let tied: Vec<&LibraryArtifact> = libraries
             .iter()
             .copied()
-            .partition(|library| shares_version(library));
+            .filter(|library| {
+                !selected
+                    .iter()
+                    .any(|(index, _)| self.libraries[*index].path == library.path)
+            })
+            .collect();
         // The build a declaration of the suite build names comes first.
-        let mut ordered = distinct;
-        ordered.sort_by_key(|library| self.declaring(request, library).is_none());
+        selected
+            .sort_by_key(|(index, _)| self.declaring(request, &self.libraries[*index]).is_none());
         let mut fix = String::new();
-        if let Some(first) = ordered.first() {
+        if let Some((first, _)) = selected.first() {
             fix = format!(
                 "Fix: name the version you mean, for example {}",
-                version_examples(name, &ordered)
+                selected
+                    .iter()
+                    .map(|(_, selector)| format!("\"{selector}\""))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
             );
-            if let Some(declaration) = self.declaring(request, first) {
+            if let Some(declaration) = self.declaring(request, &self.libraries[*first]) {
                 let _ = write!(
                     fix,
                     " — the first is the build {}",
@@ -2355,23 +2494,28 @@ impl DependencyArtifacts {
         let suite = request.suite;
         let crate_name = entry.spec.crate_name();
         let key = entry.key.name();
-        let mut message = format!(
-            "suite \"{suite_name}\": {key} entry \"{text}\" does not resolve: {cause}\n\
-             Why this matters: lihaaf passes every extern_crates / dev_deps entry to each \
-             fixture as an `--extern` flag. Without exactly one library to point at, fixtures \
-             that use `{crate_name}` would fail with crate-resolution or type errors instead of \
-             exercising `{dylib_crate}`, and `--bless` would record those errors as snapshots.\n\
-             {fix}{note}",
-            suite_name = suite.name,
-            text = entry.text,
-            dylib_crate = request.dylib_crate,
-            note = match entry.key {
-                EntryKey::DevDeps => only_dev_dep_note(suite, entry.text),
-                EntryKey::ExternCrates => String::new(),
-            },
+        let mut message = crate::error::ConfigDiagnostic::new(
+            format!(
+                "suite \"{suite_name}\": {key} entry \"{text}\" does not resolve: {cause}",
+                suite_name = suite.name,
+                text = entry.text,
+            ),
+            format!(
+                "lihaaf passes every extern_crates / dev_deps entry to each fixture as an \
+                 `--extern` flag. Without exactly one library to point at, fixtures that use \
+                 `{crate_name}` would fail with crate-resolution or type errors instead of \
+                 exercising `{dylib_crate}`, and `--bless` would record those errors as snapshots.",
+                dylib_crate = request.dylib_crate,
+            ),
+            // Callers write the fix as a sentence starting `Fix: `.
+            fix.strip_prefix("Fix: ").unwrap_or(fix),
         );
-        // `write!` into a `String` cannot fail (`fmt::Write for String` is
-        // infallible), so the `fmt::Result`s below are discarded.
+        if let EntryKey::DevDeps = entry.key {
+            let note = only_dev_dep_note(suite, entry.text);
+            if let Some(note) = note.strip_prefix("\nNote: ") {
+                message = message.note(note);
+            }
+        }
         let inherited = match entry.key {
             EntryKey::ExternCrates => suite.inherited.extern_crates,
             EntryKey::DevDeps => suite.inherited.dev_deps,
@@ -2396,16 +2540,14 @@ impl DependencyArtifacts {
                     "give the suite its own dev_deps (dev_deps = [] when it needs none)".to_string()
                 }
             };
-            let _ = write!(
-                message,
-                "\nNote: suite \"{suite_name}\" has no {key} of its own and inherits the \
-                 top-level [package.metadata.lihaaf] list, which is where \"{text}\" comes from. \
-                 If its fixtures do not use `{crate_name}`, {own_list}. Features are not \
-                 inherited, so a crate the top-level features enable may be missing from a suite \
-                 that sets none.",
+            message = message.note(format!(
+                "suite \"{suite_name}\" has no {key} of its own and inherits the top-level \
+                 [package.metadata.lihaaf] list, which is where \"{text}\" comes from. If its \
+                 fixtures do not use `{crate_name}`, {own_list}. Features are not inherited, so a \
+                 crate the top-level features enable may be missing from a suite that sets none.",
                 suite_name = suite.name,
                 text = entry.text,
-            );
+            ));
         }
         let mut hinted = BTreeSet::new();
         for library in &self.libraries {
@@ -2416,24 +2558,20 @@ impl DependencyArtifacts {
                 && library.crate_name != crate_name
                 && hinted.insert(library.crate_name.clone())
             {
-                let _ = write!(
-                    message,
-                    "\nNote: package `{package}` provides the library `{}`, which fixtures \
-                     import as `{}`.",
+                message = message.note(format!(
+                    "package `{package}` provides the library `{}`, which fixtures import as `{}`.",
                     library.crate_name, library.crate_name
-                );
+                ));
             }
         }
         for rejected in self.rejected.iter().filter(|r| r.crate_name == crate_name) {
-            let _ = write!(
-                message,
-                "\nNote: Cargo reported {} for `{crate_name}`, but lihaaf could not use it: {}.",
+            message = message.note(format!(
+                "Cargo reported {} for `{crate_name}`, but lihaaf could not use it: {}.",
                 rejected.path.display(),
                 rejected.reason
-            );
+            ));
         }
-        let _ = write!(message, "\n{SPELLING_HINT}");
-        config_invalid(message)
+        message.detail(SPELLING_HINT).into_error()
     }
 
     /// Recreate the request's fixture dependency directory with the
@@ -2667,48 +2805,24 @@ fn version_precedence(version: &str) -> Option<(u64, u64, u64, bool, String)> {
     ))
 }
 
-/// `"name@x.y", "name@z.w"` — one example selector per listed library,
-/// at the precision that tells them apart.
-fn version_examples(name: &str, libraries: &[&LibraryArtifact]) -> String {
-    let versions: Vec<&str> = libraries
-        .iter()
-        .filter_map(|library| library.package().map(|(_, version)| version))
-        .collect();
-    if versions.is_empty() {
-        return format!("\"{name}@<version>\"");
-    }
-    let mut examples: Vec<String> = Vec::new();
-    for version in &versions {
-        let core = version.split(['-', '+']).next().unwrap_or(version);
-        let parts: Vec<&str> = core.split('.').collect();
-        // The shortest prefix (MAJOR, then MAJOR.MINOR, ...) that no other
-        // listed version shares.
-        let mut chosen = (*version).to_string();
-        for len in 1..=parts.len() {
-            let prefix = parts[..len].join(".");
-            let unique = versions
-                .iter()
-                .filter(|other| other != &version)
-                .all(|other| {
-                    let other_core = other.split(['-', '+']).next().unwrap_or(other);
-                    let other_parts: Vec<&str> = other_core.split('.').collect();
-                    other_parts.len() < len || other_parts[..len].join(".") != prefix
-                });
-            if unique && !version.contains('-') {
-                chosen = prefix;
-                break;
-            }
-        }
-        let example = format!("\"{name}@{chosen}\"");
-        if !examples.contains(&example) {
-            examples.push(example);
-        }
-    }
-    examples.join(" or ")
-}
-
-fn config_invalid(message: String) -> Error {
-    Error::Session(Outcome::ConfigInvalid { message })
+/// The `CONFIG_INVALID` error for an `extern_crates` / `dev_deps` entry
+/// (of the key `key`, in suite `suite`) that is not a crate name with an
+/// optional `@<version>`; `reason` says what is wrong with it.
+pub(crate) fn crate_entry_error(suite: &str, key: &str, entry: &str, reason: &str) -> Error {
+    crate::error::ConfigDiagnostic::new(
+        format!(
+            "suite \"{suite}\": {key} entry \"{entry}\" is not a crate name with an optional \
+             `@<version>`: {reason}."
+        ),
+        "lihaaf resolves each entry to one library Cargo built for the suite and passes it to \
+         fixtures as an `--extern` flag; the optional version picks one of several versions of a \
+         crate.",
+        "write the entry as the dependency's key or the crate's name (ASCII letters, digits, `-`, \
+         `_`, starting with a letter or `_`), optionally followed by `@` and MAJOR, MAJOR.MINOR, \
+         MAJOR.MINOR.PATCH, or MAJOR.MINOR.PATCH-PRE — for example \"serde\" or \
+         \"rand_core@0.6\".",
+    )
+    .into_error()
 }
 
 /// What already holds a file name a library needs in the fixture
@@ -2792,12 +2906,13 @@ impl FileNameClash<'_> {
                 "Fix: give the libraries names that differ in more than letter case.".to_string(),
             ),
         };
-        config_invalid(format!(
-            "{claim}\n\
-             Why this matters: fixtures find every library through that one directory; one of \
-             the two would be hidden, and rustc would load the wrong crate.\n\
-             {fix}"
-        ))
+        crate::error::ConfigDiagnostic::new(
+            claim,
+            "fixtures find every library through that one directory; one of the two would be \
+             hidden, and rustc would load the wrong crate.",
+            fix.strip_prefix("Fix: ").unwrap_or(&fix),
+        )
+        .into_error()
     }
 }
 
@@ -3912,11 +4027,13 @@ mod tests {
 
         // The selector's choice is recorded with the other build's
         // version, for the advice if rustc later sees the builds meet.
-        for (entry, expected, version, other) in [
-            ("rand_core@0.6", &old, "0.6.4", "0.10.1"),
-            ("rand_core@0.6.4", &old, "0.6.4", "0.10.1"),
-            ("rand_core@0.10", &new, "0.10.1", "0.6.4"),
-            ("rand-core@0.10.1", &new, "0.10.1", "0.6.4"),
+        // The suggestion is the shortest entry that resolves to the other
+        // build, spelled as the entry spells the crate.
+        for (entry, expected, version, other, suggestion) in [
+            ("rand_core@0.6", &old, "0.6.4", "0.10.1", "rand_core@0.10"),
+            ("rand_core@0.6.4", &old, "0.6.4", "0.10.1", "rand_core@0.10"),
+            ("rand_core@0.10", &new, "0.10.1", "0.6.4", "rand_core@0.6"),
+            ("rand-core@0.10.1", &new, "0.10.1", "0.6.4", "rand-core@0.6"),
         ] {
             let resolved = deps
                 .resolve(
@@ -3936,6 +4053,7 @@ mod tests {
                         entry.into(),
                         version.into(),
                         vec![other.into()],
+                        vec![suggestion.into()],
                     )),
                 }],
                 "{entry}"
@@ -4007,31 +4125,68 @@ mod tests {
         assert_eq!(sorted, ["0.6.4", "0.10.1", "1.0.0-rc.1", "1.0.0"]);
     }
 
+    /// Every selector a message offers resolves to the build it names:
+    /// with two builds of `1.0.0` from different sources and one of
+    /// `1.1.0`, `x@1` would match all three — the offer is `x@1.1`, and the
+    /// two `1.0.0` builds, which no version tells apart, are explained
+    /// instead. A pre-release needs its full version.
     #[test]
-    fn version_examples_use_the_shortest_distinguishing_prefix() {
-        let library = |id: &str| LibraryArtifact {
-            crate_name: "x".into(),
-            package_id: Some(id.into()),
-            manifest_path: None,
-            side: Side::Target,
-            is_proc_macro: false,
-            path: PathBuf::from(format!("/x/{id}")),
-            has_rlib: true,
-            dynamic: None,
-        };
-        let a = library("r#x@1.2.3");
-        let b = library("r#x@1.4.0");
-        let c = library("r#x@2.0.0");
-        assert_eq!(
-            version_examples("x", &[&a, &b, &c]),
-            "\"x@1.2\" or \"x@1.4\" or \"x@2\""
+    fn offered_selectors_are_checked_to_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#x@1.0.0"),
+                    name: "x",
+                    dir: "/r/x-1.0.0",
+                },
+                UnitSpec {
+                    id: "git+https://example.com/x#x@1.0.0",
+                    name: "x",
+                    dir: "/g/x",
+                },
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#x@1.1.0"),
+                    name: "x",
+                    dir: "/r/x-1.1.0",
+                },
+                UnitSpec {
+                    id: &format!("{CRATES_IO}#x@2.0.0-rc.1"),
+                    name: "x",
+                    dir: "/r/x-2.0.0-rc.1",
+                },
+            ],
         );
-        let pre = library("r#x@1.0.0-rc.1");
-        let release = library("r#x@1.0.0");
-        assert_eq!(
-            version_examples("x", &[&pre, &release]),
-            "\"x@1.0.0-rc.1\" or \"x@1.0.0\""
+        let dir = tmp.path().join("fixture-deps");
+        let message = config_invalid_message(
+            deps.resolve(
+                "consumer",
+                &suite(&["consumer"], &["x"]),
+                &dir,
+                managed_name(),
+            )
+            .unwrap_err(),
         );
+        assert!(
+            message.contains("for example \"x@1.1\" or \"x@2.0.0-rc.1\"."),
+            "{message}"
+        );
+        assert!(!message.contains("\"x@1\""), "{message}");
+        assert!(
+            message.contains("share a version but come from different sources"),
+            "{message}"
+        );
+        // Each offered entry does resolve to one build.
+        for offered in ["x@1.1", "x@2.0.0-rc.1"] {
+            deps.resolve(
+                "consumer",
+                &suite(&["consumer"], &[offered]),
+                &dir,
+                managed_name(),
+            )
+            .unwrap_or_else(|e| panic!("{offered}: {e}"));
+        }
     }
 
     #[test]
@@ -5453,6 +5608,125 @@ mod tests {
         })
     }
 
+    /// Every message dependency resolution can stop a session with has the
+    /// one shape configuration errors take — the problem, then a
+    /// `Why this matters:` line, then a `Fix:` line — whichever way the
+    /// entry fails.
+    #[test]
+    fn every_resolution_error_says_why_and_how_to_fix_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture-deps");
+        let realpkg = realpkg_graph(tmp.path());
+        let (_, two_versions, _, _) = two_versions(&tmp.path().join("two"));
+        let mut optional = declared("extra", None, DependencyKind::Normal);
+        optional.optional = true;
+        let mut platform = declared("winonly", None, DependencyKind::Normal);
+        platform.target = Some("cfg(windows)".into());
+        let source_only = registry_dep("realpkg", "1");
+        let renamed_dev = declared("realpkg", Some("alias"), DependencyKind::Dev);
+        let cases: Vec<(&str, Result<ResolvedDependencies, Error>)> = vec![
+            (
+                "no such crate",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["nope"]),
+                    &consumer_declarations(vec![]),
+                    &dir,
+                ),
+            ),
+            (
+                "malformed entry",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["no pe"]),
+                    &consumer_declarations(vec![]),
+                    &dir,
+                ),
+            ),
+            (
+                "ambiguous",
+                two_versions.resolve(
+                    "consumer",
+                    &suite(&["consumer"], &["rand_core"]),
+                    &dir,
+                    managed_name(),
+                ),
+            ),
+            (
+                "no version match",
+                two_versions.resolve(
+                    "consumer",
+                    &suite(&["consumer"], &["rand_core@9"]),
+                    &dir,
+                    managed_name(),
+                ),
+            ),
+            (
+                "optional left off",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["extra"]),
+                    &consumer_declarations(vec![optional]),
+                    &dir,
+                ),
+            ),
+            (
+                "another platform",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["winonly"]),
+                    &consumer_declarations(vec![platform]),
+                    &dir,
+                ),
+            ),
+            (
+                "no lockfile",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["realpkg"]),
+                    &consumer_declarations(vec![source_only]),
+                    &dir,
+                ),
+            ),
+            (
+                "unlinked renamed key",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["alias"]),
+                    &consumer_declarations(vec![renamed_dev]),
+                    &dir,
+                ),
+            ),
+            (
+                "dylib at another version",
+                resolve_with(
+                    &realpkg,
+                    &suite(&["consumer"], &["consumer@9"]),
+                    &consumer_declarations(vec![]),
+                    &dir,
+                ),
+            ),
+            (
+                "two entries, one name",
+                two_versions.resolve(
+                    "consumer",
+                    &suite(&["consumer", "rand_core@0.6"], &["rand_core@0.10"]),
+                    &dir,
+                    managed_name(),
+                ),
+            ),
+        ];
+        for (case, result) in cases {
+            let message = config_invalid_message(result.expect_err(case));
+            let why = message.find("\nWhy this matters: ");
+            let fix = message.find("\nFix: ");
+            assert!(
+                why.is_some() && fix.is_some() && why < fix,
+                "{case}: {message}"
+            );
+        }
+    }
+
     /// An entry naming the dylib crate passes nothing (the managed dylib is
     /// always passed), but its version must be the dylib's: a contradicting
     /// one was consumed silently.
@@ -6343,6 +6617,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(extern_file(&resolved, 0), "librand_core-1.rlib");
+        // A version neither build has: dropping it would leave the entry
+        // ambiguous, so the advice names the versions that resolve.
+        let message = config_invalid_message(
+            resolve_with_lock(
+                &deps,
+                &suite(&["consumer"], &["rand_core@0.7"]),
+                &declarations,
+                Some(&lock),
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(!message.contains("drop the version"), "{message}");
+        assert!(
+            message.contains("for example \"rand_core@0.6\" or \"rand_core@0.10\""),
+            "{message}"
+        );
     }
 
     /// Declarations of a staged suite: the staged dylib declares nothing
