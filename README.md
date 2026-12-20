@@ -28,22 +28,27 @@ fixture corpus grows — it builds the macro crate into a dylib once and
 dispatches per-fixture rustc invocations against it, so adding the N+1th
 fixture stays cheap.
 
-**Measured adopter result** (`djogi-macros`, 237 fixtures):
+**Measured adopter result** — `djogi-macros`, 237 fixtures (99 compile_pass,
+138 compile_fail), one validation pass:
 
-- `cargo lihaaf --list`: 237 fixtures discovered.
-- `cargo lihaaf --filter compile_pass`: 99 OK in 27.5 seconds.
-- `cargo lihaaf --filter compile_fail`: 138 OK in 15.0 seconds after
-  blessing lihaaf-owned snapshots.
-- Full lihaaf sweep: 237 OK in 31.8 seconds.
+| Run | Fixtures | Wall-clock | Compared with trybuild |
+|---|---|---|---|
+| trybuild, the main suite | the same source corpus | 1942.56 s (about 32 min) | — |
+| `cargo lihaaf` (full sweep) | 237 OK | 31.8 s | about 61× faster |
+| `cargo lihaaf --filter compile_pass` | 99 OK | 27.5 s | — |
+| `cargo lihaaf --filter compile_fail` | 138 OK | 15.0 s | — |
 
-The existing trybuild fallback still passed on the same source corpus
-(`trybuild_spatial_tests`: 1/1; `trybuild_tests`: 34/34), but the main
-trybuild suite took 1942.56 seconds in the same validation pass. Exact
-timings depend on hardware, target-dir state, and fixture shape; the
-important result is that lihaaf preserves the compile-fail/compile-pass
-workflow while making local iteration practical on large proc-macro suites.
+These numbers were measured on 2026-05-11 with lihaaf's 0.1.0 alpha (first
+published in the README of 0.1.0-alpha.2), on the 237 fixtures
+`djogi-macros` had then; they are not measurements of this release. The
+compile_fail run followed blessing lihaaf-owned snapshots, and the existing
+trybuild fallback still passed on the same source corpus
+(`trybuild_spatial_tests`: 1/1; `trybuild_tests`: 34/34). Exact timings
+depend on hardware, target-dir state, and fixture shape; the important
+result is that lihaaf preserves the compile-fail/compile-pass workflow while
+making local iteration practical on large proc-macro suites.
 
-> **Migrating an existing trybuild suite?** See [`docs/migrating-from-trybuild.md`](docs/migrating-from-trybuild.md) for the step-by-step playbook.
+> **Migrating an existing trybuild suite?** See [`docs/migrating-from-trybuild.md`](docs/migrating-from-trybuild.md) for the step-by-step playbook. To compare lihaaf with an existing trybuild suite first, [compat mode](#compat-mode) (`cargo lihaaf --compat`, experimental) runs both and reports where they differ.
 
 ## Compile-fail tests
 
