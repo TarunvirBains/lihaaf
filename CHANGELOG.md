@@ -273,6 +273,21 @@ existing setup.
   path (`LD_LIBRARY_PATH`) is joined once when the suite resolves; a
   directory that cannot be part of it is `CONFIG_INVALID`, where it used to
   leave fixtures with the caller's value.
+- **Staged suites stage the graph the adopter declared.** In a
+  `build_targets = ["tests"]` suite, a `dev_deps` entry naming a package
+  renamed under several keys took the first alias, so `leaf@2` failed
+  against a version-1 alias; every alias is now collected and the version
+  chooses after the build. A `{ workspace = true }` dev-dependency renamed
+  in `[workspace.dependencies]` is found by its package name. An inherited
+  path dependency referred to twice is staged once (the second reference
+  staged the staged copy, and the run failed). Platform-specific
+  dev-dependencies of staged packages are dropped like top-level ones. A
+  path dependency on another package named like `dylib_crate` is now
+  `CONFIG_INVALID` instead of being replaced by the staged dylib, and so
+  is a package named like the dev-dependency collector. Staged path
+  dependencies move to `staged-path-deps/<name>-<hash>`, which no two
+  packages share (the first run rebuilds them), and the messages for
+  unsupported shapes say how to fix them.
 - **The dylib crate's name in fixtures is reserved.** An entry naming the
   dylib crate used to be skipped whatever it said. It still passes nothing
   (fixtures always receive the managed dylib), but `"consumer@2"` for a

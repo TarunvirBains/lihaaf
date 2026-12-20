@@ -932,18 +932,39 @@ suite workspace under the suite target dir:
 - a synthetic collector package depends on the explicit metadata-side
   `dev_deps`, so their rlibs are present for per-fixture `--extern`
   resolution. Each `dev_deps` entry names a top-level
-  `[dev-dependencies]` entry by its key or, for a renamed entry, by its
-  package name; the collector copies that entry's spec (renames
-  included), and fixtures import the crate under the name Cargo would
-  give it — the key of a renamed entry (however the entry spells it),
+  `[dev-dependencies]` entry by its key or, for renamed entries, by their
+  package name — read from `cargo metadata`, so a `{ workspace = true }`
+  entry that `[workspace.dependencies]` renames is known by its package;
+  the collector copies each entry an entry names, with its spec (renames
+  included): every alias of a package listed by its package name, since
+  the entry's `@<version>` can only choose among them once Cargo has
+  resolved their versions, by the rules of any declared dependency. A
+  package listed by name without a version, renamed under several keys,
+  is `CONFIG_INVALID` listing the keys. Fixtures import the crate under
+  the name Cargo would give it — the key of a renamed entry (however the entry spells it),
   the library name otherwise (so `pkg-a` with `[lib] name = "liba"` is
   listed as `pkg-a` and imported as `liba`). An entry naming no
   `[dev-dependencies]` entry is `CONFIG_INVALID` before Cargo runs, and
   an `@<version>` that the collected build does not have is
   `CONFIG_INVALID` after it;
 - path dependencies and selected `{ workspace = true }` dependencies
-  that target the dylib crate are rewritten to the staged dylib member,
-  preserving one `dylib_crate` identity in the graph;
+  on the dylib package itself — its manifest, not merely its name — are
+  rewritten to the staged dylib member, preserving one `dylib_crate`
+  identity in the graph; each `[workspace.dependencies]` entry is
+  rewritten once, from the workspace root's own entry, however many
+  staged manifests refer to it;
+- every other path dependency is staged as a member in
+  `staged-path-deps/<name>-<hash>`, the hash taken from its manifest's
+  path, so no two packages share a directory, even on a filesystem that
+  folds letter case; staged packages keep no `[dev-dependencies]`, top
+  level or platform-specific;
+- shapes the staged workspace cannot build as the adopter's graph are
+  `CONFIG_INVALID` with a fix, before Cargo runs: a staged package with
+  a build script, two path dependencies that are packages of one name, a
+  path dependency that is another package named like `dylib_crate`, a
+  registry or git dependency on the dylib package, and a package named
+  like the collector (`__lihaaf_dev_deps_collector`), whose own library is
+  left out by its manifest;
 - the build is one Cargo resolver graph per suite, never per fixture.
 
 The staged workspace starts from the workspace Cargo reports for the

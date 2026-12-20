@@ -508,15 +508,17 @@ impl WorkspaceLayout {
     }
 }
 
-/// The [`WorkspaceLayout`] of `manifest`'s workspace, from one
+/// The [`WorkspaceLayout`] of `manifest`'s workspace alone, for tests
+/// without a dylib crate (sessions use [`read_workspace`]), from one
 /// `cargo metadata --no-deps` run (which reads no dependency sources and
 /// works offline).
 ///
 /// # Errors
 ///
-/// As [`load`]: [`Outcome::CargoMetadataFailed`] when Cargo cannot load
+/// As [`read_workspace`]: [`Outcome::CargoMetadataFailed`] when Cargo cannot load
 /// the workspace (the suite build would fail too), [`Error::JsonParse`]
 /// when its output does not parse.
+#[cfg(test)]
 pub(crate) fn workspace_layout(
     manifest: &Path,
     toolchain: &Toolchain,
@@ -592,66 +594,60 @@ impl From<MetadataPackage> for PackageDeclarations {
     }
 }
 
-/// Load the declarations of the dylib package and of the package whose
-/// manifest is `metadata_manifest`.
+/// The workspace of `metadata_manifest` as Cargo reports it, and the
+/// declarations of its dylib package and of the configuration package —
+/// from one `cargo metadata --no-deps` run, before anything is built.
 ///
-/// One `cargo metadata --no-deps` run over the workspace of
-/// `metadata_manifest` covers both when the dylib package is a member of
-/// that workspace. When it is not (a path dependency outside the
-/// workspace), a second run over `dylib_manifest` — the manifest Cargo
-/// reported for the dylib — fills it in.
+/// `dylib_crate` must name a member of that workspace (see
+/// [`WorkspaceLayout::require_member`]), so its declarations are always
+/// there.
 ///
 /// # Errors
 ///
 /// [`Outcome::CargoMetadataFailed`] carrying the `cargo metadata`
-/// invocation and its stderr when it fails, and [`Error::JsonParse`] when
-/// its output does not parse. Both mean Cargo cannot describe a workspace
-/// it just built, so resolving entries without the declarations would
-/// guess.
-pub(crate) fn load(
+/// invocation and its stderr when it fails, [`Error::JsonParse`] when its
+/// output does not parse, and [`Outcome::ConfigInvalid`] when
+/// `dylib_crate` names no member.
+pub(crate) fn read_workspace(
     metadata_manifest: &Path,
     dylib_crate: &str,
-    dylib_manifest: Option<&Path>,
     toolchain: &Toolchain,
-) -> Result<Declarations, Error> {
-    let workspace = run_cargo_metadata(metadata_manifest, toolchain)?;
+) -> Result<(WorkspaceLayout, Declarations), Error> {
+    let metadata = run_cargo_metadata(metadata_manifest, toolchain)?;
+    let layout = WorkspaceLayout {
+        root: metadata.workspace_root,
+        target_directory: metadata.target_directory,
+        members: metadata
+            .packages
+            .iter()
+            .map(|package| (package.name.clone(), package.manifest_path.clone()))
+            .collect(),
+    };
+    layout.require_member(dylib_crate)?;
     let metadata_key = canonical(metadata_manifest);
-    let mut metadata = None;
+    let mut configuration = None;
     let mut dylib = None;
-    for package in workspace.packages {
+    for package in metadata.packages {
         if canonical(&package.manifest_path) == metadata_key {
-            metadata = Some(PackageDeclarations::from(package));
+            configuration = Some(PackageDeclarations::from(package));
         } else if package.name == dylib_crate {
             dylib = Some(PackageDeclarations::from(package));
         }
     }
     // The configuration usually lives in the dylib package itself.
-    if dylib.is_none()
-        && metadata
-            .as_ref()
-            .is_some_and(|package| package.name == dylib_crate)
-    {
-        return Ok(Declarations {
-            dylib: metadata,
+    let declarations = match dylib {
+        None => Declarations {
+            dylib: configuration,
             metadata: None,
             staged: None,
-        });
-    }
-    if dylib.is_none()
-        && let Some(manifest) = dylib_manifest
-        && canonical(manifest) != metadata_key
-    {
-        dylib = run_cargo_metadata(manifest, toolchain)?
-            .packages
-            .into_iter()
-            .find(|package| package.name == dylib_crate)
-            .map(PackageDeclarations::from);
-    }
-    Ok(Declarations {
-        dylib,
-        metadata,
-        staged: None,
-    })
+        },
+        Some(dylib) => Declarations {
+            dylib: Some(dylib),
+            metadata: configuration,
+            staged: None,
+        },
+    };
+    Ok((layout, declarations))
 }
 
 /// Load the declarations a staged suite workspace hands Cargo: its dylib
@@ -1032,7 +1028,7 @@ mod tests {
 
     /// Runs the real `cargo metadata` against a temporary workspace.
     #[test]
-    fn load_reads_renames_kinds_targets_and_features() {
+    fn read_workspace_reads_renames_kinds_targets_and_features() {
         let tmp = tempfile::tempdir().unwrap();
         let write = |rel: &str, text: &str| {
             let path = tmp.path().join(rel);
@@ -1069,13 +1065,13 @@ versioned = { path = "versioned", version = "0.1" }
             );
             write(&format!("{name}/src/lib.rs"), "");
         }
-        let declarations = load(
+        let (layout, declarations) = read_workspace(
             &tmp.path().join("Cargo.toml"),
             "consumer",
-            None,
             &Toolchain::for_tests(),
         )
         .unwrap();
+        assert_eq!(layout.members.len(), 1, "{layout:?}");
         assert!(declarations.metadata.is_none(), "{declarations:?}");
         let consumer = declarations.dylib.expect("the dylib package");
         let find = |package: &str| {
@@ -1160,11 +1156,11 @@ versioned = { path = "versioned", version = "0.1" }
     }
 
     #[test]
-    fn load_reports_a_cargo_metadata_failure() {
+    fn read_workspace_reports_a_cargo_metadata_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let manifest = tmp.path().join("Cargo.toml");
         std::fs::write(&manifest, "this is not toml [").unwrap();
-        match load(&manifest, "consumer", None, &Toolchain::for_tests()) {
+        match read_workspace(&manifest, "consumer", &Toolchain::for_tests()) {
             Err(Error::Session(outcome @ Outcome::CargoMetadataFailed { .. })) => {
                 assert_eq!(outcome.exit_code(), crate::exit::ExitCode::DylibBuildFailed);
                 let rendered = outcome.to_string();

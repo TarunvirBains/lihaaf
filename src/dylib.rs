@@ -87,9 +87,6 @@ pub struct BuildOutput {
     /// carries. It differs from `dylib_crate` when the package renames its
     /// `[lib]` target or uses `-` in its name.
     pub dylib_lib_name: String,
-    /// The `Cargo.toml` Cargo reported for the dylib package, when it
-    /// reported one.
-    pub dylib_manifest_path: Option<PathBuf>,
     /// The Rust libraries Cargo reported for the same build, including
     /// units that were already fresh.
     pub dependencies: DependencyArtifacts,
@@ -763,12 +760,18 @@ impl DependencyArtifacts {
         }
     }
 
-    /// Drop every library of the package named `package_name`. The staged
-    /// suite build uses it for its synthetic dev-dependency collector,
-    /// whose library no fixture uses.
-    pub(crate) fn exclude_package(&mut self, package_name: &str) {
-        self.libraries
-            .retain(|library| library.package_name() != Some(package_name));
+    /// Drop every library built from the package whose `Cargo.toml` is
+    /// `manifest` (compared canonicalized). The staged suite build uses it
+    /// for its synthetic dev-dependency collector, whose library no fixture
+    /// uses — that package exactly, never another of the same name.
+    pub(crate) fn exclude_manifest(&mut self, manifest: &Path) {
+        let excluded = crate::declarations::canonical(manifest);
+        self.libraries.retain(|library| {
+            library
+                .manifest_path
+                .as_deref()
+                .is_none_or(|path| crate::declarations::canonical(path) != excluded)
+        });
     }
 
     /// Resolve the request's `extern_crates[1..]` and `dev_deps` against
@@ -3207,7 +3210,6 @@ pub fn parse_build_output(
     Ok(BuildOutput {
         cargo_dylib_path,
         dylib_lib_name,
-        dylib_manifest_path: primary.manifest_path,
         dependencies,
     })
 }
@@ -5303,7 +5305,13 @@ mod tests {
     fn excluded_packages_are_dropped_from_the_graph() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut deps, _, _) = mixed_graph(tmp.path());
-        deps.exclude_package("common");
+        let common = deps
+            .libraries
+            .iter()
+            .find(|library| library.package_name() == Some("common"))
+            .and_then(|library| library.manifest_path.clone())
+            .expect("the graph reports common's manifest");
+        deps.exclude_manifest(&common);
         assert!(
             deps.libraries
                 .iter()

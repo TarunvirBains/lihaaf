@@ -2502,6 +2502,68 @@ fixture_dirs = ["fixtures/compile_pass"]
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
 }
 
+/// A staged suite whose `[dev-dependencies]` rename one registry package
+/// under two keys at two major versions: the entry `leaf@2` collects both
+/// keys, and after the build the version picks `leaf_two`'s, which fixtures
+/// receive under that key. The bare package name names both keys.
+#[test]
+fn a_staged_entry_picks_one_of_two_aliases_by_version() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_vendored_crate(root, "leaf", "1.0.0", "pub const MAJOR: u32 = 1;\n");
+    write_vendored_crate(
+        root,
+        "leaf",
+        "2.0.0",
+        "pub const MAJOR: u32 = 2;\npub fn two() {}\n",
+    );
+    use_vendored_registry(root);
+    let manifest = |entry: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+leaf_one = {{ package = "leaf", version = "1" }}
+leaf_two = {{ package = "leaf", version = "2" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["{entry}"]
+build_targets = ["tests"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#
+        )
+    };
+    write(root, "src/lib.rs", "pub struct Marker;\n");
+    write(
+        root,
+        "fixtures/compile_pass/uses_two.rs",
+        "fn main() { leaf_two::two(); let _: [u8; 2] = [0; leaf_two::MAJOR as usize]; }",
+    );
+    write(root, "Cargo.toml", &manifest("leaf@2"));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+
+    write(root, "Cargo.toml", &manifest("leaf"));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("list the key fixtures import: \"leaf_one\" or \"leaf_two\""),
+        "{stderr}"
+    );
+}
+
 /// lihaaf reads dependency declarations with `cargo metadata --no-deps`,
 /// which needs no dependency sources. A full metadata run fails offline
 /// when a dev-dependency's source was never downloaded — here a

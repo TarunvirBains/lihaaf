@@ -278,11 +278,12 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // staged suite the root its snapshots normalize against, the tables and
     // `Cargo.lock` its staged workspace carries over, and where a split
     // dylib crate lives.
-    let workspace = declarations::workspace_layout(&manifest_path, &toolchain)?;
     // The dylib crate must be a member of that workspace (the
     // configuration package or another): lihaaf builds it there and reads
-    // its declarations from it.
-    workspace.require_member(&config.dylib_crate)?;
+    // its declarations — those of the configuration package too — from the
+    // same `cargo metadata` run.
+    let (workspace, base_declarations) =
+        declarations::read_workspace(&manifest_path, &config.dylib_crate, &toolchain)?;
     let workspace_target = workspace.target_directory.clone();
     check_managed_overlap(&discovered, &workspace_target)?;
 
@@ -361,6 +362,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         toolchain: &toolchain,
         rustflags: &rustflags,
         workspace: &workspace,
+        declarations: &base_declarations,
         target_root: &target_root,
         lihaaf_dir: &lihaaf_dir,
         multi_suite,
@@ -884,6 +886,9 @@ struct SessionContext<'a> {
     rustflags: &'a cargo_probe::SuiteRustflags,
     /// The configuration package's workspace as Cargo reports it.
     workspace: &'a declarations::WorkspaceLayout,
+    /// The declarations of the dylib package and the configuration
+    /// package, read with the workspace.
+    declarations: &'a declarations::Declarations,
     /// The target directory, opened once (see [`open_managed_roots`]).
     target_root: &'a crate::managed_fs::ManagedDir,
     /// Its `lihaaf/` directory.
@@ -965,6 +970,7 @@ fn prepare_suite<'a>(
             },
             &build_dir,
             context.workspace,
+            context.declarations,
         )?)
     };
     let normalization_root = normalization_root_for_suite(suite, context.crate_root, || {
@@ -1043,30 +1049,18 @@ fn build_suite<'a>(
     // the managed dylib (copied, or linked with `--use-symlink`) placed
     // first. Warnings print even under `--quiet`: each one describes a
     // dependency choice the adopter cannot otherwise see.
-    // Dependency declarations are only needed to resolve entries beyond
-    // the dylib crate itself. A staged suite's are read from the staged
-    // workspace too: its path dependencies point at the copies Cargo
-    // built, while the original manifests name the tables messages cite.
-    let requests_crates = suite.extern_crates.len() > 1 || !suite.dev_deps.is_empty();
-    let declarations = if requests_crates {
-        let mut declarations = declarations::load(
-            manifest_path,
+    // A staged suite's declarations are read from the staged workspace
+    // too: its path dependencies point at the copies Cargo built, while
+    // the original manifests name the tables messages cite.
+    let mut declarations = context.declarations.clone();
+    if let Some(staged) = &prepared.staged {
+        declarations.staged = Some(declarations::load_staged(
+            staged.root_manifest(),
             &config.dylib_crate,
-            build_out.dylib_manifest_path.as_deref(),
+            suite_workspace::COLLECTOR_PACKAGE,
             toolchain,
-        )?;
-        if let Some(staged) = &prepared.staged {
-            declarations.staged = Some(declarations::load_staged(
-                staged.root_manifest(),
-                &config.dylib_crate,
-                suite_workspace::COLLECTOR_PACKAGE,
-                toolchain,
-            )?);
-        }
-        Some(declarations)
-    } else {
-        None
-    };
+        )?);
+    }
     // The lockfile the build just wrote: it says which package each
     // registry or git declaration resolved to, patches included. A staged
     // suite builds in its own workspace, with its own lockfile.
@@ -1091,7 +1085,7 @@ fn build_suite<'a>(
             .fixture_dependencies(&dylib::FixtureDependencyRequest {
                 dylib_crate: &config.dylib_crate,
                 suite,
-                declarations: declarations.as_ref(),
+                declarations: Some(&declarations),
                 lock: Some(&lock),
                 host_triple: &toolchain.host,
                 host_lib_dir: &host_lib_dir,

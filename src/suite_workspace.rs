@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::Suite;
-use crate::declarations::WorkspaceLayout;
+use crate::declarations::{Declarations, DependencyKind, WorkspaceLayout};
 use crate::dylib::{self, BuildOutput};
 use crate::error::{Error, Outcome};
 use crate::managed_fs::{ManagedDir, SourceFile};
@@ -66,7 +66,7 @@ impl StagedWorkspace {
 /// # Errors
 ///
 /// `workspace` is the configuration package's workspace as Cargo reports
-/// it ([`crate::declarations::workspace_layout`]): its root manifest
+/// it ([`crate::declarations::read_workspace`]): its root manifest
 /// supplies the tables the staged workspace inherits, its `Cargo.lock`
 /// is copied, and a dylib crate other than the configuration package is
 /// found among its members. `build_dir` is the suite's build directory,
@@ -83,6 +83,7 @@ pub fn prepare(
     params: &BuildParams<'_>,
     build_dir: &ManagedDir,
     workspace: &WorkspaceLayout,
+    declarations: &Declarations,
 ) -> Result<StagedWorkspace, Error> {
     validate_entry_guard(params.suite)?;
     let plan = synthesize_workspace(
@@ -91,6 +92,7 @@ pub fn prepare(
         params.metadata_manifest_path,
         build_dir,
         workspace,
+        declarations,
     )?;
     Ok(StagedWorkspace { plan })
 }
@@ -167,8 +169,11 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         &layout,
     )?;
     // The collector exists only to make Cargo build the dev-dependencies;
-    // its own (empty) library is nothing a fixture loads.
-    built.dependencies.exclude_package(COLLECTOR_PACKAGE);
+    // its own (empty) library is nothing a fixture loads. It is the unit
+    // built from the collector's manifest, whatever else shares its name.
+    built
+        .dependencies
+        .exclude_manifest(&plan.collector_manifest);
     Ok(built)
 }
 
@@ -205,11 +210,22 @@ struct StagedMember {
 
 struct SynthesisContext {
     dylib_crate: String,
+    /// The dylib package's manifest, canonicalized: a path dependency on
+    /// it — this very package, not another of its name — is rewritten to
+    /// the staged dylib.
+    dylib_manifest: PathBuf,
     workspace_dir: PathBuf,
     /// The staged workspace directory, opened: every file of the staged
     /// workspace is written through it.
     workspace: ManagedDir,
+    /// `[workspace.dependencies]` as the workspace root declares it,
+    /// never modified: each entry is rewritten from it once.
+    original_workspace_dependencies: toml::value::Table,
+    /// The staged root's `[workspace.dependencies]`: the original entries,
+    /// those a staged manifest refers to rewritten for the staged layout.
     workspace_dependencies: toml::value::Table,
+    /// The `[workspace.dependencies]` keys already rewritten.
+    rewritten_workspace_dependencies: BTreeSet<String>,
     staged_by_source: BTreeMap<PathBuf, StagedMember>,
     staged_names: BTreeMap<String, PathBuf>,
     staged_path_dep_manifests: Vec<PathBuf>,
@@ -221,8 +237,12 @@ fn synthesize_workspace(
     metadata_manifest_path: &Path,
     build_dir: &ManagedDir,
     workspace: &WorkspaceLayout,
+    declarations: &Declarations,
 ) -> Result<Synthesis, Error> {
     validate_entry_guard(suite)?;
+    if workspace.members.contains_key(COLLECTOR_PACKAGE) {
+        return Err(collector_name_taken(&workspace.members[COLLECTOR_PACKAGE]));
+    }
 
     let metadata = read_manifest(metadata_manifest_path)?;
     let metadata_package = package_name(&metadata)?;
@@ -249,9 +269,12 @@ fn synthesize_workspace(
 
     let mut ctx = SynthesisContext {
         dylib_crate: dylib_crate.to_string(),
+        dylib_manifest: canonical_manifest_key(&dylib_manifest.path)?,
         workspace_dir: workspace_dir.clone(),
         workspace: staged,
+        original_workspace_dependencies: workspace_dependencies.clone(),
         workspace_dependencies,
+        rewritten_workspace_dependencies: BTreeSet::new(),
         staged_by_source: BTreeMap::new(),
         staged_names: BTreeMap::new(),
         staged_path_dep_manifests: Vec::new(),
@@ -275,7 +298,7 @@ fn synthesize_workspace(
     )?;
 
     let collector_dependencies =
-        collector_dependencies(suite, &metadata, &dylib_manifest, &mut ctx)?;
+        collector_dependencies(suite, &metadata, &dylib_manifest, &mut ctx, declarations)?;
     let collector_table = collector_manifest_table(collector_dependencies);
 
     if !ctx.workspace_dependencies.is_empty() {
@@ -430,12 +453,10 @@ impl SynthesisContext {
     ) -> Result<(), Error> {
         match value {
             toml::Value::String(_) => {
+                // A string spec is a registry dependency on the package
+                // its key names.
                 if key == self.dylib_crate {
-                    return Err(config_invalid(format!(
-                        "registry dependency `{key}` names dylib_crate `{}` in staged graph; \
-                         registry/git self-edges are not supported for staged suite workspaces.",
-                        self.dylib_crate
-                    )));
+                    return Err(self.self_edge_error(key, "registry"));
                 }
             }
             toml::Value::Table(spec) => {
@@ -444,17 +465,18 @@ impl SynthesisContext {
                     return Ok(());
                 }
 
-                let package = spec.get("package").and_then(toml::Value::as_str);
+                // The package the entry names: its `package`, else its key.
+                let package = spec
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(key);
                 let has_git = spec.contains_key("git");
                 let has_path = spec.contains_key("path");
                 if !has_path {
-                    if key == self.dylib_crate || package == Some(self.dylib_crate.as_str()) {
-                        let source = if has_git { "git" } else { "registry" };
-                        return Err(config_invalid(format!(
-                            "{source} dependency `{key}` names dylib_crate `{}` in staged graph; \
-                             registry/git self-edges are not supported.",
-                            self.dylib_crate
-                        )));
+                    if package == self.dylib_crate {
+                        return Err(
+                            self.self_edge_error(key, if has_git { "git" } else { "registry" })
+                        );
                     }
                     return Ok(());
                 }
@@ -476,14 +498,17 @@ impl SynthesisContext {
                         dep_manifest.display()
                     ))
                 })?;
-                let dep_name = package_name(&dep).map_err(|e| {
+                // The package must have a name to be staged.
+                package_name(&dep).map_err(|e| {
                     config_invalid(format!(
                         "path dependency `{key}` at `{}` cannot be analyzed safely: {e}",
                         dep_manifest.display()
                     ))
                 })?;
 
-                if dep_name == self.dylib_crate {
+                // A path dependency on the dylib package itself — by its
+                // manifest, not its name — becomes the staged dylib.
+                if canonical_manifest_key(&dep_manifest)? == self.dylib_manifest {
                     if current == CurrentPackage::Dylib {
                         return Err(config_invalid(format!(
                             "staged dylib manifest has a path dependency `{key}` back to \
@@ -514,17 +539,29 @@ impl SynthesisContext {
         Ok(())
     }
 
+    /// Make the staged root's `[workspace.dependencies.<key>]` the
+    /// workspace root's entry rewritten for the staged layout — once, from
+    /// the original entry, however many staged manifests refer to it.
     fn select_workspace_dependency(&mut self, key: &str) -> Result<(), Error> {
+        if self.rewritten_workspace_dependencies.contains(key) {
+            return Ok(());
+        }
         let mut value = self
-            .workspace_dependencies
+            .original_workspace_dependencies
             .get(key)
             .cloned()
             .ok_or_else(|| {
                 config_invalid(format!(
-                    "dependency `{key}` uses `workspace = true`, but the staged workspace has no \
-                 `[workspace.dependencies.{key}]` entry to carry."
+                    "dependency `{key}` uses `workspace = true`, but the workspace root declares \
+                     no `[workspace.dependencies.{key}]` entry to carry.\n\
+                     Why this matters: the staged workspace inherits only what the workspace root \
+                     declares.\n\
+                     Fix: declare `{key}` under [workspace.dependencies] of the workspace root, or \
+                     give the dependency its own spec."
                 ))
             })?;
+        self.rewritten_workspace_dependencies
+            .insert(key.to_string());
         let workspace_dir = self.workspace_dir.clone();
         self.rewrite_dependency_value(
             key,
@@ -544,17 +581,41 @@ impl SynthesisContext {
         }
 
         let package_name = package_name(&dep)?;
+        if package_name == COLLECTOR_PACKAGE {
+            return Err(collector_name_taken(&dep.path));
+        }
+        if package_name == self.dylib_crate {
+            return Err(config_invalid(format!(
+                "the path dependency at `{}` is a package named `{package_name}` — dylib_crate's \
+                 name — but not the dylib crate itself.\n\
+                 Why this matters: the staged workspace holds the dylib package under that name, \
+                 and Cargo allows one member per name; treating this package as the dylib would \
+                 build a different crate.\n\
+                 Fix: rename one of the two packages, or remove build_targets from the suite to use \
+                 the ordinary build.",
+                dep.path.display()
+            )));
+        }
         if let Some(other_source) = self.staged_names.get(&package_name)
             && other_source != &canonical
         {
             return Err(config_invalid(format!(
-                "multiple staged path dependencies use package name `{package_name}`; lihaaf \
-                 cannot safely synthesize an unambiguous workspace package graph."
+                "two path dependencies of the staged suite are packages named `{package_name}`: \
+                 `{}` and `{}`.\n\
+                 Why this matters: the staged workspace makes each path dependency a member, and \
+                 Cargo allows one member per package name.\n\
+                 Fix: give the packages distinct names, or remove build_targets from the suite to \
+                 use the ordinary build, which keeps them where they are.",
+                other_source.display(),
+                canonical.display()
             )));
         }
 
+        // A directory named after the package and its source manifest:
+        // two packages never share one, even where the filesystem folds
+        // letter case or the name sanitizes to the same characters.
         let member_relative =
-            Path::new("staged-path-deps").join(sanitize_member_dir(&package_name));
+            Path::new("staged-path-deps").join(staged_member_dir(&package_name, &canonical));
         let member_dir = self.workspace_dir.join(&member_relative);
         let manifest_path = member_dir.join("Cargo.toml");
         let staged = StagedMember {
@@ -579,6 +640,41 @@ impl SynthesisContext {
     fn dylib_dir(&self) -> PathBuf {
         self.workspace_dir.join("dylib")
     }
+
+    /// The `CONFIG_INVALID` error for a `source` (registry or git)
+    /// dependency `key` on the dylib package itself.
+    fn self_edge_error(&self, key: &str, source: &str) -> Error {
+        config_invalid(format!(
+            "the {source} dependency `{key}` names dylib_crate `{}` from a {source} source.\n\
+             Why this matters: the staged suite builds the dylib package from this workspace; a \
+             second build of it from a {source} source would put two crates named `{}` in one \
+             graph.\n\
+             Fix: point the dependency at the workspace's package with `path`, or remove \
+             build_targets from the suite.",
+            self.dylib_crate, self.dylib_crate
+        ))
+    }
+}
+
+/// The staged directory name of the path dependency `package_name` whose
+/// manifest is `manifest` (canonical): the sanitized name and the first
+/// twelve hex digits of the manifest path's SHA-256.
+fn staged_member_dir(package_name: &str, manifest: &Path) -> String {
+    let digest = crate::util::sha256_bytes(manifest.as_os_str().as_encoded_bytes());
+    format!("{}-{}", sanitize_member_dir(package_name), &digest[..12])
+}
+
+/// The `CONFIG_INVALID` error for a package named like the synthetic
+/// dev-dependency collector, which the staged workspace needs the name of.
+fn collector_name_taken(manifest: &Path) -> Error {
+    config_invalid(format!(
+        "the package at `{}` is named `{COLLECTOR_PACKAGE}`, the name of the package lihaaf \
+         writes to collect a staged suite's dev-dependencies.\n\
+         Why this matters: Cargo allows one package of a name in the staged workspace, and \
+         lihaaf could not tell its collector from this package.\n\
+         Fix: rename the package.",
+        manifest.display()
+    ))
 }
 
 /// The collector's `[dependencies]`: the top-level `[dev-dependencies]`
@@ -586,18 +682,24 @@ impl SynthesisContext {
 /// copied with their specs (renames included) and path dependencies
 /// staged.
 ///
-/// A `dev_deps` entry names a `[dev-dependencies]` entry by its key or,
-/// for a renamed entry (`alias = { package = "realpkg" }`), by its
-/// package name; a `@<version>` suffix only matters later, when the
-/// built library is chosen. Fixtures then receive the crate under the
-/// name Cargo would give it (the key of a renamed entry, the library name
-/// otherwise), so a package whose library name differs (`pkg-a` with
-/// `[lib] name = "liba"`) is listed as `pkg-a` and imported as `liba`.
+/// Which entries an entry names comes from the declarations Cargo
+/// reports for the configuration package (`cargo metadata`, inheritance
+/// from `[workspace.dependencies]` already resolved, so an inherited
+/// rename is known by its package): the entry with that key, else every
+/// renamed entry of that package. All of them are collected — choosing
+/// one by its `@<version>` needs the versions Cargo resolves, so that
+/// choice is made after the build, with the same rules as every other
+/// declared dependency (see `crate::dylib::DependencyArtifacts`). Fixtures
+/// then receive the crate under the name Cargo would give it (the key of a
+/// renamed entry, the library name otherwise), so a package whose library
+/// name differs (`pkg-a` with `[lib] name = "liba"`) is listed as `pkg-a`
+/// and imported as `liba`.
 fn collector_dependencies(
     suite: &Suite,
     metadata: &ManifestDoc,
     dylib: &ManifestDoc,
     ctx: &mut SynthesisContext,
+    declarations: &Declarations,
 ) -> Result<toml::value::Table, Error> {
     let dev_deps = metadata
         .table
@@ -605,64 +707,88 @@ fn collector_dependencies(
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
+    let declared: Vec<&crate::declarations::DeclaredDependency> = declarations
+        .configuration_package()
+        .map(|package| {
+            package
+                .dependencies
+                .iter()
+                .filter(|dep| dep.kind == DependencyKind::Dev && dep.target.is_none())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut out = toml::value::Table::new();
 
     for entry in &suite.dev_deps {
-        let name = crate::config::CrateSpec::parse(entry)
-            .map(|spec| spec.name)
-            .map_err(|reason| {
+        let spec = crate::config::CrateSpec::parse(entry).map_err(|reason| {
+            config_invalid(format!(
+                "suite \"{}\": dev_deps entry \"{entry}\" is not a crate name with an optional \
+                 `@<version>`: {reason}.\n\
+                 Why this matters: lihaaf collects the [dev-dependencies] entry an entry names.\n\
+                 Fix: write the entry as a [dev-dependencies] key, optionally followed by \
+                 `@<version>`.",
+                suite.name
+            ))
+        })?;
+        let crate_name = spec.crate_name();
+        let by_key: Vec<_> = declared
+            .iter()
+            .filter(|dep| dep.has_key(&crate_name))
+            .collect();
+        let named: Vec<_> = if by_key.is_empty() {
+            declared
+                .iter()
+                .filter(|dep| dep.renames_package(&crate_name))
+                .collect()
+        } else {
+            by_key
+        };
+        if named.is_empty() {
+            return Err(missing_dev_dependency(
+                suite, entry, &spec.name, metadata, dylib, &dev_deps, ctx,
+            ));
+        }
+        for dep in named {
+            let key = toml_key(&dev_deps, dep.key()).ok_or_else(|| {
                 config_invalid(format!(
-                    "suite \"{}\": dev_deps entry \"{entry}\" is not a crate name with an \
-                     optional `@<version>`: {reason}.",
-                    suite.name
+                    "Cargo reports the [dev-dependencies] entry `{}` of `{}`, but its manifest \
+                     has no such key.\n\
+                     Why this matters: lihaaf copies the entry's spec from the manifest.\n\
+                     Fix: run lihaaf again once the manifest stops changing.",
+                    dep.key(),
+                    metadata.path.display()
                 ))
             })?;
-        let Some((key, mut spec)) = find_dev_dependency(&dev_deps, &name) else {
-            return Err(missing_dev_dependency(
-                suite, entry, &name, metadata, dylib, &dev_deps, ctx,
-            ));
-        };
-        if out.contains_key(&key) {
-            continue;
+            if out.contains_key(&key) {
+                continue;
+            }
+            let mut spec = dev_deps[&key].clone();
+            reject_optional_dev_dep(&key, &spec)?;
+            ctx.rewrite_dependency_value(
+                &key,
+                &mut spec,
+                &metadata.dir,
+                &ctx.workspace_dir.join("collector"),
+                CurrentPackage::Other,
+            )?;
+            out.insert(key, spec);
         }
-
-        reject_optional_dev_dep(&key, &spec)?;
-        ctx.rewrite_dependency_value(
-            &key,
-            &mut spec,
-            &metadata.dir,
-            &ctx.workspace_dir.join("collector"),
-            CurrentPackage::Other,
-        )?;
-        out.insert(key, spec);
     }
 
     Ok(out)
 }
 
-/// The `[dev-dependencies]` entry `name` refers to — by key (`-` and `_`
-/// interchangeable), or by the `package` of a renamed entry — with its
-/// key.
-fn find_dev_dependency(dev_deps: &toml::value::Table, name: &str) -> Option<(String, toml::Value)> {
-    let normalized = name.replace('-', "_");
-    let by_key = dev_deps
-        .iter()
-        .find(|(key, _)| key.as_str() == name)
-        .or_else(|| {
-            dev_deps
-                .iter()
-                .find(|(key, _)| key.replace('-', "_") == normalized)
-        });
-    let by_package = || {
-        dev_deps.iter().find(|(_, spec)| {
-            spec.get("package")
-                .and_then(toml::Value::as_str)
-                .is_some_and(|package| package.replace('-', "_") == normalized)
-        })
-    };
-    by_key
-        .or_else(by_package)
-        .map(|(key, spec)| (key.clone(), spec.clone()))
+/// The key of `table` that is `key`, or — as Cargo treats `-` and `_` in
+/// names alike — the one equal to it but for those.
+fn toml_key(table: &toml::value::Table, key: &str) -> Option<String> {
+    if table.contains_key(key) {
+        return Some(key.to_string());
+    }
+    let normalized = key.replace('-', "_");
+    table
+        .keys()
+        .find(|candidate| candidate.replace('-', "_") == normalized)
+        .cloned()
 }
 
 /// The `CONFIG_INVALID` error for a `dev_deps` entry that names no
@@ -872,6 +998,19 @@ fn stage_manifest_table(
     table.remove("workspace");
     table.remove("patch");
     table.remove("replace");
+    // Platform-specific dev-dependencies too: a staged package builds no
+    // tests, and Cargo would resolve (and need the sources of) them.
+    if let Some(targets) = table.get_mut("target").and_then(toml::Value::as_table_mut) {
+        for (_, target) in targets.iter_mut() {
+            if let Some(target) = target.as_table_mut() {
+                target.remove("dev-dependencies");
+            }
+        }
+        targets.retain(|_, target| target.as_table().is_none_or(|t| !t.is_empty()));
+        if targets.is_empty() {
+            table.remove("target");
+        }
+    }
     table
         .entry("dependencies".to_string())
         .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
@@ -1079,20 +1218,29 @@ fn reject_build_script(manifest: &ManifestDoc) -> Result<(), Error> {
         })?;
     match package.get("build") {
         Some(toml::Value::Boolean(false)) => Ok(()),
-        Some(_) => Err(config_invalid(format!(
-            "staged package `{}` declares a build script in `{}`; build-script staging is not \
-             implemented for suite workspaces.",
-            package_name(manifest)?,
-            manifest.path.display()
-        ))),
-        None if manifest.dir.join("build.rs").exists() => Err(config_invalid(format!(
-            "staged package `{}` has default `build.rs` at `{}`; build-script staging is not \
-             implemented for suite workspaces.",
-            package_name(manifest)?,
-            manifest.dir.join("build.rs").display()
-        ))),
+        Some(_) => Err(build_script_unsupported(
+            &package_name(manifest)?,
+            &manifest.path,
+        )),
+        None if manifest.dir.join("build.rs").exists() => Err(build_script_unsupported(
+            &package_name(manifest)?,
+            &manifest.dir.join("build.rs"),
+        )),
         None => Ok(()),
     }
+}
+
+/// The `CONFIG_INVALID` error for a staged package with a build script.
+fn build_script_unsupported(package: &str, at: &Path) -> Error {
+    config_invalid(format!(
+        "the staged suite would stage package `{package}`, which has a build script ({}).\n\
+         Why this matters: a staged package is built from a copy of its manifest in another \
+         directory, and a build script that reads files beside its manifest would find other \
+         files there — the build would differ from the package's own.\n\
+         Fix: remove build_targets from the suite to use the ordinary build, or make the package \
+         a registry or git dependency, which is not staged.",
+        at.display()
+    ))
 }
 
 fn reject_member_local_overrides(
@@ -1569,6 +1717,9 @@ mod tests {
 
     use super::{Synthesis, WorkspaceLayout, synthesize_workspace};
     use crate::config::{DEFAULT_COMPILE_FAIL_MARKER, DEFAULT_EDITION, DEFAULT_SUITE_NAME, Suite};
+    use crate::declarations::{
+        Declarations, DeclaredDependency, DependencyKind, PackageDeclarations, Requirement,
+    };
     use crate::error::{Error, Outcome};
     use crate::managed_fs::ManagedDir;
     use crate::normalize::Substitution;
@@ -1594,6 +1745,46 @@ mod tests {
             keep_foreign_span_bodies: false,
             inherited: Default::default(),
         }
+    }
+
+    /// Declarations of the configuration package `package` whose
+    /// `[dev-dependencies]` are `dev` (`(key, platform)`, none renamed),
+    /// as `cargo metadata` would report them.
+    fn dev_declarations(package: &str, dev: &[(&str, Option<&str>)]) -> Declarations {
+        Declarations {
+            dylib: Some(PackageDeclarations {
+                name: package.to_string(),
+                dependencies: dev
+                    .iter()
+                    .map(|(key, target)| DeclaredDependency {
+                        package: key.to_string(),
+                        rename: None,
+                        kind: DependencyKind::Dev,
+                        target: target.map(str::to_string),
+                        optional: false,
+                        req: Requirement::Any,
+                        source: None,
+                        path: None,
+                    })
+                    .collect(),
+                ..PackageDeclarations::default()
+            }),
+            metadata: None,
+            staged: None,
+        }
+    }
+
+    /// `value` is `prefix` followed by the twelve hex digits a staged
+    /// path dependency's directory name ends in.
+    fn assert_staged_dir(value: Option<&str>, prefix: &str) {
+        let value = value.expect("a path");
+        let digest = value
+            .strip_prefix(prefix)
+            .unwrap_or_else(|| panic!("{value} does not start with {prefix}"));
+        assert!(
+            digest.len() == 12 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{value}"
+        );
     }
 
     fn write(path: &Path, contents: &str) {
@@ -1632,8 +1823,9 @@ mod tests {
         manifest: &Path,
         target_dir: &Path,
     ) -> Result<Synthesis, Error> {
-        let workspace = crate::declarations::workspace_layout(
+        let (workspace, declarations) = crate::declarations::read_workspace(
             manifest,
+            dylib_crate,
             &crate::toolchain::Toolchain::for_tests(),
         )?;
         synthesize_workspace(
@@ -1642,6 +1834,7 @@ mod tests {
             manifest,
             &ManagedDir::open_root(target_dir).unwrap(),
             &workspace,
+            &declarations,
         )
     }
 
@@ -1688,6 +1881,7 @@ mod tests {
             &tmp.path().join("missing/Cargo.toml"),
             &ManagedDir::open_root(tmp.path()).unwrap(),
             &layout,
+            &Declarations::default(),
         )
         .unwrap_err();
         assert!(config_invalid_message(err).contains("build_targets"));
@@ -1698,6 +1892,7 @@ mod tests {
             &tmp.path().join("missing/Cargo.toml"),
             &ManagedDir::open_root(tmp.path()).unwrap(),
             &layout,
+            &Declarations::default(),
         )
         .unwrap_err();
         assert!(config_invalid_message(err).contains("dev_deps"));
@@ -1746,6 +1941,7 @@ mod tests {
             &manifest,
             &ManagedDir::open_root(tmp.path()).unwrap(),
             &layout,
+            &dev_declarations("core", &[("helper", None)]),
         )
         .expect_err("a non-UTF-8 path cannot be staged");
         let message = config_invalid_message(err);
@@ -1777,6 +1973,7 @@ mod tests {
             &manifest,
             &ManagedDir::open_root(&build_dir).unwrap(),
             &layout,
+            &dev_declarations("core", &[("helper", None)]),
         )
         .expect("synthesis succeeds");
         assert!(out.root_manifest.starts_with(&build_dir));
@@ -1811,6 +2008,7 @@ mod tests {
             &manifest,
             &ManagedDir::open_root(tmp.path()).unwrap(),
             &layout,
+            &dev_declarations("core", &[("helper", None)]),
         )
         .expect_err("a directory named Cargo.lock is not a lockfile");
         let rendered = err.to_string();
@@ -1861,9 +2059,9 @@ edition = "2021"
 
         let collector = read_toml(&out.collector_manifest);
         let helper = dep_table(&collector, "dependencies", "helper");
-        assert_eq!(
+        assert_staged_dir(
             helper.get("path").and_then(toml::Value::as_str),
-            Some("../staged-path-deps/helper")
+            "../staged-path-deps/helper-",
         );
         assert_eq!(
             helper
@@ -1940,6 +2138,14 @@ target_only = "1"
                 &manifest,
                 &ManagedDir::open_root(tmp.path()).unwrap(),
                 &standalone,
+                &dev_declarations(
+                    "core",
+                    &[
+                        ("present", None),
+                        ("optional_dep", None),
+                        ("target_only", Some("cfg(unix)")),
+                    ],
+                ),
             )
         };
 
@@ -2175,7 +2381,13 @@ helper = "1"
         write(&tmp.path().join("implicit/src/lib.rs"), "");
         write(&tmp.path().join("implicit/build.rs"), "");
         let err = synthesize("core", &suite(&["helper"]), &implicit, tmp.path()).unwrap_err();
-        assert!(config_invalid_message(err).contains("build.rs"));
+        let message = config_invalid_message(err);
+        assert!(message.contains("build.rs"), "{message}");
+        assert!(message.contains("\nWhy this matters: "), "{message}");
+        assert!(
+            message.contains("\nFix: remove build_targets from the suite"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -2442,9 +2654,9 @@ core = { path = "../core" }
             .and_then(|v| v.get("helper"))
             .and_then(toml::Value::as_table)
             .expect("workspace dependency helper");
-        assert_eq!(
+        assert_staged_dir(
             ws_helper.get("path").and_then(toml::Value::as_str),
-            Some("staged-path-deps/helper")
+            "staged-path-deps/helper-",
         );
         assert_eq!(
             root.get("workspace")
@@ -2693,5 +2905,249 @@ alias = { package = "pkg-a", path = "pkg-a" }
             message.contains("needs at least one), or drop build_targets from the suite"),
             "{message}"
         );
+    }
+
+    /// The packages of a staged workspace's `staged-path-deps/`, by name.
+    fn staged_dirs(out: &Synthesis) -> Vec<String> {
+        let dir = out.root_manifest.parent().unwrap().join("staged-path-deps");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// A package `name` at `dir` (relative to `root`) with an empty library.
+    fn package_at(root: &Path, dir: &str, name: &str, extra: &str) {
+        write(
+            &root.join(dir).join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}"
+            ),
+        );
+        write(&root.join(dir).join("src/lib.rs"), "");
+    }
+
+    /// An entry naming a package renamed under two keys collects both: its
+    /// `@<version>` chooses between them once Cargo has resolved their
+    /// versions (it used to collect the first alias only, so `leaf@2`
+    /// failed against the version-1 alias).
+    #[test]
+    fn every_alias_an_entry_names_is_collected() {
+        let tmp = TempDir::new().unwrap();
+        package_at(
+            tmp.path(),
+            ".",
+            "core",
+            "\n[dev-dependencies]\nleaf_one = { package = \"leaf\", version = \"1\" }\n\
+             leaf_two = { package = \"leaf\", version = \"2\" }\nother = \"1\"\n",
+        );
+        let out = synthesize(
+            "core",
+            &suite(&["leaf@2"]),
+            &tmp.path().join("Cargo.toml"),
+            tmp.path(),
+        )
+        .unwrap();
+        let collector = read_toml(&out.collector_manifest);
+        let deps = table(&collector, "dependencies");
+        assert_eq!(
+            deps.keys().cloned().collect::<Vec<_>>(),
+            ["leaf_one", "leaf_two"]
+        );
+    }
+
+    /// A `{ workspace = true }` dev-dependency that the workspace renames
+    /// (`alias = { package = "realpkg" }` under `[workspace.dependencies]`)
+    /// is found by its package name: Cargo reports the inherited rename.
+    #[test]
+    fn an_inherited_renamed_dev_dependency_is_found_by_its_package() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\"]\n\n[workspace.dependencies]\n\
+             alias = { package = \"realpkg\", path = \"realpkg\" }\n",
+        );
+        package_at(
+            tmp.path(),
+            "core",
+            "core",
+            "\n[dev-dependencies]\nalias = { workspace = true }\n",
+        );
+        package_at(tmp.path(), "realpkg", "realpkg", "");
+        let out = synthesize(
+            "core",
+            &suite(&["realpkg"]),
+            &tmp.path().join("core/Cargo.toml"),
+            tmp.path(),
+        )
+        .unwrap();
+        let collector = read_toml(&out.collector_manifest);
+        let alias = dep_table(&collector, "dependencies", "alias");
+        assert_eq!(
+            alias.get("workspace").and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(staged_dirs(&out).len(), 1, "{:?}", staged_dirs(&out));
+    }
+
+    /// One inherited path dependency referred to from both the dylib's
+    /// `[dependencies]` and a collected dev-dependency is staged once:
+    /// each `[workspace.dependencies]` entry is rewritten from the original
+    /// (rewriting the rewritten entry staged the staged copy again).
+    #[test]
+    fn a_repeated_inherited_reference_is_staged_once() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nhelper = { workspace = true }\n\n\
+             [dev-dependencies]\nhelper = { workspace = true }\n\n\
+             [workspace]\n\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n",
+        );
+        write(&tmp.path().join("src/lib.rs"), "");
+        package_at(tmp.path(), "helper", "helper", "");
+        let out = synthesize(
+            "core",
+            &suite(&["helper"]),
+            &tmp.path().join("Cargo.toml"),
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(staged_dirs(&out).len(), 1, "{:?}", staged_dirs(&out));
+        let root = read_toml(&out.root_manifest);
+        let helper = root["workspace"]["dependencies"]["helper"]["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_staged_dir(Some(&helper), "staged-path-deps/helper-");
+    }
+
+    /// A staged package builds no tests: its platform-specific
+    /// dev-dependencies go with its top-level ones.
+    #[test]
+    fn platform_specific_dev_dependencies_are_not_staged() {
+        let tmp = TempDir::new().unwrap();
+        package_at(
+            tmp.path(),
+            ".",
+            "core",
+            "\n[dependencies]\nleaf = { path = \"leaf\" }\n\n[dev-dependencies]\nhelper = \"1\"\n\n\
+             [target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n\
+             [target.'cfg(unix)'.dev-dependencies]\nunix-helper = \"1\"\n\n\
+             [target.'cfg(windows)'.dev-dependencies]\nwin-helper = \"1\"\n",
+        );
+        package_at(tmp.path(), "leaf", "leaf", "");
+        let out = synthesize(
+            "core",
+            &suite(&["helper"]),
+            &tmp.path().join("Cargo.toml"),
+            tmp.path(),
+        )
+        .unwrap();
+        let dylib = read_toml(&out.staged_dylib_manifest);
+        let targets = table(&dylib, "target");
+        assert!(
+            targets.contains_key("cfg(unix)") && !targets.contains_key("cfg(windows)"),
+            "{targets:#?}"
+        );
+        let unix = targets["cfg(unix)"].as_table().unwrap();
+        assert!(unix.contains_key("dependencies") && !unix.contains_key("dev-dependencies"));
+    }
+
+    /// A path dependency that is another package named like `dylib_crate`
+    /// is not taken for the dylib (it was, by name, and the build used the
+    /// staged dylib in its place): it cannot be staged beside it.
+    #[test]
+    fn a_package_named_like_the_dylib_is_not_taken_for_it() {
+        let tmp = TempDir::new().unwrap();
+        package_at(
+            tmp.path(),
+            ".",
+            "core",
+            "\n[dev-dependencies]\nnamesake = { path = \"other\", package = \"core\" }\n",
+        );
+        package_at(tmp.path(), "other", "core", "");
+        let message = config_invalid_message(
+            synthesize(
+                "core",
+                &suite(&["namesake"]),
+                &tmp.path().join("Cargo.toml"),
+                tmp.path(),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("is a package named `core` — dylib_crate's name — but not the dylib"),
+            "{message}"
+        );
+        assert!(
+            message.contains("\nFix: rename one of the two packages"),
+            "{message}"
+        );
+    }
+
+    /// Staged directory names carry the package's source: two packages
+    /// whose names differ only in letter case get directories that differ
+    /// in more than case, so a case-insensitive filesystem keeps them apart.
+    #[test]
+    fn staged_directories_of_packages_differing_in_case_stay_apart() {
+        let tmp = TempDir::new().unwrap();
+        package_at(
+            tmp.path(),
+            ".",
+            "core",
+            "\n[dependencies]\nupper = { path = \"upper\", package = \"Leaf\" }\n\
+             lower = { path = \"lower\", package = \"leaf\" }\n\n\
+             [dev-dependencies]\nhelper = \"1\"\n",
+        );
+        package_at(tmp.path(), "upper", "Leaf", "");
+        package_at(tmp.path(), "lower", "leaf", "");
+        let out = synthesize(
+            "core",
+            &suite(&["helper"]),
+            &tmp.path().join("Cargo.toml"),
+            tmp.path(),
+        )
+        .unwrap();
+        let dirs = staged_dirs(&out);
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert_ne!(dirs[0].to_ascii_lowercase(), dirs[1].to_ascii_lowercase());
+    }
+
+    /// A package named like lihaaf's dev-dependency collector would make the
+    /// staged workspace hold two packages of one name.
+    #[test]
+    fn a_member_named_like_the_collector_is_config_invalid() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"collector\"]\n",
+        );
+        package_at(
+            tmp.path(),
+            "core",
+            "core",
+            "\n[dev-dependencies]\nhelper = \"1\"\n",
+        );
+        package_at(tmp.path(), "collector", super::COLLECTOR_PACKAGE, "");
+        let message = config_invalid_message(
+            synthesize(
+                "core",
+                &suite(&["helper"]),
+                &tmp.path().join("core/Cargo.toml"),
+                tmp.path(),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("the name of the package lihaaf writes to collect"),
+            "{message}"
+        );
+        assert!(message.contains("\nFix: rename the package."), "{message}");
     }
 }
