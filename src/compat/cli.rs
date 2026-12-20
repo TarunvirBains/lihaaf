@@ -166,7 +166,7 @@ impl CompatArgs {
         )?;
         let compat_cargo_test_argv = match cli.compat_cargo_test_argv.as_deref() {
             Some(json) => parse_argv_json(json)?,
-            None => default_cargo_test_argv(crate::toolchain::programs_from_env().1),
+            None => default_cargo_test_argv(crate::toolchain::programs_from_env()?.1),
         };
         // --compat-manifest is optional; absolutize it too so callers in
         // overlay.rs never receive a relative manifest path.

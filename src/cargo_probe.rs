@@ -165,11 +165,12 @@ struct Attempt {
     stderr: String,
 }
 
-/// Build the probe package in `<lihaaf_dir>/cargo-probe/`, from `cwd`, and
-/// read what its build script reported. `lihaaf_dir` is the target
-/// directory's `lihaaf/` directory; the probe directory, its files, and
-/// its `target/` directory are opened through it without following a
-/// symbolic link, so a link planted there cannot redirect the writes.
+/// Build the probe package in `<lihaaf_dir>/cargo-probe/`, from the
+/// session's directory ([`Toolchain::cwd`]), and read what its build
+/// script reported. `lihaaf_dir` is the target directory's `lihaaf/`
+/// directory; the probe directory, its files, and its `target/` directory
+/// are opened through it without following a symbolic link, so a link
+/// planted there cannot redirect the writes.
 ///
 /// The probe is built for the host target with lihaaf's build directory
 /// layout, so Cargo resolves the flags exactly as for a suite build. A
@@ -186,11 +187,7 @@ struct Attempt {
 /// both builds' stderr when neither reports (Cargo could not run the build
 /// script); [`Error::SubprocessSpawn`] when Cargo cannot be run;
 /// [`Error::Io`] when the probe cannot be written.
-pub(crate) fn probe(
-    toolchain: &Toolchain,
-    lihaaf_dir: &ManagedDir,
-    cwd: &Path,
-) -> Result<CargoProbe, Error> {
+pub(crate) fn probe(toolchain: &Toolchain, lihaaf_dir: &ManagedDir) -> Result<CargoProbe, Error> {
     let probe_name = OsStr::new("cargo-probe");
     let probe = lihaaf_dir.ensure_dir(probe_name).map_err(|e| {
         Error::io(
@@ -233,13 +230,7 @@ pub(crate) fn probe(
     let probe_dir = probe.path();
     // Deliberately not `toolchain.cargo_command()`: without lihaaf's
     // `RUSTC`, Cargo resolves its compiler as a plain `cargo` command would.
-    let own = run_probe(
-        toolchain,
-        Command::new(&toolchain.cargo),
-        &Path::new(&toolchain.cargo).display().to_string(),
-        probe_dir,
-        cwd,
-    )?;
+    let own = run_probe(toolchain, toolchain.plain_cargo_command(), probe_dir)?;
     if let Some(report) = own.report {
         return Ok(CargoProbe {
             rustflags: report.rustflags,
@@ -248,13 +239,7 @@ pub(crate) fn probe(
                 .map_or(CargoCompiler::Unnamed, CargoCompiler::Named),
         });
     }
-    let retry = run_probe(
-        toolchain,
-        toolchain.cargo_command(),
-        &toolchain.cargo_invocation_prefix(),
-        probe_dir,
-        cwd,
-    )?;
+    let retry = run_probe(toolchain, toolchain.cargo_command(), probe_dir)?;
     match retry.report {
         Some(report) => Ok(CargoProbe {
             rustflags: report.rustflags,
@@ -272,38 +257,30 @@ pub(crate) fn probe(
     }
 }
 
-/// Build the probe once with `cmd` (Cargo, with or without lihaaf's
-/// `RUSTC`), shown as `program` in the invocation line.
-fn run_probe(
-    toolchain: &Toolchain,
-    mut cmd: Command,
-    program: &str,
-    probe_dir: &Path,
-    cwd: &Path,
-) -> Result<Attempt, Error> {
+/// Build the probe once with `cmd` (Cargo in the session's directory,
+/// with or without lihaaf's `RUSTC`).
+fn run_probe(toolchain: &Toolchain, mut cmd: Command, probe_dir: &Path) -> Result<Attempt, Error> {
     let manifest = probe_dir.join("Cargo.toml");
     let target_dir = probe_dir.join("target");
     let layout = BuildLayout::new(&target_dir, &toolchain.host);
-    cmd.current_dir(cwd)
-        .arg("build")
+    cmd.arg("build")
         .arg("--manifest-path")
         .arg(&manifest)
         .arg("--target-dir")
         .arg(&target_dir)
         .arg("--message-format=json");
-    let (build_dir_env, target_arg) = dylib::apply_layout(&mut cmd, &layout);
+    dylib::apply_layout(&mut cmd, &layout);
+    let invocation = format!(
+        "{} (lihaaf's probe of the compiler flags and compiler Cargo resolves)",
+        crate::command_line::render(&cmd)
+    );
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
         program: Path::new(&toolchain.cargo).display().to_string(),
         source: e,
     })?;
     Ok(Attempt {
         report: parse_probe_messages(&String::from_utf8_lossy(&output.stdout)),
-        invocation: format!(
-            "{build_dir_env} {program} build --manifest-path {manifest:?} --target-dir \
-             {target_dir:?} --message-format=json {target_arg} (lihaaf's probe of the compiler \
-             flags and compiler Cargo resolves, run from {})",
-            cwd.display()
-        ),
+        invocation,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
@@ -399,35 +376,13 @@ impl SuiteRustflags {
         }
     }
 
-    /// Set the flags on `cmd` (a suite build) and return the
-    /// `CARGO_ENCODED_RUSTFLAGS=$'...'` fragment for the copy-pasteable
-    /// invocation line (see [`ansi_c_quoted`]).
-    pub(crate) fn apply(&self, cmd: &mut Command) -> String {
+    /// Set the flags on `cmd` (a suite build). A rendering of `cmd` (see
+    /// [`crate::command_line::render`]) shows them as
+    /// `CARGO_ENCODED_RUSTFLAGS=$'...'`, with the `\x1f` separators escaped.
+    pub(crate) fn apply(&self, cmd: &mut Command) {
         cmd.env("CARGO_ENCODED_RUSTFLAGS", &self.encoded);
         cmd.env_remove("RUSTFLAGS");
-        format!("CARGO_ENCODED_RUSTFLAGS={}", ansi_c_quoted(&self.encoded))
     }
-}
-
-/// `value` as a shell ANSI-C quoted string (`$'...'`, understood by bash,
-/// zsh, and ksh), so an invocation line that sets
-/// `CARGO_ENCODED_RUSTFLAGS` can be pasted as is: its `\x1f` separators —
-/// and any other control character — become `\xHH` escapes, a backslash
-/// becomes `\\`, and a single quote becomes `\'`. Everything else stays
-/// as written.
-fn ansi_c_quoted(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 3);
-    quoted.push_str("$'");
-    for c in value.chars() {
-        match c {
-            '\\' => quoted.push_str("\\\\"),
-            '\'' => quoted.push_str("\\'"),
-            c if c.is_ascii_control() => quoted.push_str(&format!("\\x{:02x}", u32::from(c))),
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 /// The warning a session prints when the compiler Cargo resolves on its
@@ -452,7 +407,7 @@ fn compiler_mismatch_warning(toolchain: &Toolchain, cargo_rustc: &OsStr) -> Opti
         Ok(identity) => identity.release_line,
         Err(error) => format!("not identifiable: {error}"),
     };
-    let cargo_identity = toolchain::identify(cargo_rustc);
+    let cargo_identity = toolchain::identify(cargo_rustc, &toolchain.cwd);
     if cargo_identity
         .as_ref()
         .is_ok_and(|identity| identity.same_compiler(&lihaaf))
@@ -532,7 +487,7 @@ mod tests {
     fn suite_builds_get_the_resolved_flags_and_prefer_dynamic_only() {
         let mut cmd = Command::new("cargo");
         cmd.env("RUSTFLAGS", "--cfg from_the_caller");
-        let fragment = SuiteRustflags::new("--cfg\x1fx").apply(&mut cmd);
+        SuiteRustflags::new("--cfg\x1fx").apply(&mut cmd);
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.contains(&(
@@ -545,9 +500,11 @@ mod tests {
             envs.contains(&(OsStr::new("RUSTFLAGS"), None)),
             "RUSTFLAGS is removed: {envs:?}"
         );
-        assert_eq!(
-            fragment,
-            "CARGO_ENCODED_RUSTFLAGS=$'--cfg\\x1fx\\x1f-C\\x1fprefer-dynamic'"
+        assert!(
+            crate::command_line::render(&cmd)
+                .contains("CARGO_ENCODED_RUSTFLAGS=$'--cfg\\x1fx\\x1f-C\\x1fprefer-dynamic'"),
+            "{}",
+            crate::command_line::render(&cmd)
         );
         assert_eq!(
             SuiteRustflags::new("").encoded,
@@ -555,35 +512,29 @@ mod tests {
         );
     }
 
-    /// The invocation line's flags fragment quotes every byte a shell would
-    /// otherwise misread, and pasting it sets exactly the flags the build
-    /// got.
-    #[test]
-    fn the_rustflags_fragment_is_ansi_c_quoted() {
-        assert_eq!(
-            ansi_c_quoted("--cfg\x1fab\x1f-L\x1fC:\\dir\x1f--cfg\x1fit's\x1fé\ttab"),
-            "$'--cfg\\x1fab\\x1f-L\\x1fC:\\\\dir\\x1f--cfg\\x1fit\\'s\\x1fé\\x09tab'"
-        );
-        assert_eq!(ansi_c_quoted(""), "$''");
-    }
-
-    /// Pasting the fragment into bash sets `CARGO_ENCODED_RUSTFLAGS` to the
-    /// value the build got, byte for byte.
+    /// Pasting a suite build's rendered invocation into bash sets
+    /// `CARGO_ENCODED_RUSTFLAGS` to the value the build got, byte for byte,
+    /// and removes `RUSTFLAGS`.
     #[cfg(unix)]
     #[test]
-    fn the_rustflags_fragment_pastes_into_bash() {
+    fn the_rendered_rustflags_paste_into_bash() {
         let flags = SuiteRustflags::new("--cfg\x1fab\x1f-L\x1fC:\\dir\x1f--cfg\x1fit's\x1fé\ttab");
-        let fragment = flags.apply(&mut Command::new("cargo"));
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg("printf '%s|%s' \"$CARGO_ENCODED_RUSTFLAGS\" \"${RUSTFLAGS-unset}\"");
+        flags.apply(&mut cmd);
         let output = Command::new("bash")
             .arg("-c")
-            .arg(format!(
-                "{fragment}; printf '%s' \"$CARGO_ENCODED_RUSTFLAGS\""
-            ))
+            .arg(crate::command_line::render(&cmd))
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("RUSTFLAGS", "--cfg from_the_caller")
             .output()
             .expect("bash runs");
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), flags.encoded);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}|unset", flags.encoded)
+        );
     }
 
     /// The probe reports the flags Cargo resolves from every configuration
@@ -633,7 +584,9 @@ mod tests {
             let cwd = tmp.path().join(format!("cwd-{index}"));
             std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
             std::fs::write(cwd.join(".cargo/config.toml"), config).unwrap();
-            let report = probe(&toolchain, &lihaaf_dir, &cwd).unwrap();
+            let mut toolchain = toolchain.clone();
+            toolchain.cwd = cwd;
+            let report = probe(&toolchain, &lihaaf_dir).unwrap();
             assert_eq!(report.rustflags, *expected, "{config}");
             assert!(
                 matches!(report.compiler, CargoCompiler::Named(_)),

@@ -343,9 +343,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // What Cargo resolves here — the target compiler flags from every
     // source, and its compiler — before any suite builds: every build then
     // passes exactly those flags plus `-C prefer-dynamic`.
-    let cwd =
-        std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
-    let probe = cargo_probe::probe(&toolchain, &lihaaf_dir, &cwd)?;
+    let probe = cargo_probe::probe(&toolchain, &lihaaf_dir)?;
     if let Some(warning) = probe.compiler.warning(&toolchain) {
         eprintln!("lihaaf: warning: {warning}");
     }

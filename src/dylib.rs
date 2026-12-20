@@ -2590,15 +2590,10 @@ pub(crate) fn rustflags_warning(
 }
 
 /// Point `cmd` (a Cargo build command) at `layout`: the host triple as
-/// `--target` and the pinned build directory. Returns the matching
-/// fragments for the copy-pasteable invocation line.
-pub(crate) fn apply_layout(cmd: &mut Command, layout: &BuildLayout) -> (String, String) {
+/// `--target` and the pinned build directory.
+pub(crate) fn apply_layout(cmd: &mut Command, layout: &BuildLayout) {
     cmd.arg("--target").arg(layout.triple());
     cmd.env("CARGO_BUILD_BUILD_DIR", layout.build_dir());
-    (
-        format!("CARGO_BUILD_BUILD_DIR={:?}", layout.build_dir()),
-        format!("--target {}", layout.triple()),
-    )
 }
 
 /// Build the consumer crate as a release-mode dylib.
@@ -2637,7 +2632,7 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         .arg(params.manifest_path)
         .arg("--target-dir")
         .arg(params.target_dir);
-    let (build_dir_env, target_arg) = apply_layout(&mut cmd, &layout);
+    apply_layout(&mut cmd, &layout);
 
     for feature in params.features {
         cmd.arg("--features").arg(feature.as_str());
@@ -2647,33 +2642,11 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
     // standard library of the fixtures that link it. The flags are part of cargo's
     // fingerprint hash; a dedicated target dir avoids thrashing the
     // adopter's normal `cargo build` cache.
-    let rustflags_env = params.rustflags.apply(&mut cmd);
+    params.rustflags.apply(&mut cmd);
 
-    // Format the invocation for diagnostics. The Command's
-    // shape (program + args + env) is mirrored so the adopter
-    // can paste it into a shell verbatim.
-    let invocation = format!(
-        "{rustflags_env} {build_dir_env} {} rustc -p {} --lib --release --crate-type=dylib \
-         --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
-         {target_arg}{}",
-        params.toolchain.cargo_invocation_prefix(),
-        params.crate_name,
-        params.manifest_path,
-        params.target_dir,
-        if params.features.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " --features {}",
-                params
-                    .features
-                    .iter()
-                    .map(crate::config::Feature::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    );
+    // The invocation for diagnostics, rendered from the command itself so
+    // the adopter can paste it into a shell.
+    let invocation = crate::command_line::render(&cmd);
 
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
         program: Path::new(&params.toolchain.cargo).display().to_string(),
@@ -4356,7 +4329,7 @@ mod tests {
         );
         assert_eq!(layout.triple(), TRIPLE);
         let mut cmd = Command::new("cargo");
-        let (env_fragment, target_fragment) = apply_layout(&mut cmd, &layout);
+        apply_layout(&mut cmd, &layout);
         let args: Vec<_> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -4368,11 +4341,10 @@ mod tests {
             .flatten()
             .expect("CARGO_BUILD_BUILD_DIR is set");
         assert_eq!(Path::new(build_dir), layout.build_dir());
-        assert!(
-            env_fragment.starts_with("CARGO_BUILD_BUILD_DIR="),
-            "{env_fragment}"
+        assert_eq!(
+            crate::command_line::render(&cmd),
+            format!("CARGO_BUILD_BUILD_DIR=/p/target/lihaaf-build/build cargo --target {TRIPLE}")
         );
-        assert_eq!(target_fragment, format!("--target {TRIPLE}"));
     }
 
     /// A small graph for the dependency-directory tests: a target-side

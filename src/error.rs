@@ -772,6 +772,53 @@ impl Error {
     }
 }
 
+/// A `CONFIG_INVALID` message in the one shape every configuration error
+/// takes: what is wrong, a `Why this matters:` line, and a `Fix:` line.
+///
+/// The constructor takes all three parts, so no message built through it
+/// can lack the reason or the fix. A fix that names a selector, a key, or a
+/// feature is computed from the same model that rejected the entry, and is
+/// checked to resolve before it is offered (see
+/// `crate::dylib::DependencyArtifacts::fixture_dependencies`).
+#[derive(Debug, Clone)]
+pub(crate) struct ConfigDiagnostic {
+    problem: String,
+    why: String,
+    fix: String,
+}
+
+impl ConfigDiagnostic {
+    /// A message saying `problem`, why it matters (`why`), and what to do
+    /// (`fix`). `fix` is rendered after `Fix: `, so it starts in lowercase
+    /// unless it starts with a name.
+    pub(crate) fn new(
+        problem: impl Into<String>,
+        why: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self {
+            problem: problem.into(),
+            why: why.into(),
+            fix: fix.into(),
+        }
+    }
+
+    /// The rendered message.
+    pub(crate) fn message(&self) -> String {
+        format!(
+            "{}\nWhy this matters: {}\nFix: {}",
+            self.problem, self.why, self.fix
+        )
+    }
+
+    /// The message as an [`Outcome::ConfigInvalid`] error.
+    pub(crate) fn into_error(self) -> Error {
+        Error::Session(Outcome::ConfigInvalid {
+            message: self.message(),
+        })
+    }
+}
+
 /// `Result` alias used throughout the crate.
 #[allow(dead_code)] // exported convenience alias; callers spell `Result<_, Error>` directly.
 pub type Result<T> = std::result::Result<T, Error>;

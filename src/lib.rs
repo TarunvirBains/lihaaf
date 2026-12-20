@@ -59,7 +59,8 @@
 //! | [`cli`] | `clap` argument parsing, flag-to-action mapping. |
 //! | [`config`] | Parse + validate `[package.metadata.lihaaf]`. |
 //! | `declarations` | `cargo metadata --no-deps` dependency declarations: exact resolution of declared entries, and resolution diagnostics. (pub(crate)) |
-//! | `toolchain` | Capture `rustc --version --verbose` for drift checks. (pub(crate)) |
+//! | `toolchain` | Capture `rustc --version --verbose` for drift checks, and the one directory every Cargo and compiler run starts in. (pub(crate)) |
+//! | `command_line` | Shell renderings of the Cargo and rustc commands lihaaf runs, for messages and `--verbose`. (pub(crate)) |
 //! | `dylib` | `cargo rustc --crate-type=dylib` invocation, copy mechanic. (pub(crate)) |
 //! | `suite_workspace` | Opted-in staged Cargo workspace that builds fixture `dev_deps` beside the dylib. (pub(crate)) |
 //! | `manifest` | `target/lihaaf/manifest.json` schema + atomic write. (pub(crate)) |
@@ -87,6 +88,7 @@
 
 pub(crate) mod cargo_probe;
 pub mod cli;
+pub(crate) mod command_line;
 pub(crate) mod compat;
 pub mod config;
 pub(crate) mod declarations;

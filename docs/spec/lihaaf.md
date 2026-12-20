@@ -812,7 +812,17 @@ The suite build must satisfy these behavioral requirements:
   `RUSTC_WORKSPACE_WRAPPER` to the suite build as usual, but lihaaf's
   own compiler runs never go through a wrapper: a caching wrapper gains
   nothing on one-off fixture compiles, and a wrapper that changed the
-  compiler's output would change snapshots.
+  compiler's output would change snapshots. Cargo ignores a `RUSTC` that
+  is not valid Unicode and reads `CARGO_BUILD_RUSTC` only as Unicode, so
+  such a value is `CONFIG_INVALID` rather than a build on one compiler and
+  fixtures on another. The sysroot `rustc --print sysroot` reports is
+  read byte for byte.
+- Every Cargo and compiler run of a session starts in one directory: the
+  one lihaaf was started in. Cargo finds its configuration files from the
+  directory it starts in (the flags it resolves, its target directory),
+  and a rustup proxy the toolchain it runs (`rust-toolchain.toml`), so
+  toolchain capture, the probe described next, `cargo metadata`, the
+  suite builds, the drift checks, and every fixture's rustc all run there.
 - `-C prefer-dynamic` joins the flags Cargo resolves for the target,
   from whichever single source Cargo reads them: `CARGO_ENCODED_RUSTFLAGS`
   (flags separated by `\x1f`) whenever it is set, then `RUSTFLAGS`, then
@@ -2414,7 +2424,14 @@ cannot otherwise see) print.
 #### `--verbose`, `-v`
 
 Print each fixture's rustc command before running it, plus captured
-stderr regardless of normalization outcome.
+stderr regardless of normalization outcome. The command is one line for
+a POSIX shell, rendered from the command lihaaf runs: `cd` to the
+directory it runs in, the environment it sets (`LD_LIBRARY_PATH`,
+`CARGO_MANIFEST_DIR`), the compiler, and every argument, each word quoted
+so that pasting the line reruns that compile while the session's
+directories exist. Words that are not Unicode or hold a control character
+use ANSI-C quoting (`$'...'`), which `bash`, `zsh`, and `ksh` read. The
+`invocation:` lines of Cargo failures are rendered the same way.
 
 #### `--use-symlink`
 

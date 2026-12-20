@@ -2341,25 +2341,21 @@ fixture_dirs = ["staged"]
     assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
 
     let dependency_dir = root.join("target/lihaaf/deps");
-    let invocations: Vec<&str> = stderr
-        .lines()
-        .skip_while(|line| !line.contains("rustc invocation"))
-        .filter(|line| line.contains("\"rustc\""))
-        .collect();
+    let invocations = invocations(&stderr);
     assert_eq!(invocations.len(), 2, "{stderr}");
-    for invocation in invocations {
-        assert!(
-            invocation.contains(&format!("dependency={}", dependency_dir.display())),
-            "{invocation}"
-        );
+    for words in invocations {
+        let searches: Vec<&String> = words
+            .iter()
+            .filter(|word| word.starts_with("-L") && !word.starts_with("-Lnative="))
+            .collect();
         assert_eq!(
-            invocation.matches("dependency=").count(),
-            1,
-            "the dependency directory is the only search path: {invocation}"
+            searches,
+            [&format!("-Ldependency={}", dependency_dir.display())],
+            "the dependency directory is the only Rust search path: {words:?}"
         );
         assert!(
-            !invocation.contains("lihaaf-build"),
-            "no Cargo build directory may reach a fixture: {invocation}"
+            !words.iter().any(|word| word.contains("lihaaf-build")),
+            "no Cargo build directory may reach a fixture: {words:?}"
         );
     }
     let managed = dependency_dir.join(format!("libconsumer.{}", dylib_extension()));
@@ -2393,19 +2389,99 @@ fn host_triple() -> String {
 /// `--verbose` run printed, in order. lihaaf passes each flag with its
 /// value as one argument, `--extern=<name>=<path>`.
 fn externs(stderr: &str) -> Vec<(String, PathBuf)> {
-    const FLAG: &str = "\"--extern=";
     let mut found = Vec::new();
-    for line in stderr.lines().filter(|line| line.contains("\"rustc\"")) {
-        let mut rest = line;
-        while let Some(at) = rest.find(FLAG) {
-            rest = &rest[at + FLAG.len()..];
-            let end = rest.find('"').expect("a quoted --extern value");
-            let (name, path) = rest[..end].split_once('=').expect("name=path");
-            found.push((name.to_string(), PathBuf::from(path)));
-            rest = &rest[end..];
+    for words in invocations(stderr) {
+        for word in words {
+            if let Some(value) = word.strip_prefix("--extern=") {
+                let (name, path) = value.split_once('=').expect("name=path");
+                found.push((name.to_string(), PathBuf::from(path)));
+            }
         }
     }
     found
+}
+
+/// The words of each rustc invocation a `--verbose` run printed: the line
+/// after each `lihaaf: rustc invocation:`, a command for a POSIX shell.
+fn invocations(stderr: &str) -> Vec<Vec<String>> {
+    let mut lines = stderr.lines();
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        if line == "lihaaf: rustc invocation:" {
+            let command = lines.next().expect("the invocation follows its header");
+            found.push(shell_words(command.trim_start()));
+        }
+    }
+    found
+}
+
+/// Split a command line for a POSIX shell into its words, reading the
+/// quoting lihaaf writes: bare words, `'...'` (with `'\''` for a quote),
+/// and `$'...'` with `\\`, `\'`, and `\xHH` escapes.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    let mut in_word = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' => {
+                if in_word {
+                    words.push(String::from_utf8_lossy(&word).into_owned());
+                    word.clear();
+                    in_word = false;
+                }
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                in_word = true;
+                i += 2;
+                while bytes[i] != b'\'' {
+                    if bytes[i] == b'\\' {
+                        match bytes[i + 1] {
+                            b'x' => {
+                                let hex = std::str::from_utf8(&bytes[i + 2..i + 4]).unwrap();
+                                word.push(u8::from_str_radix(hex, 16).unwrap());
+                                i += 4;
+                            }
+                            other => {
+                                word.push(other);
+                                i += 2;
+                            }
+                        }
+                    } else {
+                        word.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            b'\'' => {
+                in_word = true;
+                i += 1;
+                while bytes[i] != b'\'' {
+                    word.push(bytes[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'\\' => {
+                in_word = true;
+                word.push(bytes[i + 1]);
+                i += 2;
+            }
+            other => {
+                in_word = true;
+                word.push(other);
+                i += 1;
+            }
+        }
+    }
+    if in_word {
+        words.push(String::from_utf8_lossy(&word).into_owned());
+    }
+    words
 }
 
 /// The file names in `dir` that start with `prefix`.

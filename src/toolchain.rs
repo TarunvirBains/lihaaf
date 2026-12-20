@@ -46,6 +46,22 @@
 //! and a wrapper that changed the compiler's output would change
 //! snapshots.
 //!
+//! Cargo ignores a `RUSTC` that is not valid Unicode (and cannot read a
+//! `CARGO_BUILD_RUSTC` that is not), so the build would use another
+//! compiler than the fixtures: lihaaf rejects such a value instead.
+//!
+//! ## One directory for every run
+//!
+//! A [`Toolchain`] also records the directory lihaaf runs in
+//! ([`Toolchain::cwd`]). Cargo finds its configuration files from the
+//! directory it starts in — the compiler flags it resolves, its
+//! `build.target-dir` — and a rustup proxy finds the toolchain to run from
+//! it (`rust-toolchain.toml`). Every Cargo and compiler run of a session
+//! is built by [`Toolchain::cargo_command`] or [`rustc_command_in`] and
+//! starts there: toolchain capture, the probe of Cargo's flags,
+//! `cargo metadata`, the suite builds, the drift checks, and every
+//! fixture.
+//!
 //! ## Why parse, not just stash the raw output
 //!
 //! The drift check compares each of the four key scalars
@@ -88,32 +104,45 @@ pub struct Toolchain {
     /// The Cargo program for suite builds and `cargo metadata`: `CARGO`,
     /// else `cargo`. Not part of the drift key.
     pub cargo: OsString,
+    /// The directory every Cargo and compiler run of the session starts in:
+    /// the one lihaaf was started in (see the module docs). Not part of the
+    /// drift key.
+    pub cwd: PathBuf,
 }
 
 impl Toolchain {
-    /// A `cargo` command that builds with this toolchain's compiler: Cargo
-    /// receives it as `RUSTC`, so the suite build and the fixtures use one
-    /// compiler.
+    /// A `cargo` command that builds with this toolchain's compiler: it
+    /// runs in [`Self::cwd`], and Cargo receives the compiler as `RUSTC`,
+    /// so the suite build and the fixtures use one compiler.
     pub(crate) fn cargo_command(&self) -> Command {
-        let mut cmd = Command::new(&self.cargo);
+        let mut cmd = self.plain_cargo_command();
         cmd.env("RUSTC", &self.rustc);
         cmd
     }
 
-    /// `RUSTC=... <cargo>` for copy-pasteable invocation lines.
-    pub(crate) fn cargo_invocation_prefix(&self) -> String {
-        format!(
-            "RUSTC={:?} {}",
-            Path::new(&self.rustc),
-            Path::new(&self.cargo).display()
-        )
+    /// A `cargo` command in [`Self::cwd`] that leaves Cargo to resolve its
+    /// own compiler, as a plain `cargo` command there would (see
+    /// [`crate::cargo_probe`]).
+    pub(crate) fn plain_cargo_command(&self) -> Command {
+        let mut cmd = Command::new(&self.cargo);
+        cmd.current_dir(&self.cwd);
+        cmd
     }
+}
+
+/// A command running the compiler `rustc` in `cwd`: every compiler run of
+/// a session (toolchain capture, the drift checks, each fixture) starts in
+/// the session's directory ([`Toolchain::cwd`]).
+pub(crate) fn rustc_command_in(rustc: &OsStr, cwd: &Path) -> Command {
+    let mut cmd = Command::new(rustc);
+    cmd.current_dir(cwd);
+    cmd
 }
 
 #[cfg(test)]
 impl Toolchain {
     /// A fixed toolchain for unit tests: a 1.95.0 identity run as `rustc`
-    /// and `cargo` from `PATH`.
+    /// and `cargo` from `PATH`, in the test's current directory.
     pub(crate) fn for_tests() -> Self {
         Self {
             release_line: "rustc 1.95.0 (59807616e 2026-04-14)".into(),
@@ -123,13 +152,19 @@ impl Toolchain {
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
             rustc: OsString::from("rustc"),
             cargo: OsString::from("cargo"),
+            cwd: std::env::current_dir().expect("the test's current directory"),
         }
     }
 }
 
 /// The `rustc` and `cargo` programs a session runs, from the environment
 /// (see the module docs): `(rustc, cargo)`.
-pub(crate) fn programs_from_env() -> (OsString, OsString) {
+///
+/// # Errors
+///
+/// [`crate::error::Outcome::ConfigInvalid`] when `RUSTC` or
+/// `CARGO_BUILD_RUSTC` is set to a value that is not valid Unicode.
+pub(crate) fn programs_from_env() -> Result<(OsString, OsString), Error> {
     programs_from_values(
         std::env::var_os("RUSTC").as_deref(),
         std::env::var_os("CARGO_BUILD_RUSTC").as_deref(),
@@ -139,39 +174,71 @@ pub(crate) fn programs_from_env() -> (OsString, OsString) {
 
 /// [`programs_from_env`] for given variable values. An empty value counts
 /// as unset.
+///
+/// Cargo reads `RUSTC` only when it is valid Unicode (it ignores any other
+/// value and falls back to `build.rustc`), and reads `CARGO_BUILD_RUSTC`,
+/// a configuration value, only as Unicode. lihaaf passes its compiler to
+/// Cargo as `RUSTC`, so such a value would leave the suite build on another
+/// compiler than the fixtures; it is an error instead. `CARGO` names the
+/// program lihaaf runs itself and may be any path.
 fn programs_from_values(
     rustc: Option<&OsStr>,
     build_rustc: Option<&OsStr>,
     cargo: Option<&OsStr>,
-) -> (OsString, OsString) {
+) -> Result<(OsString, OsString), Error> {
+    for (variable, value) in [("RUSTC", rustc), ("CARGO_BUILD_RUSTC", build_rustc)] {
+        if let Some(value) = value
+            && value.to_str().is_none()
+        {
+            return Err(crate::error::ConfigDiagnostic::new(
+                format!(
+                    "{variable} is set to `{}`, which is not valid Unicode.",
+                    Path::new(value).display()
+                ),
+                "Cargo ignores a compiler path that is not valid Unicode, so the suite build \
+                 would use another compiler than the fixtures lihaaf compiles.",
+                format!(
+                    "set {variable} to the compiler's path in valid Unicode (move or link the \
+                     toolchain to such a path), or unset it."
+                ),
+            )
+            .into_error());
+        }
+    }
     let set = |value: Option<&OsStr>| value.filter(|v| !v.is_empty()).map(OsStr::to_os_string);
-    (
+    Ok((
         set(rustc)
             .or_else(|| set(build_rustc))
             .unwrap_or_else(|| OsString::from("rustc")),
         set(cargo).unwrap_or_else(|| OsString::from("cargo")),
-    )
+    ))
 }
 
 /// Capture the toolchain the environment selects (see
-/// [`programs_from_env`]).
+/// [`programs_from_env`]), run from the current directory.
 ///
 /// Invokes `rustc --version --verbose` and `rustc --print sysroot`. Both
 /// must succeed; either failure is a [`Error::SubprocessSpawn`] or a
 /// `ConfigInvalid` outcome (the user's environment cannot find rustc).
 pub fn capture() -> Result<Toolchain, Error> {
-    let (rustc, cargo) = programs_from_env();
-    capture_with(rustc, cargo)
+    let (rustc, cargo) = programs_from_env()?;
+    let cwd =
+        std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
+    capture_with(rustc, cargo, cwd)
 }
 
 /// Capture `original`'s compiler again, for the drift checks: the same
-/// program, whatever the environment says now.
+/// program in the same directory, whatever the environment says now.
 ///
 /// # Errors
 ///
 /// As [`capture`].
 pub fn recapture(original: &Toolchain) -> Result<Toolchain, Error> {
-    capture_with(original.rustc.clone(), original.cargo.clone())
+    capture_with(
+        original.rustc.clone(),
+        original.cargo.clone(),
+        original.cwd.clone(),
+    )
 }
 
 /// What `rustc --version --verbose` says about a compiler: the fields
@@ -199,16 +266,17 @@ impl RustcIdentity {
     }
 }
 
-/// Run `rustc --version --verbose` for `rustc` and parse it.
+/// Run `rustc --version --verbose` for `rustc`, in `cwd` (where a rustup
+/// proxy picks the toolchain it runs), and parse it.
 ///
 /// # Errors
 ///
 /// [`Error::SubprocessSpawn`] when it cannot be run, and
 /// [`crate::error::Outcome::ConfigInvalid`] when it fails or its output
 /// lacks `release:` or `host:`.
-pub(crate) fn identify(rustc: &OsStr) -> Result<RustcIdentity, Error> {
+pub(crate) fn identify(rustc: &OsStr, cwd: &Path) -> Result<RustcIdentity, Error> {
     let program = Path::new(rustc).display().to_string();
-    let version_out = Command::new(rustc)
+    let version_out = rustc_command_in(rustc, cwd)
         .args(["--version", "--verbose"])
         .output()
         .map_err(|e| Error::SubprocessSpawn {
@@ -265,18 +333,18 @@ fn parse_version_verbose(text: &str) -> Option<RustcIdentity> {
     (!identity.release.is_empty() && !identity.host.is_empty()).then_some(identity)
 }
 
-/// Capture the identity of the compiler `rustc`, recording `cargo` as
-/// the session's Cargo.
-fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
+/// Capture the identity of the compiler `rustc` run in `cwd`, recording
+/// `cargo` as the session's Cargo.
+fn capture_with(rustc: OsString, cargo: OsString, cwd: PathBuf) -> Result<Toolchain, Error> {
     let program = Path::new(&rustc).display().to_string();
     let RustcIdentity {
         release_line,
         release,
         host,
         commit_hash,
-    } = identify(&rustc)?;
+    } = identify(&rustc, &cwd)?;
 
-    let sysroot_out = Command::new(&rustc)
+    let sysroot_out = rustc_command_in(&rustc, &cwd)
         .args(["--print", "sysroot"])
         .output()
         .map_err(|e| Error::SubprocessSpawn {
@@ -294,11 +362,14 @@ fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
         }));
     }
 
-    let sysroot = PathBuf::from(
-        String::from_utf8_lossy(&sysroot_out.stdout)
-            .trim()
-            .to_string(),
-    );
+    let sysroot = printed_path(&sysroot_out.stdout).ok_or_else(|| {
+        Error::Session(crate::error::Outcome::ConfigInvalid {
+            message: format!(
+                "`{program} --print sysroot` printed no path lihaaf can use: {:?}.",
+                String::from_utf8_lossy(&sysroot_out.stdout)
+            ),
+        })
+    })?;
 
     Ok(Toolchain {
         release_line,
@@ -308,7 +379,30 @@ fn capture_with(rustc: OsString, cargo: OsString) -> Result<Toolchain, Error> {
         sysroot,
         rustc,
         cargo,
+        cwd,
     })
+}
+
+/// The path a program printed as its only line, exactly as printed: on
+/// Unix every byte of it (a sysroot need not be Unicode), elsewhere its
+/// Unicode text. Only the line ending is removed — a path may itself end
+/// in whitespace. `None` for empty output, more than one line, or (off
+/// Unix) output that is not Unicode.
+fn printed_path(stdout: &[u8]) -> Option<PathBuf> {
+    let line = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() || line.contains(&b'\n') {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(OsStr::from_bytes(line)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(line).ok().map(PathBuf::from)
+    }
 }
 
 /// True if `current` matches `original` on every field of the
@@ -415,6 +509,7 @@ LLVM version: 22.1.2";
                 build_rustc.map(OsStr::new),
                 cargo.map(OsStr::new),
             )
+            .unwrap()
         };
         assert_eq!(pick(None, None, None), (os("rustc"), os("cargo")));
         assert_eq!(
@@ -434,10 +529,11 @@ LLVM version: 22.1.2";
     }
 
     #[test]
-    fn cargo_runs_with_the_toolchain_compiler_as_rustc() {
+    fn cargo_and_rustc_run_with_the_toolchain_compiler_in_its_directory() {
         let mut toolchain = Toolchain::for_tests();
         toolchain.rustc = OsString::from("/opt/rust/bin/rustc");
         toolchain.cargo = OsString::from("/opt/rust/bin/cargo");
+        toolchain.cwd = PathBuf::from("/work/consumer");
         let cmd = toolchain.cargo_command();
         assert_eq!(cmd.get_program(), "/opt/rust/bin/cargo");
         assert!(
@@ -445,39 +541,139 @@ LLVM version: 22.1.2";
                 .any(|(k, v)| k == "RUSTC" && v == Some(OsStr::new("/opt/rust/bin/rustc"))),
             "{cmd:?}"
         );
-        assert_eq!(
-            toolchain.cargo_invocation_prefix(),
-            "RUSTC=\"/opt/rust/bin/rustc\" /opt/rust/bin/cargo"
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/work/consumer")));
+        let plain = toolchain.plain_cargo_command();
+        assert_eq!(plain.get_current_dir(), Some(Path::new("/work/consumer")));
+        assert!(
+            plain.get_envs().next().is_none(),
+            "plain Cargo resolves its own compiler: {plain:?}"
         );
+        let rustc = rustc_command_in(&toolchain.rustc, &toolchain.cwd);
+        assert_eq!(rustc.get_program(), "/opt/rust/bin/rustc");
+        assert_eq!(rustc.get_current_dir(), Some(Path::new("/work/consumer")));
     }
 
-    /// The compiler named by `RUSTC` is the one captured and re-captured,
-    /// not `rustc` on `PATH`.
+    /// Cargo ignores a `RUSTC` that is not Unicode, so the build would run
+    /// another compiler than the fixtures; lihaaf refuses the value
+    /// instead of using it.
     #[cfg(unix)]
     #[test]
-    fn capture_runs_the_named_compiler() {
-        use std::os::unix::fs::PermissionsExt;
+    fn compiler_variables_that_are_not_unicode_are_config_invalid() {
+        use std::os::unix::ffi::OsStrExt;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let fake = tmp.path().join("fake-rustc");
+        let bad = OsStr::from_bytes(b"/opt/r\xffst/bin/rustc");
+        for (rustc, build_rustc, variable) in [
+            (Some(bad), None, "RUSTC"),
+            (None, Some(bad), "CARGO_BUILD_RUSTC"),
+        ] {
+            let error = programs_from_values(rustc, build_rustc, None).unwrap_err();
+            let message = match error {
+                Error::Session(crate::error::Outcome::ConfigInvalid { message }) => message,
+                other => panic!("expected CONFIG_INVALID, got {other:?}"),
+            };
+            assert!(
+                message.starts_with(&format!("{variable} is set to")),
+                "{message}"
+            );
+            assert!(message.contains("\nWhy this matters: "), "{message}");
+            assert!(message.contains("\nFix: "), "{message}");
+        }
+        // `CARGO` is a program lihaaf runs itself; any path works.
+        let (_, cargo) = programs_from_values(None, None, Some(bad)).unwrap();
+        assert_eq!(cargo, bad);
+    }
+
+    /// A sysroot is read exactly as printed: bytes that are not Unicode and
+    /// a trailing space survive; only the line ending goes.
+    #[test]
+    fn printed_paths_keep_every_byte_but_the_line_ending() {
+        assert_eq!(
+            printed_path(b"/t/toolchains/stable \n"),
+            Some(PathBuf::from("/t/toolchains/stable "))
+        );
+        assert_eq!(printed_path(b"/t/x\r\n"), Some(PathBuf::from("/t/x")));
+        assert_eq!(printed_path(b"/t/x"), Some(PathBuf::from("/t/x")));
+        assert_eq!(printed_path(b"\n"), None);
+        assert_eq!(printed_path(b"/a\n/b\n"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                printed_path(b"/t/r\xffst\n")
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes(),
+                b"/t/r\xffst"
+            );
+        }
+    }
+
+    /// A fake compiler: reports `rustc 9.9.9 (<directory it ran in>)` and
+    /// the sysroot `sysroot` (printed with `printf '%b'`, so `\NNN` octal
+    /// escapes make any byte).
+    #[cfg(unix)]
+    fn fake_rustc(dir: &Path, sysroot: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("fake-rustc");
         std::fs::write(
             &fake,
-            "#!/bin/sh\n\
-             case \"$1\" in\n\
-               --version) printf 'rustc 9.9.9 (fake 2030-01-01)\\nhost: fake-host\\nrelease: 9.9.9\\n' ;;\n\
-               --print) printf '/fake/sysroot\\n' ;;\n\
-             esac\n",
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   --version) printf 'rustc 9.9.9 (%s)\\nhost: fake-host\\nrelease: 9.9.9\\n' \"$PWD\" ;;\n\
+                   --print) printf '%b\\n' '{sysroot}' ;;\n\
+                 esac\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let captured =
-            capture_with(fake.clone().into_os_string(), OsString::from("cargo")).unwrap();
-        assert_eq!(captured.release_line, "rustc 9.9.9 (fake 2030-01-01)");
+        fake
+    }
+
+    /// The compiler named by `RUSTC` is the one captured and re-captured,
+    /// not `rustc` on `PATH`, and both run in the session's directory,
+    /// where a rustup proxy would pick its toolchain — whichever directory
+    /// the process is in when the drift check runs.
+    #[cfg(unix)]
+    #[test]
+    fn capture_runs_the_named_compiler_in_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = fake_rustc(tmp.path(), "/fake/sysroot");
+        let cwd = tmp.path().join("session dir");
+        std::fs::create_dir(&cwd).unwrap();
+        let captured = capture_with(
+            fake.clone().into_os_string(),
+            OsString::from("cargo"),
+            cwd.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            captured.release_line,
+            format!("rustc 9.9.9 ({})", cwd.display())
+        );
         assert_eq!(captured.host, "fake-host");
         assert_eq!(captured.sysroot, PathBuf::from("/fake/sysroot"));
         assert_eq!(captured.rustc, fake.clone().into_os_string());
+        assert_eq!(captured.cwd, cwd);
         let again = recapture(&captured).unwrap();
         assert!(matches(&captured, &again));
+    }
+
+    /// A sysroot that is not Unicode reaches the toolchain byte for byte
+    /// (it used to be decoded lossily, naming another directory).
+    #[cfg(unix)]
+    #[test]
+    fn a_sysroot_that_is_not_unicode_is_kept_exactly() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = fake_rustc(tmp.path(), "/fake/r\\0377st");
+        let captured = capture_with(
+            fake.into_os_string(),
+            OsString::from("cargo"),
+            tmp.path().to_path_buf(),
+        )
+        .unwrap();
+        assert_eq!(captured.sysroot.as_os_str().as_bytes(), b"/fake/r\xffst");
     }
 
     /// Shared body for the four comparator-test cases. Builds the baseline,

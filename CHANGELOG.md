@@ -116,10 +116,21 @@ existing setup.
   program `CARGO` names (Cargo sets it when it runs `cargo lihaaf`), else
   `cargo` on `PATH`. `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` still
   apply to the dylib build only; fixtures never run through a wrapper.
-  Build-failure and `cargo metadata` invocation lines now start with the
-  `RUSTC=...` and Cargo program they ran, and a suite build's line gives
-  its flags as `CARGO_ENCODED_RUSTFLAGS=$'...'` (ANSI-C quoting, with
-  `\x1f` separators), so it can be pasted into bash, zsh, or ksh as is.
+  Cargo ignores a `RUSTC` that is not valid Unicode, so such a `RUSTC` or
+  `CARGO_BUILD_RUSTC` is now `CONFIG_INVALID` (exit 64) instead of leaving
+  the dylib and the fixtures on different compilers. Every Cargo and
+  compiler run of a session — toolchain capture, the drift checks,
+  `cargo metadata`, the suite builds, and each fixture — starts in the
+  directory lihaaf was started in, where Cargo finds its configuration and
+  a rustup proxy its toolchain. Build-failure and `cargo metadata`
+  invocation lines, and the rustc invocation `--verbose` prints for each
+  fixture, are now rendered from the command that ran, as one line for a
+  POSIX shell: `cd` to its directory, the environment it sets (a suite
+  build's flags as `CARGO_ENCODED_RUSTFLAGS=$'...'`, with `\x1f`
+  separators), the program, and every argument, each quoted. Paste it into
+  bash, zsh, or ksh to rerun the command. `--verbose` used to print Rust's
+  debug form of the command, and the build lines named paths in debug form
+  and joined several `--features` into one.
 - **Configured rustflags reach the dylib build.** lihaaf set `RUSTFLAGS`
   for its builds to add `-C prefer-dynamic`, and Cargo ignores every
   configured `build.rustflags` / `target.<triple>.rustflags` while that
@@ -406,6 +417,15 @@ existing setup.
 
 ### Fixed
 
+- **The sysroot is read exactly.** lihaaf decoded the path `rustc --print
+  sysroot` reports lossily, so a toolchain installed at a path that is not
+  valid Unicode gave fixtures another directory as the standard library's
+  search and loader path. It is now kept byte for byte, and only the line
+  ending is removed (a path may end in a space).
+- **A compiler that disappears mid-session is named as the cause.** When the
+  session's `rustc` could no longer report its version during dispatch, the
+  freshness drift showed an observed toolchain of empty fields; the message
+  now quotes the error (`rustc could not be captured again ...`).
 - **A staged suite accepts a dependency's feature.** A
   `build_targets = ["tests"]` suite qualified every `features` entry with
   the dylib package's name, so `serde/derive` became

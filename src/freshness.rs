@@ -191,10 +191,17 @@ pub enum FreshnessFailure {
     RustcDrift {
         /// Full toolchain captured at session startup.
         original: Box<toolchain::Toolchain>,
-        /// Toolchain observed at this dispatch. When the re-capture
-        /// itself failed (e.g. rustc no longer on PATH), this is a
-        /// placeholder with empty strings + empty PathBuf.
+        /// Toolchain observed at this dispatch.
         observed: Box<toolchain::Toolchain>,
+    },
+    /// Invariant 4, too: the session's compiler could no longer report its
+    /// identity (it is gone, or fails), which the session start never saw
+    /// — a drift as well.
+    RustcUnavailable {
+        /// Full toolchain captured at session startup.
+        original: Box<toolchain::Toolchain>,
+        /// Why the compiler could not be captured again.
+        error: String,
     },
 }
 
@@ -207,7 +214,7 @@ impl FreshnessFailure {
             Self::DylibMissing { .. } | Self::DylibReplaced { .. } => "managed_dylib_path",
             Self::DylibMtimeBackward { .. } => "dylib_mtime",
             Self::DylibShaMismatch { .. } => "dylib_sha256",
-            Self::RustcDrift { .. } => "rustc_release",
+            Self::RustcDrift { .. } | Self::RustcUnavailable { .. } => "rustc_release",
         }
     }
 
@@ -280,6 +287,14 @@ impl FreshnessFailure {
                     obs_sr = observed.sysroot.display(),
                 )
             }
+            Self::RustcUnavailable { original, error } => format!(
+                "rustc could not be captured again (original: {orig_rl}, host: {orig_host}, \
+                 commit-hash: {orig_ch}, sysroot: {orig_sr}): {error}",
+                orig_rl = original.release_line,
+                orig_host = original.host,
+                orig_ch = original.commit_hash,
+                orig_sr = original.sysroot.display(),
+            ),
         }
     }
 }
@@ -378,23 +393,12 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
                 });
             }
         }
-        Err(_) => {
+        Err(error) => {
             // A captured toolchain that can no longer be re-captured is
-            // itself a drift. Surface it as RustcDrift with a
-            // placeholder `observed` so the detail renderer still has
-            // valid fields to compare and the user sees a clear
-            // "rustc disappeared" delta rather than a silent pass.
-            return Err(FreshnessFailure::RustcDrift {
+            // itself a drift; the error says why.
+            return Err(FreshnessFailure::RustcUnavailable {
                 original: Box::new(snapshot.original_toolchain.clone()),
-                observed: Box::new(toolchain::Toolchain {
-                    release_line: String::new(),
-                    release: String::new(),
-                    host: String::new(),
-                    commit_hash: String::new(),
-                    sysroot: PathBuf::new(),
-                    rustc: snapshot.original_toolchain.rustc.clone(),
-                    cargo: snapshot.original_toolchain.cargo.clone(),
-                }),
+                error: error.to_string(),
             });
         }
     }
@@ -429,6 +433,7 @@ mod tests {
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
             rustc: "rustc".into(),
             cargo: "cargo".into(),
+            cwd: PathBuf::from("/"),
         }
     }
 
@@ -621,6 +626,31 @@ mod tests {
         });
     }
 
+    /// A compiler that can no longer report its identity is drift whose
+    /// detail says why, instead of an observed toolchain of empty fields.
+    #[test]
+    fn a_compiler_that_cannot_be_captured_again_says_why() {
+        let tmp = tempdir().unwrap();
+        let mut original = placeholder_toolchain();
+        original.rustc = tmp.path().join("no-such-rustc").into_os_string();
+        let snap = snapshot_with_synthetic_toolchain(tmp.path(), original);
+        let err = check(&snap).unwrap_err();
+        assert!(
+            matches!(err, FreshnessFailure::RustcUnavailable { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.invariant_label(), "rustc_release");
+        let detail = err.detail();
+        assert!(
+            detail.starts_with("rustc could not be captured again (original: rustc 1.95.0"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("failed to spawn") && detail.contains("no-such-rustc"),
+            "the error is kept: {detail}"
+        );
+    }
+
     /// `detail()` rendering is byte-deterministic across the new
     /// `RustcDrift` shape. Two calls produce identical strings and the
     /// changed-fields list lands in canonical (release_line, host,
@@ -635,6 +665,7 @@ mod tests {
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
             rustc: "rustc".into(),
             cargo: "cargo".into(),
+            cwd: PathBuf::from("/"),
         };
         let observed = toolchain::Toolchain {
             release_line: "rustc 1.96.0 (def 2026-07-01)".into(),
@@ -644,6 +675,7 @@ mod tests {
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
             rustc: "rustc".into(),
             cargo: "cargo".into(),
+            cwd: PathBuf::from("/"),
         };
         let f = FreshnessFailure::RustcDrift {
             original: Box::new(original),

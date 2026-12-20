@@ -121,6 +121,9 @@ pub struct WorkerContext {
     /// the same one Cargo built the dylib with (see
     /// [`crate::toolchain`]).
     pub rustc: std::ffi::OsString,
+    /// The directory every fixture's rustc runs in: the session's (see
+    /// [`crate::toolchain::Toolchain::cwd`]).
+    pub cwd: PathBuf,
     /// How long to wait for the end of rustc's stderr once it exited
     /// (see [`MonitorKind::CaptureFailed`]).
     pub stderr_grace: Duration,
@@ -232,6 +235,7 @@ impl WorkerContext {
             norm_ctx,
             sysroot_lib_dir: toolchain.sysroot.join("lib"),
             rustc: toolchain.rustc.clone(),
+            cwd: toolchain.cwd.clone(),
             stderr_grace: STDERR_GRACE,
             freshness_snapshot,
         }
@@ -1512,7 +1516,7 @@ fn source_argument(path: &Path) -> PathBuf {
 /// [`attached`]), and every path reaches rustc as the operating system
 /// spells it, never through a lossy display.
 fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Command {
-    let mut cmd = Command::new(&ctx.rustc);
+    let mut cmd = crate::toolchain::rustc_command_in(&ctx.rustc, &ctx.cwd);
     cmd.arg(attached("--edition=", &ctx.edition))
         .arg("--crate-type=bin")
         .arg("--error-format=json")
@@ -1541,7 +1545,12 @@ fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Com
 fn spawn_and_monitor(fx: &Fixture, ctx: &WorkerContext, attempt: &ManagedDir) -> MonitorKind {
     let mut cmd = fixture_command(fx, ctx, attempt.path());
     if ctx.verbose {
-        eprintln!("lihaaf: rustc invocation:\n  {cmd:?}");
+        // The command that runs, in shell form: pasting it reruns the
+        // fixture's rustc (while the session's directories exist).
+        eprintln!(
+            "lihaaf: rustc invocation:\n  {}",
+            crate::command_line::render(&cmd)
+        );
     }
 
     let mut process = match CompilerProcess::spawn(&mut cmd) {
@@ -2350,6 +2359,7 @@ mod tests {
             },
             sysroot_lib_dir: PathBuf::from("/r/lib"),
             rustc: "rustc".into(),
+            cwd: std::env::temp_dir(),
             stderr_grace: STDERR_GRACE,
             freshness_snapshot: FreshnessSnapshot {
                 managed_dylib_path: PathBuf::from("/p/target/lihaaf/lib.so"),
@@ -2363,6 +2373,7 @@ mod tests {
                     sysroot: PathBuf::from("/r"),
                     rustc: "rustc".into(),
                     cargo: "cargo".into(),
+                    cwd: std::env::temp_dir(),
                 },
                 original_identity: None,
                 follows_link: false,
@@ -2763,6 +2774,7 @@ mod tests {
                 sysroot: PathBuf::from("/r"),
                 rustc: "rustc".into(),
                 cargo: "cargo".into(),
+                cwd: std::env::temp_dir(),
             },
             FreshnessSnapshot {
                 managed_dylib_path: PathBuf::from("/p/target/lihaaf/lib.so"),
@@ -2776,6 +2788,7 @@ mod tests {
                     sysroot: PathBuf::from("/r"),
                     rustc: "rustc".into(),
                     cargo: "cargo".into(),
+                    cwd: std::env::temp_dir(),
                 },
                 original_identity: None,
                 follows_link: false,

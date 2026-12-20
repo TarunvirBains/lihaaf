@@ -139,7 +139,7 @@ laptop).
 | `--no-cache` | Force a fresh build: remove every suite's manifest, build directory (`target/lihaaf-build[-<suite>]`), and fixture dependency directory (`target/lihaaf/deps[-<suite>]`) first. |
 | `--manifest-path <path>` | Override the consumer `Cargo.toml` location. |
 | `--quiet` / `-q` | Suppress per-fixture progress; only show non-OK verdicts, warnings, and the summary. |
-| `--verbose` / `-v` | Print each fixture's `rustc` command + captured stderr. |
+| `--verbose` / `-v` | Print each fixture's `rustc` command — one line you can paste into a POSIX shell to rerun it — + captured stderr. |
 | `--use-symlink` | Skip the lihaaf-managed dylib copy; symlink instead. Saves disk + time, but unsafe under concurrent cargo activity. |
 | `--keep-output` | Preserve per-fixture work directories after verdict capture. Local-development debugging only — never set in CI. |
 | `--package <NAME>` / `-p <NAME>` | Compat-mode workspace-member selector. Required when `--compat-root` points at a workspace root that declares `[workspace]` without `[package]`. Single package per invocation. |

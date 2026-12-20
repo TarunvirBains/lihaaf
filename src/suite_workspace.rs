@@ -135,30 +135,16 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         .arg(&plan.root_manifest)
         .arg("--target-dir")
         .arg(params.target_dir);
-    let (build_dir_env, target_arg) = dylib::apply_layout(&mut cmd, &layout);
+    dylib::apply_layout(&mut cmd, &layout);
 
-    let feature_args = staged_feature_args(&params.suite.features, params.dylib_crate);
-    for feature in &feature_args {
+    for feature in staged_feature_args(&params.suite.features, params.dylib_crate) {
         cmd.arg("--features").arg(feature);
     }
 
-    let rustflags_env = params.rustflags.apply(&mut cmd);
+    params.rustflags.apply(&mut cmd);
 
-    let feature_args = feature_args
-        .iter()
-        .map(|feature| format!(" --features {feature}"))
-        .collect::<String>();
-    let invocation = format!(
-        "{rustflags_env} {build_dir_env} {} build -p {} -p {} --release \
-         --message-format=json-render-diagnostics --manifest-path {:?} --target-dir {:?} \
-         {target_arg}{}",
-        params.toolchain.cargo_invocation_prefix(),
-        params.dylib_crate,
-        COLLECTOR_PACKAGE,
-        plan.root_manifest,
-        params.target_dir,
-        feature_args
-    );
+    // Rendered from the command itself, ready to paste.
+    let invocation = crate::command_line::render(&cmd);
 
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
         program: Path::new(&params.toolchain.cargo).display().to_string(),

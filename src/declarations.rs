@@ -679,11 +679,7 @@ fn run_cargo_metadata(manifest: &Path, toolchain: &Toolchain) -> Result<Metadata
         .arg("--no-deps")
         .arg("--manifest-path")
         .arg(manifest);
-    let invocation = format!(
-        "{} metadata --format-version 1 --no-deps --manifest-path {:?}",
-        toolchain.cargo_invocation_prefix(),
-        manifest
-    );
+    let invocation = crate::command_line::render(&cmd);
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
         program: Path::new(&toolchain.cargo).display().to_string(),
         source: e,
@@ -1087,7 +1083,7 @@ versioned = { path = "versioned", version = "0.1" }
             &Toolchain::for_tests(),
         ) {
             Err(Error::JsonParse { message, .. }) => {
-                assert!(message.contains("`missing`"), "{message}")
+                assert!(message.contains("`missing`"), "{message}");
             }
             other => panic!("expected JsonParse, got {other:?}"),
         }
@@ -1107,10 +1103,14 @@ versioned = { path = "versioned", version = "0.1" }
                     "{rendered}"
                 );
                 assert!(!rendered.contains("dylib build failed"), "{rendered}");
+                // The invocation is the command that ran, ready to paste.
+                assert!(rendered.contains("invocation: cd "), "{rendered}");
                 assert!(
-                    rendered.contains(
-                        "invocation: RUSTC=\"rustc\" cargo metadata --format-version 1 --no-deps"
-                    ),
+                    rendered.contains(&format!(
+                        " && RUSTC=rustc cargo metadata --format-version 1 --no-deps \
+                         --manifest-path {}",
+                        crate::command_line::quote(manifest.as_os_str())
+                    )),
                     "{rendered}"
                 );
             }
