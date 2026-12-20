@@ -5,11 +5,13 @@
 //! `fixture_convert`, `cleanup`, `report`, `rustup`, `gate`) into a
 //! single end-to-end run: read upstream `Cargo.toml`, synthesize a
 //! staged overlay at `<compat_root>/target/lihaaf-overlay/Cargo.toml`
-//! with an in-memory `[package.metadata.lihaaf]` block, run the
-//! argv-only baseline (§3.4), discover trybuild fixtures via syn AST
-//! walk (§3.2.1), convert each fixture to the lihaaf-compatible
-//! directory tree, run the inner session in-process in the compat
-//! root, capture the active toolchain (§3.4), and write the §3.3
+//! with an in-memory `[package.metadata.lihaaf]` block, discover
+//! trybuild fixtures via syn AST walk (§3.2.1), build the conversion
+//! manifest (every recognized fixture run or excluded with a reason,
+//! each run fixture's snapshot staged), run the argv-only baseline,
+//! run the inner session in-process in the compat root on exactly the
+//! manifest's run fixtures, join both sides fixture by fixture
+//! (`join`), capture the active toolchain (§3.4), and write the §3.3
 //! envelope. The cleanup guard catches panic / early-return paths and
 //! removes registered transient paths.
 //!
@@ -47,14 +49,8 @@ use crate::error::Error;
 ///    `[package].name` from the parsed manifest in a single pass.
 ///    Track the overlay path with the cleanup classifier.
 /// 4. Run the syn AST discovery walk over the upstream `tests/*.rs`
-///    files (§3.2.1). Discovery runs BEFORE baseline so the
-///    recognized-fixture set is available to feed the conservative
-///    libtest parser in step 5.
-/// 5. Run the argv-only baseline `cargo test` invocation; the
-///    conservative parser is invoked once with the recognized
-///    fixture list so the v2 sidecar's `pass` / `fail` /
-///    `unknown_count` fields are populated.
-/// 6. Build the conversion manifest: every recognized fixture is run or
+///    files (§3.2.1).
+/// 5. Build the conversion manifest: every recognized fixture is run or
 ///    excluded with a reason (unsupported, or not selected by
 ///    `--compat-filter`, which matches the fixture's path in the
 ///    checkout). A run fixture's snapshot is staged under
@@ -62,6 +58,11 @@ use crate::error::Error;
 ///    at the fixture's report path; the staged tree is recreated on every
 ///    run so stale snapshots cannot leak across runs, and every staged
 ///    path is tracked with the cleanup guard.
+/// 6. Run the argv-only baseline `cargo test` invocation; the
+///    conservative parser reads both output streams once, searching for
+///    every manifest fixture by the paths trybuild prints for it, so the
+///    v2 sidecar's `pass` / `fail` / `unknown_count` fields and each
+///    fixture's baseline evidence are populated.
 /// 7. Run the inner session in-process with the overlay manifest path
 ///    so it reads the synthetic metadata block, and in the compat root
 ///    — the directory the baseline runs in — so Cargo reads the same
@@ -71,16 +72,24 @@ use crate::error::Error;
 ///    resolve as under trybuild) and compared with, or blessed into, its
 ///    staged snapshot. The inner Cli sets `inner_compat_normalize: true`
 ///    so the §3.2.2 short-`$CARGO` rewrite fires for compat snapshots.
-/// 8. Capture the active toolchain via `rustup show active-toolchain`
+/// 8. Join the manifest's fixtures with the baseline's evidence and the
+///    inner session's results (`join::join`): every count, mismatch,
+///    exclusion, and per-fixture entry of the envelope comes from that
+///    join, and a fixture without a result on either side is an
+///    `errors[]` entry.
+/// 9. Capture the active toolchain via `rustup show active-toolchain`
 ///    (§3.4) in the compat root, with the release line of the compiler
 ///    the inner session runs as the fallback. Failures
 ///    here are recorded in the envelope's `errors[]` rather than
 ///    short-circuiting the write — §3.3 requires the envelope to be
 ///    the single CI artifact.
-/// 9. Run the explicit cleanup finalize; the guard's Drop is the
-///    safety net for panic / early-return paths.
-/// 10. Build the §3.3 envelope from every component above and write
-///     it atomically via [`report::write_envelope`].
+/// 10. Run the explicit cleanup finalize; the guard's Drop is the
+///     safety net for panic / early-return paths.
+/// 11. Build the §3.3 envelope from every component above and write
+///     it atomically via [`report::write_envelope`]. `Ok(())` means the
+///     envelope was written, whatever it records; the binary exits 0
+///     then, and non-zero for every error, so a consumer that checks the
+///     exit status never reads a report an earlier run left behind.
 ///
 /// This is `pub` so the crate's binary (`src/bin/cargo-lihaaf.rs`) and
 /// out-of-tree integration tests can reach it through the re-export at
