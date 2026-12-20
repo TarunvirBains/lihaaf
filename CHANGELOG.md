@@ -795,14 +795,19 @@ existing setup.
   their staged snapshots live in the overlay's own `target/`, at
   `target/lihaaf-overlay/target/lihaaf-compat-converted/` from the crate
   root, which the envelope's `generated_paths` report.
-- **The staged build's offline note fires only for download failures.** A
+- **The staged build's offline note fires only for dependency failures.** A
   failed `build_targets = ["tests"]` build used to get a note about the
   offline cache and the copied `Cargo.lock` whenever its error output
   mentioned "offline" anywhere — a compile error or a build script's
   output included. The note now needs one of Cargo's own top-level lines,
   starting the line (`error: failed to download`,
   `error: no matching package named`, or `error: failed to get`; Cargo
-  shows a build script's output indented), and no compile failure.
+  shows a build script's output indented), and no compile failure. An
+  offline resolution that finds only other versions of a requirement in
+  the cache — Cargo's `error: failed to select a version for the
+  requirement ...` followed by its line about offline mode — gets the note
+  too; the same error without `--offline`, a real version conflict, does
+  not.
 - **Native libraries from build scripts reach fixtures.** A crate the
   dylib links whose build script links a native library
   (`cargo:rustc-link-search` + `cargo:rustc-link-lib=dylib=`, as `-sys`

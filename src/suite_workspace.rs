@@ -1636,26 +1636,30 @@ fn append_offline_lockfile_note(stderr: &mut String, plan: &Synthesis) {
 ///
 /// Only Cargo's own top-level error lines count: a line that starts, at
 /// its first column, with `error: failed to download`,
-/// `error: no matching package named`, or `error: failed to get`. Every
-/// Cargo dependency failure leads with one of them (the
-/// `--offline was specified` cause sits indented beneath), while a build
-/// script's output, which Cargo shows indented, never starts a line. And
-/// only when nothing failed to compile: compiler diagnostics are rendered
-/// to `stderr` (`--message-format=json-render-diagnostics`), so a compile
-/// error whose message looks like one of Cargo's lines is told apart by
-/// Cargo's own `error: could not compile` line.
+/// `error: no matching package named`, or `error: failed to get` — every
+/// Cargo download failure leads with one of them (the
+/// `--offline was specified` cause sits indented beneath) — or with
+/// `error: failed to select a version` when the output also names
+/// `--offline`: an offline resolution that found only other versions of a
+/// requirement in the cache, which Cargo follows with a line about offline
+/// mode (`note: offline mode (via `--offline`) ...` on recent toolchains,
+/// `As a reminder, you're using offline mode (--offline) ...` on older
+/// ones). Without `--offline` the same line is a real version conflict,
+/// which the note would misexplain. A build script's output, which Cargo
+/// shows indented, never starts a line. And only when nothing failed to
+/// compile: compiler diagnostics are rendered to `stderr`
+/// (`--message-format=json-render-diagnostics`), so a compile error whose
+/// message looks like one of Cargo's lines is told apart by Cargo's own
+/// `error: could not compile` line.
 fn looks_like_ambient_offline_failure(stderr: &str) -> bool {
-    if stderr
-        .lines()
-        .any(|line| line.starts_with("error: could not compile"))
-    {
+    let starts = |prefix: &str| stderr.lines().any(|line| line.starts_with(prefix));
+    if starts("error: could not compile") {
         return false;
     }
-    stderr.lines().any(|line| {
-        line.starts_with("error: failed to download")
-            || line.starts_with("error: no matching package named")
-            || line.starts_with("error: failed to get")
-    })
+    starts("error: failed to download")
+        || starts("error: no matching package named")
+        || starts("error: failed to get")
+        || (starts("error: failed to select a version") && stderr.contains("--offline"))
 }
 
 fn package_name(manifest: &ManifestDoc) -> Result<String, Error> {
@@ -2833,9 +2837,31 @@ helper = "1"
             "error: no matching package named `serde` found\nlocation searched: crates.io index",
             "error: failed to get `foo` as a dependency of package `x v0.0.0`\n\nCaused by:\n  \
              failed to load source for dependency `foo`",
+            // An offline resolution that found only other versions in the
+            // cache, as recent Cargo and Cargo 1.95 word it.
+            "error: failed to select a version for the requirement `serde = \"=1.0.999\"`\n\
+             candidate versions found which didn't match: 1.0.230, 1.0.228\n\
+             location searched: crates.io index\n\
+             required by package `x v0.0.0 (/w/x)`\n\
+             note: offline mode (via `--offline`) can sometimes cause surprising resolution \
+             failures\nhelp: if this error is too confusing you may wish to retry without \
+             `--offline`",
+            "error: failed to select a version for the requirement `serde = \"=1.0.999\"`\n\
+             candidate versions found which didn't match: 1.0.230, 1.0.228\n\
+             location searched: crates.io index\n\
+             required by package `x v0.0.0 (/w/x)`\n\
+             As a reminder, you're using offline mode (--offline) which can sometimes cause \
+             surprising resolution failures, if this error is too confusing you may wish to \
+             retry without `--offline`.",
         ] {
             assert!(offline(stderr), "{stderr}");
         }
+        // The same line without `--offline` is a real version conflict.
+        assert!(!offline(
+            "error: failed to select a version for `leaf`.\n    ... required by package `x \
+             v0.0.0 (/w/x)`\nversions that meet the requirements `^1` are: 1.0.0\n\nall \
+             possible versions conflict with previously selected packages."
+        ));
         // A compile error that mentions "offline" is not a missing
         // dependency, wherever the word appears.
         assert!(!offline(
