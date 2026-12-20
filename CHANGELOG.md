@@ -301,7 +301,9 @@ existing setup.
   is a symbolic link to nothing; and a fixture directory inside
   `target/lihaaf/`, `target/lihaaf-build*/`, or `target/lihaaf-session-*/`.
   Configuration parsing no longer folds `..` when it compares two suites'
-  spellings; the on-disk check above replaces that comparison.
+  spellings; the on-disk check above replaces that comparison. The marker
+  and letter-case rules also apply when a `Config` is deserialized, which now
+  fails with the same message.
 - **A staged suite's paths must be UTF-8.** A `build_targets = ["tests"]`
   suite whose project, dylib library, or path dependencies live at a path that
   is not valid UTF-8 is now `CONFIG_INVALID` (exit 64): Cargo manifests hold
