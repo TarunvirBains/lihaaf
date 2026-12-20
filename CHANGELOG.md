@@ -563,6 +563,14 @@ existing setup.
   lihaaf, which has no `fixtures`, cannot score. `excluded_fixtures`
   reasons, mismatch notes, and evidence details lose the absolute compat
   root like `errors[].detail`.
+- **Every record of the inner session is accounted for once.** The join
+  read a fixture's verdict, else the first record without a verdict, so a
+  fixture reported both with a verdict and without one compared as the
+  verdict, a second record without a verdict was ignored, and such a
+  record for a fixture compat excluded, or never gave the session, went
+  unreported. Each now takes one record per run fixture: more than one is
+  a `lihaaf_result_unexpected` error and leaves the fixture `incomplete`,
+  and a record no run fixture takes is an error too.
 - **The §5 gate checks each exit code against its own side's results.**
   The gate required both exit codes to be `0`, or both to equal a
   `compat/baseline.toml` row's `expected_exit_code`. trybuild's

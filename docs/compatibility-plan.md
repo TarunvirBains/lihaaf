@@ -314,7 +314,7 @@ Write one deterministic JSON envelope:
 - `baseline_fixture_unknown`: a run fixture without one readable trybuild result.
 - `baseline_fixture_unrecognized`: trybuild ran a fixture discovery did not recognize.
 - `lihaaf_fixture_unfinished` / `lihaaf_fixture_missing`: a run fixture without a lihaaf verdict (the session stopped, was interrupted, or did not report it).
-- `lihaaf_result_unexpected`: the session reported a fixture compat did not give it, or one fixture twice.
+- `lihaaf_result_unexpected`: the session reported a fixture compat did not give it (or excluded), or reported one fixture more than once — two verdicts, a verdict and a record without one, or two records without one. A record without a verdict is accounted for like a result.
 - `lihaaf_list_mode`: `--list` lists the fixtures and compiles none, so nothing was compared.
 - `lihaaf_session_failed`: the session did not run (for example, compat recognized no fixture to run), or stopped.
 - `baseline_terminated`: the baseline did not exit with a status of its own — it was terminated by a signal (`results.baseline.exit_code` is then `-1`) or, on Windows, ended with an abnormal (negative) status — so trybuild may not have printed every result.

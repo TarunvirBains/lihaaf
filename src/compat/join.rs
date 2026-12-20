@@ -34,6 +34,13 @@
 //!
 //! An `incomplete` fixture is also an `errors[]` entry, so the report
 //! cannot score clean.
+//!
+//! Every record the session reported — a verdict, or a record without one
+//! for a fixture it could not finish — is accounted for once: a run
+//! fixture takes the one record naming it, and a fixture named by
+//! several (two verdicts, a verdict and a record without one, two records
+//! without one) is `incomplete`. Those, and a record naming no run
+//! fixture, are `lihaaf_result_unexpected` errors.
 
 use std::path::Path;
 
@@ -84,8 +91,9 @@ enum LihaafSide<'a> {
     Unfinished(&'a Unfinished),
     /// The session reported nothing for it; why.
     NotRun(&'static str),
-    /// The session reported several results for it (already an error).
-    Several(usize),
+    /// The session reported several records for it — results, records
+    /// without a verdict, or both (already an error): what it reported.
+    Several(String),
 }
 
 /// Join `manifest`'s fixtures with `baseline` and `inner`. `package_root`
@@ -141,7 +149,11 @@ pub(crate) fn join(
             .map(|(_, evidence)| evidence)
     };
 
+    // Every result and every unfinished record the session reported is
+    // accounted for once: the run fixture it names takes it, and one no
+    // run fixture takes is an error.
     let mut seen_results = vec![false; results.len()];
+    let mut seen_unfinished = vec![false; unfinished.len()];
     for fixture in &manifest.fixtures {
         let baseline_side = baseline_evidence(&fixture.fixture);
         match baseline_side {
@@ -171,28 +183,33 @@ pub(crate) fn join(
             .filter(|(_, result)| result.relative_path == fixture.fixture)
             .map(|(index, _)| index)
             .collect();
+        let unfinished_matches: Vec<usize> = unfinished
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.relative_path == fixture.fixture)
+            .map(|(index, _)| index)
+            .collect();
         for &index in &matches {
             seen_results[index] = true;
         }
-        let lihaaf_side = match matches.as_slice() {
-            [index] => LihaafSide::Verdict(&results[*index].verdict),
-            [] => match unfinished
-                .iter()
-                .find(|entry| entry.relative_path == fixture.fixture)
-            {
-                Some(entry) => LihaafSide::Unfinished(&entry.reason),
-                None => LihaafSide::NotRun(not_run_reason),
-            },
-            several => {
+        for &index in &unfinished_matches {
+            seen_unfinished[index] = true;
+        }
+        let lihaaf_side = match (matches.as_slice(), unfinished_matches.as_slice()) {
+            ([index], []) => LihaafSide::Verdict(&results[*index].verdict),
+            ([], [index]) => LihaafSide::Unfinished(&unfinished[*index].reason),
+            ([], []) => LihaafSide::NotRun(not_run_reason),
+            (verdicts, records) => {
+                // Several records for one fixture — two verdicts, a verdict
+                // and an unfinished record, two unfinished records — are
+                // contradictory evidence: none of them stands for it.
+                let reported = records_reported(verdicts.len(), records.len());
                 joined.errors.push(fixture_error(
                     fixture,
                     "lihaaf_result_unexpected",
-                    format!(
-                        "the lihaaf session reported {} results for it",
-                        several.len()
-                    ),
+                    format!("the lihaaf session reported {reported} for it"),
                 ));
-                LihaafSide::Several(several.len())
+                LihaafSide::Several(reported)
             }
         };
         joined.join_fixture(fixture, baseline_side, &lihaaf_side, session_reported);
@@ -210,6 +227,22 @@ pub(crate) fn join(
                 detail: format!(
                     "the lihaaf session reported {} for a fixture the comparison did not run",
                     result.verdict.label()
+                ),
+            });
+        }
+    }
+    // Likewise an unfinished record for no run fixture.
+    for (entry, seen) in unfinished.iter().zip(seen_unfinished) {
+        if !seen {
+            joined.errors.push(EnvelopeError {
+                error_type: "lihaaf_result_unexpected".into(),
+                fixture: Some(entry.relative_path.clone()),
+                file: entry.relative_path.clone(),
+                line: 0,
+                detail: format!(
+                    "the lihaaf session reported a fixture the comparison did not run as \
+                     unfinished ({})",
+                    unfinished_reason(&entry.reason)
                 ),
             });
         }
@@ -262,13 +295,13 @@ impl Joined {
                 ));
                 return;
             }
-            LihaafSide::Several(count) => {
+            LihaafSide::Several(reported) => {
                 self.fixtures.push(evidence(
                     fixture,
                     baseline_side,
                     "not_run",
                     "incomplete",
-                    format!("the lihaaf session reported {count} results for it"),
+                    format!("the lihaaf session reported {reported} for it"),
                 ));
                 return;
             }
@@ -450,6 +483,28 @@ fn fixture_error(fixture: &ConvertedFixture, error_type: &str, detail: String) -
         line: 0,
         detail,
     }
+}
+
+/// `2 results`, `a result and an unfinished record`, ... — what a session
+/// reported for one fixture, for an error.
+fn records_reported(verdicts: usize, unfinished: usize) -> String {
+    let counted = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("a {one}")),
+        n => Some(format!("{n} {many}")),
+    };
+    [
+        counted(verdicts, "result", "results"),
+        counted(
+            unfinished,
+            "record without a verdict",
+            "records without a verdict",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" and ")
 }
 
 /// Why a fixture the session reported has no verdict.
@@ -822,6 +877,86 @@ mod tests {
             ]
         );
         assert!(joined.errors.is_empty());
+    }
+
+    /// Every unfinished record is accounted for like a result: two for one
+    /// fixture, one beside a verdict, one for a fixture compat excluded,
+    /// and one for no recognized fixture are errors, and a fixture with
+    /// contradictory records is incomplete. The join took the first
+    /// unfinished record, preferred a verdict silently, and never reported
+    /// a record no run fixture took.
+    #[test]
+    fn every_unfinished_record_is_accounted_for() {
+        let mut skipped = fixture("tests/ui/skipped.rs", FixtureKind::Pass);
+        skipped.excluded = Some(Exclusion::NotSelected);
+        let manifest = manifest(vec![
+            fixture("tests/ui/both.rs", FixtureKind::Pass),
+            fixture("tests/ui/twice.rs", FixtureKind::Pass),
+            skipped,
+        ]);
+        let baseline = baseline(
+            &[
+                ("tests/ui/both.rs", BaselineEvidence::Pass),
+                ("tests/ui/skipped.rs", BaselineEvidence::Pass),
+                ("tests/ui/twice.rs", BaselineEvidence::Pass),
+            ],
+            &[],
+        );
+        let record = |path: &str| UnfinishedFixture {
+            suite: "default".into(),
+            relative_path: path.into(),
+            reason: Unfinished::NotStarted,
+            cleanup_failure: None,
+        };
+        let inner = Ok(report(
+            vec![result("tests/ui/both.rs", Verdict::Ok)],
+            vec![
+                record("tests/ui/both.rs"),
+                record("tests/ui/twice.rs"),
+                record("tests/ui/twice.rs"),
+                record("tests/ui/skipped.rs"),
+                record("tests/ui/stray.rs"),
+            ],
+        ));
+        let joined = run(&manifest, &baseline, &inner);
+        assert_eq!(
+            outcomes(&joined),
+            [
+                ("tests/ui/both.rs", "pass", "not_run", "incomplete"),
+                ("tests/ui/twice.rs", "pass", "not_run", "incomplete"),
+                ("tests/ui/skipped.rs", "pass", "not_run", "excluded"),
+            ]
+        );
+        let mut errors: Vec<(&str, &str)> = joined
+            .errors
+            .iter()
+            .map(|e| (e.file.as_str(), e.error_type.as_str()))
+            .collect();
+        errors.sort_unstable();
+        assert_eq!(
+            errors,
+            [
+                ("tests/ui/both.rs", "lihaaf_result_unexpected"),
+                ("tests/ui/skipped.rs", "lihaaf_result_unexpected"),
+                ("tests/ui/stray.rs", "lihaaf_result_unexpected"),
+                ("tests/ui/twice.rs", "lihaaf_result_unexpected"),
+            ]
+        );
+        let detail = |file: &str| {
+            joined
+                .errors
+                .iter()
+                .find(|e| e.file == file)
+                .map(|e| e.detail.as_str())
+                .unwrap_or_default()
+        };
+        assert!(
+            detail("tests/ui/both.rs").contains("a result and a record without a verdict"),
+            "{}",
+            detail("tests/ui/both.rs")
+        );
+        assert!(detail("tests/ui/twice.rs").contains("2 records without a verdict"));
+        assert_eq!((joined.lihaaf_pass, joined.lihaaf_fail), (0, 0));
     }
 
     /// A result for no run fixture, two results for one, and a fixture
