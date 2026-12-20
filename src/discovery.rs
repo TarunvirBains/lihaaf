@@ -668,9 +668,15 @@ mod tests {
         );
     }
 
+    /// The message of a `CONFIG_INVALID` error, which must say why and
+    /// how to fix it.
+    #[track_caller]
     fn config_invalid_message(err: Error) -> String {
         match err {
-            Error::Session(Outcome::ConfigInvalid { message }) => message,
+            Error::Session(Outcome::ConfigInvalid { message }) => {
+                crate::error::assert_config_diagnostic(&message);
+                message
+            }
             other => panic!("expected ConfigInvalid, got {other:?}"),
         }
     }

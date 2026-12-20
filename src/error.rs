@@ -856,6 +856,32 @@ impl ConfigDiagnostic {
     }
 }
 
+/// Assert that `message` keeps the configuration diagnostic contract
+/// [`ConfigDiagnostic`] renders: a `Why this matters:` line, then a
+/// `Fix:` line that says something.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_config_diagnostic(message: &str) {
+    let why = message
+        .find("\nWhy this matters: ")
+        .unwrap_or_else(|| panic!("no `Why this matters:` line in:\n{message}"));
+    let fix = message
+        .find("\nFix: ")
+        .unwrap_or_else(|| panic!("no `Fix:` line in:\n{message}"));
+    assert!(
+        why < fix,
+        "`Fix:` comes before `Why this matters:` in:\n{message}"
+    );
+    let advice = message[fix + "\nFix: ".len()..]
+        .lines()
+        .next()
+        .unwrap_or("");
+    assert!(
+        !advice.trim().is_empty(),
+        "an empty `Fix:` line in:\n{message}"
+    );
+}
+
 /// `Result` alias used throughout the crate.
 #[allow(dead_code)] // exported convenience alias; callers spell `Result<_, Error>` directly.
 pub type Result<T> = std::result::Result<T, Error>;

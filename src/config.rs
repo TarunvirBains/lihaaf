@@ -37,7 +37,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Outcome};
+use crate::error::{ConfigDiagnostic, Error, Outcome};
 /// The validated `extra_substitutions` entry type of [`Suite`]. Defined
 /// beside the normalizer that applies it; re-exported here so the type of
 /// the public [`Suite::extra_substitutions`] field is nameable.
@@ -468,26 +468,10 @@ impl TryFrom<String> for StripPattern {
     /// Returns an error string when `s` fails both predicates. The string
     /// is surfaced by serde as a deserialization error.
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        if s.contains('\n') {
-            return Err(format!(
-                "\"{s}\" contains a newline character; strip patterns must be single-line."
-            ));
+        match strip_pattern_problem(&format!("\"{}\"", s.escape_debug()), &s) {
+            Some(diagnostic) => Err(diagnostic.message()),
+            None => Ok(StripPattern(s)),
         }
-        if !is_path_like(&s) && !is_banner_shape(&s) {
-            return Err(format!(
-                "\"{s}\" is neither path-shaped nor banner-shaped \
-                 (must contain '/', '\\\\', start with a $X placeholder token where X is an \
-                 ASCII uppercase letter, OR match the banner allowlist — \
-                 see docs/spec/lihaaf.md §6.6). \
-                 Patterns starting with '$' must have an ASCII uppercase letter immediately after, \
-                 regardless of path separators — '$lowercase/path' is rejected. \
-                 Bare placeholder patterns are full-string anchored: \
-                 '$DIR-', '$RUST.', '$A!' are rejected; '$DIR/x' is accepted \
-                 via the path-separator branch. \
-                 Strip patterns target path-shaped environment noise OR known banner shapes only."
-            ));
-        }
-        Ok(StripPattern(s))
     }
 }
 
@@ -530,16 +514,24 @@ impl TryFrom<Vec<String>> for BuildTargets {
         let mut seen = std::collections::BTreeSet::new();
         for target in &targets {
             if target != "tests" {
-                return Err(format!(
-                    "build_targets entry \"{target}\" is not supported. \
-                     The only supported build target is \"tests\"."
-                ));
+                return Err(ConfigDiagnostic::new(
+                    format!(
+                        "build_targets entry \"{}\" is not supported.",
+                        target.escape_debug()
+                    ),
+                    "\"tests\" is the only target lihaaf builds fixture dependencies for.",
+                    "write build_targets = [\"tests\"], or remove the key.",
+                )
+                .message());
             }
             if !seen.insert(target.as_str()) {
-                return Err(format!(
-                    "build_targets contains duplicate target \"{target}\". \
-                     Each build target may appear at most once."
-                ));
+                return Err(ConfigDiagnostic::new(
+                    format!("build_targets contains duplicate target \"{target}\"."),
+                    "each target is built once; lihaaf rejects a repeated entry rather than \
+                     guess what the list meant.",
+                    "list each target once: build_targets = [\"tests\"].",
+                )
+                .message());
             }
         }
         Ok(BuildTargets(targets))
@@ -666,10 +658,12 @@ impl std::str::FromStr for Feature {
     fn from_str(token: &str) -> Result<Self, Self::Err> {
         match feature_problem(token) {
             None => Ok(Feature(token.to_string())),
-            Some(problem) => Err(format!(
-                "features entry \"{}\" {problem}",
-                token.escape_debug()
-            )),
+            Some((problem, why, fix)) => Err(ConfigDiagnostic::new(
+                format!("features entry \"{}\" {problem}", token.escape_debug()),
+                why,
+                fix,
+            )
+            .message()),
         }
     }
 }
@@ -700,24 +694,25 @@ impl std::fmt::Display for Feature {
     }
 }
 
-/// Why `token` is not one Cargo feature, with the fix, or `None` when it
-/// is one.
+/// Why `token` is not one Cargo feature — what is wrong with it (after
+/// `features entry "<token>" `), why that matters, and the fix — or `None`
+/// when it is one.
 ///
 /// A feature name follows Cargo's rule: a letter, digit, or `_`, then
 /// letters, digits, `_`, `-`, `+`, or `.` (Cargo checks the letters
 /// against Unicode's identifier tables and reports a name it rejects when
 /// it builds). A dependency key is ASCII letters, digits, `-`, and `_`.
-fn feature_problem(token: &str) -> Option<String> {
+fn feature_problem(token: &str) -> Option<(String, String, String)> {
     let separated: Vec<&str> = token
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|part| !part.is_empty())
         .collect();
     if token.contains(|c: char| c == ',' || c.is_whitespace()) {
         let fix = if separated.is_empty() {
-            "remove the entry".to_string()
+            "remove the entry.".to_string()
         } else {
             format!(
-                "list each feature as its own entry: features = [{}]",
+                "list each feature as its own entry: features = [{}].",
                 separated
                     .iter()
                     .map(|part| format!("\"{}\"", part.escape_debug()))
@@ -725,26 +720,38 @@ fn feature_problem(token: &str) -> Option<String> {
                     .join(", ")
             )
         };
-        return Some(format!(
-            "lists several features in one entry.\n\
-             Why this matters: Cargo splits `--features` at commas and whitespace, so it would \
-             enable each of them for the dylib, while fixtures would receive one `--cfg \
-             feature=\"...\"` that matches none of them: fixture code behind \
-             `#[cfg(feature = \"...\")]` would silently not compile.\n\
-             Fix: {fix}."
+        return Some((
+            "lists several features in one entry.".to_string(),
+            "Cargo splits `--features` at commas and whitespace, so it would enable each of \
+             them for the dylib, while fixtures would receive one `--cfg feature=\"...\"` that \
+             matches none of them: fixture code behind `#[cfg(feature = \"...\")]` would \
+             silently not compile."
+                .to_string(),
+            fix,
         ));
     }
-    let fix = "Fix: write the name of one feature from the dylib package's `[features]` \
-               table (`testing`), or `<dependency>/<feature>` for a feature of one of its \
-               dependencies (`serde/derive`).";
+    let problem = |problem: String| {
+        Some((
+            problem,
+            "each entry becomes one `--features` value for Cargo and, for a feature of the \
+             dylib package, one `--cfg feature=\"...\"` for every fixture, so it must name \
+             exactly one Cargo feature."
+                .to_string(),
+            "write the name of one feature from the dylib package's `[features]` table \
+             (`testing`), or `<dependency>/<feature>` for a feature of one of its dependencies \
+             (`serde/derive`)."
+                .to_string(),
+        ))
+    };
     if token.is_empty() {
-        return Some(format!("is empty.\n{fix}"));
+        return problem("is empty.".to_string());
     }
     if token.starts_with("dep:") {
-        return Some(format!(
+        return problem(
             "uses `dep:`, which only a `[features]` table may use to name an optional \
-             dependency; Cargo rejects it in `--features`.\n{fix}"
-        ));
+             dependency; Cargo rejects it in `--features`."
+                .to_string(),
+        );
     }
     let (feature, qualifier) = match token.split_once('/') {
         None => (token, None),
@@ -757,28 +764,26 @@ fn feature_problem(token: &str) -> Option<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Some(format!(
-                "does not start with a dependency name before its `/`.\n{fix}"
-            ));
+            return problem("does not start with a dependency name before its `/`.".to_string());
         }
         if feature.contains('/') {
-            return Some(format!("has more than one `/`.\n{fix}"));
+            return problem("has more than one `/`.".to_string());
         }
     }
     let mut chars = feature.chars();
     match chars.next() {
-        None => Some(format!("names no feature after its `/`.\n{fix}")),
-        Some(first) if !(first.is_alphanumeric() || first == '_') => Some(format!(
-            "starts its feature name with `{}`, which no Cargo feature name starts with.\n{fix}",
+        None => problem("names no feature after its `/`.".to_string()),
+        Some(first) if !(first.is_alphanumeric() || first == '_') => problem(format!(
+            "starts its feature name with `{}`, which no Cargo feature name starts with.",
             first.escape_debug()
         )),
         Some(_) => chars
             .find(|&c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.')))
-            .map(|c| {
-                format!(
-                    "contains `{}`, which no Cargo feature name contains.\n{fix}",
+            .and_then(|c| {
+                problem(format!(
+                    "contains `{}`, which no Cargo feature name contains.",
                     c.escape_debug()
-                )
+                ))
             }),
     }
 }
@@ -899,46 +904,17 @@ impl TryFrom<RawSubstitution> for Substitution {
         // validate_extra_substitutions): both presence checks fire before
         // either shape check, so multiply-invalid inputs produce the same
         // first error regardless of which deserialization path is taken.
-        let from = raw.from.ok_or_else(|| {
-            "extra_substitutions entry is missing the required `from` key. \
-             Every entry must specify which substring to match."
-                .to_string()
-        })?;
-        let to = raw.to.ok_or_else(|| {
-            "extra_substitutions entry is missing the required `to` key. \
-             Use an empty string `to = \"\"` to strip the match."
-                .to_string()
-        })?;
-        if from.is_empty() {
-            return Err("extra_substitutions entry `from` is empty. \
-                 An empty `from` would match the start of every byte and rewrite arbitrary \
-                 content. extra_substitutions is for path-shaped substitution only. \
-                 See docs/spec/lihaaf.md §6.6."
-                .to_string());
+        let entry = "an extra_substitutions entry";
+        let from = raw
+            .from
+            .ok_or_else(|| missing_substitution_key(entry, "from").message())?;
+        let to = raw
+            .to
+            .ok_or_else(|| missing_substitution_key(entry, "to").message())?;
+        match substitution_problem(entry, &from, &to) {
+            Some(diagnostic) => Err(diagnostic.message()),
+            None => Ok(Substitution { from, to }),
         }
-        if !is_path_like(&from) {
-            return Err(format!(
-                "extra_substitutions `from` = \"{from}\" is not path-like \
-                 (must contain '/', '\\\\', or be a bare $X placeholder token \
-                 where X is an ASCII uppercase letter). \
-                 Patterns starting with '$' must have an ASCII uppercase letter \
-                 immediately after, regardless of path separators — \
-                 '$lowercase/path' is rejected. \
-                 Bare placeholder patterns are full-string anchored: \
-                 '$DIR-', '$RUST.', '$A!' are rejected; '$DIR/x' is accepted \
-                 via the path-separator branch. \
-                 extra_substitutions is for path-shaped substitution only, \
-                 not arbitrary text rewriting. See docs/spec/lihaaf.md §6.6.",
-            ));
-        }
-        if to.contains('\n') {
-            return Err("extra_substitutions `to` contains a newline character; \
-                 replacements must be single-line. \
-                 A multi-line `to` would inject blank lines into normalized \
-                 stderr and break snapshot determinism."
-                .to_string());
-        }
-        Ok(Substitution { from, to })
     }
 }
 
@@ -978,33 +954,30 @@ pub fn parse(toml_text: &str, manifest_path: &Path) -> Result<Config, Error> {
         .and_then(|v| v.get("metadata"))
         .and_then(|v| v.get("lihaaf"))
         .cloned()
-        .ok_or_else(|| {
-            Error::Session(Outcome::ConfigInvalid {
-                message: missing_metadata_message(),
-            })
-        })?;
+        .ok_or_else(|| missing_metadata().into_error())?;
 
     let raw: RawMetadata =
         raw_metadata_value
             .clone()
             .try_into()
             .map_err(|e: toml::de::Error| {
-                Error::Session(Outcome::ConfigInvalid {
-                    message: format!(
-                        "[package.metadata.lihaaf] could not be parsed.\n  {e}\nWhy this matters: the harness needs typed values to dispatch fixtures."
-                    ),
-                })
+                ConfigDiagnostic::new(
+                    format!("[package.metadata.lihaaf] could not be parsed.\n  {e}"),
+                    "the harness needs typed values to dispatch fixtures.",
+                    "give the key the error names a value of the type the README's \
+                     configuration reference lists for it.",
+                )
+                .into_error()
             })?;
 
     let dylib_crate = raw.dylib_crate.clone().unwrap_or_default();
     if dylib_crate.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "dylib_crate",
-                "a non-empty workspace-member crate name",
-                "lihaaf needs to know which crate to build as the dylib",
-            ),
-        }));
+        return Err(invalid_key(
+            "dylib_crate",
+            "a non-empty workspace-member crate name",
+            "lihaaf needs to know which crate to build as the dylib",
+            "set dylib_crate to the package name of the crate to build, such as \"consumer\".",
+        ));
     }
     validate_dylib_crate(&dylib_crate)?;
 
@@ -1043,16 +1016,12 @@ pub fn parse(toml_text: &str, manifest_path: &Path) -> Result<Config, Error> {
 fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Error> {
     let extern_crates = raw.extern_crates.clone().unwrap_or_default();
     if extern_crates.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "{}\nFix: start the list with \"{dylib_crate}\".",
-                format_invalid_key(
-                    "extern_crates",
-                    "a non-empty array of crate names; the first must equal `dylib_crate`",
-                    "every fixture compiles with one --extern <name>=<path> per entry",
-                )
-            ),
-        }));
+        return Err(invalid_key(
+            "extern_crates",
+            "a non-empty array of crate names; the first must equal `dylib_crate`",
+            "every fixture compiles with one --extern <name>=<path> per entry",
+            &format!("start the list with \"{dylib_crate}\"."),
+        ));
     }
     if extern_crates[0] != dylib_crate {
         return Err(Error::Session(Outcome::ConfigInvalid {
@@ -1084,26 +1053,30 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         .fixture_timeout_secs
         .unwrap_or(DEFAULT_FIXTURE_TIMEOUT_SECS);
     if fixture_timeout_secs == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "fixture_timeout_secs",
-                "a positive integer (seconds of wall-clock per fixture)",
-                "a zero timeout would kill every fixture immediately",
+        return Err(invalid_key(
+            "fixture_timeout_secs",
+            "a positive integer (seconds of wall-clock per fixture)",
+            "a zero timeout would kill every fixture immediately",
+            &format!(
+                "set it to the seconds a fixture may take, or remove the key for the default \
+                 ({DEFAULT_FIXTURE_TIMEOUT_SECS})."
             ),
-        }));
+        ));
     }
 
     let per_fixture_memory_mb = raw
         .per_fixture_memory_mb
         .unwrap_or(DEFAULT_PER_FIXTURE_MEMORY_MB);
     if per_fixture_memory_mb == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "per_fixture_memory_mb",
-                "a positive integer (megabytes per fixture)",
-                "a zero ceiling would kill every fixture instantly",
+        return Err(invalid_key(
+            "per_fixture_memory_mb",
+            "a positive integer (megabytes per fixture)",
+            "a zero ceiling would kill every fixture instantly",
+            &format!(
+                "set it to the megabytes a fixture's rustc may use, or remove the key for the \
+                 default ({DEFAULT_PER_FIXTURE_MEMORY_MB})."
             ),
-        }));
+        ));
     }
 
     let allow_lints = raw.allow_lints.clone().unwrap_or_default();
@@ -1178,11 +1151,17 @@ fn finalize_named_suite(
     raw: RawSuite,
 ) -> Result<Suite, Error> {
     if raw.dylib_crate.is_some() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] entry #{index} sets `dylib_crate`, which is not a per-suite key.\nWhy this matters: lihaaf builds one consumer crate per session; the suite system varies the FEATURE SET passed to that crate, not the crate identity."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] entry #{index} sets `dylib_crate`, which is \
+                 not a per-suite key."
             ),
-        }));
+            "lihaaf builds one consumer crate per session; the suite system varies the \
+             FEATURE SET passed to that crate, not the crate identity.",
+            "remove dylib_crate from the suite; the top-level dylib_crate applies to every \
+             suite.",
+        )
+        .into_error());
     }
 
     let name = raw.name.unwrap_or_default();
@@ -1241,22 +1220,26 @@ fn finalize_named_suite(
         .fixture_timeout_secs
         .unwrap_or(default_suite.fixture_timeout_secs);
     if fixture_timeout_secs == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "suite \"{name}\".fixture_timeout_secs must be a positive integer.\nWhy this matters: a zero timeout would kill every fixture immediately."
-            ),
-        }));
+        return Err(ConfigDiagnostic::new(
+            format!("suite \"{name}\".fixture_timeout_secs must be a positive integer."),
+            "a zero timeout would kill every fixture immediately.",
+            "set it to the seconds a fixture may take, or remove the key to inherit the \
+             top-level value.",
+        )
+        .into_error());
     }
 
     let per_fixture_memory_mb = raw
         .per_fixture_memory_mb
         .unwrap_or(default_suite.per_fixture_memory_mb);
     if per_fixture_memory_mb == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "suite \"{name}\".per_fixture_memory_mb must be a positive integer.\nWhy this matters: a zero ceiling would kill every fixture instantly."
-            ),
-        }));
+        return Err(ConfigDiagnostic::new(
+            format!("suite \"{name}\".per_fixture_memory_mb must be a positive integer."),
+            "a zero ceiling would kill every fixture instantly.",
+            "set it to the megabytes a fixture's rustc may use, or remove the key to inherit \
+             the top-level value.",
+        )
+        .into_error());
     }
 
     let allow_lints = raw
@@ -1331,40 +1314,64 @@ fn finalize_named_suite(
 
 fn validate_named_suite_name(index: usize, name: &str) -> Result<(), Error> {
     if name.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] entry #{index} is missing the required `name` key.\nWhy this matters: lihaaf addresses suites by name on the CLI (`--suite NAME`) and in per-suite manifest paths."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] entry #{index} is missing the required `name` \
+                 key."
             ),
-        }));
+            "lihaaf addresses suites by name on the CLI (`--suite NAME`) and in per-suite \
+             manifest paths.",
+            "add a name to the suite, such as name = \"spatial\".",
+        )
+        .into_error());
     }
     if name == DEFAULT_SUITE_NAME {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] name \"{DEFAULT_SUITE_NAME}\" is reserved for the implicit suite built from the top-level [package.metadata.lihaaf] table.\nWhy this matters: a CLI invocation `--suite default` would be ambiguous if a named suite also claimed the name."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] name \"{DEFAULT_SUITE_NAME}\" is reserved for \
+                 the implicit suite built from the top-level [package.metadata.lihaaf] table."
             ),
-        }));
+            "a CLI invocation `--suite default` would be ambiguous if a named suite also \
+             claimed the name.",
+            "give the suite another name; the top-level table is the default suite.",
+        )
+        .into_error());
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] name \"{name}\" must contain only ASCII alphanumeric characters, hyphens, or underscores.\nWhy this matters: the suite name is used in filesystem paths (`target/lihaaf/manifest-<name>.json`, `target/lihaaf-build-<name>/`) and on the CLI."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] name \"{}\" must contain only ASCII \
+                 alphanumeric characters, hyphens, or underscores.",
+                name.escape_debug()
             ),
-        }));
+            "the suite name is used in filesystem paths \
+             (`target/lihaaf/manifest-<name>.json`, `target/lihaaf-build-<name>/`) and on the \
+             CLI.",
+            "rename the suite using only ASCII letters, digits, `-`, and `_`.",
+        )
+        .into_error());
     }
     Ok(())
 }
 
 fn validate_edition(suite_label: &str, edition: &str) -> Result<(), Error> {
     if !ALLOWED_EDITIONS.contains(&edition) {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "{suite_label}.edition \"{edition}\" is not in the allowed set ({}).\nWhy this matters: rustc's `--edition` accepts only those values.",
-                ALLOWED_EDITIONS.join(", ")
+        let allowed = ALLOWED_EDITIONS.join(", ");
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "{suite_label}.edition \"{}\" is not in the allowed set ({allowed}).",
+                edition.escape_debug()
             ),
-        }));
+            "rustc's `--edition` accepts only those values.",
+            format!(
+                "set edition to one of {allowed}, or remove the key for the default \
+                 ({DEFAULT_EDITION})."
+            ),
+        )
+        .into_error());
     }
     Ok(())
 }
@@ -1748,42 +1755,76 @@ fn is_banner_shape(s: &str) -> bool {
 /// adopters can locate the offending entry in their `Cargo.toml`.
 fn validate_extra_substitutions(suite_label: &str, subs: &[Substitution]) -> Result<(), Error> {
     for (i, sub) in subs.iter().enumerate() {
-        if sub.from.is_empty() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}].from is empty.\n\
-                     Why this matters: an empty `from` would match the start of every byte and rewrite arbitrary content.\n\
-                     extra_substitutions is for path-shaped substitution only. See docs/spec/lihaaf.md §6.6."
-                ),
-            }));
-        }
-        if !is_path_like(&sub.from) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}].from = \"{from}\" is not path-like \
-                     (must contain '/', '\\\\', or be a bare $X placeholder token, \
-                     where X is an ASCII uppercase letter). \
-                     Patterns starting with '$' must have an ASCII uppercase letter \
-                     immediately after, regardless of path separators — '$lowercase/path' is rejected. \
-                     Bare placeholder patterns are full-string anchored: '$DIR-', '$RUST.', '$A!' \
-                     are rejected; '$DIR/x' is accepted via the path-separator branch. \
-                     extra_substitutions is for path-shaped substitution only, \
-                     not arbitrary text rewriting. See docs/spec/lihaaf.md §6.6.",
-                    from = sub.from,
-                ),
-            }));
-        }
-        if sub.to.contains('\n') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}].to contains a newline character; \
-                     replacements must be single-line.\n\
-                     Why this matters: a multi-line `to` would inject blank lines into normalized stderr and break snapshot determinism."
-                ),
-            }));
+        let entry = format!("{suite_label}.extra_substitutions[{i}]");
+        if let Some(diagnostic) = substitution_problem(&entry, &sub.from, &sub.to) {
+            return Err(diagnostic.into_error());
         }
     }
     Ok(())
+}
+
+/// The diagnostic for an `extra_substitutions` entry (`entry` names it in
+/// the message) that lacks its `from` or `to` key (`key`).
+fn missing_substitution_key(entry: &str, key: &str) -> ConfigDiagnostic {
+    let (why, fix) = if key == "from" {
+        (
+            "every entry names the path-shaped text it replaces.",
+            "add from = \"...\" with the path-shaped text to replace, or remove the entry.",
+        )
+    } else {
+        (
+            "every entry names its replacement.",
+            "add to = \"...\" with the replacement, or to = \"\" to remove the matched text.",
+        )
+    };
+    ConfigDiagnostic::new(
+        format!("{entry} is missing the required `{key}` key."),
+        why,
+        fix,
+    )
+}
+
+/// Why `from` → `to` cannot be an `extra_substitutions` entry (`entry`
+/// names it in the message), or `None` when it can be one. The serde and
+/// TOML paths share it, so both apply the same rules in the same order.
+fn substitution_problem(entry: &str, from: &str, to: &str) -> Option<ConfigDiagnostic> {
+    if from.is_empty() {
+        return Some(ConfigDiagnostic::new(
+            format!("{entry}.from is empty."),
+            "an empty `from` would match at every position and rewrite arbitrary content; \
+             extra_substitutions replace path-shaped text only.",
+            "set from to the path-shaped text to replace, or remove the entry.",
+        ));
+    }
+    if !is_path_like(from) {
+        return Some(
+            ConfigDiagnostic::new(
+                format!(
+                    "{entry}.from = \"{}\" is not path-like.",
+                    from.escape_debug()
+                ),
+                "extra_substitutions replace path-shaped text only, never arbitrary text, so \
+                 they cannot rewrite a diagnostic itself.",
+                "write a `from` that contains '/' or '\\', or is a bare $X placeholder token \
+                 (X an ASCII uppercase letter, such as '$DIR'); or remove the entry.",
+            )
+            .note(
+                "a pattern starting with '$' needs an ASCII uppercase letter right after it, \
+                 whatever follows ('$lowercase/path' is rejected), and a bare placeholder \
+                 pattern is the whole token: '$DIR-', '$RUST.', and '$A!' are rejected, while \
+                 '$DIR/x' is accepted as a path.",
+            ),
+        );
+    }
+    if to.contains('\n') {
+        return Some(ConfigDiagnostic::new(
+            format!("{entry}.to contains a newline character; replacements must be single-line."),
+            "a multi-line `to` would inject lines into normalized stderr and break snapshot \
+             determinism.",
+            "write the replacement on one line.",
+        ));
+    }
+    None
 }
 
 /// Validate every entry in `strip_lines` / `strip_line_prefixes`:
@@ -1798,30 +1839,49 @@ fn validate_strip_patterns(
     patterns: &[String],
 ) -> Result<(), Error> {
     for (i, pat) in patterns.iter().enumerate() {
-        if pat.contains('\n') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.{key_label}[{i}] contains a newline character; \
-                     strip patterns must be single-line."
-                ),
-            }));
-        }
-        if !is_path_like(pat) && !is_banner_shape(pat) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.{key_label}[{i}] = \"{pat}\" is neither path-shaped nor banner-shaped \
-                     (must contain '/', '\\\\', start with a $X placeholder token where X is an \
-                     ASCII uppercase letter, OR match the banner allowlist — see docs/spec/lihaaf.md §6.6). \
-                     Patterns starting with '$' must have an ASCII uppercase letter immediately after, \
-                     regardless of path separators — '$lowercase/path' is rejected. \
-                     Bare placeholder patterns are full-string anchored: '$DIR-', '$RUST.', '$A!' \
-                     are rejected; '$DIR/x' is accepted via the path-separator branch. \
-                     Strip patterns target path-shaped environment noise OR known banner shapes only."
-                ),
-            }));
+        let subject = format!(
+            "{suite_label}.{key_label}[{i}] = \"{}\"",
+            pat.escape_debug()
+        );
+        if let Some(diagnostic) = strip_pattern_problem(&subject, pat) {
+            return Err(diagnostic.into_error());
         }
     }
     Ok(())
+}
+
+/// Why `pattern` cannot be a `strip_lines` / `strip_line_prefixes` entry,
+/// as a diagnostic about `subject` (how the message names the entry), or
+/// `None` when it can be one.
+fn strip_pattern_problem(subject: &str, pattern: &str) -> Option<ConfigDiagnostic> {
+    if pattern.contains('\n') {
+        return Some(ConfigDiagnostic::new(
+            format!("{subject} contains a newline character; strip patterns must be single-line."),
+            "lihaaf matches strip patterns against one line of rustc's output at a time, so a \
+             pattern holding a newline never matches.",
+            "split the pattern into one entry per line.",
+        ));
+    }
+    if !is_path_like(pattern) && !is_banner_shape(pattern) {
+        return Some(
+            ConfigDiagnostic::new(
+                format!("{subject} is neither path-shaped nor banner-shaped."),
+                "strip patterns remove environment noise — paths and known banner lines — \
+                 from rustc's output; a pattern of any other shape could remove a diagnostic \
+                 line and hide a change from the snapshot.",
+                "write a pattern that contains '/' or '\\', or starts with a $X placeholder \
+                 token (X an ASCII uppercase letter, as in '$DIR/x'), or one of the banner \
+                 shapes in section 6.6 of the specification; or remove the entry.",
+            )
+            .note(
+                "a pattern starting with '$' needs an ASCII uppercase letter right after it, \
+                 whatever follows ('$lowercase/path' is rejected), and a bare placeholder \
+                 pattern is the whole token: '$DIR-', '$RUST.', and '$A!' are rejected, while \
+                 '$DIR/x' is accepted as a path.",
+            ),
+        );
+    }
+    None
 }
 
 /// Promote raw substitution entries into validated [`Substitution`].
@@ -1835,23 +1895,13 @@ fn finalize_substitutions(
 ) -> Result<Vec<Substitution>, Error> {
     let mut out = Vec::with_capacity(raw.len());
     for (i, entry) in raw.into_iter().enumerate() {
-        let from = entry.from.ok_or_else(|| {
-            Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}] is missing the required `from` key.\n\
-                     Why this matters: every entry must specify which substring to match."
-                ),
-            })
-        })?;
-        let to = entry.to.ok_or_else(|| {
-            Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}] is missing the required `to` key.\n\
-                     Why this matters: every entry must specify the replacement string \
-                     (use an empty string `to = \"\"` to strip the match)."
-                ),
-            })
-        })?;
+        let label = || format!("{suite_label}.extra_substitutions[{i}]");
+        let from = entry
+            .from
+            .ok_or_else(|| missing_substitution_key(&label(), "from").into_error())?;
+        let to = entry
+            .to
+            .ok_or_else(|| missing_substitution_key(&label(), "to").into_error())?;
         out.push(Substitution { from, to });
     }
     Ok(out)
@@ -2077,12 +2127,12 @@ fn validate_unique_suite_names(suites: &[Suite]) -> Result<(), Error> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for s in suites {
         if !seen.insert(s.name.as_str()) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "duplicate suite name \"{}\".\nWhy this matters: suite names are how the CLI selects which suite to run.",
-                    s.name
-                ),
-            }));
+            return Err(ConfigDiagnostic::new(
+                format!("duplicate suite name \"{}\".", s.name),
+                "suite names are how the CLI selects which suite to run.",
+                "rename one of the suites; every suite needs its own name.",
+            )
+            .into_error());
         }
     }
     Ok(())
@@ -2106,14 +2156,19 @@ fn validate_disjoint_fixture_dirs(manifest_path: &Path, suites: &[Suite]) -> Res
             let key = fixture_dir_key(&crate_root, dir);
             for (other_suite, other_dir, other_key) in &seen {
                 if *other_key == key {
-                    return Err(Error::Session(Outcome::ConfigInvalid {
-                        message: format!(
-                            "fixture_dirs path \"{}\" in suite \"{}\" resolves to the same directory as \"{}\" in suite \"{other_suite}\".\nWhy this matters: snapshot files (.stderr) live next to the .rs fixtures; two suites sharing a directory would write conflicting snapshots.",
+                    return Err(ConfigDiagnostic::new(
+                        format!(
+                            "fixture_dirs path \"{}\" in suite \"{}\" resolves to the same \
+                             directory as \"{}\" in suite \"{other_suite}\".",
                             dir.display(),
                             suite.name,
                             other_dir.display()
                         ),
-                    }));
+                        "snapshot files (.stderr) live next to the .rs fixtures; two suites \
+                         sharing a directory would write conflicting snapshots.",
+                        "give each suite its own fixture directories.",
+                    )
+                    .into_error());
                 }
             }
             seen.push((suite.name.as_str(), dir.clone(), key));
@@ -2158,15 +2213,26 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
-fn format_invalid_key(key: &str, expected: &str, why: &str) -> String {
-    format!("[package.metadata.lihaaf].{key} must be {expected}.\nWhy this matters: {why}.")
+/// `CONFIG_INVALID` for a top-level key: `[package.metadata.lihaaf].<key>
+/// must be <expected>.`, then why (`why`, without its final period) and
+/// the fix.
+fn invalid_key(key: &str, expected: &str, why: &str, fix: &str) -> Error {
+    ConfigDiagnostic::new(
+        format!("[package.metadata.lihaaf].{key} must be {expected}."),
+        format!("{why}."),
+        fix,
+    )
+    .into_error()
 }
 
-fn missing_metadata_message() -> String {
-    "lihaaf needs `[package.metadata.lihaaf]` to know what to build.\n\
-       Add the table to your Cargo.toml. See the lihaaf README for the\n\
-       minimum required keys."
-        .to_string()
+/// The diagnostic for a manifest without `[package.metadata.lihaaf]`.
+fn missing_metadata() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        "lihaaf needs `[package.metadata.lihaaf]` to know what to build.",
+        "the table names the crate lihaaf builds (`dylib_crate`) and the crates fixtures \
+         receive (`extern_crates`).",
+        "add the table to your Cargo.toml; the lihaaf README lists the minimum required keys.",
+    )
 }
 
 #[cfg(test)]
@@ -3292,6 +3358,136 @@ mod tests {
         );
     }
 
+    /// Every way `[package.metadata.lihaaf]` can be invalid is reported as
+    /// `CONFIG_INVALID` with what is wrong, why it matters, and the fix.
+    #[test]
+    fn every_configuration_error_says_why_and_how_to_fix_it() {
+        let manifest = |dylib: &str, externs: &str, extra: &str| {
+            format!(
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n\n\
+                 [package.metadata.lihaaf]\ndylib_crate = \"{dylib}\"\n\
+                 extern_crates = {externs}\n{extra}"
+            )
+        };
+        let top = |extra: &str| manifest("consumer", "[\"consumer\"]", extra);
+        let suite = |body: &str| top(&format!("\n[[package.metadata.lihaaf.suite]]\n{body}"));
+        let cases = [
+            (
+                "[package]\nname = \"consumer\"\n".to_string(),
+                "needs `[package.metadata.lihaaf]`",
+            ),
+            (
+                top("fixture_timeout_secs = \"soon\""),
+                "could not be parsed",
+            ),
+            (manifest("", "[\"consumer\"]", ""), "dylib_crate must be"),
+            (
+                manifest("consumer@1", "[\"consumer@1\"]", ""),
+                "carries a version",
+            ),
+            (manifest("consumer", "[]", ""), "extern_crates must be"),
+            (
+                manifest("consumer", "[\"other\"]", ""),
+                "must equal dylib_crate",
+            ),
+            (top("dev_deps = [\"no pe\"]"), "is not a crate name"),
+            (top("edition = \"2019\""), "is not in the allowed set"),
+            (
+                top("fixture_timeout_secs = 0"),
+                "fixture_timeout_secs must be",
+            ),
+            (
+                top("per_fixture_memory_mb = 0"),
+                "per_fixture_memory_mb must be",
+            ),
+            (top("allow_lints = [\"@flags\"]"), "starts with `@`"),
+            (top("features = [\"dep:serde\"]"), "uses `dep:`"),
+            (top("features = [\"a,b\"]"), "lists several features"),
+            (top("features = [\"\"]"), "is empty"),
+            (top("compile_fail_marker = \"\""), "must not be empty"),
+            (top("build_targets = [\"bench\"]"), "is not supported"),
+            (
+                top("build_targets = [\"tests\", \"tests\"]"),
+                "duplicate target",
+            ),
+            (top("build_targets = [\"tests\"]"), "has no final dev_deps"),
+            (
+                top("extra_substitutions = [{ to = \"\" }]"),
+                "required `from` key",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"/a\" }]"),
+                "required `to` key",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"\", to = \"\" }]"),
+                ".from is empty",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"plain\", to = \"\" }]"),
+                "is not path-like",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"/a\", to = \"x\\ny\" }]"),
+                "contains a newline character",
+            ),
+            (
+                top("strip_lines = [\"/a\\nb\"]"),
+                "contains a newline character",
+            ),
+            (top("strip_lines = [\"plain\"]"), "neither path-shaped"),
+            (
+                top("strip_line_prefixes = [\"plain\"]"),
+                "neither path-shaped",
+            ),
+            (
+                suite("name = \"x\"\ndylib_crate = \"consumer\""),
+                "not a per-suite key",
+            ),
+            (suite("features = []"), "required `name` key"),
+            (suite("name = \"default\""), "is reserved"),
+            (suite("name = \"a b\""), "must contain only ASCII"),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/x\"]\nfixture_timeout_secs = 0"),
+                "fixture_timeout_secs must be",
+            ),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/x\"]\nper_fixture_memory_mb = 0"),
+                "per_fixture_memory_mb must be",
+            ),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/x\"]\nedition = \"2019\""),
+                "is not in the allowed set",
+            ),
+            (
+                suite(
+                    "name = \"x\"\nfixture_dirs = [\"tests/x\"]\n\n\
+                     [[package.metadata.lihaaf.suite]]\nname = \"x\"\nfixture_dirs = [\"tests/y\"]",
+                ),
+                "duplicate suite name",
+            ),
+            (
+                suite(
+                    "name = \"x\"\nfixture_dirs = [\"tests/x\"]\n\n\
+                     [[package.metadata.lihaaf.suite]]\nname = \"X\"\nfixture_dirs = [\"tests/y\"]",
+                ),
+                "differ only in letter case",
+            ),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/lihaaf/compile_fail\"]"),
+                "resolves to the same directory",
+            ),
+        ];
+        for (text, expected) in cases {
+            let message = match parse_str(&text) {
+                Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
+                other => panic!("{expected}: expected CONFIG_INVALID, got {other:?}\n{text}"),
+            };
+            assert!(message.contains(expected), "{expected}:\n{message}");
+            crate::error::assert_config_diagnostic(&message);
+        }
+    }
+
     /// A deserialized suite is held to the rules a parsed one is: lint
     /// names, a positive memory ceiling and timeout, the edition, the
     /// entries' shape, and a non-empty `extern_crates`.
@@ -3356,9 +3552,43 @@ mod tests {
                 serde_json::json!({"compile_fail_marker": ""}),
                 "must not be empty",
             ),
+            (serde_json::json!({"features": ["dep:x"]}), "uses `dep:`"),
+            (
+                serde_json::json!({"build_targets": ["bench"]}),
+                "is not supported",
+            ),
+            (
+                serde_json::json!({"strip_lines": ["plain"]}),
+                "neither path-shaped",
+            ),
+            (
+                serde_json::json!({"strip_line_prefixes": ["/a\nb"]}),
+                "contains a newline",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"to": ""}]}),
+                "required `from` key",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "/a"}]}),
+                "required `to` key",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "", "to": ""}]}),
+                ".from is empty",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "plain", "to": ""}]}),
+                "is not path-like",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "/a", "to": "x\ny"}]}),
+                "contains a newline",
+            ),
         ] {
             let error = suite(patch.clone()).unwrap_err();
             assert!(error.contains(expected), "{patch}: {error}");
+            crate::error::assert_config_diagnostic(&error);
         }
     }
 
@@ -3415,6 +3645,7 @@ mod tests {
         ] {
             let error = result.unwrap_err();
             assert!(error.contains(expected), "{expected}: {error}");
+            crate::error::assert_config_diagnostic(&error);
         }
     }
 

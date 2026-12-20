@@ -78,7 +78,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::error::Error;
+use crate::error::{ConfigDiagnostic, Error};
 
 /// Parsed `rustc --version --verbose` output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +190,7 @@ fn programs_from_values(
         if let Some(value) = value
             && value.to_str().is_none()
         {
-            return Err(crate::error::ConfigDiagnostic::new(
+            return Err(ConfigDiagnostic::new(
                 format!(
                     "{variable} is set to `{}`, which is not valid Unicode.",
                     Path::new(value).display()
@@ -285,25 +285,37 @@ pub(crate) fn identify(rustc: &OsStr, cwd: &Path) -> Result<RustcIdentity, Error
         })?;
 
     if !version_out.status.success() {
-        return Err(Error::Session(crate::error::Outcome::ConfigInvalid {
-            message: format!(
-                "`{program} --version --verbose` exited {} (stderr: {}).\nWhy this matters: lihaaf needs the active toolchain identity to detect drift.",
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "`{program} --version --verbose` exited {} (stderr: {}).",
                 version_out.status,
                 String::from_utf8_lossy(&version_out.stderr).trim()
             ),
-        }));
+            "lihaaf needs the active toolchain identity to detect drift.",
+            COMPILER_FIX,
+        )
+        .into_error());
     }
 
     let text = String::from_utf8_lossy(&version_out.stdout);
     parse_version_verbose(&text).ok_or_else(|| {
-        Error::Session(crate::error::Outcome::ConfigInvalid {
-            message: format!(
+        ConfigDiagnostic::new(
+            format!(
                 "`{program} --version --verbose` did not include `release:` and/or `host:` \
                  lines.\n  output:\n{text}"
             ),
-        })
+            "lihaaf identifies the compiler by its release and host, to detect drift and to \
+             find the standard library fixtures link against.",
+            COMPILER_FIX,
+        )
+        .into_error()
     })
 }
+
+/// The fix of every error about a compiler that cannot report what lihaaf
+/// needs from it.
+const COMPILER_FIX: &str = "point RUSTC (or Cargo's `build.rustc`) at a working rustc, or \
+                            install the toolchain the rustup proxy selects in this directory.";
 
 /// Parse `rustc --version --verbose` output; `None` without `release:`
 /// or `host:`. The first line is the release line; the rest are
@@ -353,22 +365,28 @@ fn capture_with(rustc: OsString, cargo: OsString, cwd: PathBuf) -> Result<Toolch
         })?;
 
     if !sysroot_out.status.success() {
-        return Err(Error::Session(crate::error::Outcome::ConfigInvalid {
-            message: format!(
+        return Err(ConfigDiagnostic::new(
+            format!(
                 "`{program} --print sysroot` exited {}.\n  stderr: {}",
                 sysroot_out.status,
                 String::from_utf8_lossy(&sysroot_out.stderr).trim()
             ),
-        }));
+            "fixtures find the standard library through the compiler's sysroot.",
+            COMPILER_FIX,
+        )
+        .into_error());
     }
 
     let sysroot = printed_path(&sysroot_out.stdout).ok_or_else(|| {
-        Error::Session(crate::error::Outcome::ConfigInvalid {
-            message: format!(
+        ConfigDiagnostic::new(
+            format!(
                 "`{program} --print sysroot` printed no path lihaaf can use: {:?}.",
                 String::from_utf8_lossy(&sysroot_out.stdout)
             ),
-        })
+            "fixtures find the standard library through the compiler's sysroot.",
+            COMPILER_FIX,
+        )
+        .into_error()
     })?;
 
     Ok(Toolchain {
@@ -628,6 +646,44 @@ LLVM version: 22.1.2";
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         fake
+    }
+
+    /// A compiler that cannot report its identity or sysroot is
+    /// `CONFIG_INVALID` saying what it printed, why lihaaf needs it, and
+    /// how to point lihaaf at a working one.
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_that_cannot_identify_itself_is_explained() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let version = "printf 'rustc 9.9.9\\nhost: h\\nrelease: 9.9.9\\n'";
+        for (version_arm, print_arm, expected) in [
+            ("exit 3", "exit 0", "--version --verbose` exited"),
+            ("echo junk", "exit 0", "did not include `release:`"),
+            (version, "exit 3", "--print sysroot` exited"),
+            (version, "true", "printed no path"),
+        ] {
+            let fake = dir.path().join("fake-rustc");
+            std::fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in\n  --version) {version_arm} ;;\n  \
+                     --print) {print_arm} ;;\nesac\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let message = match capture_with(
+                fake.into_os_string(),
+                OsString::from("cargo"),
+                dir.path().to_path_buf(),
+            ) {
+                Err(Error::Session(crate::error::Outcome::ConfigInvalid { message })) => message,
+                other => panic!("{expected}: expected CONFIG_INVALID, got {other:?}"),
+            };
+            assert!(message.contains(expected), "{expected}:\n{message}");
+            crate::error::assert_config_diagnostic(&message);
+        }
     }
 
     /// The compiler named by `RUSTC` is the one captured and re-captured,

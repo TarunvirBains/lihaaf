@@ -285,9 +285,10 @@ auto-discovery from heuristics. If the table is missing, lihaaf
 hard-errors:
 
 ```
-error: lihaaf needs `[package.metadata.lihaaf]` to know what to build.
-       Add the table to your Cargo.toml. See the lihaaf README for the
-       minimum required keys.
+lihaaf: configuration invalid:
+lihaaf needs `[package.metadata.lihaaf]` to know what to build.
+Why this matters: the table names the crate lihaaf builds (`dylib_crate`) and the crates fixtures receive (`extern_crates`).
+Fix: add the table to your Cargo.toml; the lihaaf README lists the minimum required keys.
 ```
 
 This is deliberate. Auto-discovery hides build-graph decisions in
@@ -545,8 +546,10 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
 Unknown lint names are NOT pre-validated — rustc surfaces
 `warning: unknown lint: X` on the per-fixture stderr.
 
-Validation messages name the offending key, the allowed shape, and a
-one-line "Why this matters" hint. A `Config` or `Suite` built by
+Every `CONFIG_INVALID` message names what is wrong (the offending key
+and the shape it must have, for a configuration value), then a
+`Why this matters:` line and a `Fix:` line saying what to change, in that
+order; a `Note:` line may follow. A `Config` or `Suite` built by
 deserialization goes through the same checks: every rule above that
 concerns one suite, a valid `dylib_crate`, the default suite first, each
 suite's `extern_crates` starting with the dylib crate, and distinct suite

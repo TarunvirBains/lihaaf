@@ -510,6 +510,13 @@ existing setup.
 
 ### Fixed
 
+- **Every configuration error says why it matters and how to fix it.**
+  Many `CONFIG_INVALID` messages — invalid values, suite names, strip
+  patterns, substitutions, staged-suite manifests, and a compiler that
+  cannot report its identity or sysroot — gave the problem and sometimes
+  the reason, but no `Fix:` line. Each now has its `Why this matters:` and
+  `Fix:` lines, in that order, as the specification describes; the
+  serde-deserialized `Suite` reports the same messages.
 - **The summary says why a fixture crashed or its output was malformed.**
   A `WORKER_CRASHED` or `MALFORMED_DIAGNOSTIC` fixture showed only its label;
   the detail sections after the summary now print the crash's cause and

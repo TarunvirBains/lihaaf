@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::config::Suite;
 use crate::declarations::{Declarations, DependencyKind, WorkspaceLayout};
 use crate::dylib::{self, BuildOutput};
-use crate::error::{Error, Outcome};
+use crate::error::{ConfigDiagnostic, Error, Outcome};
 use crate::managed_fs::{ManagedDir, SourceFile};
 
 /// The package name of the synthetic dev-dependency collector.
@@ -357,20 +357,24 @@ fn validate_entry_guard(suite: &Suite) -> Result<(), Error> {
         .map(String::as_str)
         .eq(["tests"]);
     if !is_tests_target {
-        return Err(config_invalid(format!(
-            "suite \"{}\" reached staged suite workspace build without \
-             build_targets = [\"tests\"]. This path is only valid for opted-in suites.",
-            suite.name
-        )));
+        return Err(config_invalid(
+            format!(
+                "suite \"{}\" reached the staged suite build without build_targets = [\"tests\"].",
+                suite.name
+            ),
+            "only a suite that sets build_targets = [\"tests\"] has its dev-dependencies staged; staging another suite would build a graph it never asked for.",
+            "add build_targets = [\"tests\"] to the suite to stage its dev-dependencies, or leave the key out to use the ordinary build.",
+        ));
     }
     if suite.dev_deps.is_empty() {
-        return Err(config_invalid(format!(
-            "suite \"{}\" sets build_targets = [\"tests\"] but has no final dev_deps. \
-             There is no fixture dependency graph to collect.\n\
-             Fix: list the [dev-dependencies] its fixtures use in dev_deps, or remove \
-             build_targets from the suite.",
-            suite.name
-        )));
+        return Err(config_invalid(
+            format!(
+                "suite \"{}\" sets build_targets = [\"tests\"] but has no final dev_deps.",
+                suite.name
+            ),
+            "build_targets = [\"tests\"] collects the [dev-dependencies] that dev_deps names; with none there is no fixture dependency graph to collect.",
+            "list the [dev-dependencies] its fixtures use in dev_deps, or remove build_targets from the suite.",
+        ));
     }
     Ok(())
 }
@@ -485,36 +489,51 @@ impl SynthesisContext {
                     .get("path")
                     .and_then(toml::Value::as_str)
                     .ok_or_else(|| {
-                        config_invalid(format!(
-                            "path dependency `{key}` has non-string `path`; lihaaf cannot \
-                             analyze this back-edge safely."
-                        ))
+                        config_invalid(
+format!("path dependency `{key}` has a `path` that is not a string."),
+"lihaaf reads where the dependency lives to stage it beside the dylib crate.",
+"write the dependency's path as a string.",
+)
                     })?;
                 let dep_dir = absolutize_path(source_dir, Path::new(path));
                 let dep_manifest = dep_dir.join("Cargo.toml");
                 let dep = read_manifest(&dep_manifest).map_err(|e| {
-                    config_invalid(format!(
-                        "path dependency `{key}` at `{}` cannot be analyzed safely: {e}",
-                        dep_manifest.display()
-                    ))
+                    config_invalid(
+                        format!(
+                            "path dependency `{key}`: lihaaf cannot read its manifest `{}`: {e}",
+                            dep_manifest.display()
+                        ),
+                        "the staged workspace copies each path dependency's manifest.",
+                        "point the dependency at a directory holding a valid Cargo.toml.",
+                    )
                 })?;
-                // The package must have a name to be staged.
-                package_name(&dep).map_err(|e| {
-                    config_invalid(format!(
-                        "path dependency `{key}` at `{}` cannot be analyzed safely: {e}",
-                        dep_manifest.display()
-                    ))
+                // The package must have a name to be staged. A missing
+                // `[package].name` is `package_name`'s only failure; this
+                // message names the dependency as well.
+                package_name(&dep).map_err(|_| {
+                    config_invalid(
+                        format!(
+                            "path dependency `{key}` at `{}` has no [package].name.",
+                            dep_manifest.display()
+                        ),
+                        "the staged workspace makes each path dependency a member, and a \
+                         member needs its package name.",
+                        "point the dependency at a package's directory.",
+                    )
                 })?;
 
                 // A path dependency on the dylib package itself — by its
                 // manifest, not its name — becomes the staged dylib.
                 if canonical_manifest_key(&dep_manifest)? == self.dylib_manifest {
                     if current == CurrentPackage::Dylib {
-                        return Err(config_invalid(format!(
-                            "staged dylib manifest has a path dependency `{key}` back to \
-                             `{}`; lihaaf cannot rewrite a self-cycle safely.",
-                            self.dylib_crate
-                        )));
+                        return Err(config_invalid(
+                            format!(
+                                "the dylib crate's manifest has a path dependency `{key}` on `{}` itself.",
+                                self.dylib_crate
+                            ),
+                            "a package cannot depend on itself, and lihaaf cannot stage the cycle.",
+                            "remove the dependency from the dylib crate's manifest.",
+                        ));
                     }
                     spec.insert(
                         "path".to_string(),
@@ -530,10 +549,11 @@ impl SynthesisContext {
                 );
             }
             _ => {
-                return Err(config_invalid(format!(
-                    "dependency `{key}` uses an unsupported TOML shape; staged suite workspace \
-                     synthesis supports string and table dependency specs."
-                )));
+                return Err(config_invalid(
+                    format!("dependency `{key}` is neither a version string nor a table."),
+                    "Cargo reads a dependency as a version string or a table, and staged suite synthesis reads it the same way.",
+                    "write the dependency as a version string (\"1.0\") or a table ({ version = \"1.0\" }).",
+                ));
             }
         }
         Ok(())
@@ -551,14 +571,11 @@ impl SynthesisContext {
             .get(key)
             .cloned()
             .ok_or_else(|| {
-                config_invalid(format!(
-                    "dependency `{key}` uses `workspace = true`, but the workspace root declares \
-                     no `[workspace.dependencies.{key}]` entry to carry.\n\
-                     Why this matters: the staged workspace inherits only what the workspace root \
-                     declares.\n\
-                     Fix: declare `{key}` under [workspace.dependencies] of the workspace root, or \
-                     give the dependency its own spec."
-                ))
+                config_invalid(
+format!("dependency `{key}` uses `workspace = true`, but the workspace root declares no `[workspace.dependencies.{key}]` entry to carry."),
+"the staged workspace inherits only what the workspace root declares.",
+format!("declare `{key}` under [workspace.dependencies] of the workspace root, or give the dependency its own spec."),
+)
             })?;
         self.rewritten_workspace_dependencies
             .insert(key.to_string());
@@ -585,30 +602,27 @@ impl SynthesisContext {
             return Err(collector_name_taken(&dep.path));
         }
         if package_name == self.dylib_crate {
-            return Err(config_invalid(format!(
-                "the path dependency at `{}` is a package named `{package_name}` — dylib_crate's \
-                 name — but not the dylib crate itself.\n\
-                 Why this matters: the staged workspace holds the dylib package under that name, \
-                 and Cargo allows one member per name; treating this package as the dylib would \
-                 build a different crate.\n\
-                 Fix: rename one of the two packages, or remove build_targets from the suite to use \
-                 the ordinary build.",
-                dep.path.display()
-            )));
+            return Err(config_invalid(
+                format!(
+                    "the path dependency at `{}` is a package named `{package_name}` — dylib_crate's name — but not the dylib crate itself.",
+                    dep.path.display()
+                ),
+                "the staged workspace holds the dylib package under that name, and Cargo allows one member per name; treating this package as the dylib would build a different crate.",
+                "rename one of the two packages, or remove build_targets from the suite to use the ordinary build.",
+            ));
         }
         if let Some(other_source) = self.staged_names.get(&package_name)
             && other_source != &canonical
         {
-            return Err(config_invalid(format!(
-                "two path dependencies of the staged suite are packages named `{package_name}`: \
-                 `{}` and `{}`.\n\
-                 Why this matters: the staged workspace makes each path dependency a member, and \
-                 Cargo allows one member per package name.\n\
-                 Fix: give the packages distinct names, or remove build_targets from the suite to \
-                 use the ordinary build, which keeps them where they are.",
-                other_source.display(),
-                canonical.display()
-            )));
+            return Err(config_invalid(
+                format!(
+                    "two path dependencies of the staged suite are packages named `{package_name}`: `{}` and `{}`.",
+                    other_source.display(),
+                    canonical.display()
+                ),
+                "the staged workspace makes each path dependency a member, and Cargo allows one member per package name.",
+                "give the packages distinct names, or remove build_targets from the suite to use the ordinary build, which keeps them where they are.",
+            ));
         }
 
         // A directory named after the package and its source manifest:
@@ -644,15 +658,17 @@ impl SynthesisContext {
     /// The `CONFIG_INVALID` error for a `source` (registry or git)
     /// dependency `key` on the dylib package itself.
     fn self_edge_error(&self, key: &str, source: &str) -> Error {
-        config_invalid(format!(
-            "the {source} dependency `{key}` names dylib_crate `{}` from a {source} source.\n\
-             Why this matters: the staged suite builds the dylib package from this workspace; a \
-             second build of it from a {source} source would put two crates named `{}` in one \
-             graph.\n\
-             Fix: point the dependency at the workspace's package with `path`, or remove \
-             build_targets from the suite.",
-            self.dylib_crate, self.dylib_crate
-        ))
+        config_invalid(
+            format!(
+                "the {source} dependency `{key}` names dylib_crate `{}` from a {source} source.",
+                self.dylib_crate
+            ),
+            format!(
+                "the staged suite builds the dylib package from this workspace; a second build of it from a {source} source would put two crates named `{}` in one graph.",
+                self.dylib_crate
+            ),
+            "point the dependency at the workspace's package with `path`, or remove build_targets from the suite.",
+        )
     }
 }
 
@@ -667,14 +683,14 @@ fn staged_member_dir(package_name: &str, manifest: &Path) -> String {
 /// The `CONFIG_INVALID` error for a package named like the synthetic
 /// dev-dependency collector, which the staged workspace needs the name of.
 fn collector_name_taken(manifest: &Path) -> Error {
-    config_invalid(format!(
-        "the package at `{}` is named `{COLLECTOR_PACKAGE}`, the name of the package lihaaf \
-         writes to collect a staged suite's dev-dependencies.\n\
-         Why this matters: Cargo allows one package of a name in the staged workspace, and \
-         lihaaf could not tell its collector from this package.\n\
-         Fix: rename the package.",
-        manifest.display()
-    ))
+    config_invalid(
+        format!(
+            "the package at `{}` is named `{COLLECTOR_PACKAGE}`, the name of the package lihaaf writes to collect a staged suite's dev-dependencies.",
+            manifest.display()
+        ),
+        "Cargo allows one package of a name in the staged workspace, and lihaaf could not tell its collector from this package.",
+        "rename the package.",
+    )
 }
 
 /// The collector's `[dependencies]`: the top-level `[dev-dependencies]`
@@ -721,14 +737,11 @@ fn collector_dependencies(
 
     for entry in &suite.dev_deps {
         let spec = crate::config::CrateSpec::parse(entry).map_err(|reason| {
-            config_invalid(format!(
-                "suite \"{}\": dev_deps entry \"{entry}\" is not a crate name with an optional \
-                 `@<version>`: {reason}.\n\
-                 Why this matters: lihaaf collects the [dev-dependencies] entry an entry names.\n\
-                 Fix: write the entry as a [dev-dependencies] key, optionally followed by \
-                 `@<version>`.",
-                suite.name
-            ))
+            config_invalid(
+format!("suite \"{}\": dev_deps entry \"{entry}\" is not a crate name with an optional `@<version>`: {reason}.", suite.name),
+"lihaaf collects the [dev-dependencies] entry an entry names.",
+"write the entry as a [dev-dependencies] key, optionally followed by `@<version>`.",
+)
         })?;
         let crate_name = spec.crate_name();
         let by_key: Vec<_> = declared
@@ -750,14 +763,11 @@ fn collector_dependencies(
         }
         for dep in named {
             let key = toml_key(&dev_deps, dep.key()).ok_or_else(|| {
-                config_invalid(format!(
-                    "Cargo reports the [dev-dependencies] entry `{}` of `{}`, but its manifest \
-                     has no such key.\n\
-                     Why this matters: lihaaf copies the entry's spec from the manifest.\n\
-                     Fix: run lihaaf again once the manifest stops changing.",
-                    dep.key(),
-                    metadata.path.display()
-                ))
+                config_invalid(
+format!("Cargo reports the [dev-dependencies] entry `{}` of `{}`, but its manifest has no such key.", dep.key(), metadata.path.display()),
+"lihaaf copies the entry's spec from the manifest.",
+"run lihaaf again once the manifest stops changing.",
+)
             })?;
             if out.contains_key(&key) {
                 continue;
@@ -805,7 +815,7 @@ fn missing_dev_dependency(
     dev_deps: &toml::value::Table,
     ctx: &SynthesisContext,
 ) -> Error {
-    let why = "Why this matters: with build_targets = [\"tests\"], lihaaf builds exactly the \
+    let why = "with build_targets = [\"tests\"], lihaaf builds exactly the \
                [dev-dependencies] entries dev_deps names, so each entry must name one — by its \
                key, or by the package name of a renamed entry.";
     let note = if suite.inherited.dev_deps {
@@ -820,37 +830,51 @@ fn missing_dev_dependency(
     } else {
         String::new()
     };
+    // The notes come as "\nNote: ..." or nothing; each becomes a line of
+    // its own after the fix.
+    let with_notes = |diagnostic: ConfigDiagnostic| {
+        [
+            note.as_str(),
+            dylib::only_dev_dep_note(suite, entry).as_str(),
+        ]
+        .into_iter()
+        .filter_map(|tail| tail.strip_prefix('\n'))
+        .fold(diagnostic, |diagnostic, line| diagnostic.detail(line))
+        .into_error()
+    };
     if target_specific_dev_dep_exists(&metadata.table, name) {
-        return config_invalid(format!(
-            "suite \"{suite_name}\": dev_deps entry \"{entry}\" exists only in target-specific \
-             dev-dependencies of `{manifest}`; staged suite workspaces build only top-level \
-             [dev-dependencies].\n{why}\n\
-             Fix: declare it in the top-level [dev-dependencies] table, or remove the entry.{note}{only}",
-            suite_name = suite.name,
-            manifest = metadata.path.display(),
-            only = dylib::only_dev_dep_note(suite, entry),
+        return with_notes(ConfigDiagnostic::new(
+            format!(
+                "suite \"{suite_name}\": dev_deps entry \"{entry}\" exists only in \
+                 target-specific dev-dependencies of `{manifest}`; staged suite workspaces build \
+                 only top-level [dev-dependencies].",
+                suite_name = suite.name,
+                manifest = metadata.path.display(),
+            ),
+            why,
+            "declare it in the top-level [dev-dependencies] table, or remove the entry.",
         ));
     }
     let dylib_crate = &ctx.dylib_crate;
     let fix = match library_owner(dev_deps, name, metadata, ctx) {
         Some(owner) => format!(
-            "Fix: `{name}` is the library of the [dev-dependencies] entry `{key}`; list \"{key}\" \
+            "`{name}` is the library of the [dev-dependencies] entry `{key}`; list \"{key}\" \
              instead (fixtures import it as `{imported_as}`).",
             key = owner.key,
             imported_as = owner.imported_as,
         ),
         None => match dylib_dependency_key(dylib, name) {
             Some(key) => format!(
-                "Fix: `{name}` is a dependency of `{dylib_crate}` (`{key}` in its \
+                "`{name}` is a dependency of `{dylib_crate}` (`{key}` in its \
                  [dependencies]); move it from dev_deps to extern_crates, whose entries resolve \
                  against `{dylib_crate}`'s dependencies, or remove the entry."
             ),
             None if dev_deps.is_empty() => format!(
-                "Fix: declare the crate in [dev-dependencies], move the entry to extern_crates if \
+                "declare the crate in [dev-dependencies], move the entry to extern_crates if \
                  `{dylib_crate}` depends on the crate, or remove the entry."
             ),
             None => format!(
-                "Fix: list one of the [dev-dependencies] keys ({keys}), declare the crate in \
+                "list one of the [dev-dependencies] keys ({keys}), declare the crate in \
                  [dev-dependencies], move the entry to extern_crates if `{dylib_crate}` depends on \
                  the crate, or remove the entry.",
                 keys = dev_deps
@@ -861,12 +885,15 @@ fn missing_dev_dependency(
             ),
         },
     };
-    config_invalid(format!(
-        "suite \"{suite_name}\": dev_deps entry \"{entry}\" names no top-level \
-         [dev-dependencies] entry of `{manifest}`.\n{why}\n{fix}{note}{only}",
-        suite_name = suite.name,
-        manifest = metadata.path.display(),
-        only = dylib::only_dev_dep_note(suite, entry),
+    with_notes(ConfigDiagnostic::new(
+        format!(
+            "suite \"{suite_name}\": dev_deps entry \"{entry}\" names no top-level \
+             [dev-dependencies] entry of `{manifest}`.",
+            suite_name = suite.name,
+            manifest = metadata.path.display(),
+        ),
+        why,
+        fix,
     ))
 }
 
@@ -1036,10 +1063,11 @@ fn stage_manifest_table(
         .or_insert_with(|| toml::Value::Table(toml::value::Table::new()))
         .as_table_mut()
         .ok_or_else(|| {
-            config_invalid(format!(
-                "`[lib]` in `{}` is not a table; lihaaf cannot stage the package.",
-                manifest.path.display()
-            ))
+            config_invalid(
+format!("`[lib]` in `{}` is not a table.", manifest.path.display()),
+"Cargo reads `[lib]` as a table, and lihaaf rewrites its path there to stage the package.",
+"write `[lib]` as a table.",
+)
         })?;
     lib.insert(
         "path".to_string(),
@@ -1083,10 +1111,11 @@ fn build_root_workspace_table(
             .get("workspace")
             .and_then(toml::Value::as_table)
             .ok_or_else(|| {
-                config_invalid(format!(
-                    "`{}` was identified as a workspace root but has no [workspace] table.",
-                    ctx.manifest.display()
-                ))
+                config_invalid(
+format!("`{}` was identified as a workspace root but has no [workspace] table.", ctx.manifest.display()),
+"the staged workspace carries the root's [workspace] settings, so the manifest must still be the workspace root Cargo reported.",
+"run lihaaf again once the manifest stops changing.",
+)
             })?;
         for key in ["resolver", "package", "lints", "metadata", "dependencies"] {
             if let Some(value) = source_ws.get(key).cloned() {
@@ -1127,17 +1156,19 @@ fn carry_workspace_root_top_level(
 
     if let Some(patch) = ctx.table.get("patch").cloned() {
         let mut patch = patch.as_table().cloned().ok_or_else(|| {
-            config_invalid(format!(
-                "`[patch]` in `{}` is not a table; staged suite workspace cannot carry it.",
-                ctx.manifest.display()
-            ))
+            config_invalid(
+format!("`[patch]` in `{}` is not a table.", ctx.manifest.display()),
+"the staged workspace carries the root's [patch] entries, which Cargo reads as one table per registry.",
+"write [patch] as Cargo does: a [patch.<registry>] table for each registry.",
+)
         })?;
         for (_, registry) in patch.iter_mut() {
             let entries = registry.as_table_mut().ok_or_else(|| {
-                config_invalid(format!(
-                    "`[patch]` registry in `{}` is not a table.",
-                    ctx.manifest.display()
-                ))
+                config_invalid(
+format!("a `[patch]` registry in `{}` is not a table.", ctx.manifest.display()),
+"the staged workspace carries the root's [patch] entries, which Cargo reads as one table per registry.",
+"write each registry as a table, such as [patch.crates-io].",
+)
             })?;
             let keys = entries.keys().cloned().collect::<Vec<_>>();
             for key in keys {
@@ -1151,10 +1182,15 @@ fn carry_workspace_root_top_level(
                         .and_then(toml::Value::as_str)
                         == Some(dylib_crate)
                 {
-                    return Err(config_invalid(format!(
-                        "workspace-root patch entry `{key}` names dylib_crate `{dylib_crate}`; \
-                         staged suite workspaces reject self patches."
-                    )));
+                    return Err(config_invalid(
+                        format!(
+                            "the workspace-root [patch] entry `{key}` names dylib_crate `{dylib_crate}`."
+                        ),
+                        "the staged suite builds the dylib package from this workspace; a patch for it would replace the crate lihaaf builds with another.",
+                        format!(
+                            "remove the patch for `{dylib_crate}`, or remove build_targets from the suite to use the ordinary build."
+                        ),
+                    ));
                 }
                 if let Some(table) = entry.as_table_mut()
                     && let Some(path) = table.get("path").and_then(toml::Value::as_str)
@@ -1196,11 +1232,13 @@ fn workspace_members(ctx: &SynthesisContext) -> Vec<toml::Value> {
 /// names the entry before Cargo's less specific error does.
 fn reject_optional_dev_dep(key: &str, spec: &toml::Value) -> Result<(), Error> {
     if spec.get("optional").and_then(toml::Value::as_bool) == Some(true) {
-        return Err(config_invalid(format!(
-            "the [dev-dependencies] entry `{key}` is marked `optional = true`, which Cargo does \
-             not support for dev-dependencies.\n\
-             Fix: remove `optional = true` from `{key}`."
-        )));
+        return Err(config_invalid(
+            format!(
+                "the [dev-dependencies] entry `{key}` is marked `optional = true`, which Cargo does not support for dev-dependencies."
+            ),
+            "Cargo rejects an optional dev-dependency, so the staged build would fail.",
+            format!("remove `optional = true` from `{key}`."),
+        ));
     }
     Ok(())
 }
@@ -1211,10 +1249,11 @@ fn reject_build_script(manifest: &ManifestDoc) -> Result<(), Error> {
         .get("package")
         .and_then(toml::Value::as_table)
         .ok_or_else(|| {
-            config_invalid(format!(
-                "`{}` has no [package] table; lihaaf cannot stage it.",
-                manifest.path.display()
-            ))
+            config_invalid(
+                format!("`{}` has no [package] table.", manifest.path.display()),
+                "lihaaf stages packages, and a manifest without [package] is not one.",
+                "point the dependency at a package's directory.",
+            )
         })?;
     match package.get("build") {
         Some(toml::Value::Boolean(false)) => Ok(()),
@@ -1232,15 +1271,14 @@ fn reject_build_script(manifest: &ManifestDoc) -> Result<(), Error> {
 
 /// The `CONFIG_INVALID` error for a staged package with a build script.
 fn build_script_unsupported(package: &str, at: &Path) -> Error {
-    config_invalid(format!(
-        "the staged suite would stage package `{package}`, which has a build script ({}).\n\
-         Why this matters: a staged package is built from a copy of its manifest in another \
-         directory, and a build script that reads files beside its manifest would find other \
-         files there — the build would differ from the package's own.\n\
-         Fix: remove build_targets from the suite to use the ordinary build, or make the package \
-         a registry or git dependency, which is not staged.",
-        at.display()
-    ))
+    config_invalid(
+        format!(
+            "the staged suite would stage package `{package}`, which has a build script ({}).",
+            at.display()
+        ),
+        "a staged package is built from a copy of its manifest in another directory, and a build script that reads files beside its manifest would find other files there — the build would differ from the package's own.",
+        "remove build_targets from the suite to use the ordinary build, or make the package a registry or git dependency, which is not staged.",
+    )
 }
 
 fn reject_member_local_overrides(
@@ -1248,16 +1286,24 @@ fn reject_member_local_overrides(
     source_dir: &Path,
 ) -> Result<(), Error> {
     if manifest.contains_key("patch") {
-        return Err(config_invalid(format!(
-            "member-local [patch.*] in `{}` is not supported by staged suite workspaces.",
-            source_dir.join("Cargo.toml").display()
-        )));
+        return Err(config_invalid(
+            format!(
+                "member-local [patch.*] in `{}` is not supported by staged suite workspaces.",
+                source_dir.join("Cargo.toml").display()
+            ),
+            "Cargo applies [patch] only from the workspace root; in the staged workspace this package is a member, so its patch would be ignored and the build would differ from the package's own.",
+            "move the patch to the workspace root's manifest, or remove build_targets from the suite to use the ordinary build.",
+        ));
     }
     if manifest.contains_key("replace") {
-        return Err(config_invalid(format!(
-            "member-local [replace] in `{}` is not supported by staged suite workspaces.",
-            source_dir.join("Cargo.toml").display()
-        )));
+        return Err(config_invalid(
+            format!(
+                "member-local [replace] in `{}` is not supported by staged suite workspaces.",
+                source_dir.join("Cargo.toml").display()
+            ),
+            "Cargo applies [replace] only from the workspace root; in the staged workspace this package is a member, so its replacement would be ignored and the build would differ from the package's own.",
+            "move the replacement to the workspace root's manifest, or remove build_targets from the suite to use the ordinary build.",
+        ));
     }
     Ok(())
 }
@@ -1277,10 +1323,15 @@ fn reject_self_edges_in_dependency_table(
             .and_then(toml::Value::as_str)
             .is_some();
         if !is_path && (key == dylib_crate || package == Some(dylib_crate)) {
-            return Err(config_invalid(format!(
-                "workspace dependency `{key}` names dylib_crate `{dylib_crate}` through a \
-                 registry/git source; staged suite workspaces reject registry/git self-edges."
-            )));
+            return Err(config_invalid(
+                format!(
+                    "workspace dependency `{key}` names dylib_crate `{dylib_crate}` through a registry or git source."
+                ),
+                format!(
+                    "the staged suite builds the dylib package from this workspace; a second build of it from another source would put two crates named `{dylib_crate}` in one graph."
+                ),
+                "point the dependency at the workspace's package with `path`, or remove build_targets from the suite.",
+            ));
         }
     }
     Ok(())
@@ -1298,11 +1349,17 @@ fn absolutize_workspace_package_paths(
                 }
                 toml::Value::Boolean(_) if key == "readme" => {}
                 _ => {
-                    return Err(config_invalid(format!(
-                        "workspace.package.{key} must be a string path{} for staged suite \
-                         workspace carry-down.",
-                        if key == "readme" { " or boolean" } else { "" }
-                    )));
+                    return Err(config_invalid(
+                        format!(
+                            "workspace.package.{key} must be a path string{}.",
+                            if key == "readme" { " or a boolean" } else { "" }
+                        ),
+                        "the staged workspace carries [workspace.package] to its members with the path made absolute, so lihaaf reads the path.",
+                        format!(
+                            "write {key} as a path string{}.",
+                            if key == "readme" { " or a boolean" } else { "" }
+                        ),
+                    ));
                 }
             }
         }
@@ -1312,13 +1369,19 @@ fn absolutize_workspace_package_paths(
 
 fn absolutize_replace_paths(value: &mut toml::Value, base: &Path) -> Result<(), Error> {
     let replace = value.as_table_mut().ok_or_else(|| {
-        config_invalid("[replace] must be a table for staged suite workspace carry-down.")
+        config_invalid(
+"[replace] is not a table.",
+"the staged workspace carries [replace] with its paths made absolute, and Cargo reads [replace] as a table of package specs.",
+"write [replace] as a table.",
+)
     })?;
     for (key, entry) in replace.iter_mut() {
         let table = entry.as_table_mut().ok_or_else(|| {
-            config_invalid(format!(
-                "[replace] entry `{key}` must be a table for staged suite workspace carry-down."
-            ))
+            config_invalid(
+format!("[replace] entry `{key}` is not a table."),
+"the staged workspace carries [replace] with its paths made absolute, and Cargo reads each entry as a table.",
+"write the entry as a table, such as { path = \"...\" }.",
+)
         })?;
         if let Some(path) = table.get("path").and_then(toml::Value::as_str) {
             table.insert(
@@ -1326,9 +1389,11 @@ fn absolutize_replace_paths(value: &mut toml::Value, base: &Path) -> Result<(), 
                 toml::Value::String(toml_path(&absolutize_path(base, Path::new(path)))?),
             );
         } else if table.contains_key("path") {
-            return Err(config_invalid(format!(
-                "[replace] entry `{key}` has non-string `path`; lihaaf cannot carry it safely."
-            )));
+            return Err(config_invalid(
+                format!("[replace] entry `{key}` has a `path` that is not a string."),
+                "lihaaf makes the path absolute so the staged workspace finds the same package.",
+                "write the path as a string.",
+            ));
         }
     }
     Ok(())
@@ -1348,9 +1413,11 @@ fn absolutize_dependency_table_paths(
                 toml::Value::String(toml_path(&absolutize_path(base, Path::new(path)))?),
             );
         } else if table.contains_key("path") {
-            return Err(config_invalid(format!(
-                "dependency `{key}` has non-string `path`; lihaaf cannot analyze it safely."
-            )));
+            return Err(config_invalid(
+                format!("dependency `{key}` has a `path` that is not a string."),
+                "lihaaf makes the path absolute so the staged workspace finds the same package.",
+                "write the path as a string.",
+            ));
         }
     }
     Ok(())
@@ -1380,35 +1447,33 @@ fn resolve_dylib_manifest(
         return Ok(metadata.clone());
     }
     let Some(context) = workspace_context else {
-        return Err(config_invalid(format!(
-            "dylib_crate `{dylib_crate}` differs from metadata package `{}`, but Cargo places \
-             that package in no workspace (its workspace root is {}), so lihaaf cannot find \
-             the dylib crate for the split-crate shape.",
-            package_name(metadata)?,
-            workspace.root.display()
-        )));
+        return Err(config_invalid(
+            format!(
+                "dylib_crate `{dylib_crate}` differs from metadata package `{}`, but Cargo places that package in no workspace (its workspace root is {}), so lihaaf cannot find the dylib crate for the split-crate shape.",
+                package_name(metadata)?,
+                workspace.root.display()
+            ),
+            "the staged suite finds the dylib crate's manifest among the members of the configuration package's workspace.",
+            "set dylib_crate to the package that holds [package.metadata.lihaaf], or make both packages members of one workspace.",
+        ));
     };
     if context.table.contains_key("package") {
-        return Err(config_invalid(format!(
-            "dylib_crate `{dylib_crate}` differs from the metadata package, but workspace root \
-             `{}` also has [package]; package+workspace split-crate roots are not supported by \
-             the staged suite workspace resolver.",
-            context.manifest.display()
-        )));
+        return Err(config_invalid(
+            format!(
+                "dylib_crate `{dylib_crate}` differs from the metadata package, but workspace root `{}` also has [package]; package+workspace split-crate roots are not supported by the staged suite workspace resolver.",
+                context.manifest.display()
+            ),
+            "the staged workspace replaces the workspace root, and a root that is also a package cannot be split into the staged dylib member and the configuration package.",
+            "put [package.metadata.lihaaf] in the dylib crate's own manifest, or remove build_targets from the suite to use the ordinary build.",
+        ));
     }
 
     let manifest = workspace.members.get(dylib_crate).ok_or_else(|| {
-        config_invalid(format!(
-            "dylib_crate `{dylib_crate}` is not a member of the workspace at `{}`; its members \
-             are {}.",
-            context.manifest.display(),
-            workspace
-                .members
-                .keys()
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
+        config_invalid(
+format!("dylib_crate `{dylib_crate}` is not a member of the workspace at `{}`; its members are {}.", context.manifest.display(), workspace.members.keys().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")),
+"the staged suite builds dylib_crate from the workspace's members.",
+"set dylib_crate to one of the members listed.",
+)
     })?;
     read_manifest(manifest)
 }
@@ -1421,11 +1486,14 @@ fn reject_package_workspace_split_roots(
         && workspace.manifest == metadata.path
         && metadata.table.contains_key("workspace")
     {
-        return Err(config_invalid(format!(
-            "split-crate staged suite workspace resolution does not support package+workspace \
-             roots like `{}`.",
-            metadata.path.display()
-        )));
+        return Err(config_invalid(
+            format!(
+                "split-crate staged suite workspace resolution does not support package+workspace roots like `{}`.",
+                metadata.path.display()
+            ),
+            "the staged workspace replaces the workspace root, and a root that is also a package cannot be split into the staged dylib member and the configuration package.",
+            "put [package.metadata.lihaaf] in the dylib crate's own manifest, or remove build_targets from the suite to use the ordinary build.",
+        ));
     }
     Ok(())
 }
@@ -1482,17 +1550,13 @@ fn copy_workspace_lockfile(
 fn read_manifest(path: &Path) -> Result<ManifestDoc, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::io(e, "reading Cargo.toml", Some(path.to_path_buf())))?;
-    let value: toml::Value =
+    // A TOML document's root is a table, so parsing to one cannot fail
+    // for a well-formed document.
+    let table: toml::value::Table =
         toml::from_str(&text).map_err(|e: toml::de::Error| Error::TomlParse {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?;
-    let table = value.as_table().cloned().ok_or_else(|| {
-        config_invalid(format!(
-            "`{}` did not parse to a TOML table.",
-            path.display()
-        ))
-    })?;
     let dir = path
         .parent()
         .map(Path::to_path_buf)
@@ -1603,10 +1667,11 @@ fn package_name(manifest: &ManifestDoc) -> Result<String, Error> {
         .and_then(toml::Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| {
-            config_invalid(format!(
-                "`{}` has no [package].name; lihaaf cannot stage it.",
-                manifest.path.display()
-            ))
+            config_invalid(
+                format!("`{}` has no [package].name.", manifest.path.display()),
+                "lihaaf stages packages by name, and Cargo requires every package to have one.",
+                "add a name to the [package] table.",
+            )
         })
 }
 
@@ -1637,15 +1702,11 @@ fn absolutize_path(base: &Path, path: &Path) -> PathBuf {
 /// [`Outcome::ConfigInvalid`] naming `path` when it is not UTF-8.
 fn toml_path(path: &Path) -> Result<String, Error> {
     path.to_str().map(str::to_string).ok_or_else(|| {
-        config_invalid(format!(
-            "`{}` is not valid UTF-8, so lihaaf cannot write it into the staged suite \
-             workspace's manifests.\n\
-             Why this matters: Cargo manifests hold paths as UTF-8 strings; a lossily converted \
-             path would point Cargo at a different directory.\n\
-             Fix: move the project, or the dependency the path leads to, to a path that is valid \
-             UTF-8.",
-            path.display()
-        ))
+        config_invalid(
+format!("`{}` is not valid UTF-8, so lihaaf cannot write it into the staged suite workspace's manifests.", path.display()),
+"Cargo manifests hold paths as UTF-8 strings; a lossily converted path would point Cargo at a different directory.",
+"move the project, or the dependency the path leads to, to a path that is valid UTF-8.",
+)
     })
 }
 
@@ -1703,10 +1764,15 @@ fn sanitize_member_dir(name: &str) -> String {
         .collect()
 }
 
-fn config_invalid(message: impl Into<String>) -> Error {
-    Error::Session(Outcome::ConfigInvalid {
-        message: message.into(),
-    })
+/// `CONFIG_INVALID` saying `problem`, why it matters, and the fix (see
+/// [`ConfigDiagnostic`]). Every staged-workspace configuration error is
+/// built here, so none can leave out the reason or the fix.
+fn config_invalid(
+    problem: impl Into<String>,
+    why: impl Into<String>,
+    fix: impl Into<String>,
+) -> Error {
+    ConfigDiagnostic::new(problem, why, fix).into_error()
 }
 
 #[cfg(test)]
@@ -1838,9 +1904,15 @@ mod tests {
         )
     }
 
+    /// The message of a `CONFIG_INVALID` error, which must say why and
+    /// how to fix it.
+    #[track_caller]
     fn config_invalid_message(err: Error) -> String {
         match err {
-            Error::Session(Outcome::ConfigInvalid { message }) => message,
+            Error::Session(Outcome::ConfigInvalid { message }) => {
+                crate::error::assert_config_diagnostic(&message);
+                message
+            }
             other => panic!("expected ConfigInvalid, got {other:?}"),
         }
     }
