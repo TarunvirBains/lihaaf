@@ -104,6 +104,38 @@ fn a_linked_lihaaf_directory_stops_the_session() {
     }
 }
 
+/// Fixtures inside a directory lihaaf removes and recreates — here
+/// `target/lihaaf/` — could vanish during the run; `--no-cache` used to
+/// delete them. The session stops before touching the target directory.
+#[test]
+fn fixtures_inside_a_managed_directory_stop_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"target/lihaaf/fixtures\"]\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "target/lihaaf/fixtures/ok.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    for args in [&["--no-cache"][..], &[]] {
+        let output = run_lihaaf(root, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(64), "{stderr}");
+        assert!(
+            stderr.contains("fixture directories inside a directory lihaaf manages"),
+            "{stderr}"
+        );
+        assert!(root.join("target/lihaaf/fixtures/ok.rs").is_file());
+    }
+}
+
 /// `target/lihaaf/cargo-probe` as a link: the probe package used to be
 /// written, and built, behind it.
 #[test]

@@ -164,6 +164,35 @@ fn a_backslash_in_a_fixture_directory_name_stops_the_session() {
     );
 }
 
+/// Two suites whose fixture directories are one directory on disk — here
+/// through a symbolic link, which the configuration's lexical check cannot
+/// see — would write each other's snapshots; 0.2 ran both.
+#[cfg(unix)]
+#[test]
+fn two_suites_sharing_a_directory_through_a_link_stop_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer(
+        root,
+        "fixture_dirs = [\"fixtures/shared\"]\n\n\
+         [[package.metadata.lihaaf.suite]]\nname = \"other\"\n\
+         fixture_dirs = [\"fixtures/alias\"]\n",
+    );
+    write(
+        root,
+        "fixtures/shared/ok.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    std::os::unix::fs::symlink(root.join("fixtures/shared"), root.join("fixtures/alias")).unwrap();
+    let expected = [
+        "\"fixtures/alias\" in suite \"other\" and \"fixtures/shared\" in suite \"default\" are one \
+         directory",
+    ];
+    assert_config_invalid(&run_lihaaf(root, &[]), &expected);
+    // Also when only one of the two suites is selected.
+    assert_config_invalid(&run_lihaaf(root, &["--suite", "other"]), &expected);
+}
+
 #[test]
 fn a_suite_with_no_fixtures_stops_the_session() {
     let dir = tempfile::tempdir().unwrap();

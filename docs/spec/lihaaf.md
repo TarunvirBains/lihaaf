@@ -464,6 +464,20 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   renamed away from its snapshot, deleted, or given a mistyped
   extension. Other files (a README, a `.gitkeep`) and subdirectories
   (helper modules) are not fixtures and are left alone.
+- `compile_fail_marker` is empty or contains a path separator: an empty
+  marker is part of every directory name (every fixture would be
+  compile_fail) and one with a separator is part of none (every fixture
+  would be compile_pass).
+- Suite names that differ only in letter case (see Section 3.6).
+- A fixture directory reached through a symbolic link whose own name and
+  whose target's name disagree on containing `compile_fail_marker`, or a
+  `fixture_dirs` entry (also a default one) that is a symbolic link
+  whose target does not exist.
+- Two suites' fixture directories that are one directory on disk
+  (Section 3.6), or a selected fixture directory inside one of the
+  directories lihaaf manages in the target directory (`target/lihaaf/`,
+  `target/lihaaf-build*/`, `target/lihaaf-session-*/`), which lihaaf
+  removes and recreates.
 - A `.stderr` entry in a fixture directory is not a regular file (a
   symbolic link, a directory, a FIFO): lihaaf reads and blesses only
   regular snapshot files, so a link could not redirect a comparison or a
@@ -635,11 +649,21 @@ check-cfg-driven diagnostics. Adopters who want to surface
 path with `allow_lints = []`.
 
 **Cross-suite invariants.** Fixture directories must be **disjoint**
-across suites — validated at config parse time. Two suites sharing a
-fixture directory would write conflicting `.stderr` snapshots from
-different feature sets, breaking determinism. Adopters who want to run
-the same fixture under two different feature sets must use two
-distinct directories.
+across suites. Configuration parsing compares the configured spellings
+(with `.` components and absolute paths resolved against the crate
+root, but `..` kept as written, since after a symbolic link it climbs
+from the link's target); before anything is built, the session also
+compares what every suite's directories resolve to on disk — canonical
+paths and, where the platform reports them, directory identities — so a
+symbolic link or `..` cannot make two suites share a directory. Every
+suite is compared, selected or not. Two suites sharing a fixture
+directory would write conflicting `.stderr` snapshots from different
+feature sets, breaking determinism. Adopters who want to run the same
+fixture under two different feature sets must use two distinct
+directories. Suite names must also differ in more than letter case: each
+suite's build directory, manifest, and fixture dependency directory are
+named after it, and on a case-insensitive filesystem `lihaaf-build-Spatial`
+and `lihaaf-build-spatial` are one directory.
 
 **Reporter shape.** Single-suite runs (adopters who never declare a
 `[[suite]]` entry) keep their default-suite output byte-identical: no header,
@@ -721,7 +745,12 @@ target directory, so a run that would select no fixture stops first.
    Nothing is skipped silently: the fixture-directory and selection
    rules of Section 3.4 make a mistyped directory, a snapshot without
    its fixture, an empty suite, or an empty selection `CONFIG_INVALID`.
-7. **Worker pool dispatch** — spawn per Section 5.
+7. **Worker pool dispatch** — spawn per Section 5. Right before a
+   suite's fixtures dispatch, each must still be a regular file in the
+   directory discovery read (still that directory); a fixture deleted or
+   replaced during the builds stops the session with `CONFIG_INVALID`
+   (returned as an interrupted session when earlier suites ran) instead
+   of reaching rustc as a missing file.
 8. **Result aggregation** — collect verdicts, render the report.
 9. **Exit** — Section 10 dictates the code.
 

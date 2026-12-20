@@ -215,6 +215,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         discovered.push((suite, fixtures));
     }
     check_fixture_selection(&selection, &cli.filter)?;
+    check_shared_fixture_dirs(&config, &crate_root)?;
 
     // List mode short-circuits before the dylib build.
     // Multi-suite list mode prints each selected suite's fixtures; the
@@ -248,6 +249,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // dylib crate lives.
     let workspace = declarations::workspace_layout(&manifest_path, &toolchain)?;
     let workspace_target = workspace.target_directory.clone();
+    check_managed_overlap(&discovered, &workspace_target)?;
 
     // The target directory is the root of everything lihaaf manages: it
     // is opened once (symbolic links on the way to it are the adopter's
@@ -1005,6 +1007,31 @@ fn dispatch_suite(
         built.freshness_snapshot,
     );
 
+    // The fixtures must still be what discovery found: the builds before
+    // this point can take minutes.
+    let changed = discovery::changed_since_discovery(&built.fixtures);
+    if !changed.is_empty() {
+        return Err(Stopped {
+            outcome: Box::new(Outcome::ConfigInvalid {
+                message: format!(
+                    "suite \"{}\": fixtures changed after lihaaf discovered them:\n{}\n\
+                     Why this matters: a fixture that is gone, or a directory replaced, would \
+                     reach rustc as a missing file, whose error output could be compared or \
+                     blessed as the fixture's diagnostic.\n\
+                     Fix: run again once the fixtures stop changing.",
+                    suite.name,
+                    changed
+                        .iter()
+                        .map(|line| format!("  - {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            }),
+            results: Vec::new(),
+            not_run: built.fixtures.len(),
+        });
+    }
+
     // Toolchain drift check (spec §4.6) before this suite's fixtures:
     // the captured rustc identity is compared against a fresh capture
     // across the four-field key (release_line, host, commit_hash,
@@ -1189,6 +1216,129 @@ fn check_fixture_selection(
              --list` prints it; several filters select the fixtures any of them matches.",
             if discovered == 1 { "" } else { "s" },
             if selection.len() == 1 { "" } else { "s" },
+        ),
+    }))
+}
+
+/// Reject fixture directories of different suites that are one directory
+/// on disk — through a symbolic link, `..`, or a spelling the
+/// configuration's lexical check does not equate. Their snapshots would be
+/// one set of files, written by suites built with different features.
+/// Every suite is checked, selected or not: sharing a directory is a
+/// configuration error whichever suites a run selects. Compared by
+/// canonical path and, where the platform reports one, by directory
+/// identity.
+fn check_shared_fixture_dirs(config: &Config, crate_root: &Path) -> Result<(), Error> {
+    type Seen<'a> = (
+        &'a str,
+        PathBuf,
+        PathBuf,
+        Option<crate::managed_fs::FileIdentity>,
+    );
+    let mut seen: Vec<Seen<'_>> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    for suite in &config.suites {
+        for (configured, canonical) in discovery::resolved_fixture_dirs(suite, crate_root) {
+            let identity = crate::managed_fs::ManagedDir::open_root(&canonical)
+                .ok()
+                .and_then(|dir| dir.identity());
+            if let Some((other, other_configured, ..)) =
+                seen.iter()
+                    .find(|(other, _, other_canonical, other_identity)| {
+                        *other != suite.name
+                            && (*other_canonical == canonical
+                                || (identity.is_some() && *other_identity == identity))
+                    })
+            {
+                problems.push(format!(
+                    "\"{}\" in suite \"{}\" and \"{}\" in suite \"{other}\" are one directory ({})",
+                    configured.display(),
+                    suite.name,
+                    other_configured.display(),
+                    canonical.display()
+                ));
+            }
+            seen.push((&suite.name, configured, canonical, identity));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Session(Outcome::ConfigInvalid {
+        message: format!(
+            "fixture_dirs of different suites name the same directory:\n{}\n\
+             Why this matters: snapshot files (.stderr) live next to the .rs fixtures; two suites \
+             sharing a directory would write conflicting snapshots.\n\
+             Fix: give each suite a fixture directory of its own.",
+            problems
+                .iter()
+                .map(|line| format!("  - {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    }))
+}
+
+/// Reject a selected fixture directory inside one of the directories
+/// lihaaf manages in the target directory — `lihaaf/`,
+/// `lihaaf-build[-<suite>]/`, `lihaaf-session-<random>/` — which lihaaf
+/// removes and recreates, so the fixtures could vanish during the run (or
+/// be deleted by `--no-cache`).
+fn check_managed_overlap(
+    discovered: &[(&Suite, Vec<discovery::Fixture>)],
+    workspace_target: &Path,
+) -> Result<(), Error> {
+    // A target directory that does not exist yet holds no fixtures.
+    let Ok(target) = workspace_target.canonicalize() else {
+        return Ok(());
+    };
+    let mut problems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (suite, fixtures) in discovered {
+        for fixture in fixtures {
+            let Some(inside) = fixture
+                .path
+                .parent()
+                .and_then(|dir| dir.strip_prefix(&target).ok())
+            else {
+                continue;
+            };
+            let Some(first) = inside
+                .components()
+                .next()
+                .and_then(|component| component.as_os_str().to_str())
+            else {
+                continue;
+            };
+            if first == "lihaaf"
+                || first == "lihaaf-build"
+                || first.starts_with("lihaaf-build-")
+                || first.starts_with("lihaaf-session-")
+            {
+                problems.insert(format!(
+                    "suite \"{}\": {} is inside {}",
+                    suite.name,
+                    fixture.path.parent().unwrap_or(&fixture.path).display(),
+                    target.join(first).display()
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Session(Outcome::ConfigInvalid {
+        message: format!(
+            "fixture directories inside a directory lihaaf manages:\n{}\n\
+             Why this matters: lihaaf removes and recreates its directories in the target \
+             directory, so these fixtures could disappear during a run, and `--no-cache` would \
+             delete them.\n\
+             Fix: keep fixtures outside `target/lihaaf/`, `target/lihaaf-build*/`, and \
+             `target/lihaaf-session-*/`.",
+            problems
+                .iter()
+                .map(|line| format!("  - {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         ),
     }))
 }

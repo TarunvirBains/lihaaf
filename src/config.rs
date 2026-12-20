@@ -124,6 +124,14 @@ impl<'de> Deserialize<'de> for Config {
         let raw = SerdeConfig::deserialize(deserializer)?;
         validate_build_targets_for_suites_for_serde(&raw.suites)
             .map_err(serde::de::Error::custom)?;
+        validate_suite_destinations_for_serde(&raw.suites).map_err(serde::de::Error::custom)?;
+        for suite in &raw.suites {
+            validate_compile_fail_marker_for_serde(
+                &format!("suite \"{}\".compile_fail_marker", suite.name),
+                &suite.compile_fail_marker,
+            )
+            .map_err(serde::de::Error::custom)?;
+        }
         Ok(Config {
             dylib_crate: raw.dylib_crate,
             raw_metadata: raw.raw_metadata,
@@ -674,6 +682,7 @@ pub fn parse(toml_text: &str, manifest_path: &Path) -> Result<Config, Error> {
 
     // Cross-suite invariants.
     validate_unique_suite_names(&suites)?;
+    validate_suite_destinations(&suites)?;
     validate_disjoint_fixture_dirs(manifest_path, &suites)?;
     validate_build_targets_for_suites(&suites)?;
 
@@ -794,10 +803,14 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
             .unwrap_or_default()
             .try_into()
             .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))?,
-        compile_fail_marker: raw
-            .compile_fail_marker
-            .clone()
-            .unwrap_or_else(|| DEFAULT_COMPILE_FAIL_MARKER.to_string()),
+        compile_fail_marker: {
+            let marker = raw
+                .compile_fail_marker
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COMPILE_FAIL_MARKER.to_string());
+            validate_compile_fail_marker("[package.metadata.lihaaf].compile_fail_marker", &marker)?;
+            marker
+        },
         fixture_timeout_secs,
         per_fixture_memory_mb,
         allow_lints,
@@ -939,6 +952,14 @@ fn finalize_named_suite(
         .map(StripPattern)
         .collect();
 
+    let compile_fail_marker = raw
+        .compile_fail_marker
+        .unwrap_or_else(|| default_suite.compile_fail_marker.clone());
+    validate_compile_fail_marker(
+        &format!("suite \"{name}\".compile_fail_marker"),
+        &compile_fail_marker,
+    )?;
+
     Ok(Suite {
         name,
         extern_crates,
@@ -951,9 +972,7 @@ fn finalize_named_suite(
             .unwrap_or_default()
             .try_into()
             .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))?,
-        compile_fail_marker: raw
-            .compile_fail_marker
-            .unwrap_or_else(|| default_suite.compile_fail_marker.clone()),
+        compile_fail_marker,
         fixture_timeout_secs,
         per_fixture_memory_mb,
         allow_lints,
@@ -1001,6 +1020,65 @@ fn validate_edition(suite_label: &str, edition: &str) -> Result<(), Error> {
                 ALLOWED_EDITIONS.join(", ")
             ),
         }));
+    }
+    Ok(())
+}
+
+/// Require `marker` (configured as `key`) to be part of a directory name:
+/// not empty, and without a path separator.
+fn validate_compile_fail_marker(key: &str, marker: &str) -> Result<(), Error> {
+    validate_compile_fail_marker_for_serde(key, marker)
+        .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))
+}
+
+fn validate_compile_fail_marker_for_serde(key: &str, marker: &str) -> Result<(), String> {
+    let problem = if marker.is_empty() {
+        "must not be empty"
+    } else if marker.contains(['/', '\\']) {
+        "must not contain a path separator"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{key} \"{marker}\" {problem}.\n\
+         Why this matters: lihaaf classifies a fixture directory as compile_fail when its name \
+         contains the marker; an empty marker is part of every name, so every fixture would be \
+         expected to fail, and a marker with a separator is part of no directory name, so every \
+         fixture would be expected to pass.\n\
+         Fix: set compile_fail_marker to part of a directory name, such as \"compile_fail\", or \
+         remove it to use that default."
+    ))
+}
+
+/// Reject suites whose directories and manifests under the target
+/// directory would differ only in letter case.
+fn validate_suite_destinations(suites: &[Suite]) -> Result<(), Error> {
+    validate_suite_destinations_for_serde(suites)
+        .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))
+}
+
+fn validate_suite_destinations_for_serde(suites: &[Suite]) -> Result<(), String> {
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for suite in suites {
+        for destination in [
+            crate::manifest::manifest_file_name(&suite.name),
+            crate::dylib::build_dir_name(&suite.name),
+            crate::dylib::fixture_dependency_dir_name(&suite.name),
+        ] {
+            let folded = destination.to_ascii_lowercase();
+            if let Some((_, other)) = seen.iter().find(|(name, _)| *name == folded) {
+                return Err(format!(
+                    "suites \"{other}\" and \"{}\" differ only in letter case.\n\
+                     Why this matters: each suite has its own build directory, manifest, and \
+                     fixture dependency directory named after it (`{destination}`); on a \
+                     case-insensitive filesystem the two suites would share them and overwrite \
+                     each other's.\n\
+                     Fix: rename one of the suites.",
+                    suite.name
+                ));
+            }
+            seen.push((folded, &suite.name));
+        }
     }
     Ok(())
 }
@@ -1658,7 +1736,11 @@ fn validate_disjoint_fixture_dirs(manifest_path: &Path, suites: &[Suite]) -> Res
     // also small. Compare lexical keys resolved against the manifest
     // root, not raw strings: `tests/foo`, `./tests/foo`, and
     // `/crate/tests/foo` all point at the same snapshot siblings and
-    // must not be accepted in different suites.
+    // must not be accepted in different suites. `..` is kept as written:
+    // after a symbolic link it climbs from the link's target, so folding
+    // it here could equate different directories. Directories that are
+    // the same on disk — through `..`, a symbolic link, or another
+    // spelling — are found when the session resolves them.
     let crate_root = derive_manifest_root(manifest_path);
     let mut seen: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
     for suite in suites {
@@ -1703,12 +1785,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
+            Component::ParentDir
+            | Component::Normal(_)
+            | Component::RootDir
+            | Component::Prefix(_) => {
                 out.push(component.as_os_str());
             }
         }
@@ -2292,6 +2372,119 @@ mod tests {
         "#,
             &["resolves to the same directory", "default", "spatial"],
         );
+    }
+
+    /// An empty marker is a substring of every directory name, so every
+    /// fixture silently became compile_fail; a marker holding a path
+    /// separator matches no directory name, so every fixture silently
+    /// became compile_pass.
+    #[test]
+    fn compile_fail_marker_must_be_a_nonempty_name_fragment() {
+        for (marker, problem) in [
+            ("", "must not be empty"),
+            ("compile/fail", "path separator"),
+            ("compile\\\\fail", "path separator"),
+        ] {
+            assert_parse_rejects_with(
+                &format!(
+                    r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            compile_fail_marker = "{marker}"
+        "#
+                ),
+                &["compile_fail_marker", problem, "Fix:"],
+            );
+            assert_parse_rejects_with(
+                &format!(
+                    r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/spatial"]
+            compile_fail_marker = "{marker}"
+        "#
+                ),
+                &["suite \"spatial\"", "compile_fail_marker", problem],
+            );
+        }
+        let ok = parse_str(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            compile_fail_marker = "fail"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(ok.suites[0].compile_fail_marker, "fail");
+    }
+
+    /// On a case-insensitive filesystem `target/lihaaf-build-Spatial` and
+    /// `target/lihaaf-build-spatial` (and the manifests and dependency
+    /// directories) are one path, so the two suites would share them.
+    #[test]
+    fn suite_names_must_differ_in_more_than_letter_case() {
+        assert_parse_rejects_with(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "Spatial"
+            fixture_dirs = ["tests/a"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/b"]
+        "#,
+            &["\"Spatial\"", "\"spatial\"", "letter case", "Fix:"],
+        );
+        // `Default` does not share a directory with the default suite,
+        // whose names carry no suffix.
+        let config = parse_str(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "Default"
+            fixture_dirs = ["tests/a"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial2"
+            fixture_dirs = ["tests/b"]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.suites.len(), 3);
+    }
+
+    /// `..` after a symbolic link climbs from the link's target, so folding
+    /// it lexically could equate two different directories; the session
+    /// compares directories by what they resolve to instead.
+    #[test]
+    fn fixture_dirs_with_parent_components_are_not_equated_lexically() {
+        let config = parse_str(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            fixture_dirs = ["tests/shared"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/link/../shared"]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.suites.len(), 2);
     }
 
     #[test]

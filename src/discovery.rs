@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Suite;
 use crate::error::{Error, Outcome};
-use crate::managed_fs::{FileIdentity, ManagedDir};
+use crate::managed_fs::{EntryKind, FileIdentity, ManagedDir};
 use crate::util;
 
 /// One discovered fixture.
@@ -269,6 +269,69 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
     Ok(fixtures)
 }
 
+/// The directories `suite.fixture_dirs` resolve to, as far as they do:
+/// each configured entry joined to `crate_root` and canonicalized, paired
+/// with the entry as configured. Entries that do not resolve are left out
+/// — [`collect`] reports them for a suite that runs.
+pub fn resolved_fixture_dirs(suite: &Suite, crate_root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    suite
+        .fixture_dirs
+        .iter()
+        .filter_map(|dir| {
+            let joined = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                crate_root.join(dir)
+            };
+            joined
+                .canonicalize()
+                .ok()
+                .filter(|canonical| canonical.is_dir())
+                .map(|canonical| (dir.clone(), canonical))
+        })
+        .collect()
+}
+
+/// Recheck `fixtures` (one suite's selection) right before they are
+/// dispatched: each must still be a regular file in the directory
+/// discovery read, which must still be that directory. Returns one line
+/// per fixture that changed.
+///
+/// A build can take minutes; a fixture renamed or deleted meanwhile, or a
+/// directory replaced, would otherwise reach rustc as a missing file whose
+/// error output could be compared, or blessed, as a diagnostic.
+pub fn changed_since_discovery(fixtures: &[Fixture]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut dirs: Vec<(PathBuf, Result<ManagedDir, String>)> = Vec::new();
+    for fixture in fixtures {
+        let (Some(parent), Some(name)) = (fixture.path.parent(), fixture.path.file_name()) else {
+            continue;
+        };
+        let index = match dirs.iter().position(|(path, _)| path == parent) {
+            Some(index) => index,
+            None => {
+                let opened = ManagedDir::open_expected(parent, fixture.dir_identity)
+                    .map_err(|e| e.to_string());
+                dirs.push((parent.to_path_buf(), opened));
+                dirs.len() - 1
+            }
+        };
+        let problem = match &dirs[index].1 {
+            Err(error) => Some(format!("its directory changed: {error}")),
+            Ok(dir) => match dir.entry_kind(name) {
+                Ok(Some(EntryKind::File)) => None,
+                Ok(None) => Some("it no longer exists".to_string()),
+                Ok(Some(_)) => Some("it is no longer a regular file".to_string()),
+                Err(error) => Some(format!("it cannot be inspected ({error})")),
+            },
+        };
+        if let Some(problem) = problem {
+            problems.push(format!("{}: {problem}", fixture.relative_path));
+        }
+    }
+    problems
+}
+
 /// Keep the fixtures whose relative path contains any of `filters`
 /// (`--filter`, OR'd, case-sensitive substring match). No filters keeps
 /// every fixture.
@@ -299,6 +362,20 @@ fn resolve_fixture_dirs(
 
         let canonical = match resolved.canonicalize() {
             Ok(canonical) => canonical,
+            // A symbolic link whose target is gone is not an absent
+            // directory: following it was meant to find fixtures.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && resolved
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+            {
+                problems.push(format!(
+                    "{entry}: is a symbolic link whose target does not exist (looked for {})",
+                    resolved.display()
+                ));
+                continue;
+            }
             // lihaaf's default directories are a convention, not a
             // requirement: a crate may have only one of them.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && defaulted => continue,
@@ -317,8 +394,22 @@ fn resolve_fixture_dirs(
                 ));
             }
         };
+        // The kind is read from the directory's name. Through a link, the
+        // configured name and the resolved one must agree on it.
+        let marker = suite.compile_fail_marker.as_str();
+        let kinds_disagree = dir.file_name().is_some_and(|configured| {
+            classify_name(configured.to_str().unwrap_or(""), marker)
+                != classify_dir(&canonical, marker)
+        });
         if !canonical.is_dir() {
             problems.push(format!("{entry}: is not a directory"));
+        } else if kinds_disagree {
+            problems.push(format!(
+                "{entry}: its name and the name of the directory it resolves to ({}) disagree \
+                 on whether they contain \"{marker}\", so its fixtures could be read as \
+                 compile_fail or compile_pass; name the link and its target alike",
+                canonical.display()
+            ));
         } else if !canonical.starts_with(canonical_crate_root) {
             problems.push(format!(
                 "{entry}: resolves to {}, outside the crate root {}; fixtures and their \
@@ -450,7 +541,14 @@ fn bullet_list(items: &[String]) -> String {
 /// containing the marker (e.g., a `tests/compile_fail/sub/` adopter
 /// who wants the `sub/` to be compile_pass).
 fn classify_dir(dir: &Path, marker: &str) -> FixtureKind {
-    let leaf = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    classify_name(
+        dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        marker,
+    )
+}
+
+/// [`classify_dir`] for a directory name.
+fn classify_name(leaf: &str, marker: &str) -> FixtureKind {
     if leaf.contains(marker) {
         FixtureKind::CompileFail
     } else {
@@ -633,6 +731,63 @@ mod tests {
             message.contains("\"tests/lihaaf/compile_pass\": does not exist"),
             "{message}"
         );
+    }
+
+    /// A default directory that is a symbolic link to nothing used to
+    /// count as absent, so a broken link silently dropped its fixtures.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_default_dir_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/lihaaf/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        fs::write(cf.join("a.rs"), "").unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("gone"),
+            tmp.path().join("tests/lihaaf/compile_pass"),
+        )
+        .unwrap();
+        let mut s = suite(
+            "default",
+            crate::config::DEFAULT_FIXTURE_DIRS.to_vec(),
+            "compile_fail",
+        );
+        s.inherited.default_fixture_dirs = true;
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains(
+                "\"tests/lihaaf/compile_pass\": is a symbolic link whose target does not exist"
+            ),
+            "{message}"
+        );
+    }
+
+    /// A fixture directory reached through a link whose own name and whose
+    /// target's name disagree about the marker used to be classified by
+    /// the target alone, silently reversing what the configuration reads
+    /// as.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_names_and_targets_disagree_on_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let real = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("a.rs"), "").unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("tests/passing")).unwrap();
+        let s = suite("default", vec!["tests/passing"], "compile_fail");
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains(
+                "\"tests/passing\": its name and the name of the directory it resolves to"
+            ),
+            "{message}"
+        );
+
+        // Both names carry the marker: one kind, so it is fine.
+        std::os::unix::fs::symlink(&real, tmp.path().join("tests/compile_fail_link")).unwrap();
+        let s = suite("default", vec!["tests/compile_fail_link"], "compile_fail");
+        let fixtures = collect(&s, tmp.path()).unwrap();
+        assert_eq!(fixtures[0].kind, FixtureKind::CompileFail);
     }
 
     #[test]
@@ -965,6 +1120,48 @@ mod tests {
                 "tests/with space/compile_fail/ünïcode.rs",
             ]
         );
+    }
+
+    /// A fixture deleted, turned into a directory, or whose directory was
+    /// replaced after discovery is reported before its suite runs; an
+    /// unchanged selection reports nothing.
+    #[test]
+    fn changes_after_discovery_are_reported() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        for stem in ["kept", "deleted", "dir"] {
+            fs::write(cf.join(format!("{stem}.rs")), "").unwrap();
+        }
+        let s = suite("default", vec!["tests/compile_fail"], "compile_fail");
+        let fixtures = collect(&s, tmp.path()).unwrap();
+        assert!(changed_since_discovery(&fixtures).is_empty());
+
+        fs::remove_file(cf.join("deleted.rs")).unwrap();
+        fs::remove_file(cf.join("dir.rs")).unwrap();
+        fs::create_dir(cf.join("dir.rs")).unwrap();
+        assert_eq!(
+            changed_since_discovery(&fixtures),
+            [
+                "tests/compile_fail/deleted.rs: it no longer exists",
+                "tests/compile_fail/dir.rs: it is no longer a regular file",
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            fs::rename(&cf, tmp.path().join("moved")).unwrap();
+            fs::create_dir(&cf).unwrap();
+            fs::write(cf.join("kept.rs"), "").unwrap();
+            let changed = changed_since_discovery(&fixtures);
+            assert_eq!(changed.len(), 3, "{changed:?}");
+            assert!(
+                changed
+                    .iter()
+                    .all(|line| line.contains("its directory changed")),
+                "{changed:?}"
+            );
+        }
     }
 
     #[test]

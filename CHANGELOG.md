@@ -288,6 +288,20 @@ existing setup.
   `target/lihaaf-build[-<suite>]`, or `target/lihaaf/.session.lock` now stops
   the session with exit code 64 naming the entry; remove it and run again. A
   target directory that is itself a link is unaffected.
+- **Stricter fixture ownership.** These configurations are now
+  `CONFIG_INVALID` (exit 64), each naming the offending entry: an empty
+  `compile_fail_marker`, or one containing `/` or `\` (it matched every or no
+  directory name, so every fixture silently became compile_fail or
+  compile_pass); suite names that differ only in letter case (their build
+  directories and manifests would merge on a case-insensitive filesystem);
+  two suites whose fixture directories are one directory on disk through a
+  symbolic link or `..` (checked for every suite, selected or not); a fixture
+  directory reached through a link whose name and target disagree on
+  containing the marker; a `fixture_dirs` entry, default ones included, that
+  is a symbolic link to nothing; and a fixture directory inside
+  `target/lihaaf/`, `target/lihaaf-build*/`, or `target/lihaaf-session-*/`.
+  Configuration parsing no longer folds `..` when it compares two suites'
+  spellings; the on-disk check above replaces that comparison.
 - **A staged suite's paths must be UTF-8.** A `build_targets = ["tests"]`
   suite whose project, dylib library, or path dependencies live at a path that
   is not valid UTF-8 is now `CONFIG_INVALID` (exit 64): Cargo manifests hold
@@ -420,6 +434,17 @@ existing setup.
   links (through directory handles on Unix), refuses a link at any of those
   names, and removes trees entry by entry without leaving them. The session
   temp dir is created and removed the same way.
+- **Two suites can no longer share one fixture directory, and fixtures are
+  rechecked before they run.** The cross-suite check compared configured
+  spellings only, so a symbolic link let two suites use one directory (and
+  overwrite each other's snapshots with `--bless`), while `..` after a link
+  could equate different directories; it now also compares what the
+  directories resolve to. An empty marker silently classified every fixture
+  as compile_fail, a broken link at a default fixture directory counted as an
+  absent one, and fixtures inside lihaaf's own target-directory trees could
+  be deleted mid-run. Each suite's fixtures are also rechecked right before
+  they dispatch: one deleted or replaced during the builds stops the session
+  with `CONFIG_INVALID` instead of reaching rustc as a missing file.
 - **Snapshots are read and blessed only as regular files in the fixture's own
   directory.** The comparison followed a symbolic link at the snapshot's path,
   and waited forever on a FIFO; `--bless` wrote through such a link, into a

@@ -294,9 +294,20 @@ the real source with an absolute `[lib].path` and emits both `rlib` and
 `dev_deps`. This is one Cargo resolver graph per suite. Suites that omit
 `build_targets` keep the default dylib-only build path.
 
-Constraints (validated at config parse time):
-- Suite names must be `[A-Za-z0-9_-]` and not equal to `default`.
-- `fixture_dirs` must be disjoint across suites (no shared snapshot files).
+Constraints (validated before anything is built):
+- Suite names must be `[A-Za-z0-9_-]` and not equal to `default`, and
+  must differ in more than letter case (each suite's build directory and
+  manifest are named after it, and a case-insensitive filesystem would
+  merge them).
+- `fixture_dirs` must be disjoint across suites (no shared snapshot files),
+  including directories that are one directory on disk through a symbolic
+  link or `..`; every suite is checked, whichever suites `--suite` selects.
+- `compile_fail_marker` must be a non-empty part of a directory name (no
+  `/` or `\`). A fixture directory reached through a symbolic link must
+  agree with its target on whether the name contains the marker.
+- Fixture directories must not lie inside lihaaf's own directories in the
+  target directory (`target/lihaaf/`, `target/lihaaf-build*/`,
+  `target/lihaaf-session-*/`), which lihaaf removes and recreates.
 - `dylib_crate` is not per-suite — one consumer crate per session.
 - `features` does not inherit (a named suite that omits `features`
   gets `[]`, not the default suite's features).
