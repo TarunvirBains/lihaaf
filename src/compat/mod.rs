@@ -829,7 +829,7 @@ fn inner_error_exit_code(e: &Error) -> i32 {
 ///
 /// Cleanup-finalize errors are appended by the caller — `finalize`
 /// consumes the [`cleanup::CleanupGuard`] and its result is bound up
-/// with the [`report::generated_paths`] vector, which is built in the
+/// with the envelope's `generated_paths` vector, which is built in the
 /// same expression.
 fn assemble_diagnostic_errors(
     toolchain_capture_error: Option<String>,

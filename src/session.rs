@@ -22,8 +22,8 @@
 //!    against the dependency graph that build reported, which also
 //!    recreates the fixture dependency directory →
 //!    [`crate::dylib::DependencyArtifacts::fixture_dependencies`].
-//!    b. Dylib copy into that directory → [`crate::dylib::copy_dylib`] /
-//!    `symlink_dylib`.
+//!    b. The managed dylib is placed in that directory first: a copy, or
+//!    a link with `--use-symlink`.
 //!    c. Manifest refresh — per-suite manifest path under
 //!    `target/lihaaf/manifest{,-<suite>}.json`.
 //! 6. Dispatch, suite by suite: toolchain drift check, then the worker
@@ -1902,9 +1902,9 @@ fn emit_fixture_warnings(r: &FixtureResult) {
 /// - `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`;
 /// - `lihaaf: warning: <path>: the snapshot was not blessed: <why>
 ///   (<snapshot path>)`;
-/// - `lihaaf: warning: <path>: rustc cannot find `<package>`: ...` when
-///   the fixture imports the dylib crate by its package name, which
-///   fixtures do not receive (it is passed under its library name).
+/// - `lihaaf: warning: <path>: rustc cannot find ...` when the fixture
+///   imports the dylib crate by its package name, which fixtures do not
+///   receive (it is passed under its library name).
 ///
 /// Neither alters the fixture's verdict or the session's exit code; a
 /// snapshot that was not blessed keeps its `SNAPSHOT_DIFF` /

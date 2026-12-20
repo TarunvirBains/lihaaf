@@ -2366,7 +2366,8 @@ fn apply_workspace_member_inheritance(
 ///
 /// The inserted values are typed: `dylib_crate` is a string,
 /// `extern_crates` is an array of strings, `fixture_dirs` is an array of
-/// strings. These match the [`crate::config::RawMetadata`] schema.
+/// strings. These match the `[package.metadata.lihaaf]` schema
+/// ([`crate::config::Config`]).
 ///
 /// # Errors (workspace-member support non-table rejection)
 ///
@@ -2968,9 +2969,10 @@ fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
 ///   #40; fires when any in-graph entity references `<self>` by
 ///   registry-name).
 ///
-/// The fix injects (or remaps) a `[patch.crates-io.<self>] = { path =
-/// "<absolutized staged-overlay-dir>" }` entry so cargo's resolver
-/// redirects every "registry <self>" reference to the staged-overlay
+/// The fix injects (or remaps) a
+/// `[patch.crates-io.<self>] = { path = "<absolutized staged-overlay-dir>" }`
+/// entry so cargo's resolver redirects every "registry `<self>`"
+/// reference to the staged-overlay
 /// path-source — the same source-id as the overlay's own `[package]`.
 /// The two references then collapse to one Package in the resolved
 /// graph; both failure shapes disappear.

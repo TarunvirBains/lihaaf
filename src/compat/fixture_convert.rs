@@ -18,7 +18,7 @@
 //!
 //! 1. The dirty-worktree rule (§3.2.3) never fires — cargo's own
 //!    `.gitignore` semantics cover the directory.
-//! 2. The cleanup classifier ([`crate::compat::cleanup::classify`])
+//! 2. The cleanup classifier (`classify` in `compat::cleanup`)
 //!    reports the path as `Ignored` without invoking git, so the §3.3
 //!    envelope's `generated_paths` entry is uniform across fork-CI
 //!    environments that may or may not have git available.

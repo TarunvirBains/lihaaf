@@ -1,7 +1,7 @@
 //! §5 pilot gate logic for compat mode.
 //!
 //! Reads a `compat/baseline.toml` ceiling table and validates a §3.3
-//! [`CompatEnvelope`](crate::compat::report::CompatEnvelope) against the
+//! [`crate::compat::report::CompatEnvelope`] against the
 //! per-crate `N_<crate>` ceiling. See
 //! `docs/compatibility-plan.md` §5 for the contract this implements.
 //!

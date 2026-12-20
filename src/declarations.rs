@@ -661,7 +661,7 @@ pub(crate) fn read_workspace(
 ///
 /// # Errors
 ///
-/// The errors of [`load`], and [`Error::JsonParse`] when the metadata
+/// The errors of [`read_workspace`], and [`Error::JsonParse`] when the metadata
 /// lacks either package.
 pub(crate) fn load_staged(
     root_manifest: &Path,

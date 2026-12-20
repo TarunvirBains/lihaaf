@@ -3367,7 +3367,7 @@ pub fn dylib_extensions() -> &'static [&'static str] {
 
 /// Where the lihaaf-managed copy of `cargo_dylib` lives: in the suite's
 /// fixture dependency directory `dependency_dir` (see
-/// [`fixture_dependency_dir`]), under Cargo's file name. A library that
+/// [`fixture_dependency_dir_name`]), under Cargo's file name. A library that
 /// depends on the dylib crate finds this copy there.
 pub fn managed_dylib_path(dependency_dir: &Path, cargo_dylib: &Path) -> PathBuf {
     match cargo_dylib.file_name() {

@@ -871,20 +871,21 @@ impl TryFrom<RawSubstitution> for Substitution {
     /// Validate a raw deserialized `extra_substitutions` entry and
     /// promote it to the typed [`Substitution`] value.
     ///
-    /// Enforces exactly the rules that [`validate_extra_substitutions`]
+    /// Enforces exactly the rules that `validate_extra_substitutions`
     /// applies on the TOML parse path, so every construction route —
     /// TOML manifest, direct serde JSON, or any other format — goes
     /// through the same guards.
     ///
-    /// Validation order mirrors [`finalize_substitutions`] →
-    /// [`validate_extra_substitutions`]: both presence checks fire first,
+    /// Validation order mirrors `finalize_substitutions` →
+    /// `validate_extra_substitutions`: both presence checks fire first,
     /// then shape checks, so multiply-invalid inputs produce the same
     /// first-error message on both paths.
     ///
     /// - `from` must be present.
     /// - `to` must be present (may be empty string).
     /// - `from` must be non-empty.
-    /// - `from` must pass [`is_path_like`].
+    /// - `from` must be path-shaped (`is_path_like`, see the specification's
+    ///   section 6.6).
     /// - `to` must not contain a newline character.
     ///
     /// # Errors
