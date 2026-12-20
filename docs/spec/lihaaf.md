@@ -1408,12 +1408,16 @@ Where:
   `<name>` is the stem with every character other than a letter, a
   digit, or `_` replaced by `_` (`a_b`, `with_space`, `_x`), the same on
   every run. A stem rustc takes keeps rustc's choice, so such a fixture's
-  diagnostics are unchanged, and so does a source that mentions
-  `crate_name` anywhere: its `#![crate_name]` attribute may name the
-  crate, which a differing `--crate-name` would contradict. When that
-  mention is no attribute, rustc refuses the stem, and the run is
-  `WORKER_CRASHED`, never compared (see "Runs rustc did not finish"
-  below).
+  diagnostics are unchanged, and so does a source whose crate-root inner
+  attributes — the `#![...]` before its first item, after a shebang line,
+  comments, and inner doc comments — include `crate_name`, directly or in
+  a `cfg_attr`: that attribute names the crate, which a differing
+  `--crate-name` would contradict. lihaaf reads the source as Rust tokens
+  to tell, so a mention of `crate_name` in a comment, a string, or an
+  identifier, a module's inner attribute, or an attribute after an item
+  names nothing, and such a fixture gets a crate name of lihaaf's like
+  any other. A source that is not UTF-8 or does not lex is passed a name
+  too: rustc reports that first either way.
 - `<managed_dylib_path>` is the lihaaf-managed copy from Section 4.3,
   NOT the cargo-managed original. All fixture workers use the same
   stable copy; cargo can freely touch its own artifact without

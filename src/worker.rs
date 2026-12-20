@@ -1570,30 +1570,27 @@ fn source_argument(path: &Path) -> PathBuf {
 /// choice works.
 ///
 /// Without one, rustc names the fixture's crate after its file's stem, a
-/// `-` read as `_` — unless the source sets `#![crate_name]` — and refuses
-/// the whole invocation, before it compiles a line, when the stem is no
-/// crate name (`a.b.rs`, `with space.rs`, `-x.rs`): its error would describe
-/// the file name, not the fixture. A stem that is a crate name keeps
-/// rustc's choice, so such a fixture's diagnostics do not change, and so
-/// does a source that mentions `crate_name` anywhere: its attribute may
-/// name the crate, and a `--crate-name` that differs from it is an error
-/// too (when the mention was no attribute, rustc refuses the stem, and the
-/// run is `WORKER_CRASHED`, never compared). Every other stem gets a name
-/// of its own: the stem with each character other than a letter or digit
-/// (of any script) or `_` replaced by `_` (`a_b`, `with_space`, `_x`) —
-/// the same on every run, so diagnostics that name the crate are too. A
-/// stem that is not Unicode, or a source lihaaf cannot read, is left to
-/// rustc, which reports it.
+/// `-` read as `_` — unless the source names it with a crate-root
+/// `#![crate_name]` attribute (see [`names_its_crate`]) — and refuses the
+/// whole invocation, before it compiles a line, when the stem is no crate
+/// name (`a.b.rs`, `with space.rs`, `-x.rs`): its error would describe the
+/// file name, not the fixture. A stem that is a crate name keeps rustc's
+/// choice, so such a fixture's diagnostics do not change, and so does a
+/// source with that attribute, which names the crate (a `--crate-name`
+/// that differs from it is an error). A mention of `crate_name` anywhere
+/// else — a comment, a string, an identifier — names nothing, and the
+/// fixture gets a name of its own like any other. That name is the stem
+/// with each character other than a letter or digit (of any script) or
+/// `_` replaced by `_` (`a_b`, `with_space`, `_x`) — the same on every run,
+/// so diagnostics that name the crate are too. A stem that is not Unicode,
+/// or a source lihaaf cannot read, is left to rustc, which reports it.
 fn fixture_crate_name(source: &Path) -> Option<String> {
     let stem = source.file_stem()?.to_str()?;
     if is_crate_name(stem) {
         return None;
     }
     let text = std::fs::read(source).ok()?;
-    if text
-        .windows(b"crate_name".len())
-        .any(|w| w == b"crate_name")
-    {
+    if names_its_crate(&text) {
         return None;
     }
     Some(
@@ -1607,6 +1604,155 @@ fn fixture_crate_name(source: &Path) -> Option<String> {
             })
             .collect(),
     )
+}
+
+/// Whether `source` names its crate the way rustc reads a crate name
+/// instead of the file stem: an inner attribute at the crate root — among
+/// the `#![...]` before the first item, after a shebang line, comments, and
+/// inner doc comments — that is `crate_name`, or a `cfg_attr` one of whose
+/// attributes is (rustc refuses that with an error about the fixture's own
+/// attribute, which a `--crate-name` of lihaaf's would add to).
+///
+/// The source is read as Rust tokens (proc-macro2's lexer), so a mention in
+/// a comment, a string literal, or an identifier, a module's inner
+/// attribute, and an attribute after an item or an outer doc comment —
+/// none of which names the crate — are not taken for one. A source that is
+/// not UTF-8 or does not lex names nothing: rustc reports that first,
+/// whether or not it is given a crate name.
+fn names_its_crate(source: &[u8]) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+
+    let Ok(text) = std::str::from_utf8(source) else {
+        return false;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Ok(tokens) = without_shebang(text).parse::<proc_macro2::TokenStream>() else {
+        return false;
+    };
+    let mut tokens = tokens.into_iter();
+    loop {
+        match (tokens.next(), tokens.next(), tokens.next()) {
+            (
+                Some(TokenTree::Punct(hash)),
+                Some(TokenTree::Punct(bang)),
+                Some(TokenTree::Group(attribute)),
+            ) if hash.as_char() == '#'
+                && bang.as_char() == '!'
+                && attribute.delimiter() == Delimiter::Bracket =>
+            {
+                if attribute_names_crate(attribute.stream()) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether the attribute whose content is `attribute` (`crate_name = "x"`,
+/// `cfg_attr(<predicate>, <attribute>, ...)`) is `crate_name` — also
+/// spelled `r#crate_name` — or a `cfg_attr` one of whose attributes is.
+/// The predicate of a `cfg_attr` names a configuration, not an attribute.
+fn attribute_names_crate(attribute: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+
+    let mut tokens = attribute.into_iter();
+    let Some(TokenTree::Ident(name)) = tokens.next() else {
+        return false;
+    };
+    let name = name.to_string();
+    match name.strip_prefix("r#").unwrap_or(&name) {
+        "crate_name" => true,
+        "cfg_attr" => match tokens.next() {
+            Some(TokenTree::Group(arguments))
+                if arguments.delimiter() == Delimiter::Parenthesis =>
+            {
+                let mut parts: Vec<Vec<TokenTree>> = vec![Vec::new()];
+                for token in arguments.stream() {
+                    match &token {
+                        TokenTree::Punct(comma) if comma.as_char() == ',' => {
+                            parts.push(Vec::new());
+                        }
+                        _ => {
+                            if let Some(part) = parts.last_mut() {
+                                part.push(token);
+                            }
+                        }
+                    }
+                }
+                parts
+                    .into_iter()
+                    .skip(1)
+                    .any(|part| attribute_names_crate(part.into_iter().collect()))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `text` without a shebang line, as rustc reads a source: a first line
+/// starting with `#!` is a shebang unless the first token after the `#!`,
+/// past whitespace and comments other than doc comments, is `[` — then the
+/// line starts an inner attribute.
+fn without_shebang(text: &str) -> &str {
+    let Some(tail) = text.strip_prefix("#!") else {
+        return text;
+    };
+    let mut rest = tail;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("//") {
+            let doc =
+                after.starts_with('!') || (after.starts_with('/') && !after.starts_with("//"));
+            if doc {
+                break;
+            }
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            let doc = after.starts_with('!')
+                || (after.starts_with('*') && !after.starts_with("**") && !after.starts_with("*/"));
+            if doc {
+                break;
+            }
+            match after_block_comment(after) {
+                Some(next) => rest = next,
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+    if rest.starts_with('[') {
+        text
+    } else {
+        tail.find('\n').map_or("", |newline| &tail[newline..])
+    }
+}
+
+/// What follows the block comment whose `/*` precedes `text`, comments
+/// nesting as in Rust; `None` when it does not end.
+fn after_block_comment(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut at = 0;
+    while at + 1 < bytes.len() {
+        match (bytes[at], bytes[at + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                at += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return Some(&text[at..]);
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
 }
 
 /// Whether rustc takes the file stem `stem` as a crate name: it does not
@@ -2594,8 +2740,8 @@ mod tests {
     /// rustc names a fixture's crate after its file stem and refuses a
     /// stem that is no crate name before it compiles a line, so lihaaf
     /// names those crates itself, the same way every run — and only those:
-    /// a stem rustc takes, or a source that mentions `crate_name` (whose
-    /// attribute may name the crate), keeps rustc's choice.
+    /// a stem rustc takes, or a source whose crate-root `#![crate_name]`
+    /// names the crate, keeps rustc's choice.
     #[test]
     fn only_stems_rustc_refuses_get_a_crate_name_of_their_own() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2625,13 +2771,77 @@ mod tests {
                 "{name}"
             );
         }
-        // An attribute names the crate; any mention is taken for one.
+        // A crate-root attribute names the crate, however it is spelled
+        // and wherever among the crate's inner attributes it is.
         for (name, body) in [
             ("attr.dot.rs", "#![crate_name = \"ab\"]\nfn main() {}\n"),
-            ("comment.dot.rs", "// crate_name\nfn main() {}\n"),
+            ("raw.dot.rs", "#![r#crate_name = \"ab\"]\nfn main() {}\n"),
+            (
+                "later.dot.rs",
+                "//! Docs.\n/* a comment */\n#![allow(unused)]\n# ! [ crate_name = \"ab\" ]\n\
+                 fn main() {}\n",
+            ),
+            (
+                "cfg.dot.rs",
+                "#![cfg_attr(all(), allow(unused), crate_name = \"ab\")]\nfn main() {}\n",
+            ),
+            (
+                "shebang.dot.rs",
+                "#!/usr/bin/env run\n#![crate_name = \"ab\"]\nfn main() {}\n",
+            ),
+            (
+                "bom.dot.rs",
+                "\u{feff}#![crate_name = \"ab\"]\nfn main() {}\n",
+            ),
         ] {
             assert_eq!(fixture_crate_name(&file(name, body)), None, "{name}");
         }
+        // A mention that is no crate-root attribute names nothing: such a
+        // fixture used to keep rustc's refusal of its stem.
+        for (name, body) in [
+            (
+                "comment.dot.rs",
+                "// No crate_name attribute here.\nfn main() {}\n",
+            ),
+            (
+                "string.dot.rs",
+                "fn main() { let crate_name = \"#![crate_name = \\\"ab\\\"]\"; }\n",
+            ),
+            (
+                "module.dot.rs",
+                "mod m { #![crate_name = \"ab\"] }\nfn main() {}\n",
+            ),
+            ("late.dot.rs", "fn main() {}\n#![crate_name = \"ab\"]\n"),
+            (
+                "outer.dot.rs",
+                "/// Outer docs.\n#![crate_name = \"ab\"]\nfn main() {}\n",
+            ),
+            (
+                "predicate.dot.rs",
+                "#![cfg_attr(crate_name, allow(unused))]\nfn main() {}\n",
+            ),
+            (
+                "unlexed.dot.rs",
+                "#![crate_name = \"ab\"]\nfn main() { let _ = \"unterminated; }\n",
+            ),
+        ] {
+            let dot = name.find('.').unwrap();
+            assert_eq!(
+                fixture_crate_name(&file(name, body)).as_deref(),
+                Some(format!("{}_dot", &name[..dot]).as_str()),
+                "{name}"
+            );
+        }
+        std::fs::write(
+            tmp.path().join("bytes.dot.rs"),
+            b"fn main() { \"\xff\"; }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fixture_crate_name(&tmp.path().join("bytes.dot.rs")).as_deref(),
+            Some("bytes_dot"),
+            "a source that is not UTF-8 names nothing"
+        );
         // A source lihaaf cannot read is rustc's to report.
         assert_eq!(fixture_crate_name(&tmp.path().join("gone.dot.rs")), None);
 
@@ -2662,9 +2872,11 @@ mod tests {
     /// name compile as themselves: a passing body passes, and a failing
     /// one's snapshot records its own error, never rustc's refusal of the
     /// file name — whose text a snapshot used to record. A fixture whose
-    /// `#![crate_name]` names its crate compiles under that name; one
-    /// whose source only mentions `crate_name` meets rustc's refusal,
-    /// which is `WORKER_CRASHED` and blesses nothing.
+    /// `#![crate_name]` names its crate compiles under that name. A source
+    /// that only mentions `crate_name` — in a comment, a string, an
+    /// identifier — gets a name of lihaaf's like any other: it used to meet
+    /// rustc's refusal of its stem, `WORKER_CRASHED`, even with a body that
+    /// compiles.
     #[cfg(unix)]
     #[test]
     fn fixtures_named_unlike_crates_compile_as_themselves() {
@@ -2729,23 +2941,32 @@ mod tests {
             matches!(verdict_of_attributed, Verdict::Ok),
             "{verdict_of_attributed:?}"
         );
-        let mentioned = fixture(
-            "compile_fail",
-            "comment.dot.rs",
+        let mentions = [
             "// No crate_name attribute here.\nfn main() {}\n",
-            FixtureKind::CompileFail,
-        );
-        match verdict(run_fixture(&mentioned, &ctx, 21)) {
-            Verdict::WorkerCrashed { cause } => assert!(
-                cause.starts_with(
-                    "rustc refused the crate name it takes from the fixture's file name \
-                     `comment.dot`"
-                ),
-                "{cause}"
-            ),
-            other => panic!("expected WorkerCrashed, got {other:?}"),
+            "fn main() {\n    let crate_name = \"crate_name\";\n    let _ = crate_name;\n}\n",
+        ];
+        for (position, body) in mentions.into_iter().enumerate() {
+            let pass = fixture(
+                "compile_pass",
+                &format!("mention{position}.dot.rs"),
+                body,
+                FixtureKind::CompilePass,
+            );
+            let passed = verdict(run_fixture(&pass, &ctx, 21 + position));
+            assert!(matches!(passed, Verdict::Ok), "{body}: {passed:?}");
+            let fail = fixture(
+                "compile_fail",
+                &format!("mention{position}.dot.rs"),
+                body,
+                FixtureKind::CompileFail,
+            );
+            let passed = verdict(run_fixture(&fail, &ctx, 31 + position));
+            assert!(
+                matches!(passed, Verdict::ExpectedFailButPassed),
+                "{body}: {passed:?}"
+            );
+            assert!(!fail.snapshot_path().exists(), "{body}");
         }
-        assert!(!mentioned.snapshot_path().exists());
     }
 
     /// A compile_fail run whose errors normalization removes entirely has

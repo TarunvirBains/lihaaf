@@ -63,8 +63,9 @@ A fixture's file name need not be a crate name. rustc names each fixture's
 crate after its file stem (a `-` read as `_`) and refuses a stem that is no
 crate name, such as `a.b` or `with space`; for such a fixture lihaaf passes a
 crate name of its own, the stem with every character other than a letter, a
-digit, or `_` replaced by `_` (`a_b`), unless the fixture's source mentions
-`crate_name`, where a `#![crate_name]` attribute names the crate.
+digit, or `_` replaced by `_` (`a_b`), unless a `#![crate_name]` attribute at
+the fixture's crate root names the crate. A mention of `crate_name` anywhere
+else, in a comment or a string, names nothing.
 
 ## Proc macro test harness
 

@@ -166,9 +166,11 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
         ("blank", "MALFORMED_DIAGNOSTIC"),
         ("ice", "WORKER_CRASHED"),
         ("huge", "SNAPSHOT_DIFF_TOO_LARGE"),
-        // The real compiler, whose crate name for `mentions.name_*.rs`
-        // lihaaf leaves to the fixture's attribute — which it lacks.
-        ("mentions.name", "WORKER_CRASHED"),
+        // The real compiler: `mentions.name_*.rs` only mentions
+        // `crate_name`, so lihaaf names its crate, and its passing body
+        // passes. It used to meet rustc's refusal of the file name
+        // (`WORKER_CRASHED`). Nothing is blessed either way.
+        ("mentions.name", "EXPECTED_FAIL_BUT_PASSED"),
     ];
     // Fixtures the real compiler runs (the wrapper passes them through),
     // under file names that are no crate names.
@@ -224,6 +226,11 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
             root,
             "fixtures/compile_pass/attributed.name.rs",
             &format!("#![crate_name = \"attributed\"]\n{PASSING}"),
+        );
+        write(
+            root,
+            "fixtures/compile_pass/mentions.name.rs",
+            &format!("// crate_name is mentioned, but no attribute sets it.\n{PASSING}"),
         );
 
         let run = |filters: &[&str]| {
@@ -291,7 +298,13 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
                 "{mechanism} real.dotted_{state}: {snapshot}"
             );
         }
-        for name in ["real.dotted", "spaced name", "-leading", "attributed.name"] {
+        for name in [
+            "real.dotted",
+            "spaced name",
+            "-leading",
+            "attributed.name",
+            "mentions.name",
+        ] {
             let (verdict, _) = outcome(&report, root, &format!("compile_pass/{name}"));
             assert_eq!(verdict, "OK", "{mechanism} {name}");
         }

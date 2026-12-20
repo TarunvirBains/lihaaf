@@ -762,13 +762,16 @@ existing setup.
   that refusal was compared with the fixture's snapshot, or blessed into
   it, and failed every such compile_pass fixture. lihaaf now passes such a
   fixture `--crate-name`, its stem with every character other than a
-  letter, a digit, or `_` replaced by `_` (`a_b`), unless its source
-  mentions `crate_name`, where a `#![crate_name]` attribute names the
-  crate. rustc refusing the crate name of an invocation (an error with
-  neither a code nor a span about a crate name) is `WORKER_CRASHED`, never
-  compared. Fixtures whose stems are crate names are invoked as before, so
-  their snapshots do not change; compat mode compiles trybuild fixtures
-  the same way. Upgrade note: a snapshot of such a fixture recorded
+  letter, a digit, or `_` replaced by `_` (`a_b`), unless a crate-root
+  `#![crate_name]` attribute (or a `cfg_attr` holding one) names the crate.
+  lihaaf reads the source as Rust tokens to tell: a mention of `crate_name`
+  in a comment, a string, or an identifier names nothing — such a fixture
+  used to keep rustc's refusal of its stem, `WORKER_CRASHED` even for a
+  body that compiles. rustc refusing the crate name of an invocation (an
+  error with neither a code nor a span about a crate name) is
+  `WORKER_CRASHED`, never compared. Fixtures whose stems are crate names
+  are invoked as before, so their snapshots do not change; compat mode
+  compiles trybuild fixtures the same way. Upgrade note: a snapshot of such a fixture recorded
   rustc's refusal of its file name; re-bless it (diagnostics that name the
   crate, `main` function not found in crate `a_b` say, show the new
   name).
