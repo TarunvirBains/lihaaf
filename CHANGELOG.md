@@ -741,6 +741,10 @@ existing setup.
   (`CompatArgs::from_cli`) checks the command line itself: a `Cli` with
   `compat` cleared, or without `--compat-root` / `--compat-report`, is a
   usage error instead of a panic.
+- **`--quiet` names the fixtures `--bless` rewrote.** Under `--quiet` a
+  `BLESSED` fixture printed no line, though `--quiet` prints every verdict
+  but `OK`; it now prints `lihaaf: BLESSED <fixture>`, so the snapshots to
+  review with `git diff` are listed.
 - **No partial runs on a misconfigured later suite.** No fixture runs, and
   nothing is blessed, until every selected suite has passed its checks and
   built (see the upgrade notes).

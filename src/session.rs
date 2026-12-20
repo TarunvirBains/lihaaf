@@ -854,8 +854,46 @@ fn interruption_summary(
 
 #[cfg(test)]
 mod verdict_detail_tests {
-    use super::verdict_details;
+    use super::{progress_line, verdict_details};
     use crate::verdict::{FixtureResult, MalformedSource, Verdict};
+
+    /// The progress lines, as printed: every result normally, and under
+    /// `--quiet` every verdict but `OK` — `BLESSED` included, since it
+    /// says which snapshots `--bless` rewrote.
+    #[test]
+    fn progress_lines_print_every_verdict_but_ok_under_quiet() {
+        let ok = FixtureResult::new("tests/ok.rs", Verdict::Ok, 12);
+        let blessed = FixtureResult::new(
+            "tests/blessed.rs",
+            Verdict::Blessed {
+                snapshot_path: "tests/blessed.stderr".into(),
+            },
+            34,
+        );
+        let diff = FixtureResult::new(
+            "tests/diff.rs",
+            Verdict::SnapshotDiff {
+                diff: "-x\n+y".into(),
+            },
+            56,
+        );
+        assert_eq!(
+            [&ok, &blessed, &diff].map(|r| progress_line(r, false)),
+            [
+                Some("lihaaf:                         OK tests/ok.rs (12 ms)".to_string()),
+                Some("lihaaf:                    BLESSED tests/blessed.rs (34 ms)".to_string()),
+                Some("lihaaf:              SNAPSHOT_DIFF tests/diff.rs (56 ms)".to_string()),
+            ]
+        );
+        assert_eq!(
+            [&ok, &blessed, &diff].map(|r| progress_line(r, true)),
+            [
+                None,
+                Some("lihaaf: BLESSED tests/blessed.rs".to_string()),
+                Some("lihaaf: SNAPSHOT_DIFF tests/diff.rs".to_string()),
+            ]
+        );
+    }
 
     /// A crashed worker's cause and where a malformed diagnostic was found
     /// are printed after the summary — under `--quiet` and in an
@@ -1415,17 +1453,8 @@ fn dispatch_suite(
     let progress_quiet = cli.quiet;
     let dispatch_outcome =
         worker::dispatch_pool(&built.fixtures, &worker_ctx, parallelism, move |r| {
-            if progress_quiet {
-                if !r.verdict.is_pass() {
-                    eprintln!("lihaaf: {} {}", r.verdict.label(), r.relative_path);
-                }
-            } else {
-                eprintln!(
-                    "lihaaf: {:>26} {} ({} ms)",
-                    r.verdict.label(),
-                    r.relative_path,
-                    r.wall_ms
-                );
+            if let Some(line) = progress_line(r, progress_quiet) {
+                eprintln!("{line}");
             }
             // Emit any non-fatal per-fixture warning on a separate line,
             // independent of `--quiet` (a warning that the adopter asked
@@ -1958,6 +1987,28 @@ fn verdict_detail(r: &FixtureResult) -> Option<String> {
         _ => return None,
     };
     Some(format!("{header}\n{body}"))
+}
+
+/// The progress line printed when a fixture's result arrives, or `None`
+/// when `--quiet` leaves it out.
+///
+/// Normally every result prints `lihaaf: <VERDICT, right-aligned> <path>
+/// (<ms> ms)`. Under `--quiet` only a verdict other than `OK` prints, as
+/// `lihaaf: <VERDICT> <path>`: a failure, and `BLESSED`, which says
+/// `--bless` rewrote that fixture's snapshot — what `git diff` should be
+/// read for.
+fn progress_line(r: &FixtureResult, quiet: bool) -> Option<String> {
+    if quiet {
+        (!matches!(r.verdict, crate::verdict::Verdict::Ok))
+            .then(|| format!("lihaaf: {} {}", r.verdict.label(), r.relative_path))
+    } else {
+        Some(format!(
+            "lihaaf: {:>26} {} ({} ms)",
+            r.verdict.label(),
+            r.relative_path,
+            r.wall_ms
+        ))
+    }
 }
 
 /// One-line per-suite aggregate emitted between suites in a multi-suite

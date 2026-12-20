@@ -2516,7 +2516,8 @@ filter that matches nothing exits 64 here too.
 #### `--quiet`, `-q`
 
 Suppress per-fixture progress. Only the aggregate report, non-`OK`
-verdict lines, and warnings (`LARGE_SNAPSHOT` and `lihaaf: warning:`
+verdict lines (`BLESSED` included, naming each snapshot `--bless`
+rewrote), and warnings (`LARGE_SNAPSHOT` and `lihaaf: warning:`
 lines, each describing a snapshot or dependency condition the adopter
 cannot otherwise see) print.
 
