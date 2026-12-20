@@ -431,7 +431,7 @@ The compat workflow assumes `cargo lihaaf` is callable inside the fork's CI envi
 1. **`cargo install` from crates.io** (recommended for pilots):
    ```yaml
    - name: Install lihaaf
-     run: cargo install lihaaf --version 0.1.0-alpha.2 --locked
+     run: cargo install lihaaf --version 0.3.0 --locked
    ```
    Trade-off: 30–60s install cost per CI run, paid every run unless cached. Cache key includes the lihaaf version and the rustc version. No upstream-manifest modification.
 2. **Pinned binary from a release asset** (not currently published): a lihaaf release workflow would attach a static-linked `cargo-lihaaf` binary to GitHub releases, and fork CI would download it directly. Trade-off: faster install, requires lihaaf to maintain the release-asset pipeline.
@@ -452,7 +452,7 @@ jobs:
       - name: Show active toolchain
         run: rustup show active-toolchain
       - name: Install lihaaf
-        run: cargo install lihaaf --version 0.1.0-alpha.2 --locked
+        run: cargo install lihaaf --version 0.3.0 --locked
       - name: Run compat
         run: cargo lihaaf --compat --compat-root . --compat-report /tmp/compat-report.json
       - uses: actions/upload-artifact@v4
