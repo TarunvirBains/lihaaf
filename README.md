@@ -450,6 +450,14 @@ felt easiest to keep stable and debuggable in day-to-day use:
   lihaaf says so in a warning. `RUSTC_WRAPPER` (say, sccache)
   applies to the dylib build only; fixtures run the compiler directly.
 
+- **One directory for every run**: every Cargo and compiler command of a
+  session starts in the root of the configuration package's workspace,
+  whatever directory `cargo lihaaf` is started in, so verdicts and
+  snapshots are the same from the workspace root, a member's directory,
+  or anywhere else (`--manifest-path` names the crate). Cargo
+  configuration and `rust-toolchain.toml` files are read from there
+  upward; one in a member's directory does not apply.
+
 - **Standard-library spans need one `rust-src` state**: without the
   `rust-src` component rustc prints a standard-library path as
   `/rustc/<commit-hash>/library/...`; lihaaf rewrites it to the

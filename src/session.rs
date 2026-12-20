@@ -6,12 +6,16 @@
 //! with a report; this keeps behavior predictable. The flow maps onto:
 //!
 //! 1. Configuration load → [`crate::config::load`].
-//! 2. Toolchain capture → `crate::toolchain::capture_in`, in the session's
-//!    directory.
-//! 3. Suite selection — apply `--suite` filtering across `config.suites`,
+//! 2. Suite selection — apply `--suite` filtering across `config.suites`,
 //!    then fixture discovery → [`crate::discovery::collect`] and
 //!    `--filter` for every selected suite. A run that would select no
-//!    fixture stops here, before it touches the target directory.
+//!    fixture stops here, before it touches the target directory;
+//!    `--list` stops here too, having run no Cargo or compiler command.
+//! 3. The session's directory — the root of the configuration package's
+//!    workspace, as Cargo reports it, whatever directory lihaaf was
+//!    started in — and toolchain capture there
+//!    (`crate::toolchain::capture_in`). Every Cargo and compiler run of
+//!    the session starts in that directory.
 //! 4. Checks, for every selected suite before any build: the staged
 //!    suite workspace → [`crate::suite_workspace::prepare`] and the
 //!    normalization root.
@@ -174,12 +178,13 @@ impl Report {
 ///   `cargo lihaaf --compat` rather than this function.
 /// - Other [`Error`] variants for I/O and subprocess failures.
 pub fn run(cli: Cli) -> Result<Report, Error> {
-    let cwd =
+    let start_dir =
         std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
     run_with(
         cli,
         SessionInputs {
-            cwd,
+            start_dir,
+            session_dir: None,
             fixtures: None,
         },
     )
@@ -190,12 +195,19 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
 /// ones of the checkout it compares.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionInputs {
+    /// The directory lihaaf was started in. A relative `--manifest-path`,
+    /// and the search for a manifest without one, start there; nothing
+    /// else does.
+    pub(crate) start_dir: PathBuf,
     /// The directory every Cargo and compiler run of the session starts
-    /// in ([`Toolchain::cwd`]) — where Cargo reads its configuration and a
-    /// rustup proxy picks its toolchain — and the one a relative
-    /// `--manifest-path`, or the search for a manifest without one,
-    /// starts from.
-    pub(crate) cwd: PathBuf,
+    /// in ([`Toolchain::cwd`]) — where Cargo reads its configuration, a
+    /// rustup proxy picks its toolchain, and a fixture's rustc finds the
+    /// sources of the crates it links. `None` takes the root of the
+    /// workspace Cargo reports for the configuration package (see
+    /// [`declarations::workspace_root`]), so a normal session's verdicts
+    /// and snapshot bytes do not depend on where it was started. Compat
+    /// mode gives its compat root, where its baseline runs.
+    pub(crate) session_dir: Option<PathBuf>,
     /// The fixtures of the session's one selected suite, given instead of
     /// discovered in its `fixture_dirs`: compat mode enumerates the
     /// trybuild fixtures it converted, each compiled where it lives with
@@ -252,16 +264,18 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
         ),
     };
 
+    let SessionInputs {
+        start_dir,
+        session_dir,
+        fixtures: mut supplied,
+    } = inputs;
+
     // Stage 1 — configuration load.
-    let manifest_path = resolve_manifest_path(&cli, &inputs.cwd)?;
+    let manifest_path = resolve_manifest_path(&cli, &start_dir)?;
     let crate_root = derive_crate_root(&manifest_path);
     let config = config::load(&manifest_path)?;
 
-    // Stage 2 — toolchain capture, in the directory every Cargo and
-    // compiler run of the session starts in.
-    let toolchain = toolchain::capture_in(inputs.cwd.clone())?;
-
-    // Stage 3 — suite selection.
+    // Stage 2 — suite selection.
     let selected_indexes = select_suites_by_cli(&config.suites, &cli.suite)?;
     let multi_suite = selected_indexes.len() > 1;
 
@@ -272,7 +286,6 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     let mut discovered: Vec<(&Suite, Vec<discovery::Fixture>)> =
         Vec::with_capacity(selected_indexes.len());
     let mut selection: Vec<SuiteSelection<'_>> = Vec::with_capacity(selected_indexes.len());
-    let mut supplied = inputs.fixtures;
     if supplied.is_some() && selected_indexes.len() != 1 {
         return Err(crate::error::ConfigDiagnostic::new(
             format!(
@@ -303,7 +316,7 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     check_fixture_selection(&selection, &cli.filter)?;
     check_shared_fixture_dirs(&config, &crate_root)?;
 
-    // List mode short-circuits before the dylib build.
+    // List mode short-circuits before any Cargo or compiler run.
     // Multi-suite list mode prints each selected suite's fixtures; the
     // per-suite header is only emitted when more than one suite is
     // selected so single-suite output stays unchanged.
@@ -327,6 +340,20 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
             unfinished: Vec::new(),
         });
     }
+
+    // Stage 3 — the session's directory, and the toolchain captured there.
+    // Every Cargo and compiler run of the session starts in the workspace
+    // root, whatever directory lihaaf was started in: Cargo records the
+    // sources of workspace members relative to it, and a fixture's rustc
+    // quotes them in diagnostics only when they resolve from its own
+    // directory, so a session started elsewhere would record snapshots
+    // without those lines. Cargo's configuration and a rustup proxy's
+    // toolchain come from that directory too.
+    let session_dir = match session_dir {
+        Some(dir) => dir,
+        None => declarations::workspace_root(&manifest_path, &crate_root)?,
+    };
+    let toolchain = toolchain::capture_in(session_dir)?;
 
     // The package's workspace as Cargo sees it: the target directory
     // lihaaf builds under (Cargo's own: `CARGO_TARGET_DIR`,
@@ -2057,8 +2084,8 @@ fn compute_parallelism(jobs: Option<NonZeroUsize>, suite: &Suite) -> NonZeroUsiz
 }
 
 /// The manifest a session reads: `--manifest-path`, resolved against the
-/// session directory `cwd` when relative, or the first `Cargo.toml` in
-/// `cwd` or one of its ancestors.
+/// directory lihaaf was started in, `cwd`, when relative, or the first
+/// `Cargo.toml` in `cwd` or one of its ancestors.
 fn resolve_manifest_path(cli: &Cli, cwd: &Path) -> Result<PathBuf, Error> {
     if let Some(p) = &cli.manifest_path {
         // Absolutize relative manifest paths so downstream
@@ -2069,7 +2096,7 @@ fn resolve_manifest_path(cli: &Cli, cwd: &Path) -> Result<PathBuf, Error> {
         // `CARGO_MANIFEST_DIR=""` for the bare `--manifest-path
         // Cargo.toml` invocation, which is not Cargo-equivalent.
         // Cargo's own `CARGO_MANIFEST_DIR` is absolute, so we match
-        // that shape by joining against the session directory (lexical
+        // that shape by joining against the starting directory (lexical
         // absolutization, no symlink resolution — Cargo itself does
         // not canonicalize).
         let p = absolutize_manifest_path(p, cwd);
@@ -2084,7 +2111,7 @@ fn resolve_manifest_path(cli: &Cli, cwd: &Path) -> Result<PathBuf, Error> {
         }
         return Ok(p);
     }
-    // Walk up from the session directory looking for Cargo.toml. It is
+    // Walk up from the starting directory looking for Cargo.toml. It is
     // absolute (the process's current directory, or a canonical compat
     // root), so candidates produced here are already absolute and need
     // no further normalization.
@@ -2110,7 +2137,7 @@ fn resolve_manifest_path(cli: &Cli, cwd: &Path) -> Result<PathBuf, Error> {
 /// Lexically absolutize a manifest path supplied via `--manifest-path`.
 ///
 /// If the path is already absolute, return it unchanged. Otherwise,
-/// join it against the session directory `cwd` (absolute). Symlinks
+/// join it against the starting directory `cwd` (absolute). Symlinks
 /// are not resolved — Cargo's own manifest-path handling is lexical,
 /// and resolving symlinks here would produce a `CARGO_MANIFEST_DIR`
 /// that diverges from what `cargo build --manifest-path …` would set.
@@ -2763,11 +2790,11 @@ mod tests {
     }
 
     /// A relative `--manifest-path`, and the search for a manifest without
-    /// one, start from the session directory, not the process's: compat
-    /// mode runs its inner session in the compat root whatever directory
-    /// lihaaf was started in.
+    /// one, start from the starting directory the session is given, not
+    /// the process's: compat mode starts its inner session in the compat
+    /// root whatever directory lihaaf was started in.
     #[test]
-    fn manifest_paths_resolve_against_the_session_directory() {
+    fn manifest_paths_resolve_against_the_starting_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let session_dir = tmp.path().join("checkout");
         std::fs::create_dir_all(session_dir.join("nested")).unwrap();

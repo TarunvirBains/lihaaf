@@ -119,10 +119,8 @@ existing setup.
   Cargo ignores a `RUSTC` that is not valid Unicode, so such a `RUSTC` or
   `CARGO_BUILD_RUSTC` is now `CONFIG_INVALID` (exit 64) instead of leaving
   the dylib and the fixtures on different compilers. Every Cargo and
-  compiler run of a session — toolchain capture, the drift checks,
-  `cargo metadata`, the suite builds, and each fixture — starts in the
-  directory lihaaf was started in, where Cargo finds its configuration and
-  a rustup proxy its toolchain. Build-failure and `cargo metadata`
+  compiler run of a session starts in one directory, the workspace root
+  (see the next note). Build-failure and `cargo metadata`
   invocation lines, and the rustc invocation `--verbose` prints for each
   fixture, are now rendered from the command that ran, as one line for a
   POSIX shell: `cd` to its directory, the environment it sets (a suite
@@ -131,6 +129,29 @@ existing setup.
   bash, zsh, or ksh to rerun the command. `--verbose` used to print Rust's
   debug form of the command, and the build lines named paths in debug form
   and joined several `--features` into one.
+- **A session runs in its workspace root, whatever directory it starts
+  in.** 0.2 ran Cargo and every fixture's rustc in the directory
+  `cargo lihaaf` was started in. Cargo records the sources of workspace
+  members relative to the workspace root, and rustc quotes such a source
+  in a diagnostic only when that path resolves from its own directory, so
+  a session started in a member's directory, or anywhere else, recorded
+  `note: ... defined here` spans without their source lines (and with
+  other columns): one fixture blessed from two directories gave two
+  snapshots. Every Cargo and compiler run of a session — toolchain
+  capture, the drift checks, `cargo metadata`, the probe of Cargo's
+  flags, the suite builds, and each fixture — now starts in the root of
+  the workspace Cargo reports for the configuration package, so verdicts
+  and snapshot bytes are the same from any starting directory. The
+  starting directory only resolves a relative `--manifest-path` (or the
+  search for `Cargo.toml` without one). Upgrade notes: a
+  `.cargo/config.toml` or `rust-toolchain.toml` below the workspace root
+  (in a member's directory) or in an unrelated starting directory no
+  longer applies to lihaaf's runs — `cargo +<toolchain> lihaaf` and
+  `RUSTUP_TOOLCHAIN` still choose the toolchain — and a relative
+  `CARGO_TARGET_DIR` is relative to the workspace root. Snapshots blessed
+  from another directory whose diagnostics point into a workspace
+  member's sources need one re-bless, from any directory. `--list` no
+  longer runs Cargo or rustc.
 - **Configured rustflags reach the dylib build.** lihaaf set `RUSTFLAGS`
   for its builds to add `-C prefer-dynamic`, and Cargo ignores every
   configured `build.rustflags` / `target.<triple>.rustflags` while that

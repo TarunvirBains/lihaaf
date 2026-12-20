@@ -246,7 +246,8 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         crate::session::run_with(
             inner_cli,
             crate::session::SessionInputs {
-                cwd: compat_root.clone(),
+                start_dir: compat_root.clone(),
+                session_dir: Some(compat_root.clone()),
                 fixtures: Some(units),
             },
         )

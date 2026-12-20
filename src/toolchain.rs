@@ -52,15 +52,20 @@
 //!
 //! ## One directory for every run
 //!
-//! A [`Toolchain`] also records the directory lihaaf runs in
-//! ([`Toolchain::cwd`]). Cargo finds its configuration files from the
-//! directory it starts in — the compiler flags it resolves, its
-//! `build.target-dir` — and a rustup proxy finds the toolchain to run from
-//! it (`rust-toolchain.toml`). Every Cargo and compiler run of a session
-//! is built by [`Toolchain::cargo_command`] or [`rustc_command_in`] and
-//! starts there: toolchain capture, the probe of Cargo's flags,
-//! `cargo metadata`, the suite builds, the drift checks, and every
-//! fixture.
+//! A [`Toolchain`] also records the directory a session runs in
+//! ([`Toolchain::cwd`]): for a normal session, the root of the workspace
+//! Cargo reports for the configuration package, whatever directory lihaaf
+//! was started in; for compat mode's inner session, the compat root.
+//! Cargo finds its configuration files from the directory it starts in —
+//! the compiler flags it resolves, its `build.target-dir` — a rustup
+//! proxy finds the toolchain to run from it (`rust-toolchain.toml`), and a
+//! fixture's rustc opens the sources of the crates it links (which Cargo
+//! records relative to the workspace root) from it, to quote them in
+//! diagnostics. Every Cargo and compiler run of a session is built by
+//! [`Toolchain::cargo_command`] or [`rustc_command_in`] and starts there:
+//! toolchain capture, the probe of Cargo's flags, `cargo metadata`, the
+//! suite builds, the drift checks, and every fixture. So a session's
+//! verdicts and snapshot bytes are the same from any starting directory.
 //!
 //! ## Why parse, not just stash the raw output
 //!
@@ -105,8 +110,8 @@ pub struct Toolchain {
     /// else `cargo`. Not part of the drift key.
     pub cargo: OsString,
     /// The directory every Cargo and compiler run of the session starts in:
-    /// the one lihaaf was started in (see the module docs). Not part of the
-    /// drift key.
+    /// the configuration package's workspace root, or compat mode's compat
+    /// root (see the module docs). Not part of the drift key.
     pub cwd: PathBuf,
 }
 
@@ -115,9 +120,7 @@ impl Toolchain {
     /// runs in [`Self::cwd`], and Cargo receives the compiler as `RUSTC`,
     /// so the suite build and the fixtures use one compiler.
     pub(crate) fn cargo_command(&self) -> Command {
-        let mut cmd = self.plain_cargo_command();
-        cmd.env("RUSTC", &self.rustc);
-        cmd
+        cargo_command_in(&self.cargo, &self.rustc, &self.cwd)
     }
 
     /// A `cargo` command in [`Self::cwd`] that leaves Cargo to resolve its
@@ -128,6 +131,16 @@ impl Toolchain {
         cmd.current_dir(&self.cwd);
         cmd
     }
+}
+
+/// A command running the Cargo program `cargo` in `cwd` with the compiler
+/// `rustc` as `RUSTC`: [`Toolchain::cargo_command`], and the one Cargo run
+/// that happens before a session has a toolchain (finding the workspace
+/// root, [`crate::declarations::workspace_root`]).
+pub(crate) fn cargo_command_in(cargo: &OsStr, rustc: &OsStr, cwd: &Path) -> Command {
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(cwd).env("RUSTC", rustc);
+    cmd
 }
 
 /// A command running the compiler `rustc` in `cwd`: every compiler run of

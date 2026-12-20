@@ -696,8 +696,40 @@ pub(crate) fn load_staged(
     }
 }
 
+/// The root of the workspace Cargo puts `manifest` in, as Cargo reports it
+/// from a `cargo metadata --no-deps` run started in the configuration
+/// package's directory `package_dir`, with the session's Cargo and
+/// compiler ([`crate::toolchain::programs_from_env`]).
+///
+/// A normal session runs every Cargo and compiler command in this
+/// directory (see [`crate::toolchain::Toolchain::cwd`]), so this run is
+/// the one that cannot: it starts in the package's own directory, which
+/// the manifest names, never in the directory lihaaf was started in.
+///
+/// # Errors
+///
+/// As [`read_workspace`]: [`Outcome::CargoMetadataFailed`] when Cargo
+/// cannot load the workspace, [`Error::JsonParse`] when its output does
+/// not parse, [`Error::SubprocessSpawn`] when Cargo cannot start, and
+/// [`Outcome::ConfigInvalid`] for a `RUSTC` that is not valid Unicode.
+pub(crate) fn workspace_root(manifest: &Path, package_dir: &Path) -> Result<PathBuf, Error> {
+    let (rustc, cargo) = crate::toolchain::programs_from_env()?;
+    let cmd = crate::toolchain::cargo_command_in(&cargo, &rustc, package_dir);
+    Ok(cargo_metadata(cmd, &cargo, manifest)?.workspace_root)
+}
+
 fn run_cargo_metadata(manifest: &Path, toolchain: &Toolchain) -> Result<Metadata, Error> {
-    let mut cmd = toolchain.cargo_command();
+    cargo_metadata(toolchain.cargo_command(), &toolchain.cargo, manifest)
+}
+
+/// Run `cargo metadata --format-version 1 --no-deps --manifest-path
+/// <manifest>` as `cmd` (the Cargo program `cargo`, in its directory, with
+/// its environment) and parse what lihaaf reads of it.
+fn cargo_metadata(
+    mut cmd: std::process::Command,
+    cargo: &std::ffi::OsStr,
+    manifest: &Path,
+) -> Result<Metadata, Error> {
     cmd.arg("metadata")
         .arg("--format-version")
         .arg("1")
@@ -706,7 +738,7 @@ fn run_cargo_metadata(manifest: &Path, toolchain: &Toolchain) -> Result<Metadata
         .arg(manifest);
     let invocation = crate::command_line::render(&cmd);
     let output = cmd.output().map_err(|e| Error::SubprocessSpawn {
-        program: Path::new(&toolchain.cargo).display().to_string(),
+        program: Path::new(cargo).display().to_string(),
         source: e,
     })?;
     if !output.status.success() {

@@ -734,14 +734,19 @@ target directory, so a run that would select no fixture stops first.
    `[package.metadata.lihaaf]` (Section 3).
 2. **Toolchain capture** — capture `rustc --version --verbose`:
    release string, host triple, sysroot path, commit hash. Persist
-   for cross-stage equality checks. Before the first build, lihaaf runs
-   `cargo metadata --no-deps` for the configuration package (from the
-   directory it runs in, as its builds do) and builds under the
-   `target_directory` Cargo
+   for cross-stage equality checks. The capture, and every later Cargo
+   and compiler run, starts in the root of the workspace Cargo reports
+   for the configuration package (a `cargo metadata --no-deps` run in
+   the package's own directory finds it), whatever directory lihaaf was
+   started in (see Section 4.2). Before the first build, lihaaf runs
+   `cargo metadata --no-deps` for the configuration package there and
+   builds under the `target_directory` Cargo
    reports (`CARGO_TARGET_DIR`, `build.target-dir`, or the workspace
    root's `target/`); every `target/` path in this specification is
    relative to that directory. A failure stops the session with
-   `DYLIB_BUILD_FAILED` (exit 65) before any build.
+   `DYLIB_BUILD_FAILED` (exit 65) before any build. `--list` stops
+   after fixture discovery (stage 6), before any of this: it runs no
+   Cargo or compiler command.
 3. **Suite Cargo build** — build the consumer crate as a release-mode
    Rust dynamic library. Suites with empty `build_targets` use the
    default dylib-only Cargo path. Suites with
@@ -831,11 +836,23 @@ The suite build must satisfy these behavioral requirements:
   fixtures on another. The sysroot `rustc --print sysroot` reports is
   read byte for byte.
 - Every Cargo and compiler run of a session starts in one directory: the
-  one lihaaf was started in. Cargo finds its configuration files from the
-  directory it starts in (the flags it resolves, its target directory),
-  and a rustup proxy the toolchain it runs (`rust-toolchain.toml`), so
-  toolchain capture, the probe described next, `cargo metadata`, the
-  suite builds, the drift checks, and every fixture's rustc all run there.
+  root of the workspace Cargo reports for the configuration package,
+  whatever directory lihaaf was started in (that directory only resolves
+  a relative `--manifest-path`, or the search for a `Cargo.toml` without
+  one). Cargo finds its configuration files from the directory it starts
+  in (the flags it resolves, its target directory), a rustup proxy the
+  toolchain it runs (`rust-toolchain.toml`), and a fixture's rustc the
+  sources of the crates it links, which Cargo records relative to the
+  workspace root and which rustc quotes in a diagnostic only when they
+  resolve from its own directory. So toolchain capture, the probe
+  described next, `cargo metadata`, the suite builds, the drift checks,
+  and every fixture's rustc all run there, and a session's verdicts and
+  snapshot bytes are the same from any starting directory. Configuration
+  files and toolchain files below the workspace root (in a member's
+  directory, say) therefore do not apply, and a relative
+  `CARGO_TARGET_DIR` is relative to the workspace root. The one Cargo run
+  before that directory is known — the `cargo metadata --no-deps` that
+  names it — starts in the configuration package's own directory.
 - `-C prefer-dynamic` joins the flags Cargo resolves for the target,
   from whichever single source Cargo reads them: `CARGO_ENCODED_RUSTFLAGS`
   (flags separated by `\x1f`) whenever it is set, then `RUSTFLAGS`, then
