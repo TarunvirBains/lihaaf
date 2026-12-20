@@ -42,6 +42,27 @@ existing setup.
   (its fields stay public and can be adjusted before `run`, which re-validates
   them); `Config` and `Suite` come from `config::parse` / `config::load` or
   deserialization; the rest come from `run`.
+- **Every error exits with one status, `Error::process_exit_status`.** The
+  binary exited with clap's status (2) for a command line `parse_from`
+  rejected, but with `Error::exit_code` — `CONFIG_INVALID`, 64 — for the
+  same kind of error found later: `--package` naming no workspace member,
+  an empty `--compat-cargo-test-argv`, compat flags a Rust caller cleared.
+  Every error now exits with the new `Error::process_exit_status`: a
+  command line lihaaf cannot use exits 2 wherever lihaaf finds it (those
+  compat errors exited 64), `--help` and `--version` exit 0, and every
+  other error exits with `Error::exit_code`, which is unchanged (it still
+  classifies a usage error as `CONFIG_INVALID`). Rust programs that exit
+  as `cargo lihaaf` does should call `process_exit_status`. A usage error
+  returned after parsing prints as `error: ...` (it printed
+  `lihaaf: error: ...`). The README and specification now list the usage
+  status beside the exit codes; 2 is also `SNAPSHOT_MISSING`, and a usage
+  error runs no fixture and prints no summary.
+- **`Error::Session(Outcome)` is frozen as a tuple variant.** It is the one
+  public variant with fields that is not `#[non_exhaustive]`: it holds
+  exactly one `Outcome`, `Error::Session(outcome)` patterns keep compiling
+  across releases, and more about a session-level failure goes into the
+  `Outcome`, whose variants are `#[non_exhaustive]`. The stability policy
+  states this exception.
 - **`Cli` no longer implements clap's traits.** Replace `Cli::parse_from`,
   `Cli::try_parse_from`, and `Cli::command` with `lihaaf::cli::parse_from`. The
   public API no longer depends on clap's version.
@@ -716,7 +737,10 @@ existing setup.
 - **`jobs` of 0 is a usage error from Rust too.** `-j 0` was already
   rejected on the command line; a `Cli` changed in Rust to `jobs = Some(0)`
   ran one worker. `run` now rejects it as a usage error (exit 2) before
-  anything runs.
+  anything runs. Likewise, compat mode's argument bundle
+  (`CompatArgs::from_cli`) checks the command line itself: a `Cli` with
+  `compat` cleared, or without `--compat-root` / `--compat-report`, is a
+  usage error instead of a panic.
 - **No partial runs on a misconfigured later suite.** No fixture runs, and
   nothing is blessed, until every selected suite has passed its checks and
   built (see the upgrade notes).

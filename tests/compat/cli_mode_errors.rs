@@ -383,6 +383,45 @@ fn rust_api_run_refuses_a_compat_command_line() {
     assert!(!root.exists() && !report.exists());
 }
 
+/// A usage error compat mode finds after parsing — here `--package`
+/// naming no member of the workspace at `--compat-root` — exits 2 like
+/// one clap finds, and prints clap-style (`error: ...`), before anything
+/// is written. The binary used to map such an error through
+/// `Error::exit_code` and exit 64.
+#[test]
+fn a_usage_error_found_after_parsing_exits_with_the_usage_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(workspace.join("member/src")).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("member/Cargo.toml"),
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("member/src/lib.rs"), "").unwrap();
+    let report = tmp.path().join("report.json");
+
+    let out = run_binary(&[
+        "lihaaf",
+        "--compat",
+        "--compat-root",
+        workspace.to_str().unwrap(),
+        "--package",
+        "no-such-member",
+        "--compat-report",
+        report.to_str().unwrap(),
+    ]);
+    assert_cli_mode_error(&out, &["error: `--package <no-such-member>`"]);
+    let stderr = stderr_string(&out);
+    assert!(!stderr.contains("lihaaf: error:"), "{stderr}");
+    assert!(!report.exists(), "no envelope is written");
+}
+
 // --- Regression bite: non-compat surface stays byte-identical. ---
 
 #[test]

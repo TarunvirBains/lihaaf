@@ -1,0 +1,32 @@
+error[E0639]: cannot create non-exhaustive struct using struct expression
+  --> $DIR/public_api_struct_literals.rs:8:13
+   |
+ 8 |       let _ = lihaaf::verdict::CleanupFailure {
+   |  _____________^
+ 9 | |         path: std::path::PathBuf::new(),
+10 | |         message: String::new(),
+11 | |     };
+   | |_____^
+
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> $DIR/public_api_struct_literals.rs:12:13
+   |
+12 |       let _ = lihaaf::Outcome::ConfigInvalid {
+   |  _____________^
+13 | |         message: String::new(),
+14 | |     };
+   | |_____^
+
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> $DIR/public_api_struct_literals.rs:15:13
+   |
+15 |       let _ = lihaaf::Error::Cli {
+   |  _____________^
+16 | |         clap_exit_code: 2,
+17 | |         message: String::new(),
+18 | |     };
+   | |_____^
+
+error: aborting due to 3 previous errors
+
+For more information about this error, try `rustc --explain E0639`.

@@ -2606,10 +2606,14 @@ the break in the changelog. Within a minor series lihaaf commits to:
   ships in a new minor version.
 - **Rust API stability.** The crate-root re-exports and the `cli`,
   `config`, `exit`, and `verdict` modules follow the same rules.
-  `#[doc(hidden)]` items are excluded. Public enums, their variants
-  with fields, and public structs are `#[non_exhaustive]`, so added
+  `#[doc(hidden)]` items are excluded. Public enums, their struct-like
+  variants, and public structs are `#[non_exhaustive]`, so added
   variants and fields are compatible changes (a pattern naming a
-  variant's fields needs `..`).
+  variant's fields needs `..`). The one tuple variant,
+  `Error::Session(Outcome)`, is frozen: it holds exactly one `Outcome`,
+  and more about a session-level failure goes into the `Outcome`.
+  `Error::process_exit_status` is the status the binary exits with for
+  an error (Section 10.3).
 
 A minor-version bump may remove or change any of the above; the changelog
 entry for that release lists each such change with upgrade guidance.
@@ -2809,6 +2813,18 @@ verdict signal. The exact ordering is part of the stable surface
 The 64+ block uses `<sysexits.h>` numbering for session-level "couldn't
 even start" failures, by analogy with the convention. The 1–5 block is
 ad-hoc but stable.
+
+A command line lihaaf cannot use exits before anything runs with clap's
+usage status, 2, after printing its error: an unknown flag or a missing
+value, a combination Section 8.2 rejects (a `--compat*` flag without
+`--compat`), or a compat-mode value lihaaf finds unusable later
+(`--package` naming no workspace member, an empty
+`--compat-cargo-test-argv`). `--help` and `--version` exit 0. The 2
+overlaps `SNAPSHOT_MISSING`; a usage error runs no fixture and prints no
+summary. A Rust caller gets such an error as `Error::Cli`, whose
+`Error::exit_code` stays `CONFIG_INVALID` (nothing ran) while
+`Error::process_exit_status` is the status the binary exits with, for
+this error and every other (`Error::exit_code` for those).
 
 ### 10.4 What lihaaf does NOT do on failure
 

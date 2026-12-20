@@ -358,6 +358,12 @@ most severe code from the fixture verdicts and session-level outcomes.
 | `TOOLCHAIN_DRIFT` | 67 |
 | `CRATE_LOAD_FAILED` | 68 |
 
+A command line lihaaf cannot use — an unknown flag, a missing value, a
+`--compat*` flag without `--compat`, `--package` naming no workspace member
+— prints its error and exits 2 before anything runs, as clap's usage errors
+do (`--help` and `--version` exit 0). 2 is also `SNAPSHOT_MISSING`; a usage
+error runs no fixture and prints no summary.
+
 `DYLIB_BUILD_FAILED` (65) also covers a failing `cargo metadata --no-deps`.
 lihaaf runs it before the first build, to find the target directory Cargo
 uses for the package (`CARGO_TARGET_DIR`, `build.target-dir`, or the
@@ -552,12 +558,16 @@ The covered surface is:
 
 Releases within a minor series may add flags, configuration keys, verdicts,
 exit codes, enum variants, struct fields, and fields of enum variants. The
-public enums, their variants with fields, and the public structs are
+public enums, their struct-like variants, and the public structs are
 `#[non_exhaustive]`, so such additions do not break Rust callers: a `match` on
 a lihaaf enum needs a wildcard arm, a pattern that names a variant's fields
 needs `..`, and lihaaf's structs and variants come from `cli::parse_from`,
 `config::parse` / `config::load`, deserialization, or `run` rather than from
-struct literals.
+struct literals. The one tuple variant, `Error::Session(Outcome)`, is frozen
+as it is, so `Error::Session(outcome)` keeps matching; more about a
+session-level failure goes into the `Outcome`. A Rust program that exits as
+`cargo lihaaf` does uses `Report::exit_code` for a session that ran and
+`Error::process_exit_status` for an error.
 
 ## License
 

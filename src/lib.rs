@@ -44,13 +44,23 @@
 //!
 //! Releases within a minor series may add flags, configuration keys,
 //! verdicts, exit codes, enum variants, struct fields, and fields of enum
-//! variants. The public enums, their variants with fields, and the public
+//! variants. The public enums, their struct-like variants, and the public
 //! structs are `#[non_exhaustive]` so such additions do not break
 //! callers: a `match` on a lihaaf enum needs a wildcard arm, a pattern
 //! that names a variant's fields needs `..`, and lihaaf's structs and
 //! variants come from [`cli::parse_from`], [`config::parse`] /
 //! [`config::load`], deserialization, or [`run`] rather than from struct
-//! literals.
+//! literals. The one tuple variant, [`Error::Session`], is frozen as it
+//! is — it holds exactly one [`Outcome`] — so `Error::Session(outcome)`
+//! keeps matching; more about a session-level failure goes into the
+//! `Outcome`.
+//!
+//! A program that exits with lihaaf's status exits with
+//! [`Report::exit_code`] for a session that ran and
+//! [`Error::process_exit_status`] for an error: the error's
+//! [`Error::exit_code`], except a command line lihaaf cannot use, which
+//! exits `2` as clap's usage errors do (`0` after `--help` or
+//! `--version`).
 //!
 //! ## What lives where
 //!

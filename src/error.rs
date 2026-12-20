@@ -29,10 +29,12 @@ use std::path::PathBuf;
 /// failure that bubbles up through `?` and is rendered to stderr by
 /// `main` before exiting.
 ///
-/// `#[non_exhaustive]`: a `match` needs a wildcard arm. Its variants with
-/// fields are `#[non_exhaustive]` too, so a pattern naming their fields
-/// needs `..`. [`Error::exit_code`] maps every variant, including ones
-/// added later, to the process exit code.
+/// `#[non_exhaustive]`: a `match` needs a wildcard arm. Its struct-like
+/// variants are `#[non_exhaustive]` too, so a pattern naming their fields
+/// needs `..`; [`Error::Session`] is a tuple variant whose one field is
+/// frozen. [`Error::exit_code`] classifies every variant, including ones
+/// added later, and [`Error::process_exit_status`] gives the status the
+/// `cargo lihaaf` process exits with.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -40,6 +42,11 @@ pub enum Error {
     /// binary's exit code is derived from the wrapped
     /// `Outcome::exit_code()`; the diagnostic is printed to stderr
     /// verbatim.
+    ///
+    /// The shape of this variant is frozen: it holds exactly one
+    /// [`Outcome`], so `Error::Session(outcome)` patterns keep compiling
+    /// across releases. More about a session-level failure goes into the
+    /// `Outcome`, whose variants are `#[non_exhaustive]`.
     Session(Outcome),
 
     /// A session-level outcome reached while fixtures were running
@@ -114,13 +121,19 @@ pub enum Error {
         source: io::Error,
     },
 
-    /// CLI argument parsing failed. Carries clap's exit code so the
-    /// binary can exit transparently.
+    /// The command line cannot be used: clap rejected it, or lihaaf found
+    /// a combination of flags or values it cannot run (a compat-mode flag
+    /// without `--compat`, `--package` naming no workspace member, `jobs`
+    /// of 0). Also returned, with status `0`, for `--help` and
+    /// `--version`, which print and stop. The process exits with
+    /// `clap_exit_code` (see [`Error::process_exit_status`]).
     #[non_exhaustive]
     Cli {
-        /// `clap`'s recommended exit code (typically `2`).
+        /// The process status, as clap assigns it: `0` after `--help` or
+        /// `--version`, `2` for a usage error.
         clap_exit_code: i32,
-        /// The error message clap already printed (kept for tests).
+        /// The diagnostic. [`crate::cli::parse_from`] prints it before
+        /// returning; the binary prints it for errors returned later.
         message: String,
     },
 
@@ -771,12 +784,22 @@ impl Error {
     }
 }
 
+/// The process status of a command line lihaaf cannot use: clap's, which
+/// lihaaf keeps for its own usage errors too.
+const USAGE_STATUS: u8 = 2;
+
 impl Error {
-    /// Exit code reported by the binary when this error is propagated.
-    /// CLI errors carry clap's recommended code (typically 2). Other
-    /// internal errors map to `CONFIG_INVALID` (64) — they happened
-    /// before fixtures could run and the user has no fixture verdicts
-    /// to interpret.
+    /// The error's place in the exit-code catalog ([`crate::ExitCode`]).
+    ///
+    /// A session outcome ([`Error::Session`], [`Error::Interrupted`]) maps
+    /// to its outcome's code. [`Error::Cli`] is not a session outcome: it
+    /// is [`crate::ExitCode::Ok`] after `--help` or `--version`, and
+    /// [`crate::ExitCode::ConfigInvalid`] for a usage error (nothing ran),
+    /// but the process exits with clap's status instead — `2` for a usage
+    /// error, which is outside the catalog — so a caller that exits with a
+    /// status uses [`Error::process_exit_status`]. Every other error is
+    /// `CONFIG_INVALID` (64): it happened before fixtures could run, and
+    /// there are no fixture verdicts to interpret.
     pub fn exit_code(&self) -> crate::exit::ExitCode {
         match self {
             Self::Session(o) | Self::Interrupted { outcome: o, .. } => o.exit_code(),
@@ -784,6 +807,25 @@ impl Error {
                 clap_exit_code: 0, ..
             } => crate::exit::ExitCode::Ok,
             _ => crate::exit::ExitCode::ConfigInvalid,
+        }
+    }
+
+    /// The status the `cargo lihaaf` process exits with for this error.
+    ///
+    /// [`Error::Cli`] exits with the status it carries — clap's: `0` after
+    /// `--help` or `--version`, `2` for a command line lihaaf cannot use,
+    /// whether clap or lihaaf rejected it. (`2` is also `SNAPSHOT_MISSING`
+    /// for a session that ran; a usage error prints its diagnostic and
+    /// runs nothing.) Every other error exits with [`Error::exit_code`].
+    /// The binary maps every error it reports through this one function,
+    /// whether it came from [`crate::cli::parse_from`], [`crate::run`], or
+    /// compat mode.
+    pub fn process_exit_status(&self) -> u8 {
+        match self {
+            Self::Cli { clap_exit_code, .. } => {
+                u8::try_from(*clap_exit_code).unwrap_or(USAGE_STATUS)
+            }
+            other => other.exit_code() as u8,
         }
     }
 }
@@ -1024,6 +1066,48 @@ mod tests {
         assert!(rendered.contains("(0.2.0)"), "{rendered}");
         assert!(rendered.contains("for example \"leaf@0.2\""), "{rendered}");
         assert!(!rendered.contains("--no-cache"), "{rendered}");
+    }
+
+    /// The process exits with a command-line error's own status (`0` for
+    /// `--help`, `2` for a usage error), and with the catalog code for
+    /// every other error; the catalog keeps classifying a usage error as
+    /// `CONFIG_INVALID`.
+    #[test]
+    fn the_process_status_is_the_usage_status_or_the_catalog_code() {
+        let cli = |code: i32| Error::Cli {
+            clap_exit_code: code,
+            message: "error: usage".into(),
+        };
+        assert_eq!(cli(0).process_exit_status(), 0);
+        assert_eq!(cli(0).exit_code(), crate::exit::ExitCode::Ok);
+        assert_eq!(cli(2).process_exit_status(), 2);
+        assert_eq!(cli(2).exit_code(), crate::exit::ExitCode::ConfigInvalid);
+        assert_eq!(cli(-1).process_exit_status(), 2);
+        assert_eq!(cli(300).process_exit_status(), 2);
+
+        let config = Error::Session(Outcome::ConfigInvalid {
+            message: "m".into(),
+        });
+        assert_eq!(config.process_exit_status(), 64);
+        let io = Error::io(io::Error::other("e"), "context", None);
+        assert_eq!(io.process_exit_status(), 64);
+        let interrupted = Error::Interrupted {
+            outcome: Outcome::CrateLoadFailed {
+                suite: "default".into(),
+                fixture: "tests/compile_fail/x.rs".into(),
+                cause: CrateLoadCause::MissingCrate,
+                diagnostics: String::new(),
+            },
+            report: Box::new(crate::session::Report {
+                results: Vec::new(),
+                cleanup_residue: false,
+                wall_ms: 0,
+                suites_run: Vec::new(),
+                unfinished: Vec::new(),
+            }),
+            concurrent: None,
+        };
+        assert_eq!(interrupted.process_exit_status(), 68);
     }
 
     #[test]
