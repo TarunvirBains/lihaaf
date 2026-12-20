@@ -204,6 +204,8 @@ pub use compat::discovery::DiscoveryUnrecognized as CompatDiscoveryUnrecognized;
 pub use compat::discovery::FixtureKind as CompatFixtureKind;
 #[doc(hidden)]
 pub use compat::discovery::discover as compat_discover;
+#[doc(hidden)]
+pub use compat::discovery::discover_in as compat_discover_in;
 
 // Compat-mode dirty-worktree cleanup. Re-exported for the same reason
 // as the overlay above — `tests/compat/cleanup_dirty_worktree.rs` lives

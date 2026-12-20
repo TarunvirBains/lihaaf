@@ -538,7 +538,7 @@ fn resolve_fixture_dirs(
 /// file-name byte — one containing a backslash, which reports read as a
 /// separator (`a\b` and `a/b` would share a name, and `..\..` would look
 /// like a path that climbs out of the directory).
-fn report_name(relative: &Path, what: &str) -> Result<String, String> {
+pub(crate) fn report_name(relative: &Path, what: &str) -> Result<String, String> {
     let mut parts: Vec<&str> = Vec::new();
     for component in relative.components() {
         let std::path::Component::Normal(component) = component else {

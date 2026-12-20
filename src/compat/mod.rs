@@ -194,7 +194,18 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // workspace shape, so anchoring on `compat_root` (= workspace_root)
     // would find zero fixtures. Anchor on `member_root` per the dual-root
     // routing table.
-    let discovery_output = discovery::discover(&member_root, &args.compat_trybuild_macro)?;
+    // Registered paths resolve against the member root, where `cargo test`
+    // runs trybuild; fixtures are named relative to the compat root, like
+    // every other path in the report.
+    let discovery_output =
+        discovery::discover_in(&member_root, &compat_root, &args.compat_trybuild_macro)?;
+    // A fixture compat cannot run one-to-one is reported, not converted.
+    let runnable: Vec<discovery::DiscoveredFixture> = discovery_output
+        .fixtures
+        .iter()
+        .filter(|fixture| fixture.unsupported.is_none())
+        .cloned()
+        .collect();
 
     // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
     // (per the dual-root routing). Cargo writes `Cargo.lock` at the
@@ -222,8 +233,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // Fixture conversion writes to `<member_root>/target/lihaaf-compat-converted/`
     // per the routing table; the overlay's `[package.metadata.lihaaf].fixture_dirs`
     // synthetic block already points there.
-    let converted =
-        fixture_convert::convert_fixtures(&member_root, &discovery_output.fixtures, &guard)?;
+    let converted = fixture_convert::convert_fixtures(&member_root, &runnable, &guard)?;
 
     let lihaaf_started = Instant::now();
     let inner_cli = build_inner_cli(&args, &overlay_plan.sibling_manifest);
@@ -274,6 +284,18 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         inner_session_error,
         &compat_root,
     );
+    for fixture in &discovery_output.fixtures {
+        if let Some(reason) = &fixture.unsupported {
+            envelope_errors.push(report::EnvelopeError {
+                error_type: "fixture_unsupported".into(),
+                fixture: Some(fixture.relative_path.clone()),
+                file: crate::util::relative_to(&fixture.call_site.file, &compat_root)
+                    .unwrap_or_else(|err| err.non_absolute_path()),
+                line: u32::try_from(fixture.call_site.line).unwrap_or(u32::MAX),
+                detail: reason.clone(),
+            });
+        }
+    }
 
     let generated_paths_envelope = match guard.finalize() {
         Ok(entries) => {

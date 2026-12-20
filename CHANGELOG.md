@@ -429,6 +429,28 @@ existing setup.
   other; a symbolic link at `target/lihaaf-overlay` stops the run; and a
   generated path git cannot classify inside a repository is kept and reported
   (`cleanup_kept`) instead of removed.
+- **Compat discovery finds the fixtures trybuild runs, by trybuild's
+  rules.** A relative registered path is resolved against the package root
+  only (discovery also looked beside the test file, naming files trybuild
+  never runs); only a path containing `*` is a glob, matched as trybuild's
+  `glob` crate matches it — `[a-z]` is a range, `[!...]` a negation, and
+  `*` matches a leading `.` — so `"tests/ui/weird[1].rs"` names that one
+  file instead of `weird1.rs`, and hidden files a glob matches are no
+  longer dropped. Each `TestCases` value applies its registrations in
+  order as trybuild does: a later registration changes the kind of a file
+  an earlier glob matched, and overlapping globs name a file once.
+  `let` bindings follow Rust's scopes, so a binding shadowed in an inner
+  `{ ... }` scope no longer hides the outer `TestCases` after it, and
+  closure, `for`, `match`, and `if let` bindings no longer pass for it. A
+  fixture is named by its path from the compat root with its directory
+  resolved, so for `--package` a member's fixture is now
+  `<member-dir>/tests/ui/foo.rs` (it was `tests/ui/foo.rs`), and two
+  spellings of one file are one fixture. A fixture trybuild runs more than
+  once, one outside the compat root or behind a symbolic link, a directory
+  a glob matched, and two fixtures sharing one snapshot are reported as
+  `fixture_unsupported` errors instead of being run, and a `.pass()` /
+  `.compile_fail()` call on a `TestCases` function parameter is reported
+  as `discovery_unrecognized`.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.

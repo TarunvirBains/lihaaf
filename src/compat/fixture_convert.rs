@@ -329,6 +329,9 @@ mod tests {
             relative_path: "tests/ui/good.rs".into(),
             kind: FixtureKind::Pass,
             call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+            registrations: Vec::new(),
+            trybuild_paths: Vec::new(),
+            unsupported: None,
         }];
 
         let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
@@ -361,6 +364,9 @@ mod tests {
             relative_path: "tests/ui/bad.rs".into(),
             kind: FixtureKind::CompileFail,
             call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+            registrations: Vec::new(),
+            trybuild_paths: Vec::new(),
+            unsupported: None,
         }];
 
         let out = convert_fixtures(compat_root, &fixtures, &cleanup).expect("convert");
@@ -399,12 +405,18 @@ mod tests {
                 relative_path: "tests/ui/z.rs".into(),
                 kind: FixtureKind::Pass,
                 call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+                registrations: Vec::new(),
+                trybuild_paths: Vec::new(),
+                unsupported: None,
             },
             DiscoveredFixture {
                 fixture_path: src_a.clone(),
                 relative_path: "tests/ui/a.rs".into(),
                 kind: FixtureKind::Pass,
                 call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+                registrations: Vec::new(),
+                trybuild_paths: Vec::new(),
+                unsupported: None,
             },
         ];
 
@@ -436,6 +448,9 @@ mod tests {
                 relative_path: format!("tests/{dir}/check.rs"),
                 kind: FixtureKind::Pass,
                 call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+                registrations: Vec::new(),
+                trybuild_paths: Vec::new(),
+                unsupported: None,
             }
         };
         let fixtures = vec![fixture("a", "// first"), fixture("b", "// second")];
@@ -479,6 +494,9 @@ mod tests {
             relative_path: "tests/ui/bad.rs".into(),
             kind: FixtureKind::CompileFail,
             call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+            registrations: Vec::new(),
+            trybuild_paths: Vec::new(),
+            unsupported: None,
         }];
         let out1 = convert_fixtures(compat_root, &fixtures, &cleanup1).expect("first convert");
         let dest_stderr = converted_fixtures_root(compat_root)
