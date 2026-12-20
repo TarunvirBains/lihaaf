@@ -1071,7 +1071,7 @@ fn bless_if_requested(
             verdict,
             warning,
             bless_failure: Some(crate::verdict::BlessFailure {
-                snapshot_path: snapshot::snapshot_path(&fx.path),
+                snapshot_path: fx.snapshot_path(),
                 message: match error {
                     crate::error::Error::Io { source, .. } => source.to_string(),
                     other => other.to_string(),
@@ -1800,6 +1800,7 @@ fn sample_rss_kib_windows(pid: u32) -> Option<u64> {
 mod tests {
     use super::*;
 
+    use crate::discovery::SnapshotHome;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// A gate for runs outside a dispatch: every retry runs at once.
@@ -1883,12 +1884,16 @@ mod tests {
     fn named_fixtures(dir: &Path, stems: &[&str]) -> Vec<Fixture> {
         stems
             .iter()
-            .map(|stem| Fixture {
-                path: dir.join(format!("tests/compile_fail/{stem}.rs")),
-                relative_path: format!("tests/compile_fail/{stem}.rs"),
-                stem: (*stem).to_string(),
-                kind: FixtureKind::CompileFail,
-                dir_identity: None,
+            .map(|stem| {
+                let path = dir.join(format!("tests/compile_fail/{stem}.rs"));
+                Fixture {
+                    snapshot: SnapshotHome::beside(&path, None),
+                    path,
+                    relative_path: format!("tests/compile_fail/{stem}.rs"),
+                    stem: (*stem).to_string(),
+                    kind: FixtureKind::CompileFail,
+                    dir_identity: None,
+                }
             })
             .collect()
     }
@@ -2425,8 +2430,10 @@ mod tests {
             .next()
             .and_then(|name| name.strip_suffix(".rs"))
             .unwrap_or(relative_path);
+        let path = PathBuf::from("/p").join(relative_path);
         Fixture {
-            path: PathBuf::from("/p").join(relative_path),
+            snapshot: SnapshotHome::beside(&path, None),
+            path,
             relative_path: relative_path.into(),
             stem: stem.into(),
             kind: FixtureKind::CompileFail,
@@ -2748,6 +2755,7 @@ mod tests {
         let job = Job {
             position: 0,
             fixture: Fixture {
+                snapshot: SnapshotHome::beside(&path, None),
                 path,
                 relative_path: "compile_pass/plain.rs".into(),
                 stem: "plain".into(),
@@ -2921,12 +2929,14 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(format!("{stem}.rs"));
         std::fs::write(&path, "fn main() {}\n").unwrap();
+        let dir_identity = ManagedDir::open_root(dir).unwrap().identity();
         Fixture {
+            snapshot: SnapshotHome::beside(&path, dir_identity),
             path,
             relative_path: format!("tests/{stem}.rs"),
             stem: stem.into(),
             kind,
-            dir_identity: ManagedDir::open_root(dir).unwrap().identity(),
+            dir_identity,
         }
     }
 
@@ -3870,6 +3880,7 @@ mod tests {
             let path = fixture_dir.join(format!("{stem}.rs"));
             std::fs::write(&path, source).unwrap();
             Fixture {
+                snapshot: SnapshotHome::beside(&path, None),
                 path,
                 relative_path: format!("tests/{dir}/{stem}.rs"),
                 stem: stem.into(),

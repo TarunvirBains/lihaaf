@@ -50,11 +50,51 @@ pub struct Fixture {
     /// directory-name marker).
     pub kind: FixtureKind,
     /// The identity of the fixture's directory when discovery read it
-    /// (`None` where the platform reports none). Reading and blessing the
-    /// snapshot require the directory to still be that one, so a
-    /// directory replaced during the run — by a symbolic link elsewhere,
-    /// say — is never written into.
+    /// (`None` where the platform reports none). The fixture is checked
+    /// against it right before its rustc runs, so a directory replaced
+    /// during the run — by a symbolic link elsewhere, say — is noticed.
     pub dir_identity: Option<FileIdentity>,
+    /// Where the fixture's `.stderr` snapshot is read and blessed: beside
+    /// the fixture for every fixture discovery finds; in compat mode, in
+    /// the staged tree, so a compat run never writes into the adopter's
+    /// checkout.
+    pub snapshot: SnapshotHome,
+}
+
+impl Fixture {
+    /// The path of the fixture's `.stderr` snapshot (see
+    /// [`SnapshotHome`]).
+    pub fn snapshot_path(&self) -> PathBuf {
+        crate::snapshot::snapshot_path(&self.snapshot.anchor)
+    }
+}
+
+/// Where a fixture's snapshot lives: beside its anchor, a file whose
+/// extension, swapped for `stderr`, names the snapshot.
+#[derive(Debug, Clone)]
+pub struct SnapshotHome {
+    /// The file the snapshot belongs to: the fixture itself for a fixture
+    /// discovery finds, the staged copy of a trybuild fixture in compat
+    /// mode. `--bless` writes a snapshot only while its anchor is still a
+    /// regular file in its directory, so a snapshot never outlives the
+    /// file it belongs to.
+    pub anchor: PathBuf,
+    /// The identity of the anchor's directory when it was found (`None`
+    /// where the platform reports none). Reading and blessing the
+    /// snapshot require the directory to still be that one, so a
+    /// directory replaced during the run is never written into.
+    pub dir_identity: Option<FileIdentity>,
+}
+
+impl SnapshotHome {
+    /// The snapshot home of a fixture found at `path` in the directory
+    /// whose identity is `dir_identity`: the snapshot sits beside it.
+    pub fn beside(path: &Path, dir_identity: Option<FileIdentity>) -> Self {
+        Self {
+            anchor: path.to_path_buf(),
+            dir_identity,
+        }
+    }
 }
 
 /// Compile-pass vs compile-fail classification.
@@ -190,6 +230,7 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                 )
             })?;
             fixtures.push(Fixture {
+                snapshot: SnapshotHome::beside(&p, dir_identity),
                 path: p,
                 relative_path: if reported_dir.is_empty() {
                     file_name

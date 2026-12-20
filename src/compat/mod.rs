@@ -237,6 +237,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         inner_cli,
         crate::session::SessionInputs {
             cwd: compat_root.clone(),
+            fixtures: None,
         },
     );
     let lihaaf_dur_ms = u64::try_from(lihaaf_started.elapsed().as_millis()).unwrap_or(u64::MAX);

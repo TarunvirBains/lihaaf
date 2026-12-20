@@ -176,7 +176,13 @@ impl Report {
 pub fn run(cli: Cli) -> Result<Report, Error> {
     let cwd =
         std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
-    run_with(cli, SessionInputs { cwd })
+    run_with(
+        cli,
+        SessionInputs {
+            cwd,
+            fixtures: None,
+        },
+    )
 }
 
 /// What a session takes besides its command line, for callers inside
@@ -190,6 +196,14 @@ pub(crate) struct SessionInputs {
     /// `--manifest-path`, or the search for a manifest without one,
     /// starts from.
     pub(crate) cwd: PathBuf,
+    /// The fixtures of the session's one selected suite, given instead of
+    /// discovered in its `fixture_dirs`: compat mode enumerates the
+    /// trybuild fixtures it converted, each compiled where it lives with
+    /// its snapshot in the staged tree (see
+    /// [`discovery::Fixture::snapshot`]). `None` discovers them. A session
+    /// given fixtures that selects other than exactly one suite is
+    /// `CONFIG_INVALID`.
+    pub(crate) fixtures: Option<Vec<discovery::Fixture>>,
 }
 
 /// [`run`] with the session's inputs given (see [`SessionInputs`]).
@@ -258,9 +272,25 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     let mut discovered: Vec<(&Suite, Vec<discovery::Fixture>)> =
         Vec::with_capacity(selected_indexes.len());
     let mut selection: Vec<SuiteSelection<'_>> = Vec::with_capacity(selected_indexes.len());
+    let mut supplied = inputs.fixtures;
+    if supplied.is_some() && selected_indexes.len() != 1 {
+        return Err(crate::error::ConfigDiagnostic::new(
+            format!(
+                "this session was given its fixtures, which belong to one suite, but it selects \
+                 {} suites.",
+                selected_indexes.len()
+            ),
+            "lihaaf cannot tell which suite's build the given fixtures should run against.",
+            "select one suite with `--suite`.",
+        )
+        .into_error());
+    }
     for &idx in &selected_indexes {
         let suite = &config.suites[idx];
-        let all = discovery::collect(suite, &crate_root)?;
+        let all = match supplied.take() {
+            Some(fixtures) => fixtures,
+            None => discovery::collect(suite, &crate_root)?,
+        };
         let discovered_count = all.len();
         let fixtures = discovery::filter(all, &cli.filter);
         selection.push(SuiteSelection {
@@ -1609,11 +1639,12 @@ fn check_shared_fixture_dirs(config: &Config, crate_root: &Path) -> Result<(), E
     }))
 }
 
-/// Reject a selected fixture directory inside one of the directories
-/// lihaaf manages in the target directory — `lihaaf/`,
-/// `lihaaf-build[-<suite>]/`, `lihaaf-session-<random>/` — which lihaaf
-/// removes and recreates, so the fixtures could vanish during the run (or
-/// be deleted by `--no-cache`).
+/// Reject a selected fixture directory, or the directory a fixture's
+/// snapshot lives in, inside one of the directories lihaaf manages in the
+/// target directory — `lihaaf/`, `lihaaf-build[-<suite>]/`,
+/// `lihaaf-session-<random>/` — which lihaaf removes and recreates, so the
+/// fixtures or their snapshots could vanish during the run (or be deleted
+/// by `--no-cache`).
 fn check_managed_overlap(
     discovered: &[(&Suite, Vec<discovery::Fixture>)],
     workspace_target: &Path,
@@ -1624,12 +1655,15 @@ fn check_managed_overlap(
     };
     let mut problems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (suite, fixtures) in discovered {
-        for fixture in fixtures {
-            let Some(inside) = fixture
-                .path
-                .parent()
-                .and_then(|dir| dir.strip_prefix(&target).ok())
-            else {
+        // A fixture's own directory, and its snapshot's when that is
+        // elsewhere (compat mode's staged tree): `--bless` writes there.
+        let dirs = fixtures.iter().flat_map(|fixture| {
+            [fixture.path.parent(), fixture.snapshot.anchor.parent()]
+                .into_iter()
+                .flatten()
+        });
+        for dir in dirs {
+            let Ok(inside) = dir.strip_prefix(&target) else {
                 continue;
             };
             let Some(first) = inside
@@ -1647,7 +1681,7 @@ fn check_managed_overlap(
                 problems.insert(format!(
                     "suite \"{}\": {} is inside {}",
                     suite.name,
-                    fixture.path.parent().unwrap_or(&fixture.path).display(),
+                    dir.display(),
                     target.join(first).display()
                 ));
             }
@@ -2695,6 +2729,37 @@ mod tests {
         let input = PathBuf::from(r"C:\etc\Cargo.toml");
         let out = absolutize_manifest_path(&input, Path::new("/elsewhere"));
         assert_eq!(out, input);
+    }
+
+    /// A fixture whose snapshot lives in one of lihaaf's own directories
+    /// is refused like a fixture that does: `--no-cache` or the session
+    /// could delete the snapshot `--bless` writes there.
+    #[test]
+    fn a_snapshot_home_inside_a_managed_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(target.join("lihaaf/staged")).unwrap();
+        let source = tmp.path().join("tests/ui/a.rs");
+        let fixture = |anchor: PathBuf| discovery::Fixture {
+            path: source.clone(),
+            relative_path: "tests/ui/a.rs".into(),
+            stem: "a".into(),
+            kind: discovery::FixtureKind::CompileFail,
+            dir_identity: None,
+            snapshot: discovery::SnapshotHome {
+                anchor,
+                dir_identity: None,
+            },
+        };
+        let suite = suite(DEFAULT_SUITE_NAME, 1024);
+        let inside = vec![(&suite, vec![fixture(target.join("lihaaf/staged/a.rs"))])];
+        let message = match check_managed_overlap(&inside, &target) {
+            Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
+            other => panic!("expected CONFIG_INVALID, got {other:?}"),
+        };
+        assert!(message.contains("lihaaf/staged"), "{message}");
+        let elsewhere = vec![(&suite, vec![fixture(target.join("compat-staged/a.rs"))])];
+        check_managed_overlap(&elsewhere, &target).unwrap();
     }
 
     /// A relative `--manifest-path`, and the search for a manifest without

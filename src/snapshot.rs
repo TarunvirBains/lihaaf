@@ -61,37 +61,38 @@ pub enum ReadOutcome {
     },
 }
 
-/// The fixture's directory, required to be the one discovery found (see
-/// [`Fixture::dir_identity`]), and the snapshot's and the fixture's names
-/// in it.
-fn fixture_dir(fx: &Fixture) -> std::io::Result<(ManagedDir, OsString, OsString)> {
+/// The directory of the fixture's snapshot, required to be the one found
+/// with it (see [`crate::discovery::SnapshotHome::dir_identity`]), and
+/// the snapshot's and its anchor's names in it.
+fn snapshot_dir(fx: &Fixture) -> std::io::Result<(ManagedDir, OsString, OsString)> {
     let invalid = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "a fixture path names a file in a directory",
+            "a snapshot's anchor path names a file in a directory",
         )
     };
-    let dir_path = fx.path.parent().ok_or_else(invalid)?;
-    let fixture_name = fx.path.file_name().ok_or_else(invalid)?.to_os_string();
-    let snapshot_name = snapshot_path(&fx.path)
+    let anchor = &fx.snapshot.anchor;
+    let dir_path = anchor.parent().ok_or_else(invalid)?;
+    let anchor_name = anchor.file_name().ok_or_else(invalid)?.to_os_string();
+    let snapshot_name = snapshot_path(anchor)
         .file_name()
         .ok_or_else(invalid)?
         .to_os_string();
-    let dir = ManagedDir::open_expected(dir_path, fx.dir_identity)?;
-    Ok((dir, snapshot_name, fixture_name))
+    let dir = ManagedDir::open_expected(dir_path, fx.snapshot.dir_identity)?;
+    Ok((dir, snapshot_name, anchor_name))
 }
 
 /// Read the snapshot for `fx` and classify the outcome.
 ///
-/// The snapshot is read only as a regular file in the fixture's own
-/// directory: a symbolic link, a FIFO (never waited on), or a directory at
-/// its path is an error, as is a fixture directory replaced since
-/// discovery. Snapshot UTF-8 validation: valid bytes normalize into
+/// The snapshot is read only as a regular file in its own directory (see
+/// [`Fixture::snapshot`]): a symbolic link, a FIFO (never waited on), or a
+/// directory at its path is an error, as is a directory replaced since it
+/// was found. Snapshot UTF-8 validation: valid bytes normalize into
 /// `Found`, while invalid UTF-8 stays a typed `Malformed` outcome with the
 /// exact `Utf8Error::valid_up_to()` offset.
 pub fn try_read(fx: &Fixture) -> Result<ReadOutcome, Error> {
-    let p = snapshot_path(&fx.path);
-    let bytes = fixture_dir(fx)
+    let p = fx.snapshot_path();
+    let bytes = snapshot_dir(fx)
         .and_then(|(dir, snapshot_name, _)| dir.read_file(&snapshot_name))
         .map_err(|e| Error::io(e, "reading snapshot", Some(p)))?;
     let Some(bytes) = bytes else {
@@ -113,10 +114,11 @@ pub fn try_read(fx: &Fixture) -> Result<ReadOutcome, Error> {
 /// endings, a final newline, and full rewrite, when the snapshot is still
 /// what the comparison saw (`seen`).
 ///
-/// Under an exclusive lock on the fixture's directory (another lihaaf
+/// Under an exclusive lock on the snapshot's directory (another lihaaf
 /// session blessing in the same directory, even with another target
 /// directory, waits), the write checks that the directory is the one
-/// discovery found, that the fixture is still a regular file there (a
+/// found with the fixture, that the snapshot's anchor (the fixture, or
+/// in compat mode its staged copy) is still a regular file there (a
 /// snapshot must not outlive its fixture), and that the snapshot is
 /// unchanged since the comparison: a snapshot another writer changed or
 /// created in the meantime is never overwritten with output that was
@@ -142,7 +144,7 @@ fn bless_checked(
     seen: &Seen,
     after_checks: impl FnOnce(),
 ) -> Result<PathBuf, Error> {
-    let p = snapshot_path(&fx.path);
+    let p = fx.snapshot_path();
     let mut bytes: Vec<u8> = normalized_stderr.bytes().collect();
     // Ensure exactly one trailing LF.
     while bytes.last().copied() == Some(b'\n') {
@@ -151,9 +153,9 @@ fn bless_checked(
     bytes.push(b'\n');
 
     let blessed = (|| {
-        let (dir, snapshot_name, fixture_name) = fixture_dir(fx)?;
+        let (dir, snapshot_name, anchor_name) = snapshot_dir(fx)?;
         let _lock = dir.lock()?;
-        if dir.entry_kind(&fixture_name)? != Some(EntryKind::File) {
+        if dir.entry_kind(&anchor_name)? != Some(EntryKind::File) {
             return Err(std::io::Error::other(
                 "the fixture is no longer a regular file in its directory, so its snapshot \
                  would have no fixture",
@@ -203,12 +205,14 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(format!("{stem}.rs"));
         std::fs::write(&path, "fn main() {}\n").unwrap();
+        let dir_identity = ManagedDir::open_root(dir).unwrap().identity();
         Fixture {
+            snapshot: crate::discovery::SnapshotHome::beside(&path, dir_identity),
             path,
             relative_path: format!("tests/{stem}.rs"),
             stem: stem.into(),
             kind: FixtureKind::CompileFail,
-            dir_identity: ManagedDir::open_root(dir).unwrap().identity(),
+            dir_identity,
         }
     }
 
@@ -239,6 +243,44 @@ mod tests {
             }
             other => panic!("expected Found, got {other:?}"),
         }
+    }
+
+    /// A fixture whose snapshot lives elsewhere (compat mode's staged
+    /// copy): the comparison reads, and `--bless` writes, the snapshot
+    /// beside its anchor, and the directory of the fixture itself is never
+    /// read or written; with the anchor gone, nothing is blessed.
+    #[test]
+    fn a_snapshot_away_from_its_fixture_is_read_and_blessed_at_its_home() {
+        let tmp = tempdir().unwrap();
+        let source_dir = tmp.path().join("checkout/tests/ui");
+        let mut fixture = fixture_in(&source_dir, "away");
+        std::fs::write(source_dir.join("away.stderr"), b"adopter's\n").unwrap();
+        let staged = tmp.path().join("staged/tests/ui");
+        std::fs::create_dir_all(&staged).unwrap();
+        let anchor = staged.join("away.rs");
+        std::fs::copy(&fixture.path, &anchor).unwrap();
+        std::fs::write(staged.join("away.stderr"), b"staged\n").unwrap();
+        fixture.snapshot = crate::discovery::SnapshotHome {
+            anchor,
+            dir_identity: ManagedDir::open_root(&staged).unwrap().identity(),
+        };
+
+        match try_read(&fixture).unwrap() {
+            ReadOutcome::Found { normalized, .. } => assert_eq!(normalized, "staged"),
+            other => panic!("expected Found, got {other:?}"),
+        }
+        let written = bless(&fixture, "blessed", &seen_bytes(b"staged\n")).unwrap();
+        assert_eq!(written, staged.join("away.stderr"));
+        assert_eq!(std::fs::read(&written).unwrap(), b"blessed\n");
+        assert_eq!(
+            std::fs::read(source_dir.join("away.stderr")).unwrap(),
+            b"adopter's\n",
+            "the fixture's own directory is untouched"
+        );
+
+        std::fs::remove_file(staged.join("away.rs")).unwrap();
+        bless(&fixture, "again", &seen_bytes(b"blessed\n")).unwrap_err();
+        assert_eq!(std::fs::read(&written).unwrap(), b"blessed\n");
     }
 
     #[test]
