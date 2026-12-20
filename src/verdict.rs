@@ -255,6 +255,50 @@ pub enum FixtureWarning {
     },
 }
 
+/// A selected fixture without a verdict in the report of an interrupted
+/// session ([`crate::Error::Interrupted`]; see
+/// [`crate::Report::unfinished`]). Produced by [`crate::run`];
+/// `#[non_exhaustive]`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct UnfinishedFixture {
+    /// The suite the fixture belongs to.
+    pub suite: String,
+    /// Path of the fixture relative to the crate root, in forward-slash
+    /// form, as in [`FixtureResult::relative_path`].
+    pub relative_path: String,
+    /// Why it has no verdict.
+    pub reason: Unfinished,
+    /// `Some` when the work directory of a run that did start could not
+    /// be removed; it counts toward `CLEANUP_RESIDUE` like a
+    /// [`FixtureResult::cleanup_failure`].
+    pub cleanup_failure: Option<CleanupFailure>,
+}
+
+/// Why a selected fixture has no verdict (see [`UnfinishedFixture`]).
+///
+/// `#[non_exhaustive]`, like its variant with fields: a `match` needs a
+/// wildcard arm, and a pattern naming the variant's fields needs `..`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unfinished {
+    /// The session stopped before the fixture started — while its suite
+    /// ran, or before its suite was reached.
+    NotStarted,
+    /// The fixture's rustc run showed that the fixture environment is
+    /// unusable (`CRATE_LOAD_FAILED`); such a run has no verdict by
+    /// design. The session's outcome describes the first such fixture;
+    /// every one is listed with its cause.
+    #[non_exhaustive]
+    EnvironmentFailure {
+        /// What the fixture's rustc reported, classified.
+        cause: crate::CrateLoadCause,
+    },
+    /// The fixture's first run was killed for exceeding its memory
+    /// ceiling, and the session stopped before the retry could run.
+    RetryNotRun,
+}
+
 /// One fixture's cleanup error detail. Produced by [`crate::run`];
 /// `#[non_exhaustive]`.
 #[derive(Debug, Clone)]

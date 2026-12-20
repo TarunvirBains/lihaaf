@@ -1233,7 +1233,10 @@ diagnose. The CPU cap protects RAM-rich machines; the RAM cap
 protects RAM-poor machines.
 
 Adopters override with `-j <n>` on the CLI. `-j 0` is rejected (no
-implicit "cargo-style" "use all cores" semantics; explicit is better).
+implicit "cargo-style" "use all cores" semantics; explicit is better),
+and so is a `Cli` a Rust caller builds or changes with `jobs` set to 0:
+`run` returns a usage error before anything runs. The worker count is
+never 0.
 
 ### 5.3 Per-fixture invocation and artifact cleanup
 
@@ -1540,8 +1543,12 @@ this section describes; its path is printed to stderr at session end so the engi
 knows where to look.
 
 The per-session temporary directory (parent of all per-fixture work
-directories) is removed unconditionally at session exit in all cases
-EXCEPT when `--keep-output` is set.
+directories) is removed when dispatch ends, however it ends (a session
+stopped by a drift or an environment failure included), EXCEPT when
+`--keep-output` is set or a fixture's work directory could not be
+removed: that residue stays visible as `CLEANUP_RESIDUE` (Section
+10.2). A failure to remove the session directory itself is
+`CLEANUP_RESIDUE` as well, reported with the path and the error.
 
 ### 5.4 OOM containment
 
@@ -1568,8 +1575,19 @@ Mechanism:
   signal is sent, lihaaf records a per-worker `harness_initiated_kill =
   true` flag — this flag is the load-bearing piece of attribution data
   for the verdict classification below.
-- The fixture is marked needs-retry; parallelism is dynamically reduced
-  (floor: 1); the fixture re-dispatches serially.
+- The fixture is marked needs-retry, and the session's parallelism
+  drops by one at once (floor: 1), before the retry is admitted. While
+  a retry waits, no new fixture starts: the runs already active finish,
+  and the retry then runs alone, in an attempt directory of its own
+  (Section 5.3). Afterwards dispatch continues at the reduced
+  parallelism. Two fixtures killed at about the same time retry one
+  after the other.
+- A retry is a new run: the freshness invariants (Section 4.5) are
+  checked right before it. A dispatch that stops while a retry waits
+  (Section 10.2), or a drift found right before it, gives the retry up:
+  the fixture has no verdict, is reported as an out-of-memory retry not
+  run, and its work directory is removed. A retry whose attempt
+  directory cannot be created is `WORKER_CRASHED`, naming the directory.
 - If the serial retry also OOMs (i.e., the harness sent a kill signal
   again), the verdict is `MEMORY_EXHAUSTED` (Section 10) and the run
   continues at the reduced parallelism.
@@ -2604,7 +2622,7 @@ authoritative result for that fixture in the run.
 | `BLESSED` | `--bless` was set and the snapshot was overwritten. (Treated as OK for exit-code purposes.) |
 | `TIMEOUT` | Worker exceeded `fixture_timeout_secs`. |
 | `MEMORY_EXHAUSTED` | Worker exceeded `per_fixture_memory_mb` on both initial and serial retry. |
-| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill, rustc did not finish the fixture (an internal compiler error with any exit status, a fixture it could not read, a successful exit with errors or without the fixture binary), lihaaf could not read rustc's whole output, or lihaaf's own handling of the fixture panicked (Section 5.3). The verdict line names the signal/code, the cause, or the panic message. A panic never aborts the session or loses a verdict: the other fixtures run, the panicking worker gives back its parallelism permit, and every fixture a worker dispatched ends with exactly one verdict (or the environment failure that stopped the session). |
+| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill, rustc did not finish the fixture (an internal compiler error with any exit status, a fixture it could not read, a successful exit with errors or without the fixture binary), lihaaf could not read rustc's whole output, or lihaaf's own handling of the fixture panicked (Section 5.3). The verdict line names the signal/code, the cause, or the panic message. A panic never aborts the session or loses a fixture: the other fixtures run, and the panicking worker gives back its place. A fixture whose verdict lihaaf lost (its worker failed outside the run, before handing the verdict on), or that no worker reached while dispatch went on, is `WORKER_CRASHED` too, saying so. Every selected fixture ends exactly once: with a verdict, or in the list of fixtures without one (Section 10.2). |
 | `SNAPSHOT_DIFF_TOO_LARGE` | compile_fail fixture, normalized stderr or snapshot exceeds the 100,000-line hard ceiling (Section 7.2). Diff is skipped; the verdict line includes both line counts and the first 100 lines of each side. |
 | `MALFORMED_DIAGNOSTIC` | Non-UTF-8 bytes in rustc's `--error-format=json` output or in the snapshot file, or a line of rustc's output that starts like a JSON diagnostic but is not a complete one. Diff is skipped; the verdict carries the byte offset where validation failed and the byte count (Section 7.2). |
 | `CLEANUP_FAILED` | The fixture's pass/fail outcome is captured normally, but the per-fixture work directory could not be removed (filesystem error, permission denied, foreign process holding a file open). Appended to the fixture's verdict slot rather than replacing it; surfaces at session end as the `CLEANUP_RESIDUE` session outcome. |
@@ -2615,14 +2633,25 @@ Independent of per-fixture verdicts, the session itself can fail.
 `CONFIG_INVALID`, `DYLIB_BUILD_FAILED`, and `DYLIB_NOT_FOUND` happen
 before any fixture runs (Section 4.1): no verdict exists and no snapshot
 was written. `TOOLCHAIN_DRIFT` and `CRATE_LOAD_FAILED` can happen while
-fixtures run; dispatch stops, and lihaaf prints the aggregate of the
-verdicts already reached plus a line naming the interrupted suite, the
-suites that finished, how many snapshots were blessed before the
-failure, and how many of the interrupted suite's fixtures did not run. A
-Rust caller receives the same partial report in the error: since every
-dispatched fixture has a verdict, a fixture missing from it never ran
-(or ended in the environment failure the outcome describes). The
-outcome's exit code applies either way.
+fixtures run. Dispatch then starts no further fixture (none of a later
+suite either) and gives up any out-of-memory retry still waiting; the
+runs already active finish with their verdicts. lihaaf prints the
+aggregate of the verdicts reached plus a line naming the interrupted
+suite, the suites that finished, how many snapshots were blessed before
+the failure, and how many selected fixtures have no verdict, by reason:
+not started, an environment failure, or an out-of-memory retry not run.
+A Rust caller receives the same partial report in the error; its
+`unfinished` list names each fixture without a verdict with the reason,
+so the verdicts and that list account for every selected fixture
+exactly once. The outcome's exit code applies either way.
+
+When one dispatch sees both — a run that shows an environment failure
+and a freshness check that finds a drift — the outcome is the more
+severe `CRATE_LOAD_FAILED` (exit 68), naming the first fixture in
+dispatch order that hit it, and the message continues with the drift: a
+changed dylib is often why crates stopped loading, so neither is
+dropped. A Rust caller finds the drift as the error's `concurrent`
+outcome.
 
 | Outcome | Meaning |
 |---|---|
@@ -2630,9 +2659,9 @@ outcome's exit code applies either way.
 | `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or a `cargo metadata --no-deps` run failed: the one before the first build that finds the package's workspace and target directory (Section 4.1), or the one that reads the suite's dependency declarations (Section 5.3). lihaaf prints which of the two kinds failed, the cargo invocation, and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |
-| `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, could not link the fixture or write its output, could not link one copy of a crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
+| `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, could not link the fixture or write its output, could not link one copy of a crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence (runs already active finish), and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
 | `MANIFEST_CORRUPT` | `target/lihaaf/manifest.json` is unreadable or schema-invalid. lihaaf treats this as a stale-cache event and rebuilds the dylib without further error. |
-| `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. |
+| `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. A session-temp directory lihaaf cannot remove at the end is `CLEANUP_RESIDUE` too; lihaaf prints its path and the error. |
 
 ### 10.3 Exit codes
 

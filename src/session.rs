@@ -58,6 +58,7 @@
 //! a single entry point is kept. A builder would be extra complexity for
 //! the current usage model. A second consumer would warrant revisiting this.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use crate::cargo_probe;
@@ -75,7 +76,7 @@ use crate::normalize::NormalizationContext;
 use crate::suite_workspace;
 use crate::toolchain::{self, Toolchain};
 use crate::util;
-use crate::verdict::FixtureResult;
+use crate::verdict::{FixtureResult, Unfinished, UnfinishedFixture};
 use crate::worker::{self, WorkerContext};
 
 /// Aggregate result of a session run.
@@ -88,12 +89,9 @@ pub struct Report {
     /// Per-fixture results across every suite that ran. Ordered by
     /// suite-execution order, then lexicographically within each suite.
     ///
-    /// Every fixture lihaaf dispatched has exactly one result here: a run
-    /// that could not produce a verdict — a panic inside lihaaf, say — is
-    /// `WORKER_CRASHED`. So in the report of an [`Error::Interrupted`], a
-    /// fixture without a result never ran — except one whose run ended in
-    /// the `CRATE_LOAD_FAILED` environment failure that stopped the
-    /// session (the outcome names the first), which has no verdict.
+    /// A run that could not produce a verdict of its own — a panic inside
+    /// lihaaf, say — is `WORKER_CRASHED` here. A selected fixture without
+    /// a result is in [`Self::unfinished`], with the reason.
     pub results: Vec<FixtureResult>,
     /// True when at least one cleanup error accumulated. Maps onto the
     /// `CLEANUP_RESIDUE` outcome.
@@ -110,15 +108,31 @@ pub struct Report {
     /// failure (the interrupted suite's completed fixtures are in
     /// [`Self::results`]).
     pub suites_run: Vec<String>,
+    /// Every selected fixture without a verdict, with the reason: empty
+    /// for a session that finished; in the report of an
+    /// [`Error::Interrupted`], the fixtures that did not start (in the
+    /// interrupted suite and every suite after it), those whose run ended
+    /// in the environment failure that stopped the session, and those
+    /// whose out-of-memory retry was given up. Together with
+    /// [`Self::results`] it accounts for every selected fixture exactly
+    /// once.
+    pub unfinished: Vec<crate::verdict::UnfinishedFixture>,
 }
 
 impl Report {
     /// Compute the binary's exit code: the most severe code of the
-    /// verdicts and outcomes (spec §10.3).
+    /// verdicts and outcomes (spec §10.3). A fixture without a verdict
+    /// ([`Self::unfinished`]) counts as `WORKER_CRASHED`, so a report never
+    /// passes a fixture that did not run; for an interrupted session the
+    /// outcome's code ([`Error::exit_code`]) is the session's, and it is
+    /// higher.
     pub fn exit_code(&self) -> ExitCode {
         let mut code = ExitCode::Ok;
         for r in &self.results {
             code = code.merge(r.verdict.exit_code());
+        }
+        if !self.unfinished.is_empty() {
+            code = code.merge(ExitCode::WorkerCrashed);
         }
         if self.cleanup_residue {
             code = code.merge(ExitCode::CleanupResidue);
@@ -183,6 +197,22 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         });
     }
 
+    // A worker count of zero cannot run anything; `parse_from` rejects
+    // `-j 0`, and a value set on the parsed `Cli` is held to the same rule.
+    let jobs = match cli.jobs {
+        None => None,
+        Some(jobs) => Some(
+            NonZeroUsize::new(usize::try_from(jobs).unwrap_or(usize::MAX)).ok_or_else(|| {
+                Error::Cli {
+                    clap_exit_code: 2,
+                    message: "error: `jobs` is 0, and a session needs at least one worker (`-j 0` \
+                              is rejected); leave `jobs` unset to use the default"
+                        .to_string(),
+                }
+            })?,
+        ),
+    };
+
     // Stage 1 — configuration load.
     let manifest_path = resolve_manifest_path(&cli)?;
     let crate_root = derive_crate_root(&manifest_path);
@@ -238,6 +268,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
                 .iter()
                 .map(|&i| config.suites[i].name.clone())
                 .collect(),
+            unfinished: Vec::new(),
         });
     }
 
@@ -331,6 +362,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         target_root: &target_root,
         lihaaf_dir: &lihaaf_dir,
         multi_suite,
+        jobs,
     };
 
     // Checks for every selected suite.
@@ -364,75 +396,123 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
 
     let total_dispatch_start = std::time::Instant::now();
     let mut all_results: Vec<FixtureResult> = Vec::new();
+    let mut unfinished: Vec<UnfinishedFixture> = Vec::new();
     let mut suites_run: Vec<String> = Vec::with_capacity(built.len());
 
-    for (suite, work_root) in built.into_iter().zip(work_roots) {
+    let mut suites = built.into_iter().zip(work_roots);
+    while let Some((suite, work_root)) = suites.next() {
         let suite_name = suite.suite.name.clone();
         match dispatch_suite(&context, suite, work_root) {
-            Ok(suite_results) => {
-                all_results.extend(suite_results);
+            Ok(dispatched) => {
+                all_results.extend(dispatched.results);
+                unfinished.extend(dispatched.unfinished);
                 suites_run.push(suite_name);
             }
             Err(Stopped {
                 outcome,
                 results,
-                not_run,
+                unfinished: stopped,
+                concurrent,
             }) => {
                 all_results.extend(results);
+                unfinished.extend(stopped);
+                // The suites after the stopped one never started.
+                for (later, _) in suites.by_ref() {
+                    unfinished.extend(not_started(&later.suite.name, &later.fixtures));
+                }
                 let wall_ms = total_dispatch_start.elapsed().as_millis() as u64;
-                let cleanup_residue = all_results.iter().any(|r| r.cleanup_failure.is_some());
-                print_aggregate(&all_results, wall_ms, cleanup_residue);
+                let residue = has_cleanup_residue(&all_results, &unfinished);
+                print_aggregate(&all_results, &unfinished, wall_ms, residue);
                 print_std_source_warning(&all_results, &toolchain);
-                print_interruption(&suite_name, &suites_run, &all_results, not_run);
-                keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
+                print_interruption(&suite_name, &suites_run, &all_results, &unfinished);
+                let session_residue = finish_session_temp(session_temp, &cli, residue);
                 return Err(Error::Interrupted {
                     outcome: *outcome,
                     report: Box::new(Report {
                         results: all_results,
-                        cleanup_residue,
+                        cleanup_residue: residue || session_residue,
                         wall_ms,
                         suites_run,
+                        unfinished,
                     }),
+                    concurrent,
                 });
             }
         }
     }
 
     let wall_ms = total_dispatch_start.elapsed().as_millis() as u64;
-    let cleanup_residue = all_results.iter().any(|r| r.cleanup_failure.is_some());
+    let residue = has_cleanup_residue(&all_results, &unfinished);
 
     // The cross-suite aggregate report keeps the single-suite shape so CI
     // scripts that grep the `lihaaf: N ok, N failed, N timeout,
     // N memory_exhausted` line keep working.
-    print_aggregate(&all_results, wall_ms, cleanup_residue);
+    print_aggregate(&all_results, &unfinished, wall_ms, residue);
     print_std_source_warning(&all_results, &toolchain);
-    keep_session_temp_if_needed(session_temp, &cli, cleanup_residue);
+    let session_residue = finish_session_temp(session_temp, &cli, residue);
 
     Ok(Report {
         results: all_results,
-        cleanup_residue,
+        cleanup_residue: residue || session_residue,
         wall_ms,
         suites_run,
+        unfinished,
     })
 }
 
-/// Preserve the per-session temp directory when `--keep-output` is set
-/// (local-development escape hatch) or a workdir cleanup failed
-/// (`CLEANUP_RESIDUE`), and remove it otherwise (when `session_temp`
-/// drops).
-fn keep_session_temp_if_needed(mut session_temp: SessionTemp, cli: &Cli, cleanup_residue: bool) {
+/// Every fixture of `fixtures` (of the suite `suite`) as not started.
+fn not_started(suite: &str, fixtures: &[discovery::Fixture]) -> Vec<UnfinishedFixture> {
+    fixtures
+        .iter()
+        .map(|fixture| UnfinishedFixture {
+            suite: suite.to_string(),
+            relative_path: fixture.relative_path.clone(),
+            reason: Unfinished::NotStarted,
+            cleanup_failure: None,
+        })
+        .collect()
+}
+
+/// Whether any fixture's work directory could not be removed.
+fn has_cleanup_residue(results: &[FixtureResult], unfinished: &[UnfinishedFixture]) -> bool {
+    results.iter().any(|r| r.cleanup_failure.is_some())
+        || unfinished.iter().any(|u| u.cleanup_failure.is_some())
+}
+
+/// Finish the per-session temp directory explicitly, on every way out of
+/// dispatch: keep it when `--keep-output` is set (local-development escape
+/// hatch) or a workdir cleanup failed (`CLEANUP_RESIDUE`, so the residue
+/// stays visible), and remove it otherwise. Returns whether the removal
+/// failed — itself `CLEANUP_RESIDUE`, reported with the path and the
+/// error — instead of leaving the failure to a warning when the value
+/// drops.
+fn finish_session_temp(mut session_temp: SessionTemp, cli: &Cli, cleanup_residue: bool) -> bool {
     if cli.keep_output {
         eprintln!(
             "lihaaf: --keep-output set; per-fixture workdirs preserved under {}",
             session_temp.path().display()
         );
         session_temp.keep = true;
-    } else if cleanup_residue {
+        return false;
+    }
+    if cleanup_residue {
         eprintln!(
             "lihaaf: CLEANUP_RESIDUE detected; session-temp parent preserved at {}",
             session_temp.path().display()
         );
         session_temp.keep = true;
+        return false;
+    }
+    match session_temp.remove() {
+        Ok(()) => false,
+        Err(failure) => {
+            eprintln!(
+                "lihaaf: CLEANUP_RESIDUE — the session temp dir could not be removed: {} ({})",
+                failure.path.display(),
+                failure.message
+            );
+            true
+        }
     }
 }
 
@@ -549,6 +629,18 @@ impl SessionTemp {
         self.dir.path()
     }
 
+    /// Remove the session directory now, saying what could not be removed;
+    /// dropping the value afterwards does nothing.
+    fn remove(mut self) -> Result<(), crate::verdict::CleanupFailure> {
+        self.keep = true;
+        self.parent
+            .remove(&self.name)
+            .map_err(|e| crate::verdict::CleanupFailure {
+                path: self.path().to_path_buf(),
+                message: e.to_string(),
+            })
+    }
+
     /// Create the work root of the suite at position `ordinal` in the
     /// metadata.
     fn suite_root(
@@ -588,19 +680,18 @@ impl Drop for SessionTemp {
 }
 
 /// The progress line printed when dispatch stops early: which suites
-/// finished, what the interrupted session already did to the tree, and
-/// how many of the interrupted suite's fixtures never ran (`not_run`) —
-/// every fixture that ran has a verdict, so those are the only fixtures
-/// without one.
+/// finished, what the interrupted session already did to the tree (its
+/// verdicts and blessed snapshots), and how many selected fixtures have
+/// no verdict, and why ([`Report::unfinished`] lists them).
 fn print_interruption(
     suite: &str,
     completed: &[String],
     results: &[FixtureResult],
-    not_run: usize,
+    unfinished: &[UnfinishedFixture],
 ) {
     eprintln!(
         "{}",
-        interruption_summary(suite, completed, results, not_run)
+        interruption_summary(suite, completed, results, unfinished)
     );
 }
 
@@ -609,7 +700,7 @@ fn interruption_summary(
     suite: &str,
     completed: &[String],
     results: &[FixtureResult],
-    not_run: usize,
+    unfinished: &[UnfinishedFixture],
 ) -> String {
     let blessed = results
         .iter()
@@ -628,10 +719,46 @@ fn interruption_summary(
                 .join(", ")
         )
     };
+    let count = |reason: fn(&Unfinished) -> bool| {
+        unfinished
+            .iter()
+            .filter(|fixture| reason(&fixture.reason))
+            .count()
+    };
+    let parts: Vec<String> = [
+        (
+            count(|reason| matches!(reason, Unfinished::NotStarted)),
+            "not started",
+            "not started",
+        ),
+        (
+            count(|reason| matches!(reason, Unfinished::EnvironmentFailure { .. })),
+            "environment failure",
+            "environment failures",
+        ),
+        (
+            count(|reason| matches!(reason, Unfinished::RetryNotRun)),
+            "out-of-memory retry not run",
+            "out-of-memory retries not run",
+        ),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+    .collect();
+    let without = if parts.is_empty() {
+        "every selected fixture has a verdict".to_string()
+    } else {
+        format!(
+            "{} fixture{} without a verdict: {}",
+            unfinished.len(),
+            if unfinished.len() == 1 { "" } else { "s" },
+            parts.join(", ")
+        )
+    };
     format!(
         "lihaaf: session stopped while running suite \"{suite}\" ({completed}); {} fixture \
-         verdict{} recorded and {blessed} snapshot{} blessed before the failure; {not_run} of \
-         the suite's fixtures did not run.",
+         verdict{} recorded and {blessed} snapshot{} blessed before the failure; {without}.",
         results.len(),
         if results.len() == 1 { "" } else { "s" },
         if blessed == 1 { "" } else { "s" },
@@ -682,6 +809,50 @@ mod session_temp_parent_tests {
         assert!(kept_path.is_dir());
     }
 
+    /// A session directory that cannot be removed is reported — the
+    /// session counts it as `CLEANUP_RESIDUE` — instead of a warning on
+    /// drop that left the exit code unchanged; a kept one is not removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_directory_that_cannot_be_removed_is_cleanup_residue() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid` reads no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Permission bits do not stop root, so the removal cannot be
+            // made to fail this way.
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (target_root, _) = super::open_managed_roots(tmp.path()).unwrap();
+        let cli = crate::cli::parse_from(vec!["cargo-lihaaf".into()]).unwrap();
+
+        let session_temp = SessionTemp::create(&target_root).unwrap();
+        let path = session_temp.path().to_path_buf();
+        let stuck = path.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("file"), b"").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = super::finish_session_temp(session_temp, &cli, false);
+        let kept = path.exists();
+        // Writable again before any assertion, so a failing one leaves
+        // nothing the test's temporary directory cannot remove.
+        if stuck.exists() {
+            std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(failed, "the failed removal is reported");
+        assert!(kept, "the residue stays visible");
+
+        let session_temp = SessionTemp::create(&target_root).unwrap();
+        let path = session_temp.path().to_path_buf();
+        assert!(!super::finish_session_temp(session_temp, &cli, false));
+        assert!(!path.exists());
+        let session_temp = SessionTemp::create(&target_root).unwrap();
+        let path = session_temp.path().to_path_buf();
+        assert!(!super::finish_session_temp(session_temp, &cli, true));
+        assert!(path.exists(), "a session with residue keeps its directory");
+    }
+
     /// A link the session directory holds is removed as a link: the
     /// directory it points at keeps its contents.
     #[cfg(unix)]
@@ -716,6 +887,8 @@ struct SessionContext<'a> {
     /// Its `lihaaf/` directory.
     lihaaf_dir: &'a crate::managed_fs::ManagedDir,
     multi_suite: bool,
+    /// `--jobs`, validated non-zero.
+    jobs: Option<NonZeroUsize>,
 }
 
 /// A suite that passed every check that needs no Cargo build.
@@ -738,15 +911,29 @@ struct BuiltSuite<'a> {
     freshness_snapshot: FreshnessSnapshot,
 }
 
-/// A session-level failure during dispatch, with the verdicts the
-/// stopped suite reached before it. The outcome is boxed: it is large,
-/// and this is the error side of every dispatch result.
-struct Stopped {
-    outcome: Box<Outcome>,
+/// A suite's dispatch that finished.
+struct Dispatched {
     results: Vec<FixtureResult>,
-    /// The suite's fixtures that never ran (a fixture whose run ended in
-    /// an environment failure ran, but has no verdict).
-    not_run: usize,
+    /// Empty: a finished dispatch gives every fixture a verdict. Carried
+    /// so that, should one ever lack it, the report says so.
+    unfinished: Vec<UnfinishedFixture>,
+}
+
+/// A session-level failure during dispatch, with the verdicts the
+/// stopped suite reached before it and its fixtures without one. The
+/// outcomes are boxed: they are large, and this is the error side of
+/// every dispatch result.
+struct Stopped {
+    /// The most severe outcome of the stop.
+    outcome: Box<Outcome>,
+    /// The verdicts the suite reached before the stop.
+    results: Vec<FixtureResult>,
+    /// The suite's fixtures without a verdict.
+    unfinished: Vec<UnfinishedFixture>,
+    /// A less severe outcome seen in the same dispatch (a freshness drift
+    /// beside the environment failure that decides the exit code), kept so
+    /// it is not lost (see [`Error::Interrupted`]).
+    concurrent: Option<Box<Outcome>>,
 }
 
 /// The checks for one suite beyond fixture discovery (which `run` does
@@ -953,12 +1140,13 @@ fn dispatch_suite(
     context: &SessionContext<'_>,
     built: BuiltSuite<'_>,
     work_root: std::sync::Arc<crate::managed_fs::ManagedDir>,
-) -> Result<Vec<FixtureResult>, Stopped> {
+) -> Result<Dispatched, Stopped> {
     let SessionContext {
         cli,
         crate_root,
         toolchain,
         multi_suite,
+        jobs,
         ..
     } = *context;
     let suite = built.suite;
@@ -983,7 +1171,7 @@ fn dispatch_suite(
     // adopters may set higher for a heavier feature set. Each suite gets
     // a fresh dispatch pool, so OOM-driven parallelism reductions do not
     // carry across suites.
-    let parallelism = compute_parallelism(cli, suite);
+    let parallelism = compute_parallelism(jobs, suite);
     if !cli.quiet {
         eprintln!("lihaaf: parallelism = {parallelism}");
     }
@@ -1033,7 +1221,8 @@ fn dispatch_suite(
                 ),
             }),
             results: Vec::new(),
-            not_run: built.fixtures.len(),
+            unfinished: not_started(&suite.name, &built.fixtures),
+            concurrent: None,
         });
     }
 
@@ -1052,7 +1241,8 @@ fn dispatch_suite(
                     current: format!("rustc could not be captured: {error}"),
                 }),
                 results: Vec::new(),
-                not_run: built.fixtures.len(),
+                unfinished: not_started(&suite.name, &built.fixtures),
+                concurrent: None,
             });
         }
     };
@@ -1063,7 +1253,8 @@ fn dispatch_suite(
                 current: toolchain::format_drift_key(&post_capture),
             }),
             results: Vec::new(),
-            not_run: built.fixtures.len(),
+            unfinished: not_started(&suite.name, &built.fixtures),
+            concurrent: None,
         });
     }
 
@@ -1090,45 +1281,83 @@ fn dispatch_suite(
             emit_fixture_warnings(r);
         });
 
-    // A per-dispatch freshness failure is a session-level
-    // hard fail, mapped onto exit code 67 (same as TOOLCHAIN_DRIFT).
-    // Every dispatched fixture has a verdict or ended in an environment
-    // failure, so the rest never ran.
-    let not_run = built
-        .fixtures
-        .len()
-        .saturating_sub(dispatch_outcome.results.len() + dispatch_outcome.without_verdict.len());
-    if let Some(failure) = dispatch_outcome.freshness_failure {
-        return Err(Stopped {
-            outcome: Box::new(Outcome::FreshnessDrift {
-                invariant: failure.invariant_label().to_string(),
-                detail: failure.detail(),
-            }),
-            not_run,
-            results: dispatch_outcome.results,
-        });
-    }
+    let worker::DispatchOutcome {
+        results,
+        freshness_failure,
+        environment_failures,
+        unfinished: runs,
+    } = dispatch_outcome;
+    // Every fixture without a verdict, in dispatch (lexicographic) order.
+    let mut unfinished: Vec<UnfinishedFixture> = environment_failures
+        .iter()
+        .map(|failure| UnfinishedFixture {
+            suite: suite.name.clone(),
+            relative_path: failure.fixture.clone(),
+            reason: Unfinished::EnvironmentFailure {
+                cause: failure.cause.clone(),
+            },
+            cleanup_failure: failure.cleanup_failure.clone(),
+        })
+        .chain(runs.into_iter().map(|run| UnfinishedFixture {
+            suite: suite.name.clone(),
+            relative_path: run.fixture,
+            reason: run.reason,
+            cleanup_failure: run.cleanup_failure,
+        }))
+        .collect();
+    unfinished.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
-    // A fixture environment failure stops the session. Checked after
-    // freshness, which is the likelier root cause when both fire (a
-    // replaced managed dylib also breaks crate loading).
-    if let Some(failure) = dispatch_outcome.crate_load_failure {
-        return Err(Stopped {
-            outcome: Box::new(Outcome::CrateLoadFailed {
-                suite: suite.name.clone(),
-                fixture: failure.fixture,
-                cause: failure.cause,
-                diagnostics: failure.diagnostics,
-            }),
-            not_run,
-            results: dispatch_outcome.results,
-        });
+    match stop_outcomes(&suite.name, freshness_failure, environment_failures) {
+        Some((outcome, concurrent)) => Err(Stopped {
+            outcome,
+            results,
+            unfinished,
+            concurrent,
+        }),
+        None => {
+            if multi_suite {
+                print_per_suite_aggregate(suite, &results);
+            }
+            Ok(Dispatched {
+                results,
+                unfinished,
+            })
+        }
     }
+}
 
-    if multi_suite {
-        print_per_suite_aggregate(suite, &dispatch_outcome.results);
+/// The outcome a dispatch that stopped ends the session with, and a less
+/// severe one seen in the same dispatch, or `None` when it did not stop.
+///
+/// With an environment failure and a freshness drift in one dispatch, the
+/// outcome is the more severe `CRATE_LOAD_FAILED` (68 over 67), naming
+/// the first fixture (in dispatch order) that hit it; the drift — often
+/// why crates stopped loading — comes back beside it, as the error's
+/// `concurrent` outcome, rather than lost.
+fn stop_outcomes(
+    suite: &str,
+    freshness_failure: Option<crate::freshness::FreshnessFailure>,
+    environment_failures: Vec<worker::CrateLoadFailure>,
+) -> Option<(Box<Outcome>, Option<Box<Outcome>>)> {
+    let drift = freshness_failure.map(|failure| {
+        Box::new(Outcome::FreshnessDrift {
+            invariant: failure.invariant_label().to_string(),
+            detail: failure.detail(),
+        })
+    });
+    let environment = environment_failures.into_iter().next().map(|failure| {
+        Box::new(Outcome::CrateLoadFailed {
+            suite: suite.to_string(),
+            fixture: failure.fixture,
+            cause: failure.cause,
+            diagnostics: failure.diagnostics,
+        })
+    });
+    match (environment, drift) {
+        (Some(outcome), concurrent) => Some((outcome, concurrent)),
+        (None, Some(outcome)) => Some((outcome, None)),
+        (None, None) => None,
     }
-    Ok(dispatch_outcome.results)
 }
 
 /// Resolve the user's `--suite` selection against the parsed
@@ -1451,7 +1680,12 @@ fn std_source_warning(results: &[FixtureResult], rust_src_installed: bool) -> Op
     })
 }
 
-fn print_aggregate(results: &[FixtureResult], wall_ms: u64, cleanup_residue: bool) {
+fn print_aggregate(
+    results: &[FixtureResult],
+    unfinished: &[UnfinishedFixture],
+    wall_ms: u64,
+    cleanup_residue: bool,
+) {
     use crate::verdict::Verdict;
     let mut counts: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
@@ -1487,11 +1721,19 @@ fn print_aggregate(results: &[FixtureResult], wall_ms: u64, cleanup_residue: boo
     eprintln!("lihaaf: total wall-clock: {:.1}s", wall_ms as f64 / 1000.0);
     if cleanup_residue {
         eprintln!("lihaaf: CLEANUP_RESIDUE — one or more workdirs could not be removed:");
-        for r in results {
-            if let Some(c) = &r.cleanup_failure {
+        let failures = results
+            .iter()
+            .map(|r| (&r.relative_path, &r.cleanup_failure))
+            .chain(
+                unfinished
+                    .iter()
+                    .map(|u| (&u.relative_path, &u.cleanup_failure)),
+            );
+        for (fixture, failure) in failures {
+            if let Some(c) = failure {
                 eprintln!(
                     "  {} (path={}, error={})",
-                    r.relative_path,
+                    fixture,
                     c.path.display(),
                     c.message
                 );
@@ -1634,23 +1876,20 @@ fn aggregate_counts(results: &[FixtureResult]) -> AggregateCounts {
     a
 }
 
-fn compute_parallelism(cli: &Cli, suite: &Suite) -> usize {
-    let cpu_cap: usize = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let ram_cap: usize = match util::total_ram_mb() {
-        Some(total) => {
-            let cap = total / suite.per_fixture_memory_mb as u64;
-            cap.max(1) as usize
-        }
+/// The suite's worker count: `--jobs` (validated non-zero) or the CPU
+/// count, capped by how many fixtures at the suite's
+/// `per_fixture_memory_mb` fit in RAM; at least one.
+fn compute_parallelism(jobs: Option<NonZeroUsize>, suite: &Suite) -> NonZeroUsize {
+    let cpu_cap = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let ram_cap = match util::total_ram_mb() {
+        Some(total) => total
+            .checked_div(u64::from(suite.per_fixture_memory_mb))
+            .and_then(|cap| usize::try_from(cap).ok())
+            .and_then(NonZeroUsize::new)
+            .unwrap_or(NonZeroUsize::MIN),
         None => cpu_cap, // honest fallback when the platform doesn't expose RAM
     };
-    // `cli.jobs` is guaranteed positive: the clap value parser rejects
-    // `-j 0`. The platform-derived `cpu_cap` and `ram_cap`
-    // both clamp to >= 1 above. No defensive `max(1)` here — policy
-    // forbids the silent-zero coercion.
-    let cli_cap: usize = cli.jobs.map(|n| n as usize).unwrap_or(cpu_cap);
-    cli_cap.min(ram_cap)
+    jobs.unwrap_or(cpu_cap).min(ram_cap)
 }
 
 fn resolve_manifest_path(cli: &Cli) -> Result<PathBuf, Error> {
@@ -1832,21 +2071,80 @@ mod tests {
 
     #[test]
     fn parallelism_respects_explicit_jobs() {
-        let mut cli = default_test_cli();
-        cli.jobs = Some(2);
-        let p = compute_parallelism(&cli, &suite(DEFAULT_SUITE_NAME, 1024));
-        assert!(p <= 2);
-        cli.jobs = Some(1);
-        let p2 = compute_parallelism(&cli, &suite(DEFAULT_SUITE_NAME, 1024));
-        assert_eq!(p2, 1);
+        let p = compute_parallelism(NonZeroUsize::new(2), &suite(DEFAULT_SUITE_NAME, 1024));
+        assert!(p.get() <= 2);
+        let p2 = compute_parallelism(NonZeroUsize::new(1), &suite(DEFAULT_SUITE_NAME, 1024));
+        assert_eq!(p2.get(), 1);
     }
 
     #[test]
     fn parallelism_is_at_least_one() {
-        let cli = default_test_cli();
-        // Even with an absurd per-fixture cap, the result must not be 0.
-        let p = compute_parallelism(&cli, &suite(DEFAULT_SUITE_NAME, u32::MAX / 2));
-        assert!(p >= 1);
+        // Even with an absurd per-fixture cap — or none at all, which a
+        // deserialized suite could carry — there is one worker, and no
+        // division by zero.
+        for per_fixture_mb in [u32::MAX / 2, 0] {
+            let p = compute_parallelism(None, &suite(DEFAULT_SUITE_NAME, per_fixture_mb));
+            assert!(p.get() >= 1);
+        }
+    }
+
+    /// A `Cli` adjusted to `jobs = 0` after parsing (which rejects `-j 0`)
+    /// is refused as a usage error before anything runs, rather than
+    /// reaching dispatch with no worker.
+    #[test]
+    fn zero_jobs_set_after_parsing_are_refused() {
+        let mut cli = default_test_cli();
+        cli.jobs = Some(0);
+        cli.manifest_path = Some(PathBuf::from("/nonexistent/Cargo.toml"));
+        match run(cli) {
+            Err(Error::Cli {
+                clap_exit_code,
+                message,
+            }) => {
+                assert_eq!(clap_exit_code, 2);
+                assert!(message.contains("`jobs` is 0"), "{message}");
+            }
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+    }
+
+    /// With an environment failure and a freshness drift in one dispatch,
+    /// the session ends with the more severe `CRATE_LOAD_FAILED` (68, over
+    /// 67), naming the first failing fixture, and keeps the drift beside it.
+    #[test]
+    fn an_environment_failure_outranks_a_concurrent_drift() {
+        let failure = |fixture: &str| worker::CrateLoadFailure {
+            fixture: fixture.into(),
+            cause: crate::error::CrateLoadCause::MissingCrate,
+            diagnostics: "error[E0463]".into(),
+            cleanup_failure: None,
+        };
+        let drift = || crate::freshness::FreshnessFailure::DylibMissing {
+            path: PathBuf::from("/p/libconsumer.so"),
+        };
+        let (outcome, concurrent) = stop_outcomes(
+            "default",
+            Some(drift()),
+            vec![failure("tests/a.rs"), failure("tests/b.rs")],
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code(), ExitCode::CrateLoadFailed);
+        assert!(
+            matches!(&*outcome, Outcome::CrateLoadFailed { fixture, .. } if fixture == "tests/a.rs"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            concurrent.map(|outcome| outcome.exit_code()),
+            Some(ExitCode::ToolchainDrift)
+        );
+        let (outcome, concurrent) = stop_outcomes("default", Some(drift()), Vec::new()).unwrap();
+        assert_eq!(outcome.exit_code(), ExitCode::ToolchainDrift);
+        assert!(concurrent.is_none());
+        let (outcome, concurrent) =
+            stop_outcomes("default", None, vec![failure("tests/a.rs")]).unwrap();
+        assert_eq!(outcome.exit_code(), ExitCode::CrateLoadFailed);
+        assert!(concurrent.is_none());
+        assert!(stop_outcomes("default", None, Vec::new()).is_none());
     }
 
     #[test]
@@ -1964,17 +2262,35 @@ mod tests {
                 snapshot_path: PathBuf::from("a.stderr"),
             }),
         ];
+        let unfinished = |path: &str, reason| UnfinishedFixture {
+            suite: "spatial".into(),
+            relative_path: path.into(),
+            reason,
+            cleanup_failure: None,
+        };
+        let without = [
+            unfinished("a.rs", Unfinished::NotStarted),
+            unfinished("b.rs", Unfinished::NotStarted),
+            unfinished(
+                "c.rs",
+                Unfinished::EnvironmentFailure {
+                    cause: crate::error::CrateLoadCause::MissingCrate,
+                },
+            ),
+            unfinished("d.rs", Unfinished::RetryNotRun),
+        ];
         assert_eq!(
-            interruption_summary("spatial", &["default".to_string()], &results, 3),
+            interruption_summary("spatial", &["default".to_string()], &results, &without),
             "lihaaf: session stopped while running suite \"spatial\" (completed suite \
              \"default\"); 2 fixture verdicts recorded and 1 snapshot blessed before the failure; \
-             3 of the suite's fixtures did not run."
+             4 fixtures without a verdict: 2 not started, 1 environment failure, 1 out-of-memory \
+             retry not run."
         );
         assert_eq!(
-            interruption_summary("default", &[], &[], 0),
+            interruption_summary("default", &[], &[], &[]),
             "lihaaf: session stopped while running suite \"default\" (no suite completed); 0 \
-             fixture verdicts recorded and 0 snapshots blessed before the failure; 0 of the \
-             suite's fixtures did not run."
+             fixture verdicts recorded and 0 snapshots blessed before the failure; every selected \
+             fixture has a verdict."
         );
     }
 

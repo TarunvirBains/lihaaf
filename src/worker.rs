@@ -24,16 +24,17 @@
 //! Within a single invocation with `-j 1`, fixture verdicts are
 //! emitted in lexicographic order. With `-j > 1`, verdicts are emitted
 //! in completion order; the final aggregate report sorts them back.
-//! This module's [`dispatch_serial`] is the reference path; the
-//! parallel [`dispatch_pool`] uses `std::thread` with a bounded
-//! channel.
+//! [`dispatch_pool`] runs worker threads that take fixtures from a
+//! [`Scheduler`] (one thread for `-j 1`) and hand each outcome to the
+//! calling thread over a channel.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,9 +47,12 @@ use crate::freshness::{self, FreshnessFailure, FreshnessSnapshot};
 use crate::managed_fs::ManagedDir;
 use crate::normalize::{self, NormalizationContext};
 use crate::rustc_output::{self, Assessment, CompilerExit, RustcOutput};
+use crate::scheduler::{Scheduler, Slot};
 use crate::snapshot;
 use crate::toolchain::Toolchain;
-use crate::verdict::{CleanupFailure, FixtureResult, FixtureWarning, MalformedSource, Verdict};
+use crate::verdict::{
+    CleanupFailure, FixtureResult, FixtureWarning, MalformedSource, Unfinished, Verdict,
+};
 
 /// Per-session worker context. Shared (read-only) across all worker
 /// dispatches.
@@ -121,11 +125,10 @@ pub struct WorkerContext {
     /// (see [`MonitorKind::CaptureFailed`]).
     pub stderr_grace: Duration,
     /// Snapshot of the four freshness invariants captured at session
-    /// startup. Re-checked before every per-fixture dispatch via
-    /// [`crate::freshness::check`]; on drift, [`dispatch_pool`] /
-    /// [`dispatch_serial`] short-circuit and bubble back a
-    /// [`FreshnessFailure`] for [`crate::session::run`] to convert
-    /// into an `Outcome::FreshnessDrift` exit.
+    /// startup. Re-checked right before every run (and retry) via
+    /// [`crate::freshness::check`]; on drift, [`dispatch_pool`] stops
+    /// and hands back a [`FreshnessFailure`] for [`crate::session::run`]
+    /// to turn into an `Outcome::FreshnessDrift` exit.
     pub freshness_snapshot: FreshnessSnapshot,
 }
 
@@ -248,39 +251,48 @@ impl WorkerContext {
     }
 }
 
-/// Result of a worker-pool dispatch.
+/// Result of a worker-pool dispatch: every dispatched fixture accounted
+/// for exactly once, as a verdict, an environment failure, or an
+/// unfinished run.
 ///
-/// Carries the per-fixture results PLUS an optional freshness failure
-/// — if any fixture's per-dispatch freshness check fails, the pool stops
-/// dispatching new work, drains the in-flight fixtures, and bubbles
-/// the failure back to [`crate::session::run`] for conversion to a
-/// session-level `Outcome::FreshnessDrift` exit.
+/// Dispatch stops starting runs when a fixture's freshness check drifts
+/// or a run shows an environment failure; runs already active finish and
+/// are reported normally, and the fixtures that never started are listed
+/// as such. [`crate::session::run`] turns a stop into the session's
+/// outcome.
 #[derive(Debug)]
 pub struct DispatchOutcome {
-    /// Per-fixture results in deterministic (lexicographic) order.
-    /// Will be a partial set if `freshness_failure` or
-    /// `crate_load_failure` is Some.
+    /// Every fixture with a verdict, in dispatch (lexicographic) order.
+    /// A run lihaaf lost — its worker panicked outside the run — is here
+    /// as `WORKER_CRASHED`.
     pub results: Vec<FixtureResult>,
-    /// `Some` if a per-dispatch freshness invariant drifted; `None` on a
-    /// clean run.
+    /// The first freshness drift a check saw, if dispatch stopped on one.
     pub freshness_failure: Option<FreshnessFailure>,
-    /// `Some` if a fixture's rustc could not load a crate lihaaf supplies
-    /// (the first one observed); `None` on a clean run. Like a freshness
-    /// failure, it stops new dispatches: every later fixture would see the
-    /// same broken environment.
-    pub crate_load_failure: Option<CrateLoadFailure>,
-    /// Every fixture whose run ended in such an environment failure — the
-    /// first is [`Self::crate_load_failure`]'s; with parallel workers, a
-    /// fixture already running can hit the same failure. They have no
-    /// verdict, so they are not in [`Self::results`]; every other fixture
-    /// a worker dispatched is.
-    pub without_verdict: Vec<String>,
+    /// Every fixture whose run showed an unusable environment, in dispatch
+    /// order. Such a run has no verdict by design.
+    pub environment_failures: Vec<CrateLoadFailure>,
+    /// Every other fixture without a verdict, in dispatch order: it never
+    /// started, or dispatch stopped before its out-of-memory retry.
+    pub unfinished: Vec<UnfinishedRun>,
+}
+
+/// A dispatched fixture without a verdict that was no environment
+/// failure (see [`DispatchOutcome::unfinished`]).
+#[derive(Debug, Clone)]
+pub struct UnfinishedRun {
+    /// Fixture path relative to the crate root, forward slashes.
+    pub fixture: String,
+    /// Why it has no verdict.
+    pub reason: Unfinished,
+    /// The run's work directory could not be removed (a retry that did
+    /// not run leaves the first attempt's).
+    pub cleanup_failure: Option<CleanupFailure>,
 }
 
 /// A fixture whose rustc run showed that the fixture environment lihaaf
 /// built is unusable: a crate lihaaf supplies could not be loaded, two
-/// builds of one crate met, or rustc failed before reporting any
-/// diagnostic (see [`CrateLoadCause`]).
+/// builds of one crate met, rustc could not link or write, or it failed
+/// before reporting any diagnostic (see [`CrateLoadCause`]).
 ///
 /// This is an environment failure, not a fixture verdict: the rest of
 /// that rustc output describes the broken environment instead of the
@@ -294,50 +306,10 @@ pub struct CrateLoadFailure {
     /// What rustc reported, classified.
     pub cause: CrateLoadCause,
     /// The rendered rustc diagnostics that identified the failure, or
-    /// rustc's raw stderr when it reported no diagnostic.
+    /// rustc's whole output when no diagnostic is to blame.
     pub diagnostics: String,
-}
-
-/// Permit pool for the dynamic-parallelism rule (spec §5.4).
-///
-/// The specification: "If RSS exceeds `per_fixture_memory_mb`, the worker is
-/// terminated … The fixture is marked needs-retry; parallelism is
-/// dynamically reduced (floor: 1); the fixture re-dispatches
-/// serially. If the serial retry also OOMs … the verdict is
-/// `MEMORY_EXHAUSTED` and the run continues at the reduced
-/// parallelism."
-///
-/// The gate is a counted semaphore. Workers acquire a permit before
-/// pulling a fixture; release after running it. On a harness-initiated
-/// OOM kill, the worker calls [`Self::reduce`] which permanently
-/// removes one permit from the pool (down to a floor of 1). After the
-/// reduction, peer workers that try to acquire find no permit
-/// available and block on the condvar; once enough workers have
-/// finished their current task, the pool runs at the new (lower) cap.
-///
-/// Why a gate rather than killing extra worker threads: live worker
-/// threads holding permits can be in the middle of a fixture, and
-/// killing the OS thread mid-rustc would orphan a child process.
-/// Letting them complete naturally and re-blocking on permit
-/// acquisition is cheap and correct.
-#[derive(Debug)]
-struct ParallelismGate {
-    inner: Mutex<GateInner>,
-    cv: Condvar,
-}
-
-#[derive(Debug)]
-struct GateInner {
-    /// Permits currently available for acquisition. Starts at `cap`,
-    /// decreases on `acquire`, increases on `release`, and decreases
-    /// permanently on `reduce` (which also drops `cap`).
-    available: usize,
-    /// Current parallelism cap. Permanently reduced by `reduce` on
-    /// OOM, never increased. Floor: 1.
-    cap: usize,
-    /// True once the producer (dispatch loop) closes the gate, so
-    /// blocked workers wake up and exit.
-    closed: bool,
+    /// The run's work directory could not be removed.
+    pub cleanup_failure: Option<CleanupFailure>,
 }
 
 /// Lock `mutex`, recovering the data when a thread panicked while holding
@@ -347,110 +319,6 @@ struct GateInner {
 /// worker — losing their verdicts.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A permit from [`ParallelismGate::acquire`]. Dropping it releases the
-/// permit — also while a panic unwinds, so a failing worker can never
-/// strand a permit its peers are waiting for (after an OOM reduction the
-/// pool may run on a single permit).
-struct Permit<'a> {
-    gate: &'a ParallelismGate,
-}
-
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self.gate.release();
-    }
-}
-
-impl ParallelismGate {
-    /// Create a gate with `n` initial permits. `n.max(1)` enforces the
-    /// floor at construction time.
-    fn new(n: usize) -> Self {
-        let n = n.max(1);
-        Self {
-            inner: Mutex::new(GateInner {
-                available: n,
-                cap: n,
-                closed: false,
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Acquire a permit, blocking if none is available. Returns `None` if
-    /// the gate has been closed (the dispatch loop is shutting down). The
-    /// permit is released when the returned guard drops.
-    fn acquire(&self) -> Option<Permit<'_>> {
-        let mut g = lock(&self.inner);
-        loop {
-            if g.closed {
-                return None;
-            }
-            if g.available > 0 {
-                g.available -= 1;
-                return Some(Permit { gate: self });
-            }
-            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// Release a permit. Wakes one waiting acquirer. Called by
-    /// [`Permit`]'s `Drop`.
-    fn release(&self) {
-        let mut g = lock(&self.inner);
-        // Only credit the release if it doesn't push `available` past
-        // `cap`. A `reduce` between this acquire/release pair burns the
-        // permit; it is not restored.
-        if g.available < g.cap {
-            g.available += 1;
-            self.cv.notify_one();
-        }
-    }
-
-    /// Permanently reduce the cap by 1 (floor: 1). The specification: "first
-    /// OOM, parallelism drops by 1 (floor: 1) for ALL subsequent
-    /// dispatches."
-    ///
-    /// Returns the new cap after the reduction. Idempotent at the
-    /// floor — calling `reduce` on a gate already at cap=1 is a no-op
-    /// and returns 1.
-    fn reduce(&self) -> usize {
-        let mut g = lock(&self.inner);
-        if g.cap > 1 {
-            g.cap -= 1;
-            // The permit count tracks `available` independently of
-            // `cap`; if there's an unreleased permit at the moment of
-            // reduction (i.e., a worker is still running its fixture),
-            // `available` is left alone — `release` will refuse to
-            // credit it back if it would exceed `cap`.
-            if g.available > g.cap {
-                g.available = g.cap;
-            }
-            self.cv.notify_all();
-        }
-        g.cap
-    }
-
-    /// Close the gate. Wakes all blocked acquirers; subsequent
-    /// `acquire` calls return `None` immediately.
-    fn close(&self) {
-        let mut g = lock(&self.inner);
-        g.closed = true;
-        self.cv.notify_all();
-    }
-
-    /// Snapshot current cap, for tests + diagnostics.
-    #[cfg(test)]
-    fn current_cap(&self) -> usize {
-        lock(&self.inner).cap
-    }
-
-    /// Snapshot available permits, for tests.
-    #[cfg(test)]
-    fn available(&self) -> usize {
-        lock(&self.inner).available
-    }
 }
 
 /// One fixture as dispatch hands it to a runner.
@@ -465,10 +333,41 @@ struct Job {
     fixture: Fixture,
 }
 
-/// Runs one fixture: [`run_one`] in a session; tests inject their own.
-trait FixtureRunner: Fn(&Job, &WorkerContext) -> RunOneOutcome + Send + Sync {}
+/// Grants a fixture's out-of-memory retry.
+trait RetryGate {
+    /// The first attempt of the fixture at `position` was killed for
+    /// exceeding its memory ceiling: wait until its retry may run (alone,
+    /// see [`crate::scheduler`]). `false` when dispatch stopped first — or
+    /// a freshness check right before the retry drifted — and the retry
+    /// must not run.
+    fn begin_retry(&self, position: usize) -> bool;
+}
 
-impl<F: Fn(&Job, &WorkerContext) -> RunOneOutcome + Send + Sync> FixtureRunner for F {}
+/// Runs one fixture: [`run_one`] in a session; tests inject their own.
+trait FixtureRunner: Fn(&Job, &WorkerContext, &dyn RetryGate) -> RunCompletion + Send + Sync {}
+
+impl<F: Fn(&Job, &WorkerContext, &dyn RetryGate) -> RunCompletion + Send + Sync> FixtureRunner
+    for F
+{
+}
+
+/// The points of a dispatch that tests replace: the freshness check, and
+/// two places to inject a panic outside a fixture's run.
+trait DispatchHooks: Send + Sync {
+    /// The check right before each run starts (and before a retry).
+    fn check(&self, ctx: &WorkerContext) -> Result<(), FreshnessFailure> {
+        freshness::check(&ctx.freshness_snapshot)
+    }
+    /// Called by a worker before it asks for the next fixture.
+    fn before_admit(&self) {}
+    /// Called by a worker after a run, before it hands the outcome on.
+    fn before_send(&self, _position: usize) {}
+}
+
+/// The hooks of a real dispatch.
+struct SessionHooks;
+
+impl DispatchHooks for SessionHooks {}
 
 /// Run one fixture with `runner`, turning a panic into the fixture's
 /// `WORKER_CRASHED` verdict. A bug in lihaaf's handling of one fixture
@@ -480,18 +379,20 @@ impl<F: Fn(&Job, &WorkerContext) -> RunOneOutcome + Send + Sync> FixtureRunner f
 /// atomically), so no state a later fixture reads can be left half
 /// updated. The work directory a panicking run leaves behind is removed
 /// with the session's temporary directory.
-fn run_guarded(runner: &impl FixtureRunner, job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
+fn run_guarded(
+    runner: &impl FixtureRunner,
+    job: &Job,
+    ctx: &WorkerContext,
+    retry: &dyn RetryGate,
+) -> RunCompletion {
     let started = Instant::now();
-    match std::panic::catch_unwind(AssertUnwindSafe(|| runner(job, ctx))) {
-        Ok(outcome) => outcome,
-        Err(payload) => RunOneOutcome {
-            completion: RunCompletion::Finished(crashed(
-                &job.fixture.relative_path,
-                format!("lihaaf worker panicked: {}", panic_message(&*payload)),
-                started.elapsed().as_millis() as u64,
-            )),
-            harness_oom_observed: false,
-        },
+    match std::panic::catch_unwind(AssertUnwindSafe(|| runner(job, ctx, retry))) {
+        Ok(completion) => completion,
+        Err(payload) => RunCompletion::Finished(crashed(
+            &job.fixture.relative_path,
+            format!("lihaaf worker panicked: {}", panic_message(&*payload)),
+            started.elapsed().as_millis() as u64,
+        )),
     }
 }
 
@@ -512,28 +413,181 @@ fn crashed(relative_path: &str, cause: String, wall_ms: u64) -> FixtureResult {
     FixtureResult::new(relative_path, Verdict::WorkerCrashed { cause }, wall_ms)
 }
 
-/// Give every dispatched fixture without a result — other than those in
-/// `without_verdict`, whose runs ended in an environment failure and have
-/// no verdict by design — a `WORKER_CRASHED` result, reported through
-/// `progress`. Fixtures are identified by their dispatch position (see
-/// [`Job`]), and `fixtures[position]` supplies the report name of a
-/// recovered verdict.
+/// Run all fixtures in a worker pool of up to `parallelism` threads.
+/// Verdicts emit in completion order via `progress` (with one thread,
+/// that is dispatch order); the returned results are in `fixtures` order
+/// (discovery sorts it lexicographically by `relative_path`) for the
+/// deterministic final report.
 ///
-/// [`run_guarded`] turns a panicking run into a verdict, so this only
-/// fires if a worker thread itself died outside a run; `thread_panics`
-/// holds the messages of any that did. Afterwards every dispatched
-/// fixture has exactly one result or an environment failure, so in a
-/// stopped dispatch a fixture with neither was never dispatched — never a
-/// lost verdict.
-fn record_lost_verdicts(
+/// Admission goes through a [`Scheduler`]: at most `parallelism` runs at
+/// once, lowered by one at each out-of-memory kill before that fixture's
+/// retry, which runs alone (spec §5.4). Right before each run, the
+/// worker re-checks the four freshness invariants (existence / mtime /
+/// SHA-256 / rustc release); a drift, or a run that shows an environment
+/// failure, stops dispatch: no run starts afterwards, runs already active
+/// finish and are reported, and a waiting retry is given up.
+///
+/// Every dispatched fixture ends exactly once in the returned
+/// [`DispatchOutcome`]: a run that panics is its fixture's
+/// `WORKER_CRASHED` verdict, and so is a fixture whose worker died outside
+/// the run, or that no worker reached although dispatch never stopped.
+pub fn dispatch_pool(
     fixtures: &[Fixture],
-    dispatched: &[usize],
-    results: &mut Vec<(usize, FixtureResult)>,
-    without_verdict: &[usize],
-    thread_panics: &[String],
-    progress: &impl Fn(&FixtureResult),
+    ctx: &WorkerContext,
+    parallelism: NonZeroUsize,
+    progress: impl Fn(&FixtureResult) + Send + Sync + 'static,
+) -> DispatchOutcome {
+    dispatch_pool_with(fixtures, ctx, parallelism, progress, run_one, SessionHooks)
+}
+
+/// What a worker hands to the collector for each run it settles.
+type Completion = (usize, RunCompletion);
+
+/// The [`RetryGate`] of a dispatch: the scheduler's turn, then a
+/// freshness check (a retry is a new run).
+struct DispatchGate<'a, H: DispatchHooks> {
+    scheduler: &'a Scheduler,
+    ctx: &'a WorkerContext,
+    hooks: &'a H,
+    freshness: &'a Mutex<Option<FreshnessFailure>>,
+}
+
+impl<H: DispatchHooks> RetryGate for DispatchGate<'_, H> {
+    fn begin_retry(&self, position: usize) -> bool {
+        if !self.scheduler.begin_retry(position) {
+            return false;
+        }
+        match self.hooks.check(self.ctx) {
+            Ok(()) => true,
+            Err(drift) => {
+                lock(self.freshness).get_or_insert(drift);
+                self.scheduler.stop();
+                false
+            }
+        }
+    }
+}
+
+/// One worker's loop: take a fixture, check freshness, run it, hand the
+/// outcome on, until the scheduler admits no more.
+fn work<H: DispatchHooks>(
+    scheduler: &Scheduler,
+    fixtures: &[Fixture],
+    ctx: &WorkerContext,
+    runner: &impl FixtureRunner,
+    hooks: &H,
+    freshness: &Mutex<Option<FreshnessFailure>>,
+    completions: &mpsc::Sender<Completion>,
 ) {
-    let cause = match thread_panics.first() {
+    loop {
+        hooks.before_admit();
+        let Some(admission) = scheduler.admit() else {
+            return;
+        };
+        let position = admission.position();
+        if let Err(drift) = hooks.check(ctx) {
+            lock(freshness).get_or_insert(drift);
+            scheduler.stop();
+            admission.cancel();
+            return;
+        }
+        let job = Job {
+            position,
+            fixture: fixtures[position].clone(),
+        };
+        let gate = DispatchGate {
+            scheduler,
+            ctx,
+            hooks,
+            freshness,
+        };
+        let completion = run_guarded(runner, &job, ctx, &gate);
+        if matches!(completion, RunCompletion::CrateLoadFailed(_)) {
+            // No fixture started after this point could run in a working
+            // environment.
+            scheduler.stop();
+        }
+        hooks.before_send(position);
+        // The receiver outlives every worker; should the send fail
+        // anyway, the fixture is accounted for as lost below.
+        let sent = completions.send((position, completion)).is_ok();
+        if sent {
+            admission.finish();
+        } else {
+            return;
+        }
+    }
+}
+
+/// [`dispatch_pool`] with an injectable fixture runner and hooks.
+fn dispatch_pool_with<R: FixtureRunner + 'static, H: DispatchHooks + 'static>(
+    fixtures: &[Fixture],
+    ctx: &WorkerContext,
+    parallelism: NonZeroUsize,
+    progress: impl Fn(&FixtureResult) + Send + Sync + 'static,
+    runner: R,
+    hooks: H,
+) -> DispatchOutcome {
+    let shared = Arc::new((
+        Scheduler::new(fixtures.len(), parallelism),
+        fixtures.to_vec(),
+        ctx.clone(),
+        runner,
+        hooks,
+        Mutex::new(None::<FreshnessFailure>),
+    ));
+    let (sender, receiver) = mpsc::channel::<Completion>();
+    let threads = parallelism.get().min(fixtures.len()).max(1);
+    let mut handles = Vec::with_capacity(threads);
+    for index in 0..threads {
+        let shared = Arc::clone(&shared);
+        let sender = sender.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("lihaaf-worker-{index}"))
+            .spawn(move || {
+                let (scheduler, fixtures, ctx, runner, hooks, freshness) = &*shared;
+                work(scheduler, fixtures, ctx, runner, hooks, freshness, &sender);
+            });
+        match spawned {
+            Ok(handle) => handles.push(handle),
+            // Fewer workers only means less parallelism; with none at
+            // all, the fixtures are run on this thread below.
+            Err(_) => break,
+        }
+    }
+    let (scheduler, fixtures, ctx_shared, runner, hooks, freshness) = &*shared;
+    if handles.is_empty() {
+        work(
+            scheduler, fixtures, ctx_shared, runner, hooks, freshness, &sender,
+        );
+    }
+    drop(sender);
+
+    let mut received: Vec<Option<RunCompletion>> = (0..fixtures.len()).map(|_| None).collect();
+    let mut progress_failed = false;
+    let mut report = |result: &FixtureResult| {
+        // Printing a verdict can panic (stderr closed under us); the
+        // workers' verdicts still count, so the run goes on unprinted.
+        if !progress_failed {
+            progress_failed =
+                std::panic::catch_unwind(AssertUnwindSafe(|| progress(result))).is_err();
+        }
+    };
+    for (position, completion) in receiver {
+        if let RunCompletion::Finished(result) = &completion {
+            report(result);
+        }
+        received[position] = Some(completion);
+    }
+    let thread_panics: Vec<String> = handles
+        .into_iter()
+        .filter_map(|handle| handle.join().err())
+        .map(|payload| panic_message(&*payload))
+        .collect();
+
+    // Every fixture ends exactly once.
+    let stopped = scheduler.stopped();
+    let lost_cause = match thread_panics.first() {
         Some(message) => format!(
             "lihaaf lost this fixture's verdict: the worker thread running it panicked \
              ({message})"
@@ -542,282 +596,51 @@ fn record_lost_verdicts(
                  reporting one"
             .to_string(),
     };
-    for &position in dispatched {
-        if without_verdict.contains(&position)
-            || results.iter().any(|(reported, _)| *reported == position)
-        {
-            continue;
-        }
-        let result = crashed(&fixtures[position].relative_path, cause.clone(), 0);
-        progress(&result);
-        results.push((position, result));
-    }
-}
-
-/// Run all fixtures serially. Returns one [`FixtureResult`] per
-/// fixture in the input order, plus an optional freshness failure if
-/// the per-dispatch freshness check tripped on any fixture (in which
-/// case the iteration short-circuits and the result vector is
-/// partial).
-///
-/// Used both for `-j 1` and as the fallback when parallelism reduces
-/// to 1 mid-session. Serial mode is already at the parallelism floor;
-/// OOM events still observe the retry path inside `run_one` but the
-/// "reduce parallelism by 1" rule is a no-op at the floor. A run that
-/// panics becomes that fixture's `WORKER_CRASHED` verdict, and the
-/// remaining fixtures still run. `runner` runs one fixture ([`run_one`]
-/// in a session).
-fn dispatch_serial(
-    fixtures: &[Fixture],
-    ctx: &WorkerContext,
-    progress: impl Fn(&FixtureResult),
-    runner: &impl FixtureRunner,
-) -> DispatchOutcome {
-    let mut results: Vec<FixtureResult> = Vec::with_capacity(fixtures.len());
-    for (position, fx) in fixtures.iter().enumerate() {
-        // Re-check the four freshness invariants before each dispatch.
-        if let Err(failure) = freshness::check(&ctx.freshness_snapshot) {
-            return DispatchOutcome {
-                results,
-                freshness_failure: Some(failure),
-                crate_load_failure: None,
-                without_verdict: Vec::new(),
-            };
-        }
-        let job = Job {
-            position,
-            fixture: fx.clone(),
-        };
-        match run_guarded(runner, &job, ctx).completion {
-            RunCompletion::Finished(result) => {
-                progress(&result);
-                results.push(result);
-            }
-            RunCompletion::CrateLoadFailed(failure) => {
-                return DispatchOutcome {
-                    results,
-                    freshness_failure: None,
-                    without_verdict: vec![failure.fixture.clone()],
-                    crate_load_failure: Some(failure),
-                };
-            }
-        }
-    }
-    DispatchOutcome {
-        results,
-        freshness_failure: None,
-        crate_load_failure: None,
-        without_verdict: Vec::new(),
-    }
-}
-
-/// Run all fixtures in a worker pool of up to `parallelism` threads.
-/// Verdicts emit in completion order via `progress`; the returned vec
-/// is in `fixtures` order (discovery sorts it lexicographically by
-/// `relative_path`) for the deterministic final report.
-///
-/// Each worker thread re-checks the four freshness invariants
-/// (existence / mtime / SHA-256 / rustc release) before pulling its
-/// next fixture from the queue. On the first detected failure, the
-/// failure is recorded into a shared `Mutex<Option<FreshnessFailure>>`
-/// and the queue is drained — every worker observes the failure on
-/// its next loop iteration and exits without dispatching new work.
-/// In-flight rustc invocations are NOT cancelled (their results are
-/// reported normally); the contract is "no NEW dispatches once the
-/// drift is detected."
-///
-/// A [`CrateLoadFailure`] stops dispatch the same way: the first one
-/// observed is recorded, the queue is drained, and in-flight fixtures
-/// finish normally.
-///
-/// A run that panics becomes that fixture's `WORKER_CRASHED` verdict
-/// (see [`run_guarded`]); the worker's permit is released on every path,
-/// and every fixture a worker took from the queue ends with exactly one
-/// result (see [`record_lost_verdicts`]), whether or not dispatch stopped
-/// early.
-///
-/// Dynamic-parallelism reduction (spec §5.4): the pool is governed by an
-/// internal permit gate. On every harness-attributed OOM kill (the
-/// worker observes a harness-initiated kill on the initial attempt —
-/// NOT external OS OOMkills, which surface as `WORKER_CRASHED` per
-/// the OOM-attribution heuristic), the gate's cap drops by 1
-/// permanently (floor: 1). Subsequent dispatches across all workers
-/// run at the reduced cap. The reduction is on the FIRST OOM, not
-/// the double-OOM `MEMORY_EXHAUSTED` case — this matches
-/// "parallelism is dynamically reduced (floor: 1); the fixture
-/// re-dispatches serially."
-pub fn dispatch_pool(
-    fixtures: &[Fixture],
-    ctx: &WorkerContext,
-    parallelism: usize,
-    progress: impl Fn(&FixtureResult) + Send + Sync + 'static,
-) -> DispatchOutcome {
-    dispatch_pool_with(fixtures, ctx, parallelism, progress, run_one)
-}
-
-/// [`dispatch_pool`] with an injectable fixture runner.
-fn dispatch_pool_with(
-    fixtures: &[Fixture],
-    ctx: &WorkerContext,
-    parallelism: usize,
-    progress: impl Fn(&FixtureResult) + Send + Sync + 'static,
-    runner: impl FixtureRunner + 'static,
-) -> DispatchOutcome {
-    if parallelism <= 1 {
-        return dispatch_serial(fixtures, ctx, |r| progress(r), &runner);
-    }
-    let (tx, rx) = mpsc::channel::<(usize, FixtureResult)>();
-    let queue: Arc<Mutex<std::collections::VecDeque<Job>>> = Arc::new(Mutex::new(
-        fixtures
-            .iter()
-            .enumerate()
-            .map(|(position, fixture)| Job {
-                position,
-                fixture: fixture.clone(),
-            })
-            .collect(),
-    ));
-    // The position of every fixture a worker took from the queue, so a
-    // verdict that never arrives is noticed instead of silently missing,
-    // and of every fixture whose run ended in an environment failure (no
-    // verdict by design).
-    let dispatched: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-    let without_verdict: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-    let freshness_failure: Arc<Mutex<Option<FreshnessFailure>>> = Arc::new(Mutex::new(None));
-    let crate_load_failure: Arc<Mutex<Option<CrateLoadFailure>>> = Arc::new(Mutex::new(None));
-    let gate = Arc::new(ParallelismGate::new(parallelism));
-    let ctx = Arc::new(ctx.clone());
-    let runner = Arc::new(runner);
-    let mut handles = Vec::with_capacity(parallelism);
-    for _ in 0..parallelism {
-        let q = Arc::clone(&queue);
-        let d = Arc::clone(&dispatched);
-        let nv = Arc::clone(&without_verdict);
-        let c = Arc::clone(&ctx);
-        let t = tx.clone();
-        let ff = Arc::clone(&freshness_failure);
-        let clf = Arc::clone(&crate_load_failure);
-        let g = Arc::clone(&gate);
-        let r = Arc::clone(&runner);
-        let h = thread::spawn(move || {
-            loop {
-                // Permit acquisition is the dynamic parallelism gate.
-                // If the cap shrank below the number of running
-                // workers, this acquire blocks until peers finish
-                // their current task; if the gate closes (the
-                // dispatch loop is shutting down), exit cleanly. The
-                // permit is released when `_permit` drops, at the end
-                // of the iteration or while a panic unwinds.
-                let Some(_permit) = g.acquire() else {
-                    break;
-                };
-                // Re-check before pulling. If a peer worker
-                // already recorded a failure, exit promptly without
-                // pulling more work.
-                if lock(&ff).is_some() || lock(&clf).is_some() {
-                    break;
-                }
-                if let Err(failure) = freshness::check(&c.freshness_snapshot) {
-                    let mut slot = lock(&ff);
-                    if slot.is_none() {
-                        *slot = Some(failure);
-                    }
-                    // Drain the queue so other workers don't pull
-                    // anything new after observing the failure.
-                    lock(&q).clear();
-                    break;
-                }
-                let Some(job) = lock(&q).pop_front() else {
-                    break;
-                };
-                lock(&d).push(job.position);
-                let outcome = run_guarded(&*r, &job, &c);
-                // Every harness-attributed OOM
-                // event reduces the cap by 1, on every
-                // subsequent dispatch across all workers.
-                if outcome.harness_oom_observed {
-                    g.reduce();
-                }
-                match outcome.completion {
-                    RunCompletion::Finished(result) => {
-                        // The receiver outlives every worker; a failed
-                        // send is caught by `record_lost_verdicts`.
-                        if t.send((job.position, result)).is_err() {
-                            break;
-                        }
-                    }
-                    RunCompletion::CrateLoadFailed(failure) => {
-                        lock(&nv).push(job.position);
-                        let mut slot = lock(&clf);
-                        if slot.is_none() {
-                            *slot = Some(failure);
-                        }
-                        drop(slot);
-                        // Same drain as a freshness failure: no
-                        // fixture dispatched after this point
-                        // could run in a working environment.
-                        lock(&q).clear();
-                        break;
-                    }
-                }
-            }
-        });
-        handles.push(h);
-    }
-    drop(tx);
-
-    let mut results: Vec<(usize, FixtureResult)> = Vec::with_capacity(fixtures.len());
-    for (position, result) in rx {
-        progress(&result);
-        results.push((position, result));
-    }
-    // Wake any worker still blocked on permit acquisition (e.g., a
-    // worker that observed `g.cap` shrink below the number of live
-    // threads and was waiting for a permit that will never come).
-    gate.close();
-    let thread_panics: Vec<String> = handles
-        .into_iter()
-        .filter_map(|h| h.join().err())
-        .map(|payload| panic_message(&*payload))
-        .collect();
-    let freshness_failure = lock(&freshness_failure).take();
-    let crate_load_failure = lock(&crate_load_failure).take();
-    let mut without_verdict = std::mem::take(&mut *lock(&without_verdict));
-    without_verdict.sort_unstable();
-    record_lost_verdicts(
-        fixtures,
-        &lock(&dispatched),
-        &mut results,
-        &without_verdict,
-        &thread_panics,
-        &progress,
+    let unreached_cause = format!(
+        "lihaaf could not run this fixture: its worker threads stopped before it started{}",
+        thread_panics
+            .first()
+            .map(|message| format!(" (a worker panicked: {message})"))
+            .unwrap_or_default()
     );
-    // Dispatch order is the fixtures' order: lexicographic by path.
-    results.sort_by_key(|(position, _)| *position);
-    DispatchOutcome {
-        results: results.into_iter().map(|(_, result)| result).collect(),
-        freshness_failure,
-        crate_load_failure,
-        without_verdict: without_verdict
-            .into_iter()
-            .map(|position| fixtures[position].relative_path.clone())
-            .collect(),
+    let mut outcome = DispatchOutcome {
+        results: Vec::new(),
+        freshness_failure: lock(freshness).take(),
+        environment_failures: Vec::new(),
+        unfinished: Vec::new(),
+    };
+    for ((position, completion), slot) in received.into_iter().enumerate().zip(scheduler.slots()) {
+        let fixture = fixtures[position].relative_path.clone();
+        match completion {
+            Some(RunCompletion::Finished(result)) => outcome.results.push(result),
+            Some(RunCompletion::CrateLoadFailed(failure)) => {
+                outcome.environment_failures.push(failure)
+            }
+            Some(RunCompletion::RetryNotRun { cleanup_failure }) => {
+                outcome.unfinished.push(UnfinishedRun {
+                    fixture,
+                    reason: Unfinished::RetryNotRun,
+                    cleanup_failure,
+                })
+            }
+            None if slot == Slot::Queued && stopped => outcome.unfinished.push(UnfinishedRun {
+                fixture,
+                reason: Unfinished::NotStarted,
+                cleanup_failure: None,
+            }),
+            None => {
+                let cause = if slot == Slot::Queued {
+                    unreached_cause.clone()
+                } else {
+                    lost_cause.clone()
+                };
+                let result = crashed(&fixture, cause, 0);
+                report(&result);
+                outcome.results.push(result);
+            }
+        }
     }
-}
-
-/// Per-fixture run outcome — what the run produced plus an internal
-/// `harness_oom_observed` flag the dispatch loop consumes to drive the
-/// policy dynamic-parallelism reduction.
-struct RunOneOutcome {
-    completion: RunCompletion,
-    /// True iff the harness initiated an OOM kill on this fixture (on
-    /// either the initial attempt or the serial retry). The specification
-    /// requires parallelism to drop by 1 (floor: 1) on EVERY OOM-
-    /// attributed kill, not just on `MEMORY_EXHAUSTED` (the "double
-    /// OOM" case). External kills (OS OOMkiller, signal from outside,
-    /// etc.) do NOT set this flag — they surface as `WORKER_CRASHED`
-    /// per the OOM-attribution heuristic (spec §5.4).
-    harness_oom_observed: bool,
+    outcome
 }
 
 /// What one fixture run produced.
@@ -825,9 +648,15 @@ struct RunOneOutcome {
 enum RunCompletion {
     /// A verdict — the normal case.
     Finished(FixtureResult),
-    /// rustc could not load a crate lihaaf supplies; there is no verdict
-    /// to report, and the dispatch loop stops.
+    /// The run showed an unusable environment; there is no verdict to
+    /// report, and dispatch stops.
     CrateLoadFailed(CrateLoadFailure),
+    /// The first attempt was killed for memory, and dispatch stopped
+    /// before the retry could run.
+    RetryNotRun {
+        /// The work directory could not be removed.
+        cleanup_failure: Option<CleanupFailure>,
+    },
 }
 
 /// A finished rustc run, classified.
@@ -909,7 +738,8 @@ fn work_dir_name(position: usize, fx: &Fixture) -> OsString {
 
 /// Run one fixture: spawn rustc, monitor RSS + timeout, capture
 /// stderr, classify, normalize, diff, optionally bless. Cleanup is
-/// unconditional unless `keep_output` is set.
+/// unconditional unless `keep_output` is set — also when the run ends in
+/// an environment failure or its retry is given up.
 ///
 /// The fixture's work directory, [`work_dir_name`] in the suite's work
 /// root, is created exclusively, and each rustc run compiles into a new
@@ -922,35 +752,48 @@ fn work_dir_name(position: usize, fx: &Fixture) -> OsString {
 /// discovery found in its directory: one removed since then never reaches
 /// rustc, whose report about a missing input could otherwise pass for the
 /// fixture's diagnostic.
-fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
+///
+/// After an OOM kill of the first attempt, `retry` decides when the retry
+/// runs: the dispatch lowers its parallelism at once and runs the retry
+/// alone (see [`crate::scheduler`]), or gives it up when dispatch stops.
+fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompletion {
     let fx = &job.fixture;
     let started = Instant::now();
     let work_name = work_dir_name(job.position, fx);
-    let crash = |cause: String, harness_oom_observed: bool| RunOneOutcome {
-        completion: RunCompletion::Finished(crashed(
+    let crash = |cause: String| {
+        RunCompletion::Finished(crashed(
             &fx.relative_path,
             cause,
             started.elapsed().as_millis() as u64,
-        )),
-        harness_oom_observed,
+        ))
     };
     if let Err(problem) = crate::discovery::still_discovered(fx) {
-        return crash(
-            format!("the fixture changed after lihaaf discovered it: {problem}"),
-            false,
-        );
+        return crash(format!(
+            "the fixture changed after lihaaf discovered it: {problem}"
+        ));
     }
     let work_dir = match ctx.work_root.create_dir_new(&work_name) {
         Ok(dir) => dir,
         Err(e) => {
-            return crash(
-                format!(
-                    "could not create the work directory {}: {e}",
-                    ctx.work_root.path().join(&work_name).display()
-                ),
-                false,
-            );
+            return crash(format!(
+                "could not create the work directory {}: {e}",
+                ctx.work_root.path().join(&work_name).display()
+            ));
         }
+    };
+    let work_path = work_dir.path().to_path_buf();
+    // Cleanup, with the cleanup-failure policy (spec §5.3).
+    let clean_up = || -> Option<CleanupFailure> {
+        if ctx.keep_output {
+            return None;
+        }
+        ctx.work_root
+            .remove(&work_name)
+            .err()
+            .map(|e| CleanupFailure {
+                path: work_path.clone(),
+                message: e.to_string(),
+            })
     };
     let attempt_dir = |attempt: u8| {
         let name = OsString::from(format!("attempt-{attempt}"));
@@ -963,75 +806,79 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
     };
     let first = match attempt_dir(1) {
         Ok(dir) => dir,
-        Err(cause) => return crash(cause, false),
+        Err(cause) => {
+            let completion = crash(cause);
+            return with_cleanup(completion, clean_up());
+        }
     };
 
-    let (final_kind, attempt, harness_oom_observed) = match spawn_and_monitor(fx, ctx, &first) {
+    let (final_kind, attempt) = match spawn_and_monitor(fx, ctx, &first) {
         MonitorKind::HarnessKilledMemory => {
-            // First OOM. The OOM observation is reported
-            // regardless of how the retry ends, so the dispatch loop
-            // reduces parallelism whether the retry succeeds, fails, or
-            // double-OOMs. The reduction is on the first OOM, not the
-            // double-OOM case.
-            //
-            // Retry serially once before declaring MEMORY_EXHAUSTED, in an
-            // attempt directory of its own: nothing the killed attempt left
-            // behind reaches the retry.
+            // First OOM. The retry runs once, serially, in an attempt
+            // directory of its own — nothing the killed attempt left
+            // behind reaches it — when the dispatch grants it: the
+            // parallelism drops at once and the runs still active finish
+            // first. A dispatch that stops meanwhile gives it up.
+            if !retry.begin_retry(job.position) {
+                drop(first);
+                drop(work_dir);
+                return RunCompletion::RetryNotRun {
+                    cleanup_failure: clean_up(),
+                };
+            }
             match attempt_dir(2) {
-                Ok(retry) => (spawn_and_monitor(fx, ctx, &retry), retry, true),
-                Err(cause) => (MonitorKind::ExternalKill { cause }, first, true),
+                Ok(retry_dir) => (spawn_and_monitor(fx, ctx, &retry_dir), retry_dir),
+                Err(cause) => (MonitorKind::ExternalKill { cause }, first),
             }
         }
-        kind => (kind, first, false),
+        kind => (kind, first),
     };
-    let work_path = work_dir.path().to_path_buf();
     let wall_ms = started.elapsed().as_millis() as u64;
     let classified = classify_monitor(fx, ctx, &attempt, final_kind);
     drop(attempt);
     drop(work_dir);
 
-    let settled = match classified {
-        Classified::Verdict(classification) => bless_if_requested(fx, ctx, classification),
+    match classified {
         Classified::CrateLoadFailed(failure) => {
-            // No verdict, no bless, no per-fixture cleanup record: the
-            // session ends with CRATE_LOAD_FAILED, and the session-temp
-            // directory holding this workdir is removed as the session
-            // unwinds, as on every other session-level failure.
-            return RunOneOutcome {
-                completion: RunCompletion::CrateLoadFailed(CrateLoadFailure {
-                    fixture: fx.relative_path.clone(),
-                    cause: failure.cause,
-                    diagnostics: failure.diagnostics,
-                }),
-                harness_oom_observed,
-            };
+            // No verdict and no bless: the session ends with
+            // CRATE_LOAD_FAILED.
+            RunCompletion::CrateLoadFailed(CrateLoadFailure {
+                fixture: fx.relative_path.clone(),
+                cause: failure.cause,
+                diagnostics: failure.diagnostics,
+                cleanup_failure: clean_up(),
+            })
         }
-    };
-
-    // Cleanup, with the cleanup-failure policy (spec §5.3).
-    let cleanup_failure = if ctx.keep_output {
-        None
-    } else {
-        match ctx.work_root.remove(&work_name) {
-            Ok(()) => None,
-            Err(e) => Some(CleanupFailure {
-                path: work_path,
-                message: e.to_string(),
-            }),
+        Classified::Verdict(classification) => {
+            let settled = bless_if_requested(fx, ctx, classification);
+            RunCompletion::Finished(FixtureResult {
+                relative_path: fx.relative_path.clone(),
+                verdict: settled.verdict,
+                cleanup_failure: clean_up(),
+                wall_ms,
+                warning: settled.warning,
+                bless_failure: settled.bless_failure,
+                output_points_into_std: settled.output_points_into_std,
+            })
         }
-    };
+    }
+}
 
-    RunOneOutcome {
-        completion: RunCompletion::Finished(FixtureResult {
-            relative_path: fx.relative_path.clone(),
-            verdict: settled.verdict,
-            cleanup_failure,
-            wall_ms,
-            warning: settled.warning,
-            bless_failure: settled.bless_failure,
-            output_points_into_std: settled.output_points_into_std,
-        }),
-        harness_oom_observed,
+/// `completion` with `cleanup_failure` recorded where it has a place.
+fn with_cleanup(
+    completion: RunCompletion,
+    cleanup_failure: Option<CleanupFailure>,
+) -> RunCompletion {
+    match completion {
+        RunCompletion::Finished(mut result) => {
+            result.cleanup_failure = cleanup_failure;
+            RunCompletion::Finished(result)
+        }
+        RunCompletion::CrateLoadFailed(mut failure) => {
+            failure.cleanup_failure = cleanup_failure;
+            RunCompletion::CrateLoadFailed(failure)
+        }
+        RunCompletion::RetryNotRun { .. } => RunCompletion::RetryNotRun { cleanup_failure },
     }
 }
 
@@ -1906,94 +1753,536 @@ fn sample_rss_kib_windows(pid: u32) -> Option<u64> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parallelism_gate_starts_at_cap() {
-        let g = ParallelismGate::new(4);
-        assert_eq!(g.current_cap(), 4);
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A gate for runs outside a dispatch: every retry runs at once.
+    struct Granted;
+
+    impl RetryGate for Granted {
+        fn begin_retry(&self, _: usize) -> bool {
+            true
+        }
     }
 
-    #[test]
-    fn parallelism_gate_reduce_drops_cap_with_floor_one() {
-        let g = ParallelismGate::new(4);
-        assert_eq!(g.reduce(), 3);
-        assert_eq!(g.reduce(), 2);
-        assert_eq!(g.reduce(), 1);
-        // Floor: subsequent reduce calls are no-ops at cap=1.
-        assert_eq!(g.reduce(), 1);
-        assert_eq!(g.current_cap(), 1);
+    /// A gate that grants every retry and counts the requests.
+    #[derive(Default)]
+    struct CountingGate {
+        asked: AtomicUsize,
     }
 
-    #[test]
-    fn parallelism_gate_acquire_release_round_trips() {
-        let g = ParallelismGate::new(2);
-        let first = g.acquire().expect("a permit");
-        let second = g.acquire().expect("a permit");
-        // Cap is 2 — a third acquire would block. Dropping the permits
-        // releases them.
-        assert_eq!(g.available(), 0);
-        drop(first);
-        drop(second);
-        assert_eq!(g.available(), 2);
-        let _a = g.acquire().expect("a permit");
-        let _b = g.acquire().expect("a permit");
+    impl RetryGate for CountingGate {
+        fn begin_retry(&self, _: usize) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            true
+        }
     }
 
-    #[test]
-    fn parallelism_gate_close_unblocks_waiters() {
-        let g = Arc::new(ParallelismGate::new(1));
-        let _held = g.acquire().expect("the only permit");
-        let g2 = Arc::clone(&g);
-        let waiter = thread::spawn(move || g2.acquire().is_some());
-        // Give the waiter a moment to block, then close the gate.
-        thread::sleep(Duration::from_millis(50));
-        g.close();
-        // The waiter must have woken without a permit.
-        assert!(!waiter.join().unwrap());
+    /// Dispatch hooks made of closures.
+    struct Hooks<C, A, S> {
+        check: C,
+        before_admit: A,
+        before_send: S,
     }
 
-    #[test]
-    fn parallelism_gate_reduce_burns_in_flight_permit() {
-        // Scenario: cap=2, both permits acquired; cap is then reduced.
-        // Currently-acquired permits are not credited back beyond the
-        // new cap, so after both releases only `cap=1` permit remains
-        // available.
-        let g = ParallelismGate::new(2);
-        let a = g.acquire().expect("a permit");
-        let b = g.acquire().expect("a permit");
-        let new_cap = g.reduce();
-        assert_eq!(new_cap, 1);
-        drop(a);
-        drop(b);
-        assert_eq!(g.available(), 1);
-        let _c = g.acquire().expect("a permit");
-        assert_eq!(g.current_cap(), 1);
+    impl<C, A, S> DispatchHooks for Hooks<C, A, S>
+    where
+        C: Fn() -> Result<(), FreshnessFailure> + Send + Sync,
+        A: Fn() + Send + Sync,
+        S: Fn(usize) + Send + Sync,
+    {
+        fn check(&self, _: &WorkerContext) -> Result<(), FreshnessFailure> {
+            (self.check)()
+        }
+        fn before_admit(&self) {
+            (self.before_admit)()
+        }
+        fn before_send(&self, position: usize) {
+            (self.before_send)(position)
+        }
     }
 
-    /// A worker that panics while holding a permit releases it as the
-    /// panic unwinds. After an OOM reduction the pool can run on a single
-    /// permit; stranding it would leave every peer waiting forever.
+    /// Hooks whose check always passes and that inject nothing.
+    fn quiet_hooks() -> impl DispatchHooks + 'static {
+        Hooks {
+            check: || Ok(()),
+            before_admit: || {},
+            before_send: |_| {},
+        }
+    }
+
+    /// A drift, as a freshness check reports one.
+    fn drift() -> FreshnessFailure {
+        FreshnessFailure::DylibMissing {
+            path: PathBuf::from("/p/target/lihaaf/deps/libconsumer.so"),
+        }
+    }
+
+    fn nz(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    /// A context for dispatch tests with injected runners: a work root
+    /// under `dir` (the runners never use it).
+    fn dispatch_ctx(dir: &Path) -> WorkerContext {
+        let mut ctx = unit_test_ctx();
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        ctx.work_root = Arc::new(ManagedDir::open_root(&session).unwrap());
+        ctx
+    }
+
+    /// compile_fail fixtures named `stems` under `dir` (never written:
+    /// the injected runners below do not read them).
+    fn named_fixtures(dir: &Path, stems: &[&str]) -> Vec<Fixture> {
+        stems
+            .iter()
+            .map(|stem| Fixture {
+                path: dir.join(format!("tests/compile_fail/{stem}.rs")),
+                relative_path: format!("tests/compile_fail/{stem}.rs"),
+                stem: (*stem).to_string(),
+                kind: FixtureKind::CompileFail,
+                dir_identity: None,
+            })
+            .collect()
+    }
+
+    /// An `OK` run of `fx`.
+    fn ok_run(fx: &Fixture) -> RunCompletion {
+        RunCompletion::Finished(FixtureResult::new(fx.relative_path.clone(), Verdict::Ok, 1))
+    }
+
+    /// Run `dispatch` on another thread, failing the test instead of
+    /// hanging when it has not finished within a minute.
+    fn within_a_minute<T: Send + 'static>(dispatch: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(dispatch());
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("dispatch did not finish: a worker is stuck")
+    }
+
+    /// One fixture's run panics among many: at any parallelism it becomes
+    /// that fixture's `WORKER_CRASHED` verdict with the panic message,
+    /// every other fixture keeps its verdict, progress reports all of
+    /// them, nothing is blessed for the crashed one, and the run's exit
+    /// code is non-zero.
     #[test]
-    fn a_permit_is_released_when_its_holder_panics() {
-        let g = Arc::new(ParallelismGate::new(2));
-        assert_eq!(g.reduce(), 1);
-        let holder = {
-            let g = Arc::clone(&g);
-            thread::spawn(move || {
-                let _permit = g.acquire().expect("the only permit");
-                panic!("worker failure while holding the permit");
+    fn a_panicking_run_becomes_worker_crashed_at_any_parallelism() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = dispatch_ctx(tmp.path());
+        // `--bless` is on, so a snapshot for the crashed fixture would mean
+        // the dispatcher blessed on its behalf.
+        ctx.bless = true;
+        let stems = ["a", "b", "c_boom", "d", "e", "f", "g", "h"];
+        let fixtures = named_fixtures(tmp.path(), &stems);
+        for parallelism in [1, 3] {
+            let reported = Arc::new(Mutex::new(Vec::new()));
+            let outcome = {
+                let (ctx, fixtures, reported) =
+                    (ctx.clone(), fixtures.clone(), Arc::clone(&reported));
+                within_a_minute(move || {
+                    dispatch_pool_with(
+                        &fixtures,
+                        &ctx,
+                        nz(parallelism),
+                        move |r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
+                        |job: &Job, _: &WorkerContext, _: &dyn RetryGate| {
+                            if job.fixture.stem == "c_boom" {
+                                panic!("injected failure in {}", job.fixture.stem);
+                            }
+                            ok_run(&job.fixture)
+                        },
+                        quiet_hooks(),
+                    )
+                })
+            };
+            assert!(outcome.freshness_failure.is_none(), "-j {parallelism}");
+            assert!(outcome.environment_failures.is_empty(), "-j {parallelism}");
+            assert!(outcome.unfinished.is_empty(), "-j {parallelism}");
+            assert_eq!(outcome.results.len(), stems.len(), "-j {parallelism}");
+            assert_eq!(lock(&reported).len(), stems.len(), "-j {parallelism}");
+            for result in &outcome.results {
+                match &result.verdict {
+                    Verdict::WorkerCrashed { cause } => {
+                        assert!(result.relative_path.ends_with("/c_boom.rs"), "{result:?}");
+                        assert_eq!(cause, "lihaaf worker panicked: injected failure in c_boom");
+                    }
+                    Verdict::Ok => {}
+                    other => panic!("-j {parallelism}: unexpected {other:?}"),
+                }
+            }
+            let code = outcome
+                .results
+                .iter()
+                .fold(crate::exit::ExitCode::Ok, |code, r| {
+                    code.merge(r.verdict.exit_code())
+                });
+            assert_eq!(code, crate::exit::ExitCode::WorkerCrashed);
+            assert!(!snapshot::snapshot_path(&fixtures[2].path).exists());
+        }
+    }
+
+    /// With two workers, a run killed for memory lowers the cap to one
+    /// before its retry runs: the retry waits for the run beside it to
+    /// finish, runs alone, and every later fixture runs alone too — never
+    /// two compilers at once after the kill.
+    #[test]
+    fn a_memory_kill_lowers_parallelism_before_the_retry_runs_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let fixtures = named_fixtures(tmp.path(), &["a_oom", "b_slow", "c", "d", "e"]);
+        let running = Arc::new(AtomicUsize::new(0));
+        let killed = Arc::new(AtomicBool::new(false));
+        let after_kill = Arc::new(AtomicUsize::new(0));
+        let runner = {
+            let (running, killed, after_kill) = (
+                Arc::clone(&running),
+                Arc::clone(&killed),
+                Arc::clone(&after_kill),
+            );
+            move |job: &Job, _: &WorkerContext, gate: &dyn RetryGate| {
+                let enter = || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    if killed.load(Ordering::SeqCst) {
+                        after_kill.fetch_max(now, Ordering::SeqCst);
+                    }
+                };
+                let leave = || {
+                    running.fetch_sub(1, Ordering::SeqCst);
+                };
+                enter();
+                match job.fixture.stem.as_str() {
+                    "a_oom" => {
+                        thread::sleep(Duration::from_millis(30));
+                        leave();
+                        killed.store(true, Ordering::SeqCst);
+                        assert!(gate.begin_retry(job.position));
+                        enter();
+                        thread::sleep(Duration::from_millis(30));
+                        leave();
+                    }
+                    "b_slow" => {
+                        thread::sleep(Duration::from_millis(300));
+                        leave();
+                    }
+                    _ => {
+                        thread::sleep(Duration::from_millis(30));
+                        leave();
+                    }
+                }
+                ok_run(&job.fixture)
+            }
+        };
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                nz(2),
+                |_: &FixtureResult| {},
+                runner,
+                quiet_hooks(),
+            )
+        });
+        assert_eq!(outcome.results.len(), 5);
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|r| matches!(r.verdict, Verdict::Ok))
+        );
+        assert_eq!(
+            after_kill.load(Ordering::SeqCst),
+            1,
+            "after the memory kill, never more than one compiler at once"
+        );
+    }
+
+    /// Every fixture ends exactly once, however workers fail outside the
+    /// runs: a worker that panics before it takes a fixture loses nothing;
+    /// one that panics after taking a fixture (in the freshness check) or
+    /// after its run (before handing the outcome on) loses that verdict,
+    /// which is reported as `WORKER_CRASHED`; the other workers go on.
+    #[test]
+    fn every_fixture_is_accounted_for_once_when_workers_fail_outside_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let stems: Vec<String> = (0..12).map(|i| format!("f{i:02}")).collect();
+        let stem_refs: Vec<&str> = stems.iter().map(String::as_str).collect();
+        let fixtures = named_fixtures(tmp.path(), &stem_refs);
+        let admits = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let hooks = {
+            let (admits, checks) = (Arc::clone(&admits), Arc::clone(&checks));
+            Hooks {
+                check: move || {
+                    if checks.fetch_add(1, Ordering::SeqCst) == 4 {
+                        panic!("injected failure after taking a fixture");
+                    }
+                    Ok(())
+                },
+                before_admit: move || {
+                    if admits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        panic!("injected failure before taking a fixture");
+                    }
+                },
+                before_send: |position| {
+                    if position == 7 {
+                        panic!("injected failure before handing the outcome on");
+                    }
+                },
+            }
+        };
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                nz(4),
+                |_: &FixtureResult| {},
+                |job: &Job, _: &WorkerContext, _: &dyn RetryGate| {
+                    thread::sleep(Duration::from_millis(5));
+                    ok_run(&job.fixture)
+                },
+                hooks,
+            )
+        });
+        assert!(outcome.unfinished.is_empty());
+        assert!(outcome.environment_failures.is_empty());
+        let paths: Vec<&str> = outcome
+            .results
+            .iter()
+            .map(|r| r.relative_path.as_str())
+            .collect();
+        let expected: Vec<String> = stems
+            .iter()
+            .map(|s| format!("tests/compile_fail/{s}.rs"))
+            .collect();
+        assert_eq!(paths, expected, "each fixture exactly once, in order");
+        let lost: Vec<&FixtureResult> = outcome
+            .results
+            .iter()
+            .filter(|r| matches!(r.verdict, Verdict::WorkerCrashed { .. }))
+            .collect();
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(
+            lost.iter().any(|r| r.relative_path.ends_with("/f07.rs")),
+            "{lost:?}"
+        );
+        for result in lost {
+            match &result.verdict {
+                Verdict::WorkerCrashed { cause } => {
+                    assert!(
+                        cause.starts_with("lihaaf lost this fixture's verdict"),
+                        "{cause}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Workers that all die before taking a fixture leave none silently
+    /// unrun: each is `WORKER_CRASHED`, saying its workers stopped.
+    #[test]
+    fn fixtures_no_worker_reached_are_worker_crashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let fixtures = named_fixtures(tmp.path(), &["a", "b", "c"]);
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                nz(2),
+                |_: &FixtureResult| {},
+                |job: &Job, _: &WorkerContext, _: &dyn RetryGate| ok_run(&job.fixture),
+                Hooks {
+                    check: || Ok(()),
+                    before_admit: || panic!("every worker fails before taking a fixture"),
+                    before_send: |_| {},
+                },
+            )
+        });
+        assert_eq!(outcome.results.len(), 3);
+        for result in &outcome.results {
+            match &result.verdict {
+                Verdict::WorkerCrashed { cause } => {
+                    assert!(cause.contains("stopped before it started"), "{cause}");
+                    assert!(
+                        cause.contains("every worker fails before taking a fixture"),
+                        "{cause}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// A freshness drift and an environment failure in one dispatch are
+    /// both kept (the session reports the more severe one and prints the
+    /// other); the fixtures that never started are listed as such.
+    #[test]
+    fn a_drift_and_an_environment_failure_are_both_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let fixtures = named_fixtures(tmp.path(), &["a_broken", "b", "c", "d", "e"]);
+        // The dylib "changes" while the broken fixture runs: from then on
+        // every check drifts. The broken run reports its environment
+        // failure only after a check drifted, so both reasons to stop are
+        // seen in every interleaving — the first fixture is the broken one,
+        // so the other worker always has a fixture left to check.
+        let broken_running = Arc::new(AtomicBool::new(false));
+        let drift_seen = Arc::new(AtomicBool::new(false));
+        let hooks = {
+            let (broken_running, drift_seen) =
+                (Arc::clone(&broken_running), Arc::clone(&drift_seen));
+            Hooks {
+                check: move || {
+                    if broken_running.load(Ordering::SeqCst) {
+                        drift_seen.store(true, Ordering::SeqCst);
+                        Err(drift())
+                    } else {
+                        Ok(())
+                    }
+                },
+                before_admit: || {},
+                before_send: |_| {},
+            }
+        };
+        let runner = move |job: &Job, _: &WorkerContext, _: &dyn RetryGate| {
+            if job.fixture.stem != "a_broken" {
+                return ok_run(&job.fixture);
+            }
+            broken_running.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !drift_seen.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "no check drifted");
+                thread::sleep(Duration::from_millis(1));
+            }
+            RunCompletion::CrateLoadFailed(CrateLoadFailure {
+                fixture: job.fixture.relative_path.clone(),
+                cause: CrateLoadCause::MissingCrate,
+                diagnostics: "error[E0463]".into(),
+                cleanup_failure: None,
             })
         };
-        assert!(holder.join().is_err());
-        assert_eq!(g.available(), 1);
-        let (tx, rx) = mpsc::channel();
-        {
-            let g = Arc::clone(&g);
-            thread::spawn(move || {
-                let acquired = g.acquire().is_some();
-                let _ = tx.send(acquired);
-            });
-        }
-        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(true));
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                nz(2),
+                |_: &FixtureResult| {},
+                runner,
+                hooks,
+            )
+        });
+        assert!(outcome.freshness_failure.is_some());
+        let environment: Vec<&str> = outcome
+            .environment_failures
+            .iter()
+            .map(|failure| failure.fixture.as_str())
+            .collect();
+        assert_eq!(environment, ["tests/compile_fail/a_broken.rs"]);
+        // Whether the other worker ran `b` before the drift depends on
+        // scheduling; either way each fixture is accounted for once, and
+        // the rest never started.
+        assert!(outcome.results.len() <= 1, "{:?}", outcome.results);
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|r| matches!(r.verdict, Verdict::Ok))
+        );
+        assert_eq!(outcome.results.len() + outcome.unfinished.len(), 4);
+        assert!(
+            outcome
+                .unfinished
+                .iter()
+                .all(|run| run.reason == Unfinished::NotStarted),
+            "{:?}",
+            outcome.unfinished
+        );
+    }
+
+    /// A drift found right before a retry gives the retry up: the fixture
+    /// is `RetryNotRun`, and the rest never start.
+    #[test]
+    fn a_drift_before_a_retry_gives_the_retry_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let fixtures = named_fixtures(tmp.path(), &["a_oom", "b", "c"]);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let hooks = {
+            let checks = Arc::clone(&checks);
+            Hooks {
+                check: move || {
+                    if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(())
+                    } else {
+                        Err(drift())
+                    }
+                },
+                before_admit: || {},
+                before_send: |_| {},
+            }
+        };
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                nz(1),
+                |_: &FixtureResult| {},
+                |job: &Job, _: &WorkerContext, gate: &dyn RetryGate| {
+                    if job.fixture.stem == "a_oom" && !gate.begin_retry(job.position) {
+                        return RunCompletion::RetryNotRun {
+                            cleanup_failure: None,
+                        };
+                    }
+                    ok_run(&job.fixture)
+                },
+                hooks,
+            )
+        });
+        assert!(outcome.freshness_failure.is_some());
+        assert!(outcome.results.is_empty(), "{:?}", outcome.results);
+        let reasons: Vec<(&str, &Unfinished)> = outcome
+            .unfinished
+            .iter()
+            .map(|run| (run.fixture.as_str(), &run.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("tests/compile_fail/a_oom.rs", &Unfinished::RetryNotRun),
+                ("tests/compile_fail/b.rs", &Unfinished::NotStarted),
+                ("tests/compile_fail/c.rs", &Unfinished::NotStarted),
+            ]
+        );
+    }
+
+    /// A progress callback that panics (stderr closed under the run, say)
+    /// does not stop the dispatch: every verdict still comes back.
+    #[test]
+    fn a_failing_progress_report_does_not_lose_verdicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = dispatch_ctx(tmp.path());
+        let fixtures = named_fixtures(tmp.path(), &["a", "b", "c", "d"]);
+        let outcome = within_a_minute(move || {
+            dispatch_pool_with(
+                &fixtures,
+                &ctx,
+                nz(2),
+                |_: &FixtureResult| panic!("cannot print"),
+                |job: &Job, _: &WorkerContext, _: &dyn RetryGate| ok_run(&job.fixture),
+                quiet_hooks(),
+            )
+        });
+        assert_eq!(outcome.results.len(), 4);
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|r| matches!(r.verdict, Verdict::Ok))
+        );
     }
 
     /// A lock a panicking peer held stays usable.
@@ -2025,233 +2314,6 @@ mod tests {
             panic_message(&*caught(|| std::panic::panic_any(7_u8))),
             "the panic payload is not a string"
         );
-    }
-
-    /// A context whose freshness snapshot holds for a real file and the
-    /// active toolchain, so dispatch runs every fixture it is given.
-    fn dispatch_ctx(dir: &Path) -> WorkerContext {
-        let dylib = dir.join("libconsumer.so");
-        std::fs::write(&dylib, b"managed dylib").unwrap();
-        let mut ctx = unit_test_ctx();
-        let session = dir.join("session");
-        std::fs::create_dir_all(&session).unwrap();
-        ctx.work_root = Arc::new(ManagedDir::open_root(&session).unwrap());
-        ctx.freshness_snapshot =
-            FreshnessSnapshot::capture(&dylib, false, &crate::toolchain::capture().unwrap())
-                .unwrap();
-        ctx
-    }
-
-    /// compile_fail fixtures named `stems` under `dir` (never written:
-    /// the injected runners below do not read them).
-    fn named_fixtures(dir: &Path, stems: &[&str]) -> Vec<Fixture> {
-        stems
-            .iter()
-            .map(|stem| Fixture {
-                path: dir.join(format!("tests/compile_fail/{stem}.rs")),
-                relative_path: format!("tests/compile_fail/{stem}.rs"),
-                stem: (*stem).to_string(),
-                kind: FixtureKind::CompileFail,
-                dir_identity: None,
-            })
-            .collect()
-    }
-
-    /// An `OK` run of `fx`, optionally reporting a harness OOM kill.
-    fn ok_run(fx: &Fixture, harness_oom_observed: bool) -> RunOneOutcome {
-        RunOneOutcome {
-            completion: RunCompletion::Finished(FixtureResult::new(
-                fx.relative_path.clone(),
-                Verdict::Ok,
-                1,
-            )),
-            harness_oom_observed,
-        }
-    }
-
-    /// Run `dispatch` on another thread, failing the test instead of
-    /// hanging when it has not finished within a minute.
-    fn within_a_minute<T: Send + 'static>(dispatch: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(dispatch());
-        });
-        rx.recv_timeout(Duration::from_secs(60))
-            .expect("dispatch did not finish: a worker is stuck")
-    }
-
-    /// One fixture's run panics among many: in serial and parallel
-    /// dispatch alike it becomes that fixture's `WORKER_CRASHED` verdict
-    /// with the panic message, every other fixture keeps its verdict,
-    /// progress reports all of them, nothing is blessed for the crashed
-    /// one, and the run's exit code is non-zero.
-    #[test]
-    fn a_panicking_run_becomes_worker_crashed_in_both_dispatch_paths() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut ctx = dispatch_ctx(tmp.path());
-        // `--bless` is on, so a snapshot for the crashed fixture would mean
-        // the dispatcher blessed on its behalf. The injected runner never
-        // writes one itself.
-        ctx.bless = true;
-        let stems = ["a", "b", "c_boom", "d", "e", "f", "g", "h"];
-        let fixtures = named_fixtures(tmp.path(), &stems);
-        for parallelism in [1, 3] {
-            let reported = Arc::new(Mutex::new(Vec::new()));
-            let outcome = {
-                let (ctx, fixtures, reported) =
-                    (ctx.clone(), fixtures.clone(), Arc::clone(&reported));
-                within_a_minute(move || {
-                    dispatch_pool_with(
-                        &fixtures,
-                        &ctx,
-                        parallelism,
-                        move |r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
-                        |job: &Job, _: &WorkerContext| {
-                            let fx = &job.fixture;
-                            if fx.stem == "c_boom" {
-                                panic!("injected failure in {}", fx.stem);
-                            }
-                            ok_run(fx, false)
-                        },
-                    )
-                })
-            };
-            assert!(outcome.freshness_failure.is_none(), "-j {parallelism}");
-            assert!(outcome.crate_load_failure.is_none(), "-j {parallelism}");
-            assert_eq!(outcome.results.len(), stems.len(), "-j {parallelism}");
-            assert_eq!(lock(&reported).len(), stems.len(), "-j {parallelism}");
-            for result in &outcome.results {
-                if result.relative_path.ends_with("/c_boom.rs") {
-                    match &result.verdict {
-                        Verdict::WorkerCrashed { cause } => {
-                            assert_eq!(cause, "lihaaf worker panicked: injected failure in c_boom")
-                        }
-                        other => panic!("-j {parallelism}: expected WORKER_CRASHED, got {other:?}"),
-                    }
-                } else {
-                    assert!(
-                        matches!(result.verdict, Verdict::Ok),
-                        "-j {parallelism}: {result:?}"
-                    );
-                }
-            }
-            let code = outcome
-                .results
-                .iter()
-                .fold(crate::exit::ExitCode::Ok, |code, r| {
-                    code.merge(r.verdict.exit_code())
-                });
-            assert_eq!(code, crate::exit::ExitCode::WorkerCrashed);
-            assert!(!snapshot::snapshot_path(&fixtures[2].path).exists());
-        }
-    }
-
-    /// After an OOM drops the pool to a single permit, a run that panics
-    /// while holding it gives it back: the pool finishes, and every
-    /// fixture has its verdict.
-    #[test]
-    fn a_panic_after_an_oom_reduction_does_not_stall_the_pool() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = dispatch_ctx(tmp.path());
-        let stems = ["a_oom", "b_boom", "c", "d", "e", "f"];
-        let fixtures = named_fixtures(tmp.path(), &stems);
-        let outcome = within_a_minute(move || {
-            dispatch_pool_with(
-                &fixtures,
-                &ctx,
-                2,
-                |_: &FixtureResult| {},
-                |job: &Job, _: &WorkerContext| match job.fixture.stem.as_str() {
-                    "a_oom" => {
-                        thread::sleep(Duration::from_millis(20));
-                        ok_run(&job.fixture, true)
-                    }
-                    "b_boom" => {
-                        thread::sleep(Duration::from_millis(60));
-                        panic!("injected failure after the reduction");
-                    }
-                    _ => {
-                        thread::sleep(Duration::from_millis(10));
-                        ok_run(&job.fixture, false)
-                    }
-                },
-            )
-        });
-        assert_eq!(outcome.results.len(), stems.len());
-        let crashed: Vec<&str> = outcome
-            .results
-            .iter()
-            .filter(|r| matches!(r.verdict, Verdict::WorkerCrashed { .. }))
-            .map(|r| r.relative_path.as_str())
-            .collect();
-        assert_eq!(crashed, ["tests/compile_fail/b_boom.rs"]);
-    }
-
-    /// The backstop: a dispatched fixture whose verdict never arrived gets
-    /// `WORKER_CRASHED`, reported through progress — except a fixture whose
-    /// run ended in an environment failure, which has no verdict by
-    /// design. Fixtures that were never dispatched stay absent.
-    #[test]
-    fn every_dispatched_fixture_without_a_result_is_worker_crashed() {
-        let fixtures: Vec<Fixture> = ["t/a.rs", "t/b.rs", "t/c.rs", "t/d.rs"]
-            .iter()
-            .map(|path| fixture_at(path))
-            .collect();
-        let ok = |position: usize| {
-            (
-                position,
-                FixtureResult::new(fixtures[position].relative_path.clone(), Verdict::Ok, 1),
-            )
-        };
-        let mut results = vec![ok(0)];
-        let reported = Mutex::new(Vec::new());
-        record_lost_verdicts(
-            &fixtures,
-            &[0, 1, 2, 3],
-            &mut results,
-            &[2],
-            &["worker exploded".to_string()],
-            &|r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
-        );
-        let paths: Vec<&str> = results
-            .iter()
-            .map(|(_, r)| r.relative_path.as_str())
-            .collect();
-        assert_eq!(paths, ["t/a.rs", "t/b.rs", "t/d.rs"]);
-        assert_eq!(*lock(&reported), ["t/b.rs", "t/d.rs"]);
-        match &results[1].1.verdict {
-            Verdict::WorkerCrashed { cause } => assert_eq!(
-                cause,
-                "lihaaf lost this fixture's verdict: the worker thread running it panicked \
-                 (worker exploded)"
-            ),
-            other => panic!("expected WORKER_CRASHED, got {other:?}"),
-        }
-
-        let mut results = Vec::new();
-        record_lost_verdicts(&fixtures, &[0], &mut results, &[], &[], &|_| {});
-        match &results[0].1.verdict {
-            Verdict::WorkerCrashed { cause } => {
-                assert!(cause.contains("stopped without reporting one"), "{cause}")
-            }
-            other => panic!("expected WORKER_CRASHED, got {other:?}"),
-        }
-    }
-
-    /// A verdict belongs to one dispatched fixture, not to a report name:
-    /// when two fixtures carry the same name, the result of one does not
-    /// hide the lost verdict of the other.
-    #[test]
-    fn a_shared_report_name_does_not_hide_a_lost_verdict() {
-        let fixtures = vec![fixture_at("t/same.rs"), fixture_at("t/same.rs")];
-        let mut results = vec![(0, FixtureResult::new("t/same.rs", Verdict::Ok, 1))];
-        record_lost_verdicts(&fixtures, &[0, 1], &mut results, &[], &[], &|_| {});
-        assert_eq!(results.len(), 2, "{results:?}");
-        assert_eq!(results[1].0, 1);
-        assert!(matches!(
-            results[1].1.verdict,
-            Verdict::WorkerCrashed { .. }
-        ));
     }
 
     /// Minimal `WorkerContext` for unit tests of pure-function logic
@@ -2645,7 +2707,7 @@ mod tests {
                 dir_identity: None,
             },
         };
-        let RunCompletion::Finished(result) = run_one(&job, &ctx).completion else {
+        let RunCompletion::Finished(result) = run_one(&job, &ctx, &Granted) else {
             panic!("expected a verdict");
         };
         assert!(matches!(result.verdict, Verdict::Ok), "{result:?}");
@@ -3162,8 +3224,8 @@ mod tests {
                 fixture: fx.clone(),
             },
             ctx,
+            &Granted,
         )
-        .completion
     }
 
     /// Every way rustc's run can fail to be an account of the fixture's
@@ -3435,24 +3497,100 @@ mod tests {
             "retried",
             FixtureKind::CompilePass,
         );
-        let outcome = run_one(
+        let gate = CountingGate::default();
+        let completion = run_one(
             &Job {
                 position: 0,
                 fixture: fx,
             },
             &ctx,
+            &gate,
         );
-        assert!(
-            outcome.harness_oom_observed,
+        assert_eq!(
+            gate.asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
             "the first attempt was not killed for memory"
         );
-        match outcome.completion {
+        match completion {
             RunCompletion::Finished(FixtureResult {
                 verdict: Verdict::WorkerCrashed { cause },
                 ..
             }) => assert!(cause.contains("wrote no fixture binary"), "{cause}"),
             other => panic!("expected WorkerCrashed, got {other:?}"),
         }
+    }
+
+    /// A retry whose attempt directory cannot be created (here the first
+    /// attempt left a file at its name) is `WORKER_CRASHED` naming the
+    /// directory, never the first attempt's outcome.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retry_that_cannot_reset_is_worker_crashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("reset");
+        let mut ctx = scripted_ctx(
+            &root,
+            ": > \"$(dirname \"$(dirname \"$out\")\")/attempt-2\"\n\
+             exec dd if=/dev/zero of=/dev/null bs=256M count=100000",
+        );
+        ctx.memory_mb_ceiling = 64;
+        let fx = written_fixture(
+            &root.join("compile_pass"),
+            "reset",
+            FixtureKind::CompilePass,
+        );
+        match run_one(
+            &Job {
+                position: 0,
+                fixture: fx,
+            },
+            &ctx,
+            &CountingGate::default(),
+        ) {
+            RunCompletion::Finished(FixtureResult {
+                verdict: Verdict::WorkerCrashed { cause },
+                ..
+            }) => assert!(
+                cause.contains("could not create the attempt directory"),
+                "{cause}"
+            ),
+            other => panic!("expected WorkerCrashed, got {other:?}"),
+        }
+    }
+
+    /// When dispatch stops while a retry waits, the retry does not run:
+    /// the fixture is `RetryNotRun`, and its work directory is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retry_given_up_by_the_dispatch_is_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("given-up");
+        let mut ctx = scripted_ctx(
+            &root,
+            ": >> \"$CARGO_MANIFEST_DIR/runs\"\nexec dd if=/dev/zero of=/dev/null bs=256M count=100000",
+        );
+        ctx.memory_mb_ceiling = 64;
+        let fx = written_fixture(&root.join("compile_pass"), "big", FixtureKind::CompilePass);
+        struct Refuse;
+        impl RetryGate for Refuse {
+            fn begin_retry(&self, _: usize) -> bool {
+                false
+            }
+        }
+        match run_one(
+            &Job {
+                position: 0,
+                fixture: fx,
+            },
+            &ctx,
+            &Refuse,
+        ) {
+            RunCompletion::RetryNotRun {
+                cleanup_failure: None,
+            } => {}
+            other => panic!("expected RetryNotRun, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(root.join("session")).unwrap().count(), 0);
     }
 
     /// A blessable classification of `fx` whose snapshot read `seen`.
@@ -3721,15 +3859,21 @@ mod tests {
             ctx.work_root = Arc::new(ManagedDir::open_root(&work_root).unwrap());
             let mut fixtures = vec![first.clone()];
             fixtures.extend(unrelated.iter().cloned());
-            let outcome = dispatch_serial(
-                &fixtures,
-                &ctx,
-                |r| panic!("unexpected verdict {r:?}"),
-                &run_one,
-            );
+            let outcome = dispatch_pool(&fixtures, &ctx, NonZeroUsize::MIN, |r| {
+                panic!("unexpected verdict {r:?}")
+            });
             assert!(outcome.results.is_empty());
             assert!(outcome.freshness_failure.is_none());
-            let failure = outcome.crate_load_failure.expect("crate-load failure");
+            assert_eq!(outcome.environment_failures.len(), 1);
+            // Every other fixture is accounted for as not started.
+            assert_eq!(outcome.unfinished.len(), unrelated.len());
+            assert!(
+                outcome
+                    .unfinished
+                    .iter()
+                    .all(|run| run.reason == Unfinished::NotStarted)
+            );
+            let failure = outcome.environment_failures.into_iter().next().unwrap();
             assert_eq!(failure.fixture, first.relative_path);
             assert_eq!(failure.cause, CrateLoadCause::InvalidLibrary);
             assert!(
@@ -3749,8 +3893,13 @@ mod tests {
         // first unrelated fixture, so most of the queue never runs.
         let mut fixtures = vec![with_snapshot, without_snapshot.clone()];
         fixtures.extend(unrelated.iter().cloned());
-        let outcome = dispatch_pool(&fixtures, &ctx, 2, |_| {});
-        assert!(outcome.crate_load_failure.is_some());
+        let outcome = dispatch_pool(&fixtures, &ctx, NonZeroUsize::new(2).unwrap(), |_| {});
+        assert!(!outcome.environment_failures.is_empty());
+        assert_eq!(
+            outcome.results.len() + outcome.environment_failures.len() + outcome.unfinished.len(),
+            fixtures.len(),
+            "every fixture is accounted for once"
+        );
         assert!(
             outcome.results.len() < unrelated.len(),
             "queued fixtures kept running after the failure: {} of {} ran",

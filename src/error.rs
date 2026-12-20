@@ -48,14 +48,25 @@ pub enum Error {
     /// `report` holds every verdict reached before the failure — the
     /// suites that finished (listed in `report.suites_run`) and the
     /// fixtures of the interrupted suite that completed — including
-    /// snapshots already blessed. The session prints that partial
-    /// summary before returning; the exit code is the outcome's.
+    /// snapshots already blessed, and lists every other selected fixture
+    /// in `report.unfinished` with the reason it has no verdict. The
+    /// session prints that partial summary before returning; the exit code
+    /// is the outcome's. When an environment failure and a freshness drift
+    /// stop one dispatch together, `outcome` is the more severe
+    /// `CRATE_LOAD_FAILED` and `concurrent` the drift; the error's message
+    /// renders both.
     #[non_exhaustive]
     Interrupted {
-        /// What stopped the session.
+        /// What stopped the session: the most severe outcome dispatch
+        /// reached.
         outcome: Outcome,
-        /// The verdicts reached before the failure.
+        /// The verdicts reached before the failure, and the fixtures
+        /// without one.
         report: Box<crate::session::Report>,
+        /// A less severe outcome the same dispatch reached at the same
+        /// time (a freshness drift beside an environment failure), often
+        /// the reason for `outcome`; `None` when there was none.
+        concurrent: Option<Box<Outcome>>,
     },
 
     /// Filesystem / I/O failure. The path that was being touched is
@@ -633,7 +644,21 @@ impl fmt::Display for Outcome {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Session(o) | Self::Interrupted { outcome: o, .. } => write!(f, "{o}"),
+            Self::Session(o)
+            | Self::Interrupted {
+                outcome: o,
+                concurrent: None,
+                ..
+            } => write!(f, "{o}"),
+            Self::Interrupted {
+                outcome,
+                concurrent: Some(concurrent),
+                ..
+            } => write!(
+                f,
+                "{outcome}\nlihaaf: at the same time, dispatch found this as well (the exit code \
+                 follows the failure above):\n{concurrent}"
+            ),
             Self::Io {
                 source,
                 context,
@@ -906,5 +931,49 @@ mod tests {
             rendered.contains("(rustc wrote nothing to stderr)"),
             "{rendered}"
         );
+    }
+
+    /// An interrupted session's message is its outcome; a less severe
+    /// outcome reached at the same time follows it, and the exit code
+    /// stays the outcome's.
+    #[test]
+    fn an_interrupted_session_renders_a_concurrent_outcome_after_its_own() {
+        let interrupted = |concurrent: Option<Box<Outcome>>| Error::Interrupted {
+            outcome: Outcome::CrateLoadFailed {
+                suite: "default".into(),
+                fixture: "tests/compile_fail/x.rs".into(),
+                cause: CrateLoadCause::MissingCrate,
+                diagnostics: "error[E0463]: can't find crate for `consumer`".into(),
+            },
+            report: Box::new(crate::session::Report {
+                results: Vec::new(),
+                cleanup_residue: false,
+                wall_ms: 0,
+                suites_run: Vec::new(),
+                unfinished: Vec::new(),
+            }),
+            concurrent,
+        };
+        let alone = interrupted(None);
+        assert!(
+            alone.to_string().starts_with("lihaaf: CRATE_LOAD_FAILED:"),
+            "{alone}"
+        );
+        assert!(!alone.to_string().contains("at the same time"), "{alone}");
+
+        let both = interrupted(Some(Box::new(Outcome::FreshnessDrift {
+            invariant: "dylib_mtime".into(),
+            detail: "the managed dylib's mtime moved backward".into(),
+        })));
+        let rendered = both.to_string();
+        let own = rendered.find("lihaaf: CRATE_LOAD_FAILED:").unwrap();
+        let joint = rendered
+            .find("lihaaf: at the same time, dispatch found this as well")
+            .expect(&rendered);
+        let drift = rendered
+            .find("lihaaf: freshness invariant `dylib_mtime` drifted mid-session.")
+            .expect(&rendered);
+        assert!(own < joint && joint < drift, "{rendered}");
+        assert_eq!(both.exit_code(), crate::exit::ExitCode::CrateLoadFailed);
     }
 }

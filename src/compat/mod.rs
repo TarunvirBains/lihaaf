@@ -884,6 +884,7 @@ mod tests {
             cleanup_residue: false,
             wall_ms: 0,
             suites_run: vec!["default".to_string()],
+            unfinished: Vec::new(),
         }
     }
 
@@ -918,6 +919,7 @@ mod tests {
                 result_with(crate::verdict::Verdict::Ok),
                 result_with(crate::verdict::Verdict::Ok),
             ])),
+            concurrent: None,
         };
         let summary = summarize_inner_result(&Err(error));
         assert_eq!((summary.pass, summary.fail), (2, 0));

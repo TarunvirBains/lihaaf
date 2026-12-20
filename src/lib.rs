@@ -68,6 +68,7 @@
 //! | `managed_fs` | Writes, reads, and removals in the directories lihaaf manages, without following links beneath an explicitly chosen root. (pub(crate)) |
 //! | `discovery` | Walk `fixture_dirs`, classify pass/fail, sort. (pub(crate)) |
 //! | `worker` | Per-fixture `rustc` spawn, RSS sampling, OOM, timeout. (pub(crate)) |
+//! | `scheduler` | Admission of fixture runs: the parallelism cap, the out-of-memory retry that runs alone, and the stop that ends dispatch. (pub(crate)) |
 //! | `rustc_output` | Parse a fixture's rustc output once and decide what the run means: a fixture outcome, an environment failure, or an incomplete run. (pub(crate)) |
 //! | `normalize` | Stderr normalization (fixed-string, byte-level). (pub(crate)) |
 //! | `diff` | Hand-rolled Myers diff with line granularity. (pub(crate)) |
@@ -100,6 +101,7 @@ pub(crate) mod managed_fs;
 pub(crate) mod manifest;
 pub(crate) mod normalize;
 pub(crate) mod rustc_output;
+pub(crate) mod scheduler;
 pub(crate) mod session;
 pub(crate) mod snapshot;
 pub(crate) mod suite_workspace;

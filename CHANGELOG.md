@@ -51,7 +51,7 @@ existing setup.
   type of `Suite::extra_substitutions`. It is `#[non_exhaustive]`, so values
   come only from deserialization, which validates them.
 - **Failures while fixtures run come back with the partial report.**
-  `lihaaf::run` returns the new `Error::Interrupted { outcome, report }` when
+  `lihaaf::run` returns the new `Error::Interrupted { outcome, report, .. }` when
   dispatch stops on `CRATE_LOAD_FAILED`, `TOOLCHAIN_DRIFT`, or a freshness
   drift. `report` holds the verdicts already reached (including snapshots
   already blessed) and `report.suites_run` the suites that finished. 0.2
@@ -63,8 +63,17 @@ existing setup.
   that can no longer report its version when a suite's dispatch starts is now
   `TOOLCHAIN_DRIFT` (exit 67) rather than exit 64. The binary prints the partial aggregate and a
   line naming the interrupted suite, the finished suites, how many
-  snapshots were blessed, and how many of the interrupted suite's fixtures
-  did not run; `Error::exit_code` covers every variant. A
+  snapshots were blessed, and how many selected fixtures have no verdict and
+  why. `report.unfinished` lists each of those fixtures as a
+  `verdict::UnfinishedFixture` with an `Unfinished` reason (not started, an
+  environment failure, or an out-of-memory retry that did not run), so the
+  verdicts and that list account for every selected fixture once, later
+  suites included. When an environment failure and a freshness drift stop
+  one dispatch together, the outcome is `CRATE_LOAD_FAILED` (exit 68), the
+  more severe, and the drift is the error's `concurrent` outcome, printed
+  after it. Runs already active when
+  dispatch stops finish and keep their verdicts. `Error::exit_code` covers
+  every variant. A
   `--compat` report's `results.lihaaf` pass / fail counts include the verdicts
   an interrupted session reached (0.2 reported zero for any session error).
 - **Every selected suite is checked and built before any fixture runs.** A
@@ -437,12 +446,27 @@ existing setup.
   `WORKER_CRASHED` verdict (`lihaaf worker panicked: <message>`) and keeps
   running the others, with `-j 1` and in the worker pool alike; 0.2 aborted a
   serial session, and lost the fixture's verdict in a parallel one. A
-  panicking worker always gives back its parallelism permit — after an OOM the
-  pool can run on a single permit, which a lost permit would stall for good —
-  shared state survives the panic, and every fixture a worker dispatched ends
-  with exactly one verdict (or the environment failure that stopped the
-  session). A fixture missing from an interrupted session's report therefore
-  never ran.
+  panicking worker always gives back its place in the pool — after an OOM the
+  pool can run one fixture at a time, which a lost place would stall for good
+  — and shared state survives the panic. A fixture whose verdict a failing
+  worker lost before handing it on, or that no worker reached, is
+  `WORKER_CRASHED` too, saying so; a printing failure loses no verdict.
+- **An out-of-memory retry runs alone, after the parallelism drops.** When
+  lihaaf killed a fixture's rustc for exceeding `per_fixture_memory_mb`, the
+  retry ran at once, beside the other workers' fixtures, and the parallelism
+  dropped only after it. Now the parallelism drops by one at the kill, no new
+  fixture starts while a retry waits, the runs already active finish, and the
+  retry runs alone; two fixtures killed together retry one after the other.
+  The retry is checked for freshness like any run, and a session that stops
+  while it waits reports the fixture as unfinished instead of running it.
+- **A session directory lihaaf cannot remove is reported.** When the
+  session's `target/lihaaf-session-<random>/` directory cannot be removed at
+  the end of a run, the run is `CLEANUP_RESIDUE` (exit 8) and prints the path
+  and the error; 0.2 left it behind without a word.
+- **`jobs` of 0 is a usage error from Rust too.** `-j 0` was already
+  rejected on the command line; a `Cli` changed in Rust to `jobs = Some(0)`
+  ran one worker. `run` now rejects it as a usage error (exit 2) before
+  anything runs.
 - **No partial runs on a misconfigured later suite.** No fixture runs, and
   nothing is blessed, until every selected suite has passed its checks and
   built (see the upgrade notes).

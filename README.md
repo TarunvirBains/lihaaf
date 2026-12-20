@@ -329,8 +329,8 @@ The spec companion documents every flag's behavior.
 
 ## Verdicts and exit codes
 
-Every fixture produces exactly one verdict. The run exits with the most
-severe code from the fixture verdicts and session-level outcomes.
+Every fixture that runs produces exactly one verdict. The run exits with the
+most severe code from the fixture verdicts and session-level outcomes.
 
 | Verdict | Exit code |
 |---|---|
@@ -376,6 +376,13 @@ diagnostic besides its closing summary. lihaaf supplies every crate a fixture
 can see, so that output describes the environment, not the fixture: lihaaf
 stops dispatching, prints the cause with matching advice, and never compares
 the output against a snapshot or blesses it.
+
+When `TOOLCHAIN_DRIFT` or `CRATE_LOAD_FAILED` stops a run while fixtures run,
+no further fixture starts, the runs already active finish with their
+verdicts, and lihaaf prints how many selected fixtures have no verdict and
+why: not started, an environment failure, or an out-of-memory retry that did
+not run. If one run hits both at once, the exit code is 68 and the drift is
+printed after it. Rust callers get the same list in `Report::unfinished`.
 
 Nothing else that is not an account of the fixture's source is compared or
 blessed either. A run rustc did not finish is `WORKER_CRASHED`: an internal

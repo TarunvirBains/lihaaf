@@ -1,7 +1,9 @@
 //! A session-level failure while fixtures run keeps the verdicts already
 //! reached: `lihaaf::run` returns `Error::Interrupted` carrying the
 //! outcome and a report of the finished suites, including snapshots they
-//! blessed.
+//! blessed, and accounts for every selected fixture without a verdict —
+//! the one whose environment failed, the ones that never started (also in
+//! a later suite) — exactly once.
 //!
 //! The broken environment is simulated with a `rustc` wrapper placed
 //! first on `PATH` that fails every fixture compile of the second suite
@@ -50,6 +52,10 @@ fixture_dirs = ["fixtures/compile_fail"]
 [[package.metadata.lihaaf.suite]]
 name = "second"
 fixture_dirs = ["fixtures/second/compile_pass"]
+
+[[package.metadata.lihaaf.suite]]
+name = "third"
+fixture_dirs = ["fixtures/third/compile_pass"]
 "#,
     );
     write(root, "src/lib.rs", "pub struct Marker;");
@@ -63,6 +69,13 @@ fixture_dirs = ["fixtures/second/compile_pass"]
         "fixtures/second/compile_pass/uses_consumer.rs",
         "fn main() { let _ = consumer::Marker; }",
     );
+    // Dispatched after the failing fixture with `-j 1`: it never starts.
+    write(
+        root,
+        "fixtures/second/compile_pass/z_after.rs",
+        "fn main() {}",
+    );
+    write(root, "fixtures/third/compile_pass/later.rs", "fn main() {}");
 
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])
@@ -146,4 +159,51 @@ fixture_dirs = ["fixtures/second/compile_pass"]
     // The first suite's snapshot really was written before the failure.
     let snapshot = fs::read_to_string(root.join("fixtures/compile_fail/mismatch.stderr")).unwrap();
     assert!(snapshot.contains("error[E0308]"), "{snapshot}");
+
+    // Every other selected fixture is accounted for, once, with its reason.
+    let unfinished: Vec<(&str, &str, &lihaaf::verdict::Unfinished)> = report
+        .unfinished
+        .iter()
+        .map(|fixture| {
+            (
+                fixture.suite.as_str(),
+                fixture.relative_path.as_str(),
+                &fixture.reason,
+            )
+        })
+        .collect();
+    assert_eq!(unfinished.len(), 3, "{unfinished:?}");
+    assert!(
+        matches!(
+            unfinished[0],
+            (
+                "second",
+                "fixtures/second/compile_pass/uses_consumer.rs",
+                lihaaf::verdict::Unfinished::EnvironmentFailure { .. }
+            )
+        ),
+        "{unfinished:?}"
+    );
+    assert!(
+        matches!(
+            unfinished[1],
+            (
+                "second",
+                "fixtures/second/compile_pass/z_after.rs",
+                lihaaf::verdict::Unfinished::NotStarted
+            )
+        ),
+        "{unfinished:?}"
+    );
+    assert!(
+        matches!(
+            unfinished[2],
+            (
+                "third",
+                "fixtures/third/compile_pass/later.rs",
+                lihaaf::verdict::Unfinished::NotStarted
+            )
+        ),
+        "{unfinished:?}"
+    );
 }

@@ -193,6 +193,7 @@ jobs:
           --test overlay_determinism
           --test rust_src_normalization
           --test session_interruption
+          --test simultaneous_stops
 
   docs:
     name: cargo doc
