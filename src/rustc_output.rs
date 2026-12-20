@@ -57,12 +57,22 @@ const CRATE_LOADER_ERROR_CODES: &[(&str, CrateLoadCause)] = &[
 ];
 
 /// rustc's note when two builds of one crate meet in a type or trait
-/// error, in every supported release: the crate's name between this and
-/// [`DUPLICATE_CRATE_NOTE_END`].
+/// error: the crate's name between this and [`DUPLICATE_CRATE_NOTE_END`].
+/// rustc 1.95 writes it for both; rustc 1.92 and earlier for a trait error
+/// only, rustc 1.88 and 1.89 with a newline at the end.
 const DUPLICATE_CRATE_NOTE_START: &str = "there are multiple different versions of crate `";
 
 /// See [`DUPLICATE_CRATE_NOTE_START`].
 const DUPLICATE_CRATE_NOTE_END: &str = "` in the dependency graph";
+
+/// The same note on a type error, as rustc 1.92 and earlier word it: the
+/// crate's name between this and [`OLDER_DUPLICATE_CRATE_NOTE_END`].
+const OLDER_DUPLICATE_CRATE_NOTE_START: &str = "two different versions of crate `";
+
+/// See [`OLDER_DUPLICATE_CRATE_NOTE_START`].
+const OLDER_DUPLICATE_CRATE_NOTE_END: &str = "` are being used; two types coming from two different \
+                                              versions of the same crate are different types \
+                                              even if they look the same";
 
 /// One rustc diagnostic, as `--error-format=json` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,7 +572,11 @@ fn rejects_the_crate_name(error: &Diagnostic, crate_name: CrateName<'_>) -> bool
 ///   no such pair;
 /// - a note, directly on the error, that is rustc's duplicate-crate note
 ///   for a crate the fixture can load: exactly "there are multiple
-///   different versions of crate `x` in the dependency graph", pointing at
+///   different versions of crate `x` in the dependency graph" (a trailing
+///   newline allowed, as rustc 1.88 and 1.89 write it) or, as rustc 1.92
+///   and earlier word it on a type error, "two different versions of crate
+///   `x` are being used; two types coming from two different versions of
+///   the same crate are different types even if they look the same", pointing at
 ///   the two builds. A fixture's own `#[diagnostic::on_unimplemented]`
 ///   note can say the same words but points at nothing, so it stays the
 ///   fixture's;
@@ -657,12 +671,21 @@ fn invocation_cause(message: &str, output_dir: &Path) -> Option<CrateLoadCause> 
 /// [`environment_cause`]), when the fixture can load that crate (`graph`).
 fn duplicate_crate_note(notes: &[Note], graph: &BTreeSet<String>) -> Option<String> {
     notes.iter().find_map(|note| {
-        (note.level == "note" && note.has_spans)
-            .then_some(())
-            .and_then(|()| note.message.strip_prefix(DUPLICATE_CRATE_NOTE_START))
-            .and_then(|rest| rest.strip_suffix(DUPLICATE_CRATE_NOTE_END))
-            .filter(|name| !name.contains('`') && graph.contains(*name))
-            .map(str::to_string)
+        if note.level != "note" || !note.has_spans {
+            return None;
+        }
+        let message = note.message.strip_suffix('\n').unwrap_or(&note.message);
+        [
+            (DUPLICATE_CRATE_NOTE_START, DUPLICATE_CRATE_NOTE_END),
+            (
+                OLDER_DUPLICATE_CRATE_NOTE_START,
+                OLDER_DUPLICATE_CRATE_NOTE_END,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(start, end)| message.strip_prefix(start)?.strip_suffix(end))
+        .filter(|name| !name.contains('`') && graph.contains(*name))
+        .map(str::to_string)
     })
 }
 
@@ -1246,12 +1269,23 @@ pub(crate) mod tests {
     #[test]
     fn duplicate_crate_notes_are_environment_failures_only_from_rustc() {
         let note = "there are multiple different versions of crate `leaf` in the dependency graph";
+        // rustc 1.88 and 1.89 end the trait error's note with a newline;
+        // rustc 1.92 and earlier word a type error's note differently.
+        let with_newline = format!("{note}\n");
+        let type_error_note = "two different versions of crate `leaf` are being used; two types \
+                               coming from two different versions of the same crate are \
+                               different types even if they look the same";
         let help = (
             "help",
             "you can use `cargo tree` to explore your dependency tree",
             false,
         );
-        for code in ["E0308", "E0277"] {
+        for (code, note) in [
+            ("E0308", note),
+            ("E0277", note),
+            ("E0277", with_newline.as_str()),
+            ("E0308", type_error_note),
+        ] {
             let error = diagnostic_line(
                 "error",
                 Some(code),
@@ -1293,6 +1327,17 @@ pub(crate) mod tests {
             )],
             // As help rather than a note.
             vec![("help", note, true)],
+            // The older wording without spans, or about another crate.
+            vec![("note", type_error_note, false)],
+            vec![(
+                "note",
+                "two different versions of crate `elsewhere` are being used; two types coming \
+                 from two different versions of the same crate are different types even if they \
+                 look the same",
+                true,
+            )],
+            // More than one newline is no rustc note.
+            vec![("note", &format!("{note}\n\n"), true)],
         ] {
             let error = diagnostic_line("error", Some("E0277"), "trait bound", true, &notes);
             assert_eq!(
