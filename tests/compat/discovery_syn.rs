@@ -1969,6 +1969,7 @@ fn corpus_scenarios_exist_on_disk() {
         "subdir_ignored",
         "type_alias_unrecognized",
         "cfg_gated_fn_unrecognized",
+        "registrations_in_order",
     ] {
         let path: &Path = &corpus(scenario);
         assert!(
@@ -2140,6 +2141,41 @@ fn overlapping_globs_on_one_value_name_each_file_once() {
     assert_eq!(a.unsupported, None);
     assert_eq!(a.registrations.len(), 2, "both globs named it");
     assert_eq!(a.trybuild_paths, ["tests/ui/a.rs"]);
+}
+
+/// **Registrations in order, over the checked-in corpus.** Two files
+/// named `check.rs` are two fixtures, named by their directories; a
+/// literal after the glob that matched one changes its kind; a binding
+/// shadowed in an inner scope leaves the runner usable after it;
+/// overlapping globs name a file once; and the relative `mod` input of a
+/// fixture is no fixture. Discovery used to resolve each registration on
+/// its own: `tests/ui/a/check.rs` ran under both kinds.
+#[test]
+fn registrations_apply_in_order_over_the_corpus() {
+    let crate_root = corpus("registrations_in_order");
+    let out = discover(&crate_root, &[]).expect("discover succeeds");
+    assert!(out.unrecognized.is_empty(), "{:?}", out.unrecognized);
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/a/check.rs", "tests/ui/b/check.rs"]
+    );
+    let a = &out.fixtures[0];
+    assert_eq!(a.kind, CompatFixtureKind::Pass);
+    assert_eq!(a.unsupported, None);
+    assert_eq!(a.registrations.len(), 2, "the glob and the literal");
+    assert_eq!(a.trybuild_paths, ["tests/ui/a/check.rs"]);
+    let b = &out.fixtures[1];
+    assert_eq!(b.kind, CompatFixtureKind::CompileFail);
+    assert_eq!(b.unsupported, None);
+    assert_eq!(b.registrations.len(), 2, "both globs");
+    assert_eq!(b.trybuild_paths, ["tests/ui/b/check.rs"]);
+    assert_eq!(
+        a.fixture_path,
+        crate_root
+            .join("tests/ui/a/check.rs")
+            .canonicalize()
+            .unwrap()
+    );
 }
 
 /// A path a glob produced takes the kind of a later registration on the
