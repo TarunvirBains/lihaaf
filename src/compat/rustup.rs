@@ -160,17 +160,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_fallback_identifies_the_compiler_in_the_compat_root() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("fake-rustc");
-        std::fs::write(
+        crate::util::test_support::write_executable(
             &fake,
             "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'rustc 9.9.9 (%s)\\nhost: h\\n\
              release: 9.9.9\\n' \"$PWD\" ;;\n  --print) echo /fake/sysroot ;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let compat_root = tmp.path().join("checkout");
         std::fs::create_dir(&compat_root).unwrap();
 

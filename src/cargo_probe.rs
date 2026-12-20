@@ -882,8 +882,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn flags_come_from_lihaafs_compiler_when_cargo_resolves_another() {
-        use std::os::unix::fs::PermissionsExt;
-
         let toolchain = crate::toolchain::capture().expect("rustc and cargo are on PATH");
         let real = toolchain.sysroot.join("bin/rustc");
         assert!(real.is_file(), "{}", real.display());
@@ -891,11 +889,13 @@ mod tests {
         // A compiler that is the real one, except that it reports another
         // commit hash and one more cfg of the target.
         let wrapper = tmp.path().join("other-rustc");
-        std::fs::write(
+        // Cargo runs the wrapper with an environment lihaaf builds, so the
+        // real compiler's path is written into it, quoted as one shell word.
+        crate::util::test_support::write_executable(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
-                 real='{real}'\n\
+                 real={real}\n\
                  for arg in \"$@\"; do\n\
                    case \"$arg\" in\n\
                      -vV|--version) \"$real\" \"$@\" | sed 's/^commit-hash: .*/commit-hash: \
@@ -904,11 +904,9 @@ mod tests {
                    esac\n\
                  done\n\
                  exec \"$real\" \"$@\"\n",
-                real = real.display()
+                real = crate::command_line::quote(real.as_os_str())
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let cwd = tmp.path().join("cwd");
         std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
         std::fs::write(

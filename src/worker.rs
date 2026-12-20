@@ -3217,34 +3217,25 @@ mod tests {
     /// and `$src` to the source (the last argument), then sources
     /// `$CARGO_MANIFEST_DIR/scenario.sh` — lihaaf sets that variable to
     /// [`WorkerContext::crate_root`], so each test scripts its own
-    /// compiler in its own directory. Written once and executed once
-    /// before use: executing a file another thread may still hold open for
-    /// writing (a fork racing the write) fails with "text file busy", and
-    /// sourcing a scenario never executes a newly written file.
+    /// compiler in its own directory. Written once, without this process
+    /// ever holding it open for writing (see
+    /// [`crate::util::test_support::write_executable`]), and sourcing a
+    /// scenario never executes a newly written file.
     #[cfg(unix)]
     fn fake_rustc() -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         static SCRIPT: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> =
             std::sync::OnceLock::new();
         SCRIPT
             .get_or_init(|| {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("fake-rustc");
-                std::fs::write(
+                crate::util::test_support::write_executable(
                     &path,
                     "#!/bin/sh\nout=\nsrc=\nfor arg in \"$@\"; do\n  case \"$arg\" in -o*) \
                      out=\"${arg#-o}\" ;; esac\n  src=\"$arg\"\ndone\n\
-                     [ \"$1\" = --probe ] && exit 0\n. \"$CARGO_MANIFEST_DIR/scenario.sh\"\n",
-                )
-                .unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-                for _ in 0..200 {
-                    match Command::new(&path).arg("--probe").status() {
-                        Ok(status) if status.success() => return (dir, path),
-                        _ => thread::sleep(Duration::from_millis(10)),
-                    }
-                }
-                panic!("the fake rustc never became executable");
+                     . \"$CARGO_MANIFEST_DIR/scenario.sh\"\n",
+                );
+                (dir, path)
             })
             .1
             .clone()

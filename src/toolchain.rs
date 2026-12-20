@@ -657,20 +657,17 @@ LLVM version: 22.1.2";
     /// escapes make any byte).
     #[cfg(unix)]
     fn fake_rustc(dir: &Path, sysroot: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let fake = dir.join("fake-rustc");
-        std::fs::write(
+        crate::util::test_support::write_executable(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  case \"$1\" in\n\
                    --version) printf 'rustc 9.9.9 (%s)\\nhost: fake-host\\nrelease: 9.9.9\\n' \"$PWD\" ;;\n\
                    --print) printf '%b\\n' '{sysroot}' ;;\n\
                  esac\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         fake
     }
 
@@ -680,7 +677,6 @@ LLVM version: 22.1.2";
     #[cfg(unix)]
     #[test]
     fn a_compiler_that_cannot_identify_itself_is_explained() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let version = "printf 'rustc 9.9.9\\nhost: h\\nrelease: 9.9.9\\n'";
         for (version_arm, print_arm, expected) in [
@@ -690,15 +686,13 @@ LLVM version: 22.1.2";
             (version, "true", "printed no path"),
         ] {
             let fake = dir.path().join("fake-rustc");
-            std::fs::write(
+            crate::util::test_support::write_executable(
                 &fake,
-                format!(
+                &format!(
                     "#!/bin/sh\ncase \"$1\" in\n  --version) {version_arm} ;;\n  \
                      --print) {print_arm} ;;\nesac\n"
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let message = match capture_with(
                 fake.into_os_string(),
                 OsString::from("cargo"),

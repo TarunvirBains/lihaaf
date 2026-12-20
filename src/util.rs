@@ -231,10 +231,68 @@ pub fn total_ram_mb() -> Option<u64> {
     }
 }
 
+/// Helpers the unit tests of several modules share.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Write `contents` to `path` as an executable script, ready to run at
+    /// once.
+    ///
+    /// The file is written by a child `sh`, never through a descriptor of
+    /// this process. Tests run in parallel threads, and a thread that forks
+    /// (to start any program) while another holds a script open for
+    /// writing gives its child a copy of that descriptor until the child
+    /// execs; running the script then fails with "text file busy"
+    /// (`ETXTBSY`). A descriptor that only the writing child ever held
+    /// cannot be copied that way.
+    ///
+    /// # Panics
+    ///
+    /// When `sh` cannot be started or does not write the file.
+    pub(crate) fn write_executable(path: &Path, contents: &str) {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start sh to write a test script");
+        child
+            .stdin
+            .take()
+            .expect("the child's stdin is piped")
+            .write_all(contents.as_bytes())
+            .expect("send the script to sh");
+        let status = child.wait().expect("wait for sh");
+        assert!(status.success(), "sh could not write {}", path.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A script written for a test runs at once, its contents exactly as
+    /// given.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_script_runs_as_soon_as_it_is_written() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("dir with 'quote'/script");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        test_support::write_executable(&script, "#!/bin/sh\nprintf '%s' \"$1\"\n");
+        let output = std::process::Command::new(&script)
+            .arg("a $b `c`")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"a $b `c`");
+    }
 
     #[test]
     fn sha256_bytes_matches_known_vector() {
