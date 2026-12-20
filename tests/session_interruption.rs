@@ -98,17 +98,13 @@ fixture_dirs = ["fixtures/third/compile_pass"]
     write(
         root,
         "fake-bin/rustc",
-        &format!(
-            "#!/bin/sh\n\
+        "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
                case \"$arg\" in\n\
-                 */fixtures/second/*) cat '{payload}' >&2; exit 1 ;;\n\
+                 */fixtures/second/*) cat \"$LIHAAF_TEST_DIR/fake-bin/e0463.json\" >&2; exit 1 ;;\n\
                esac\n\
              done\n\
-             exec '{real}' \"$@\"\n",
-            payload = bin.join("e0463.json").display(),
-            real = real_rustc.display(),
-        ),
+             exec \"$LIHAAF_TEST_REAL_RUSTC\" \"$@\"\n",
     );
     fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
     let mut path = std::ffi::OsString::from(&bin);
@@ -125,6 +121,10 @@ fixture_dirs = ["fixtures/third/compile_pass"]
         std::env::remove_var("CARGO_BUILD_RUSTC");
         std::env::set_var("CARGO_TARGET_DIR", root.join("target"));
         std::env::set_var("CARGO_NET_OFFLINE", "true");
+        // The wrapper's payload and the real compiler, passed to it
+        // through the environment rather than written into the script.
+        std::env::set_var("LIHAAF_TEST_DIR", root);
+        std::env::set_var("LIHAAF_TEST_REAL_RUSTC", &real_rustc);
     }
 
     let cli = lihaaf::cli::parse_from(vec![

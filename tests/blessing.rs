@@ -100,28 +100,21 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
         "fake-bin/summary.json",
         &diagnostic("error", "aborting due to 1 previous error", false),
     );
-    let payload = |name: &str| bin.join(name).display().to_string();
     write(
         root,
         "fake-bin/rustc",
-        &format!(
-            "#!/bin/sh\n\
+        "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
                case \"$arg\" in\n\
-                 */fixtures/compile_fail/genuine_*) cat '{genuine}' >&2; exit 1 ;;\n\
-                 */fixtures/compile_fail/malformed_*) echo '{{not json' >&2; cat '{genuine}' >&2; exit 1 ;;\n\
-                 */fixtures/compile_fail/ice_*) cat '{genuine}' '{ice}' >&2; exit 1 ;;\n\
-                 */fixtures/compile_fail/huge_*) yes 'a line of output' | head -n 100001 >&2; cat '{genuine}' >&2; exit 1 ;;\n\
-                 */fixtures/compile_fail/summary_*) cat '{summary}' >&2; exit 1 ;;\n\
+                 */fixtures/compile_fail/genuine_*) cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
+                 */fixtures/compile_fail/malformed_*) echo '{not json' >&2; cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
+                 */fixtures/compile_fail/ice_*) cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" \"$LIHAAF_TEST_DIR/fake-bin/ice.json\" >&2; exit 1 ;;\n\
+                 */fixtures/compile_fail/huge_*) yes 'a line of output' | head -n 100001 >&2; cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
+                 */fixtures/compile_fail/summary_*) cat \"$LIHAAF_TEST_DIR/fake-bin/summary.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_pass/no_binary.rs) exit 0 ;;\n\
                esac\n\
              done\n\
-             exec '{real}' \"$@\"\n",
-            genuine = payload("genuine.json"),
-            ice = payload("ice.json"),
-            summary = payload("summary.json"),
-            real = real_rustc.display(),
-        ),
+             exec \"$LIHAAF_TEST_REAL_RUSTC\" \"$@\"\n",
     );
     fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
     let mut path = std::ffi::OsString::from(&bin);
@@ -138,6 +131,10 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
         std::env::remove_var("CARGO_BUILD_RUSTC");
         std::env::set_var("CARGO_TARGET_DIR", root.join("target"));
         std::env::set_var("CARGO_NET_OFFLINE", "true");
+        // The wrapper's payloads and the real compiler, passed to it
+        // through the environment rather than written into the script.
+        std::env::set_var("LIHAAF_TEST_DIR", root);
+        std::env::set_var("LIHAAF_TEST_REAL_RUSTC", &real_rustc);
         std::env::remove_var("LIHAAF_OVERWRITE");
     }
 

@@ -91,8 +91,7 @@ fixture_dirs = ["fixtures/compile_fail"]
     // test instead of hanging it.
     let wait_for = |marker: &str| {
         format!(
-            "i=0; while [ ! -e '{marker}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
-            marker = root.join(marker).display()
+            "i=0; while [ ! -e \"$LIHAAF_TEST_DIR/{marker}\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
         )
     };
     write(
@@ -109,26 +108,21 @@ fixture_dirs = ["fixtures/compile_fail"]
              for arg in \"$@\"; do\n\
                case \"$arg\" in\n\
                  */fixtures/compile_fail/a_env.rs)\n\
-                   : > '{started}'\n\
+                   : > \"$LIHAAF_TEST_DIR/a_started\"\n\
                    {wait_touched}\n\
                    sleep 3\n\
-                   cat '{e0463}' >&2; exit 1 ;;\n\
+                   cat \"$LIHAAF_TEST_DIR/fake-bin/e0463.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_fail/b_touch.rs)\n\
                    {wait_started}\n\
                    touch -t 200001010000 \"$dylib\"\n\
-                   : > '{touched}'\n\
-                   cat '{genuine}' >&2; exit 1 ;;\n\
+                   : > \"$LIHAAF_TEST_DIR/touched\"\n\
+                   cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_fail/*) echo \"unexpected run: $arg\" >&2; exit 1 ;;\n\
                esac\n\
              done\n\
-             exec '{real}' \"$@\"\n",
-            started = root.join("a_started").display(),
-            touched = root.join("touched").display(),
+             exec \"$LIHAAF_TEST_REAL_RUSTC\" \"$@\"\n",
             wait_touched = wait_for("touched"),
             wait_started = wait_for("a_started"),
-            e0463 = bin.join("e0463.json").display(),
-            genuine = bin.join("genuine.json").display(),
-            real = real_rustc.display(),
         ),
     );
     fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -145,6 +139,10 @@ fixture_dirs = ["fixtures/compile_fail"]
         .env_remove("CARGO_BUILD_RUSTC")
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("CARGO_NET_OFFLINE", "true")
+        // The wrapper's files and the real compiler, passed to it through
+        // the environment rather than written into the script.
+        .env("LIHAAF_TEST_DIR", root)
+        .env("LIHAAF_TEST_REAL_RUSTC", &real_rustc)
         .args(["lihaaf", "-j", "2"])
         .output()
         .unwrap();

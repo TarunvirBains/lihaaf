@@ -1781,7 +1781,10 @@ fn a_cargo_metadata_failure_stops_the_session_before_any_build() {
 /// Write an executable `sh` script at `root/name` that appends its
 /// arguments to `log` and then runs `program` with them.
 #[cfg(unix)]
-fn write_logging_wrapper(root: &Path, name: &str, log: &Path, program: &Path) -> PathBuf {
+/// The wrapper logs to `$LIHAAF_TEST_<tag>_LOG` and runs
+/// `$LIHAAF_TEST_<tag>_PROGRAM`, which the caller sets in lihaaf's
+/// environment: no path is written into the script.
+fn write_logging_wrapper(root: &Path, name: &str, tag: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = root.join(name);
@@ -1789,9 +1792,8 @@ fn write_logging_wrapper(root: &Path, name: &str, log: &Path, program: &Path) ->
         root,
         name,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-            log.display(),
-            program.display()
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$LIHAAF_TEST_{tag}_LOG\"\n\
+             exec \"$LIHAAF_TEST_{tag}_PROGRAM\" \"$@\"\n",
         ),
     );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1837,13 +1839,20 @@ fn rustc_and_cargo_variables_name_the_programs_of_the_whole_session() {
         std::env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from);
     let rustc_log = root.join("rustc.log");
     let cargo_log = root.join("cargo.log");
-    let rustc = write_logging_wrapper(root, "bin/logging-rustc", &rustc_log, &real_rustc);
-    let cargo = write_logging_wrapper(root, "bin/logging-cargo", &cargo_log, &real_cargo);
+    let rustc = write_logging_wrapper(root, "bin/logging-rustc", "RUSTC");
+    let cargo = write_logging_wrapper(root, "bin/logging-cargo", "CARGO");
 
     let output = run_lihaaf(
         root,
         &["-j", "1"],
-        &[("RUSTC", rustc.as_os_str()), ("CARGO", cargo.as_os_str())],
+        &[
+            ("RUSTC", rustc.as_os_str()),
+            ("CARGO", cargo.as_os_str()),
+            ("LIHAAF_TEST_RUSTC_LOG", rustc_log.as_os_str()),
+            ("LIHAAF_TEST_RUSTC_PROGRAM", real_rustc.as_os_str()),
+            ("LIHAAF_TEST_CARGO_LOG", cargo_log.as_os_str()),
+            ("LIHAAF_TEST_CARGO_PROGRAM", real_cargo.as_os_str()),
+        ],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -1967,15 +1976,11 @@ fn a_configured_build_rustc_that_differs_is_named_in_a_warning() {
     write(
         root,
         "bin/configured-rustc",
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$LIHAAF_TEST_LOG\"\n\
              if [ \"$1\" = \"-vV\" ] || [ \"$1 $2\" = \"--version --verbose\" ]; then\n\
-               '{real}' -vV | sed 's/^commit-hash: .*/commit-hash: \
+               \"$LIHAAF_TEST_REAL_RUSTC\" -vV | sed 's/^commit-hash: .*/commit-hash: \
              0000000000000000000000000000000000000000/'\n  exit 0\nfi\n\
-             exec '{real}' \"$@\"\n",
-            log = log.display(),
-            real = real.display(),
-        ),
+             exec \"$LIHAAF_TEST_REAL_RUSTC\" \"$@\"\n",
     );
     fs::set_permissions(&configured, fs::Permissions::from_mode(0o755)).unwrap();
     write(
@@ -1984,7 +1989,14 @@ fn a_configured_build_rustc_that_differs_is_named_in_a_warning() {
         &format!("[build]\nrustc = \"{}\"\n", configured.display()),
     );
 
-    let output = run_lihaaf(root, &["-j", "1"], &[]);
+    let output = run_lihaaf(
+        root,
+        &["-j", "1"],
+        &[
+            ("LIHAAF_TEST_LOG", log.as_os_str()),
+            ("LIHAAF_TEST_REAL_RUSTC", real.as_os_str()),
+        ],
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
@@ -3554,12 +3566,17 @@ fn fake_rustc_env(root: &Path, fixture_script: &str) -> Vec<(&'static str, std::
                  {fixture_script}\n\
                fi\n\
              done\n\
-             exec '{real}' \"$@\"\n",
-            real = real.display(),
+             exec \"$LIHAAF_TEST_REAL_RUSTC\" \"$@\"\n"
         ),
     );
     fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
-    vec![("RUSTC", bin.join("rustc").into_os_string())]
+    // The real compiler and the test's directory reach the script through
+    // the environment; scripts name their files under `$LIHAAF_TEST_DIR`.
+    vec![
+        ("RUSTC", bin.join("rustc").into_os_string()),
+        ("LIHAAF_TEST_REAL_RUSTC", real.into_os_string()),
+        ("LIHAAF_TEST_DIR", root.as_os_str().to_os_string()),
+    ]
 }
 
 /// `fake_rustc_env` in the borrowed shape `run_lihaaf` takes.
@@ -3629,10 +3646,7 @@ fn crate_load_failures_stop_the_session_and_are_never_blessed() {
     );
     let env = fake_rustc_env(
         root,
-        &format!(
-            "cat '{}' >&2; exit 1",
-            root.join("fake-bin/e0463.json").display()
-        ),
+        "cat \"$LIHAAF_TEST_DIR/fake-bin/e0463.json\" >&2; exit 1",
     );
 
     for args in [&["-j", "1"][..], &["-j", "1", "--bless"][..]] {
@@ -3720,13 +3734,11 @@ fn bless_records_the_classified_run_without_rerunning_rustc() {
     let counter = root.join("fake-bin/runs");
     let env = fake_rustc_env(
         root,
-        &format!(
-            "n=$(cat '{counter}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{counter}'; \
-             printf '{{\"$message_type\":\"diagnostic\",\"message\":\"run %s\",\"code\":null,\
-             \"level\":\"error\",\"spans\":[],\"children\":[],\"rendered\":\"error: run %s\\\\n\"}}\\n' \
+        "n=$(cat \"$LIHAAF_TEST_DIR/fake-bin/runs\" 2>/dev/null || echo 0); n=$((n + 1)); \
+             echo $n > \"$LIHAAF_TEST_DIR/fake-bin/runs\"; \
+             printf '{\"$message_type\":\"diagnostic\",\"message\":\"run %s\",\"code\":null,\
+             \"level\":\"error\",\"spans\":[],\"children\":[],\"rendered\":\"error: run %s\\\\n\"}\\n' \
              $n $n >&2; exit 1",
-            counter = counter.display(),
-        ),
     );
 
     let output = run_lihaaf(root, &["-j", "1", "--bless"], &env_refs(&env));
