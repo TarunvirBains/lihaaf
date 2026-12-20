@@ -296,11 +296,17 @@ existing setup.
   build from the declared source (or not resolve at all); both now get the
   declaration's own package or a `CONFIG_INVALID` naming why it was not
   built — the explanation of an optional dependency now comes from the
-  features Cargo reports it enabled for the dylib package. A requirement
-  that accepts several builds no longer needs a version unless the
-  lockfile lists two of them for the dylib. When the lockfile cannot be
-  read, or lists no matching dependency, such an entry is
-  `CONFIG_INVALID` rather than a guess.
+  features Cargo reports it enabled for the dylib package. When the
+  lockfile cannot be read, or lists no matching dependency, such an entry
+  is `CONFIG_INVALID` rather than a guess.
+- **`cargo metadata` output is read strictly.** A dependency field
+  lihaaf decides with that the output lacks, a package without its
+  version, and a dependency kind lihaaf does not know used to become a
+  `[dependencies]` entry accepting any version, a version of `""`, or a
+  `[dependencies]` entry; a configuration manifest no listed package
+  matched (it was compared by spelling where a path could not be
+  resolved) lost that package's declarations. Each is now an error (exit
+  64), and the configuration package is found by its manifest file.
 - **Build-script search paths never add a crate search path.** A
   `cargo:rustc-link-search` value from a build script reached fixtures
   verbatim, so `dependency=`, `crate=`, `all=`, or an unqualified path made

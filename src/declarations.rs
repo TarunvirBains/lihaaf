@@ -443,6 +443,9 @@ impl Declarations {
 /// `cargo metadata --format-version 1` output, the parts lihaaf reads.
 #[derive(Debug, Deserialize)]
 struct Metadata {
+    /// The command that printed it, for errors about what it says.
+    #[serde(skip)]
+    invocation: String,
     packages: Vec<MetadataPackage>,
     /// The root directory of the manifest's workspace, as Cargo resolves
     /// it (`package.workspace`, `[workspace] members` / `exclude`).
@@ -535,63 +538,109 @@ pub(crate) fn workspace_layout(
     })
 }
 
+/// One package of `cargo metadata`'s output. Every field lihaaf reads is
+/// required: Cargo writes each of them for every package, so a missing
+/// one means output lihaaf cannot read, never a default.
 #[derive(Debug, Deserialize)]
 struct MetadataPackage {
     name: String,
-    #[serde(default)]
     version: String,
     manifest_path: PathBuf,
-    #[serde(default)]
     dependencies: Vec<MetadataDependency>,
-    #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
 }
 
+/// One dependency declaration of a [`MetadataPackage`]. Cargo writes every
+/// field but `path` (written for a path dependency only), `null` where
+/// there is no value; a missing field is an error, not a default.
 #[derive(Debug, Deserialize)]
 struct MetadataDependency {
     name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "present_or_null")]
     rename: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "present_or_null")]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "present_or_null")]
     target: Option<String>,
-    #[serde(default)]
     optional: bool,
-    #[serde(default)]
-    req: Option<String>,
-    #[serde(default)]
+    req: String,
+    #[serde(deserialize_with = "present_or_null")]
     source: Option<String>,
     #[serde(default)]
     path: Option<PathBuf>,
 }
 
-impl From<MetadataPackage> for PackageDeclarations {
-    fn from(package: MetadataPackage) -> Self {
-        Self {
-            name: package.name,
-            version: package.version,
-            features: package.features,
-            dependencies: package
-                .dependencies
-                .into_iter()
-                .map(|dep| DeclaredDependency {
+/// A field that must be present, `null` or a value. (Serde reads a missing
+/// `Option` field as `None`; with this it is an error.)
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+impl TryFrom<MetadataPackage> for PackageDeclarations {
+    type Error = String;
+
+    /// The package's declarations.
+    ///
+    /// # Errors
+    ///
+    /// A dependency kind lihaaf does not know (Cargo writes `null` for
+    /// `[dependencies]`, `"dev"`, and `"build"`): taking another for a
+    /// `[dependencies]` entry could hand fixtures a dependency the build
+    /// does not link.
+    fn try_from(package: MetadataPackage) -> Result<Self, String> {
+        let name = package.name;
+        let dependencies = package
+            .dependencies
+            .into_iter()
+            .map(|dep| {
+                let kind = match dep.kind.as_deref() {
+                    None => DependencyKind::Normal,
+                    Some("dev") => DependencyKind::Dev,
+                    Some("build") => DependencyKind::Build,
+                    Some(other) => {
+                        return Err(format!(
+                            "the dependency `{}` of `{name}` has the kind `{other}`, which \
+                             lihaaf does not know",
+                            dep.name
+                        ));
+                    }
+                };
+                Ok(DeclaredDependency {
                     package: dep.name,
                     rename: dep.rename,
-                    kind: match dep.kind.as_deref() {
-                        Some("dev") => DependencyKind::Dev,
-                        Some("build") => DependencyKind::Build,
-                        _ => DependencyKind::Normal,
-                    },
+                    kind,
                     target: dep.target,
                     optional: dep.optional,
-                    req: Requirement::parse(dep.req.as_deref().unwrap_or("*")),
+                    req: Requirement::parse(&dep.req),
                     source: dep.source,
                     path: dep.path,
                 })
-                .collect(),
-        }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            name,
+            version: package.version,
+            features: package.features,
+            dependencies,
+        })
     }
+}
+
+/// `package`'s declarations, for the `cargo metadata` run `context`.
+///
+/// # Errors
+///
+/// [`Error::JsonParse`] for a declaration lihaaf cannot read (see
+/// [`PackageDeclarations::try_from`]).
+fn declarations_of(package: MetadataPackage, context: &str) -> Result<PackageDeclarations, Error> {
+    PackageDeclarations::try_from(package).map_err(|message| Error::JsonParse {
+        context: context.to_string(),
+        message,
+    })
 }
 
 /// The workspace of `metadata_manifest` as Cargo reports it, and the
@@ -602,12 +651,20 @@ impl From<MetadataPackage> for PackageDeclarations {
 /// [`WorkspaceLayout::require_member`]), so its declarations are always
 /// there.
 ///
+/// The configuration package is the member whose manifest is
+/// `metadata_manifest` — the same file, compared by its canonical path,
+/// never by spelling — and exactly one member must be it: a configuration
+/// whose package Cargo does not list would leave its declarations out of
+/// every decision that needs them.
+///
 /// # Errors
 ///
 /// [`Outcome::CargoMetadataFailed`] carrying the `cargo metadata`
 /// invocation and its stderr when it fails, [`Error::JsonParse`] when its
-/// output does not parse, and [`Outcome::ConfigInvalid`] when
-/// `dylib_crate` names no member.
+/// output does not parse, holds a declaration lihaaf cannot read, or lists
+/// no package (or several) for the configuration manifest, [`Error::Io`]
+/// when a manifest path cannot be resolved, and [`Outcome::ConfigInvalid`]
+/// when `dylib_crate` names no member.
 pub(crate) fn read_workspace(
     metadata_manifest: &Path,
     dylib_crate: &str,
@@ -624,26 +681,54 @@ pub(crate) fn read_workspace(
             .collect(),
     };
     layout.require_member(dylib_crate)?;
-    let metadata_key = canonical(metadata_manifest);
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|e| {
+            Error::io(
+                e,
+                "resolving a manifest `cargo metadata` reports",
+                Some(path.to_path_buf()),
+            )
+        })
+    };
+    let metadata_key = resolve(metadata_manifest)?;
+    let invocation = metadata.invocation;
     let mut configuration = None;
     let mut dylib = None;
     for package in metadata.packages {
-        if canonical(&package.manifest_path) == metadata_key {
-            configuration = Some(PackageDeclarations::from(package));
+        if resolve(&package.manifest_path)? == metadata_key {
+            if configuration.is_some() {
+                return Err(Error::JsonParse {
+                    context: invocation,
+                    message: format!(
+                        "two packages have the configuration manifest {}",
+                        metadata_manifest.display()
+                    ),
+                });
+            }
+            configuration = Some(declarations_of(package, &invocation)?);
         } else if package.name == dylib_crate {
-            dylib = Some(PackageDeclarations::from(package));
+            dylib = Some(declarations_of(package, &invocation)?);
         }
     }
+    let Some(configuration) = configuration else {
+        return Err(Error::JsonParse {
+            context: invocation,
+            message: format!(
+                "the workspace lists no package whose manifest is {}",
+                metadata_manifest.display()
+            ),
+        });
+    };
     // The configuration usually lives in the dylib package itself.
     let declarations = match dylib {
         None => Declarations {
-            dylib: configuration,
+            dylib: Some(configuration),
             metadata: None,
             staged: None,
         },
         Some(dylib) => Declarations {
             dylib: Some(dylib),
-            metadata: configuration,
+            metadata: Some(configuration),
             staged: None,
         },
     };
@@ -671,11 +756,12 @@ pub(crate) fn load_staged(
 ) -> Result<StagedDeclarations, Error> {
     let mut dylib = None;
     let mut collector = None;
-    for package in run_cargo_metadata(root_manifest, toolchain)?.packages {
+    let metadata = run_cargo_metadata(root_manifest, toolchain)?;
+    for package in metadata.packages {
         if package.name == dylib_crate {
-            dylib = Some(PackageDeclarations::from(package));
+            dylib = Some(declarations_of(package, &metadata.invocation)?);
         } else if package.name == collector_package {
-            collector = Some(PackageDeclarations::from(package));
+            collector = Some(declarations_of(package, &metadata.invocation)?);
         }
     }
     match (dylib, collector) {
@@ -747,10 +833,13 @@ fn cargo_metadata(
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }));
     }
-    serde_json::from_slice(&output.stdout).map_err(|e| Error::JsonParse {
-        context: invocation,
-        message: e.to_string(),
-    })
+    let mut metadata: Metadata =
+        serde_json::from_slice(&output.stdout).map_err(|e| Error::JsonParse {
+            context: invocation.clone(),
+            message: e.to_string(),
+        })?;
+    metadata.invocation = invocation;
+    Ok(metadata)
 }
 
 /// `path` canonicalized when possible, for comparing manifest paths that
@@ -1213,6 +1302,133 @@ versioned = { path = "versioned", version = "0.1" }
                 );
             }
             other => panic!("expected CargoMetadataFailed, got {other:?}"),
+        }
+    }
+
+    /// The `cargo metadata` fields lihaaf decides with are read strictly:
+    /// a dependency without `kind`, `req`, `optional`, `source`, `rename`,
+    /// or `target` — `null` where Cargo has nothing to say — and a package
+    /// without `version`, `dependencies`, or `features` are output lihaaf
+    /// cannot read, and so is a dependency kind it does not know. They
+    /// used to become a `[dependencies]` entry accepting any version, a
+    /// version of `""`, and no declarations.
+    #[test]
+    fn metadata_declarations_are_read_strictly() {
+        let dependency = serde_json::json!({
+            "name": "leaf", "rename": null, "kind": null, "target": null,
+            "optional": false, "req": "^1",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "uses_default_features": true, "features": [], "registry": null,
+        });
+        let package = |dependency: serde_json::Value| {
+            serde_json::json!({
+                "name": "consumer", "version": "0.1.0",
+                "manifest_path": "/w/Cargo.toml",
+                "dependencies": [dependency], "features": {},
+            })
+        };
+        let read = |package: serde_json::Value| -> Result<PackageDeclarations, String> {
+            let package: MetadataPackage =
+                serde_json::from_value(package).map_err(|e| e.to_string())?;
+            PackageDeclarations::try_from(package)
+        };
+        let complete = read(package(dependency.clone())).unwrap();
+        assert_eq!(complete.dependencies[0].kind, DependencyKind::Normal);
+        assert_eq!(complete.dependencies[0].req, Requirement::parse("^1"));
+
+        for field in ["kind", "req", "optional", "source", "rename", "target"] {
+            let mut missing = dependency.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let error = read(package(missing)).unwrap_err();
+            assert!(
+                error.contains(&format!("missing field `{field}`")),
+                "{field}: {error}"
+            );
+        }
+        for field in ["version", "dependencies", "features"] {
+            let mut missing = package(dependency.clone());
+            missing.as_object_mut().unwrap().remove(field);
+            let error = read(missing).unwrap_err();
+            assert!(
+                error.contains(&format!("missing field `{field}`")),
+                "{field}: {error}"
+            );
+        }
+        let mut unknown = dependency.clone();
+        unknown["kind"] = serde_json::json!("artifact");
+        let error = read(package(unknown)).unwrap_err();
+        assert!(
+            error.contains("the dependency `leaf` of `consumer` has the kind `artifact`"),
+            "{error}"
+        );
+        // `path` is written for path dependencies only.
+        let mut path = dependency;
+        path["source"] = serde_json::Value::Null;
+        path["path"] = serde_json::json!("/w/leaf");
+        let read_path = read(package(path)).unwrap();
+        assert_eq!(
+            read_path.dependencies[0].path.as_deref(),
+            Some(Path::new("/w/leaf"))
+        );
+    }
+
+    /// The configuration package is the one whose manifest is the
+    /// configuration's file — by file identity, so another spelling of it
+    /// (through a symbolic link) finds it — and a manifest no package has
+    /// is an error, where its declarations used to go missing silently.
+    #[test]
+    fn the_configuration_package_is_found_by_its_file_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"consumer\", \"tests-pkg\"]\n",
+        );
+        for name in ["consumer", "tests-pkg"] {
+            write(
+                &format!("{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            );
+            write(&format!("{name}/src/lib.rs"), "");
+        }
+        // The whole workspace seen through a link.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, tmp.path().join("alias")).unwrap();
+            let (_, declarations) = read_workspace(
+                &tmp.path().join("alias/tests-pkg/Cargo.toml"),
+                "consumer",
+                &Toolchain::for_tests(),
+            )
+            .unwrap();
+            assert_eq!(
+                declarations.dylib.as_ref().map(|d| d.name.as_str()),
+                Some("consumer")
+            );
+            assert_eq!(
+                declarations.metadata.as_ref().map(|d| d.name.as_str()),
+                Some("tests-pkg"),
+                "found through the link"
+            );
+        }
+        // The workspace root's manifest is no package's.
+        match read_workspace(
+            &root.join("Cargo.toml"),
+            "consumer",
+            &Toolchain::for_tests(),
+        ) {
+            Err(Error::JsonParse { message, .. }) => {
+                assert!(
+                    message.contains("the workspace lists no package whose manifest is"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected JsonParse, got {other:?}"),
         }
     }
 }
