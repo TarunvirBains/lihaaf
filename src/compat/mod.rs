@@ -101,6 +101,11 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     //      so the dependency graph + patch resolution match baseline cargo.
     // See docs/compatibility-plan.md §3.2.3 (workspace-member entry).
     let dual_root = resolve_dual_root(&args)?;
+    // Held until the envelope is written — declared before the cleanup
+    // guard so it is released after the guard's own cleanup on an early
+    // return — so two compat runs never stage, convert, or clean up in one
+    // checkout at the same time (see `acquire_run_locks`).
+    let _run_locks = acquire_run_locks(&dual_root)?;
     // `compat_root` points at `workspace_root` per the dual-root
     // routing table. Consumers that need member-anchored paths route
     // through `member_root` explicitly below. In the non-`--package`
@@ -151,16 +156,11 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // discovery anchor on `member_root`, which equals the workspace root
     // when no `--package` is given.
     let converted_fixtures_root = fixture_convert::converted_fixtures_root(&member_root);
-    let abs_compile_pass = crate::util::to_forward_slash(
-        &converted_fixtures_root
-            .join("compile_pass")
-            .to_string_lossy(),
-    );
-    let abs_compile_fail = crate::util::to_forward_slash(
-        &converted_fixtures_root
-            .join("compile_fail")
-            .to_string_lossy(),
-    );
+    overlay::require_utf8(&converted_fixtures_root)?;
+    let abs_compile_pass =
+        overlay::overlay_path_string(&converted_fixtures_root.join("compile_pass"));
+    let abs_compile_fail =
+        overlay::overlay_path_string(&converted_fixtures_root.join("compile_fail"));
     let overlay_plan = overlay::materialize_overlay_with_workspace_member_context(
         &upstream_manifest,
         |upstream_name| {
@@ -295,7 +295,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         commit: args.compat_commit.clone().unwrap_or_default(),
         commands: report::Commands {
             baseline: render_argv(&baseline_result.argv),
-            lihaaf: render_inner_command(&args, &overlay_plan.sibling_manifest, &compat_root),
+            lihaaf: render_inner_command(&args, &overlay_plan.sibling_manifest, &compat_root)?,
         },
         results: report::Results {
             baseline: report::BaselineCounts {
@@ -374,20 +374,29 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
 /// multiple-match, package+workspace shape, etc.); `Err(Error::Io)`
 /// or `Err(Error::TomlParse)` propagating from the resolver.
 fn resolve_dual_root(args: &cli::CompatArgs) -> Result<overlay::DualRoot, Error> {
-    let workspace_root = args.compat_root.clone();
+    // Every root is canonical: the overlay, the converted fixtures, the
+    // envelope's relative paths, and the run locks all derive from these,
+    // so another spelling of one checkout (a symbolic link, `..`) names
+    // the same directories and the same locks.
+    let workspace_root = canonical_dir(&args.compat_root, "--compat-root")?;
 
     // 1. `--compat-manifest` overrides everything else. Collapse both
     //    roots to the manifest's parent dir.
     if let Some(m) = &args.compat_manifest {
-        let member_root = m
+        let parent = m
             .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let member_root = canonical_dir(parent, "--compat-manifest's directory")?;
+        let manifest = match m.file_name() {
+            Some(name) => member_root.join(name),
+            None => m.clone(),
+        };
         return Ok(overlay::DualRoot {
             workspace_root: member_root.clone(),
-            workspace_root_manifest: m.clone(),
+            workspace_root_manifest: manifest.clone(),
             member_root,
-            member_manifest: m.clone(),
+            member_manifest: manifest,
             workspace_member_context: None,
         });
     }
@@ -416,10 +425,11 @@ fn resolve_dual_root(args: &cli::CompatArgs) -> Result<overlay::DualRoot, Error>
     //    and returns `(member_manifest, workspace_root_value)`.
     let (member_manifest, workspace_root_value) =
         overlay::resolve_workspace_member_manifest(&default_manifest, pkg)?;
-    let member_root = member_manifest
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let member_root = canonical_dir(
+        member_manifest.parent().unwrap_or_else(|| Path::new(".")),
+        "the workspace member's directory",
+    )?;
+    let member_manifest = member_root.join("Cargo.toml");
     Ok(overlay::DualRoot {
         workspace_root,
         workspace_root_manifest: default_manifest.clone(),
@@ -431,6 +441,56 @@ fn resolve_dual_root(args: &cli::CompatArgs) -> Result<overlay::DualRoot, Error>
         }),
     })
 }
+
+/// `dir`, canonicalized (what `--compat-root` and the manifest paths
+/// resolve to); `what` names it in the error.
+fn canonical_dir(dir: &Path, what: &str) -> Result<PathBuf, Error> {
+    std::fs::canonicalize(dir)
+        .map_err(|e| Error::io(e, format!("resolving {what}"), Some(dir.to_path_buf())))
+}
+
+/// The run locks of a compat run: `.lihaaf-compat.lock` in the workspace
+/// root's `target/` directory, then — when it is another directory — in
+/// the member root's. Both orders of acquisition are the same for every
+/// run, and the inner session's own lock (in its target directory) is
+/// always taken after them, so runs never wait on each other in a cycle.
+///
+/// The workspace root's lock covers the baseline sidecar every member of
+/// the workspace writes there; the member root's covers its staged overlay
+/// and converted fixtures, which `--compat-manifest` can also reach without
+/// naming the workspace. A run waiting for either says so.
+fn acquire_run_locks(
+    dual_root: &overlay::DualRoot,
+) -> Result<Vec<crate::lock::SessionLock>, Error> {
+    let mut roots = vec![&dual_root.workspace_root];
+    if dual_root.member_root != dual_root.workspace_root {
+        roots.push(&dual_root.member_root);
+    }
+    roots
+        .into_iter()
+        .map(|root| {
+            let target = root.join("target");
+            std::fs::create_dir_all(&target).map_err(|e| {
+                Error::io(
+                    e,
+                    "creating the compat target directory",
+                    Some(target.clone()),
+                )
+            })?;
+            let dir = crate::managed_fs::ManagedDir::open_root(&target).map_err(|e| {
+                Error::io(
+                    e,
+                    "opening the compat target directory",
+                    Some(target.clone()),
+                )
+            })?;
+            crate::lock::SessionLock::acquire_file(&dir, RUN_LOCK, "lihaaf compat run")
+        })
+        .collect()
+}
+
+/// The compat run lock's file name, in `<root>/target/`.
+const RUN_LOCK: &str = ".lihaaf-compat.lock";
 
 fn basename_fallback(compat_root: &Path) -> String {
     compat_root
@@ -554,30 +614,34 @@ fn build_inner_cli(args: &cli::CompatArgs, overlay_manifest: &Path) -> crate::cl
 /// (`docs/compatibility-plan.md §3.3`): different CI runners produce
 /// byte-identical envelopes from the same crate checkout.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `overlay_manifest` cannot be made relative to `compat_root`.
-/// This is a driver invariant: the overlay is always staged under
-/// `compat_root`; if it is not, the compat driver has a bug.
+/// [`Error::Io`] when `overlay_manifest` is not under `compat_root`. Both
+/// derive from the canonical roots [`resolve_dual_root`] returns, and the
+/// overlay is always staged under the member root, which lies inside the
+/// workspace root, so this does not happen; it is reported rather than
+/// assumed.
 fn render_inner_command(
     args: &cli::CompatArgs,
     overlay_manifest: &Path,
     compat_root: &Path,
-) -> String {
+) -> Result<String, Error> {
     // Strip the compat_root prefix and convert to forward-slash form so the
     // envelope field is the same on every runner regardless of its absolute
     // checkout path (e.g. `/home/runner/work/...` vs `/workspace/local/...`).
-    let rel_manifest = overlay_manifest
-        .strip_prefix(compat_root)
-        .unwrap_or_else(|_| {
-            panic!(
-                "render_inner_command: overlay_manifest `{}` is not under compat_root `{}`; \
-                 this is a compat-driver bug — the overlay must always be staged under \
-                 compat_root",
-                overlay_manifest.display(),
-                compat_root.display()
-            )
-        });
+    let rel_manifest = overlay_manifest.strip_prefix(compat_root).map_err(|_| {
+        Error::io(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the staged overlay is not under the compat root `{}`",
+                    compat_root.display()
+                ),
+            ),
+            "rendering the inner lihaaf command",
+            Some(overlay_manifest.to_path_buf()),
+        )
+    })?;
     let rel_manifest_str = crate::util::to_forward_slash(&rel_manifest.to_string_lossy());
 
     let mut parts: Vec<String> = vec![
@@ -619,7 +683,7 @@ fn render_inner_command(
         parts.push("--filter".into());
         parts.push(f.clone());
     }
-    parts.join(" ")
+    Ok(parts.join(" "))
 }
 
 /// Render an argv vector as a copy/paste-friendly shell-style string
@@ -882,6 +946,104 @@ mod tests {
     /// Every field on `CompatArgs` and the inner `Cli` is set to the
     /// posture an empty `cargo lihaaf --compat --compat-root /tmp --compat-report /tmp/r.json`
     /// invocation would produce.
+    /// A dual root for `workspace` and `member` (equal for a single
+    /// crate), as `resolve_dual_root` returns one.
+    fn dual_root(workspace: &Path, member: &Path) -> overlay::DualRoot {
+        overlay::DualRoot {
+            workspace_root: workspace.to_path_buf(),
+            workspace_root_manifest: workspace.join("Cargo.toml"),
+            member_root: member.to_path_buf(),
+            member_manifest: member.join("Cargo.toml"),
+            workspace_member_context: None,
+        }
+    }
+
+    /// Whether acquiring `root`'s run locks has to wait for `held` to be
+    /// released: it is attempted on another thread while `held` lives.
+    fn waits_for(held: Vec<crate::lock::SessionLock>, root: overlay::DualRoot) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let contender = std::thread::spawn(move || {
+            let locks = acquire_run_locks(&root).unwrap();
+            tx.send(()).unwrap();
+            drop(locks);
+        });
+        let waited = rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err();
+        drop(held);
+        contender.join().unwrap();
+        waited
+    }
+
+    /// Two compat runs on one checkout take turns: the overlay, converted
+    /// fixtures, and baseline sidecar have fixed locations, and a run used
+    /// to replace them while another compiled from them. Another spelling
+    /// of the root (through a symbolic link) resolves to the same lock.
+    #[cfg(unix)]
+    #[test]
+    fn compat_runs_on_one_checkout_take_turns_through_any_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crate");
+        std::fs::create_dir_all(&root).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let canonical = |path: &Path| canonical_dir(path, "a test root").unwrap();
+
+        let held = acquire_run_locks(&dual_root(&canonical(&root), &canonical(&root))).unwrap();
+        assert!(waits_for(
+            held,
+            dual_root(&canonical(&alias), &canonical(&alias))
+        ));
+        assert!(root.join("target/.lihaaf-compat.lock").is_file());
+    }
+
+    /// Runs for two members of one workspace share its baseline sidecar,
+    /// so they take turns on the workspace root's lock; runs on unrelated
+    /// checkouts do not wait for each other.
+    #[test]
+    fn compat_runs_sharing_a_workspace_root_take_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        for member in ["a", "b"] {
+            std::fs::create_dir_all(workspace.join(member)).unwrap();
+        }
+        let held = acquire_run_locks(&dual_root(&workspace, &workspace.join("a"))).unwrap();
+        assert!(waits_for(held, dual_root(&workspace, &workspace.join("b"))));
+
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let held = acquire_run_locks(&dual_root(&workspace, &workspace.join("a"))).unwrap();
+        assert!(!waits_for(held, dual_root(&other, &other)));
+    }
+
+    /// A `--compat-root` spelled through a symbolic link and `..` used to
+    /// stay lexical while the overlay path was canonical, so rendering the
+    /// envelope's inner command panicked. Every root is now canonical.
+    #[cfg(unix)]
+    #[test]
+    fn compat_roots_are_canonical_whatever_the_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("crate");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&root, tmp.path().join("alias")).unwrap();
+        let mut args = neutral_compat_args();
+        args.compat_root = tmp.path().join("alias/sub/..");
+        let dual = resolve_dual_root(&args).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        assert_eq!(dual.workspace_root, canonical);
+        assert_eq!(dual.member_root, canonical);
+        assert_eq!(dual.member_manifest, canonical.join("Cargo.toml"));
+
+        let overlay_manifest = overlay::staged_overlay_dir(&canonical).join("Cargo.toml");
+        let command = render_inner_command(&args, &overlay_manifest, &dual.workspace_root).unwrap();
+        assert!(
+            command.contains("--manifest-path target/lihaaf-overlay/Cargo.toml"),
+            "{command}"
+        );
+        // A path outside the root is reported, not a panic.
+        render_inner_command(&args, Path::new("/elsewhere/Cargo.toml"), &canonical).unwrap_err();
+    }
+
     fn neutral_compat_args() -> cli::CompatArgs {
         cli::CompatArgs {
             compat_root: PathBuf::from("/tmp/lihaaf-build-inner-cli-test-root"),
@@ -1080,8 +1242,8 @@ mod tests {
 
         let args = neutral_compat_args();
 
-        let cmd_a = render_inner_command(&args, &overlay_a, &compat_root_a);
-        let cmd_b = render_inner_command(&args, &overlay_b, &compat_root_b);
+        let cmd_a = render_inner_command(&args, &overlay_a, &compat_root_a).unwrap();
+        let cmd_b = render_inner_command(&args, &overlay_b, &compat_root_b).unwrap();
 
         // The two strings must be identical (byte-for-byte) — no runner-specific
         // prefix leaks into the envelope.

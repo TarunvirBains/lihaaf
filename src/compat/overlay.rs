@@ -688,6 +688,16 @@ where
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Every path the overlay manifest holds is relative to these
+    // directories or a TOML string itself (see `overlay_path_string`).
+    require_utf8(&upstream_dir)?;
+    if let Some(ctx) = workspace_member_ctx {
+        require_utf8(
+            ctx.workspace_root_manifest
+                .parent()
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
+    }
 
     // Staged overlay dir, shared by `apply_self_patch_policy` (which
     // needs the absolutized path string for its INJECT / REMAP
@@ -2142,9 +2152,9 @@ fn apply_workspace_member_inheritance(
     let absolutize_against_ws_root = |s: &str| -> String {
         let p = Path::new(s);
         if p.is_absolute() {
-            crate::util::to_forward_slash(&p.to_string_lossy())
+            overlay_path_string(p)
         } else {
-            crate::util::to_forward_slash(&workspace_root_dir.join(p).to_string_lossy())
+            overlay_path_string(&workspace_root_dir.join(p))
         }
     };
 
@@ -2470,25 +2480,23 @@ fn absolutize_path_bearing_keys(
     // cargo accepts forward-slash on every platform).
     let to_abs_string = |relative: &str| -> String {
         let joined = upstream_dir.join(relative);
-        // `to_string_lossy` is fine here — the upstream path is whatever
-        // shape the OS produced for the manifest path the user passed
-        // in. We then convert backslashes to forward-slashes for cargo's
-        // forward-slash-preferring resolver.
-        crate::util::to_forward_slash(&joined.to_string_lossy())
+        // `upstream_dir` was checked to be UTF-8 on entry and `relative`
+        // is a TOML string, so the path converts exactly (see
+        // `manifest_path`).
+        overlay_path_string(&joined)
     };
 
     // Helper: rewrite `table[key]` in place if it is a relative string.
-    let absolutize_string_at = |table: &mut toml::map::Map<String, toml::Value>,
-                                key: &str,
-                                upstream_dir: &Path| {
-        if let Some(toml::Value::String(s)) = table.get(key) {
-            let p = Path::new(s);
-            if !p.is_absolute() {
-                let abs = crate::util::to_forward_slash(&upstream_dir.join(p).to_string_lossy());
-                table.insert(key.to_string(), toml::Value::String(abs));
+    let absolutize_string_at =
+        |table: &mut toml::map::Map<String, toml::Value>, key: &str, upstream_dir: &Path| {
+            if let Some(toml::Value::String(s)) = table.get(key) {
+                let p = Path::new(s);
+                if !p.is_absolute() {
+                    let abs = overlay_path_string(&upstream_dir.join(p));
+                    table.insert(key.to_string(), toml::Value::String(abs));
+                }
             }
-        }
-    };
+        };
 
     // Helper: iterate a `[[target]]` array (e.g. `[[bin]]`, `[[test]]`)
     // and absolutize each entry's `path` key. Cargo allows both
@@ -2676,7 +2684,7 @@ fn absolutize_path_bearing_keys(
                         if !p.is_absolute() {
                             let joined = upstream_dir.join(p);
                             let canonical = lexical_normalize_pathbuf(&joined);
-                            let abs = crate::util::to_forward_slash(&canonical.to_string_lossy());
+                            let abs = overlay_path_string(&canonical);
                             *entry = toml::Value::String(abs);
                         }
                     }
@@ -2693,7 +2701,7 @@ fn absolutize_path_bearing_keys(
                     if !p.is_absolute() {
                         let joined = upstream_dir.join(p);
                         let canonical = lexical_normalize_pathbuf(&joined);
-                        let abs = crate::util::to_forward_slash(&canonical.to_string_lossy());
+                        let abs = overlay_path_string(&canonical);
                         *entry = toml::Value::String(abs);
                     }
                 }
@@ -2793,8 +2801,7 @@ fn absolutize_patch_paths(
                             .get("path")
                             .and_then(|v| v.as_str())
                             .expect("needs_rewrite implies path exists");
-                        let abs =
-                            crate::util::to_forward_slash(&upstream_dir.join(s).to_string_lossy());
+                        let abs = overlay_path_string(&upstream_dir.join(s));
                         krate_table.insert("path".to_string(), toml::Value::String(abs));
                     }
                 }
@@ -2855,7 +2862,7 @@ fn absolutize_replace_paths(
                     .get("path")
                     .and_then(|v| v.as_str())
                     .expect("needs_rewrite implies path exists");
-                let abs = crate::util::to_forward_slash(&upstream_dir.join(s).to_string_lossy());
+                let abs = overlay_path_string(&upstream_dir.join(s));
                 entry_table.insert("path".to_string(), toml::Value::String(abs));
             }
         }
@@ -2912,11 +2919,10 @@ fn lexical_path_normalize_path(p: &Path) -> Vec<std::path::Component<'_>> {
 /// with symlinks). An all-`CurDir` input (e.g. `.`,
 /// `./.`) normalizes to `.` so downstream callers see a non-empty path.
 ///
-/// **Forward-slash representation:** callers that need a forward-slash
-/// string representation (for cross-platform overlay TOML emission) must
-/// apply [`crate::util::to_forward_slash`] AFTER calling this function —
-/// the normalizer operates on `PathBuf` (native OS separators); the
-/// forward-slash conversion is a separate, downstream concern.
+/// **String representation:** callers that write the result into the
+/// overlay TOML convert it with [`overlay_path_string`] AFTER calling this
+/// function — the normalizer operates on `PathBuf` (native OS
+/// separators); the string conversion is a separate, downstream concern.
 fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in lexical_path_normalize_path(p) {
@@ -3072,8 +3078,8 @@ fn apply_self_patch_policy(
 
     // Step 2: compute the absolutized staged-overlay path string,
     // matching the absolutization shape used by every other
-    // path-bearing key (forward-slash form via `to_forward_slash`).
-    let staged_overlay_abs = crate::util::to_forward_slash(&staged_overlay_dir.to_string_lossy());
+    // path-bearing key (see `overlay_path_string`).
+    let staged_overlay_abs = overlay_path_string(staged_overlay_dir);
 
     // Step 3-4: ensure `top["patch"]` exists as a table. The
     // `crates-io` sub-table is established AFTER the workspace-root
@@ -3173,11 +3179,9 @@ fn apply_self_patch_policy(
                             if let Some(s) = carried.get("path").and_then(|v| v.as_str()) {
                                 let p = Path::new(s);
                                 let abs = if p.is_absolute() {
-                                    crate::util::to_forward_slash(&p.to_string_lossy())
+                                    overlay_path_string(p)
                                 } else {
-                                    crate::util::to_forward_slash(
-                                        &workspace_root_dir.join(p).to_string_lossy(),
-                                    )
+                                    overlay_path_string(&workspace_root_dir.join(p))
                                 };
                                 carried.insert("path".to_string(), toml::Value::String(abs));
                             }
@@ -3334,6 +3338,44 @@ fn apply_self_patch_policy(
             ),
         }),
     }
+}
+
+/// A path written into the overlay manifest, exactly as the operating
+/// system spells it. Every such path is a TOML string from an upstream
+/// manifest, possibly joined to a directory [`require_utf8`] accepted, so
+/// the conversion below loses nothing. On Windows, separators become `/`,
+/// which Cargo reads the same way; elsewhere a backslash is an ordinary
+/// file-name character and stays as it is (rewriting it would name another
+/// path).
+pub(crate) fn overlay_path_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        crate::util::to_forward_slash(&text)
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Require `dir`, a directory whose path the overlay manifest will hold,
+/// to be valid UTF-8: Cargo reads manifest paths as UTF-8 strings, and a
+/// lossily converted one would name a different directory.
+///
+/// # Errors
+///
+/// [`Error::Io`] naming `dir` when it is not UTF-8.
+pub(crate) fn require_utf8(dir: &Path) -> Result<(), Error> {
+    if dir.to_str().is_some() {
+        return Ok(());
+    }
+    Err(Error::io(
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the path is not valid UTF-8; Cargo manifests hold paths as UTF-8 strings, so the \
+             staged overlay cannot name it. Move the checkout to a path that is valid UTF-8",
+        ),
+        "staging the compat overlay",
+        Some(dir.to_path_buf()),
+    ))
 }
 
 /// The staged overlay directory for the package whose manifest lives in
@@ -4295,6 +4337,29 @@ fn type_name_of(v: &toml::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path written into the overlay manifest keeps every byte: on Unix
+    /// a backslash is a file-name character, and rewriting it to `/` named
+    /// another path.
+    #[cfg(unix)]
+    #[test]
+    fn overlay_paths_keep_backslashes_on_unix() {
+        let path = Path::new("/work/odd\\name/crate");
+        assert_eq!(overlay_path_string(path), "/work/odd\\name/crate");
+    }
+
+    /// A directory whose path is not UTF-8 cannot be written into the
+    /// overlay manifest; it is reported instead of converted lossily.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/work/bad\xff"));
+        let error = require_utf8(dir).unwrap_err().to_string();
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        require_utf8(Path::new("/work/fine")).unwrap();
+    }
 
     #[test]
     fn canonicalize_inserts_dylib_rlib_when_absent() {

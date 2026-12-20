@@ -434,6 +434,18 @@ existing setup.
   links (through directory handles on Unix), refuses a link at any of those
   names, and removes trees entry by entry without leaving them. The session
   temp dir is created and removed the same way.
+- **Compat runs on one checkout take turns, and their roots are canonical.**
+  The staged overlay, the converted fixtures, and the baseline sidecar have
+  fixed locations, and a second `--compat` run replaced them while the first
+  compiled from them (also two members of one workspace, which share the
+  sidecar). A compat run now holds `target/.lihaaf-compat.lock` in the
+  workspace root's `target/` (and the member's, for `--package`) from before
+  staging until the envelope is written. `--compat-root` and the manifest
+  paths are resolved to canonical paths first: a root spelled through a
+  symbolic link or `..` used to make the envelope's inner-command rendering
+  panic. Paths written into the overlay manifest keep backslashes on Unix
+  (they were rewritten to `/`, naming another path), and a checkout at a path
+  that is not UTF-8 is reported instead of written lossily.
 - **Two suites can no longer share one fixture directory, and fixtures are
   rechecked before they run.** The cross-suite check compared configured
   spellings only, so a symbolic link let two suites use one directory (and

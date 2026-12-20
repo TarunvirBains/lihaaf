@@ -103,8 +103,19 @@ impl SessionLock {
     ///    follow-up "acquired session lock after N ms" line so log
     ///    scrapers have a duration to grep on.
     pub(crate) fn acquire(lihaaf_dir: &ManagedDir) -> Result<SessionLock, Error> {
-        let lock_path = lihaaf_dir.path().join(LOCK_FILE_NAME);
-        let file = open_lock_file(lihaaf_dir, &lock_path)?;
+        Self::acquire_file(lihaaf_dir, LOCK_FILE_NAME, "lihaaf session")
+    }
+
+    /// [`Self::acquire`] for the lock file `name` in `dir`; `holder` names
+    /// what the waiting line says it waits for ("another `<holder>`").
+    /// Compat mode serializes whole compat runs this way.
+    pub(crate) fn acquire_file(
+        dir: &ManagedDir,
+        name: &str,
+        holder: &str,
+    ) -> Result<SessionLock, Error> {
+        let lock_path = dir.path().join(name);
+        let file = open_lock_file(dir, name, &lock_path)?;
 
         // Step 3: non-blocking try-lock first. Single-session adopters
         // hit this fast path and never emit a diagnostic.
@@ -114,7 +125,7 @@ impl SessionLock {
                 // Step 4: emit the "waiting" line BEFORE the blocking
                 // call. The user gets feedback before any visible wait.
                 eprintln!(
-                    "lihaaf: waiting for another lihaaf session to release {} ...",
+                    "lihaaf: waiting for another {holder} to release {} ...",
                     lock_path.display(),
                 );
             }
@@ -147,9 +158,13 @@ impl SessionLock {
 /// Open the lockfile in `lihaaf_dir` without following a link at its
 /// name (see [`ManagedDir::open_lock_file`]).
 #[cfg(unix)]
-fn open_lock_file(lihaaf_dir: &ManagedDir, lock_path: &Path) -> Result<std::fs::File, Error> {
+fn open_lock_file(
+    lihaaf_dir: &ManagedDir,
+    name: &str,
+    lock_path: &Path,
+) -> Result<std::fs::File, Error> {
     lihaaf_dir
-        .open_lock_file(std::ffi::OsStr::new(LOCK_FILE_NAME))
+        .open_lock_file(std::ffi::OsStr::new(name))
         .map_err(|e| {
             Error::io(
                 e,
@@ -162,9 +177,13 @@ fn open_lock_file(lihaaf_dir: &ManagedDir, lock_path: &Path) -> Result<std::fs::
 /// Open the lockfile with the Windows share mode. A link at the name is
 /// refused first; the check and the open are separate steps on Windows.
 #[cfg(windows)]
-fn open_lock_file(lihaaf_dir: &ManagedDir, lock_path: &Path) -> Result<std::fs::File, Error> {
+fn open_lock_file(
+    lihaaf_dir: &ManagedDir,
+    name: &str,
+    lock_path: &Path,
+) -> Result<std::fs::File, Error> {
     let kind = lihaaf_dir
-        .entry_kind(std::ffi::OsStr::new(LOCK_FILE_NAME))
+        .entry_kind(std::ffi::OsStr::new(name))
         .map_err(|e| {
             Error::io(
                 e,

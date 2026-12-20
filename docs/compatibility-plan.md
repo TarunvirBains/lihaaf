@@ -315,6 +315,8 @@ If the fork has no `rust-toolchain.toml`, the compat driver records the resolved
 
 **Precondition: no concurrent cargo activity during a compat run.** The §4.5 invariants are checked per fixture dispatch. A concurrent `cargo build` in the same worktree (IDE save, another shell, file watcher) can replace the dylib mid-session and trip the SHA-256 or mtime invariant, hard-failing the run with exit 67. Compat-mode pilots run in CI by default (§4.4), where this is not a concern. For local pilot runs, close other cargo activity in the worktree before invoking `cargo lihaaf --compat`.
 
+**Concurrent compat runs take turns.** The staged overlay, the converted fixtures, and the baseline sidecar have fixed locations, so two compat runs on one checkout would replace each other's inputs mid-run. A compat run therefore holds an advisory lock, `target/.lihaaf-compat.lock`, in the workspace root's `target/` and, for a `--package` member, in the member's, from before the overlay is staged until the envelope is written; a second run prints a waiting line and starts when the first finishes. The roots are resolved to their canonical paths first, so another spelling of the same checkout (a symbolic link, `..`) waits on the same locks.
+
 ## 4) Pilot crate plan (fork-driven)
 
 Fork workflow:
