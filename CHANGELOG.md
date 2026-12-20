@@ -331,9 +331,9 @@ existing setup.
   `use widget_core::...`; the configuration still names the package
   (`dylib_crate = "widget-tools"`). Until a fixture is changed, rustc
   reports `widget_tools` unresolved (E0432, E0433, or E0463), and lihaaf
-  prints `lihaaf: warning: <fixture>: rustc cannot find `widget_tools`:
-  fixtures receive the dylib crate under its library name ...` — also under
-  `--bless`, which would record that error as the snapshot. Change the
+  prints a `lihaaf: warning:` line naming the fixture, the package name
+  rustc could not find, and the library name to import instead — also
+  under `--bless`, which would record that error as the snapshot. Change the
   imports first, then re-bless the compile_fail fixtures whose snapshots
   changed. Packages whose library name is the package name are unaffected.
 - **`dylib_crate` must name a member of the workspace.** A `dylib_crate`
