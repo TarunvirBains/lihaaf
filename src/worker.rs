@@ -83,9 +83,11 @@ pub struct WorkerContext {
     /// compile for it, and its sysroot library directory holds the
     /// `libstd` the prefer-dynamic dylib loads.
     pub host_triple: String,
-    /// `features` from the metadata. Each becomes a `--cfg
-    /// feature="<f>"` flag.
-    pub features: Vec<String>,
+    /// The `--cfg` value for each of the suite's features of the dylib
+    /// package, `feature="<name>"` (see [`crate::config::Feature`]). A
+    /// feature of one of its dependencies configures that dependency and
+    /// gives fixtures no `cfg`.
+    pub feature_cfgs: Vec<String>,
     /// `allow_lints` from the suite. Each becomes a `-A <lint>` flag on
     /// the per-fixture rustc invocation.
     pub allow_lints: Vec<String>,
@@ -125,8 +127,9 @@ pub struct WorkerContext {
 }
 
 impl WorkerContext {
-    /// Build a context from the validated suite + the dylib's library
-    /// name + resolved suite dependencies + session-startup state.
+    /// Build a context from the validated suite + the dylib's package and
+    /// library names + resolved suite dependencies + session-startup
+    /// state.
     ///
     /// The dylib crate is owned by the top-level [`Config`] (one per
     /// session), not the suite — see `config::Config` rustdoc for why
@@ -153,6 +156,7 @@ impl WorkerContext {
         crate_root: PathBuf,
         managed_dylib: PathBuf,
         dependencies: FixtureDependencies,
+        dylib_crate: &str,
         dylib_extern_name: &str,
         suite: &Suite,
         bless: bool,
@@ -202,7 +206,11 @@ impl WorkerContext {
             graph_crates,
             dylib_extern_name: dylib_extern_name.to_string(),
             host_triple: toolchain.host.clone(),
-            features: suite.features.clone(),
+            feature_cfgs: suite
+                .features
+                .iter()
+                .filter_map(|feature| feature.fixture_cfg(dylib_crate))
+                .collect(),
             allow_lints: suite.allow_lints.clone(),
             edition: suite.edition.clone(),
             timeout_secs: suite.fixture_timeout_secs,
@@ -1547,9 +1555,11 @@ fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
     cmd.env("CARGO_MANIFEST_DIR", &ctx.crate_root);
 }
 
-fn apply_feature_cfgs(cmd: &mut Command, features: &[String]) {
-    for feat in features {
-        cmd.arg("--cfg").arg(format!("feature=\"{feat}\""));
+/// Append one `--cfg` flag per entry of `feature_cfgs` (each already
+/// `feature="<name>"`, see [`WorkerContext::feature_cfgs`]).
+fn apply_feature_cfgs(cmd: &mut Command, feature_cfgs: &[String]) {
+    for cfg in feature_cfgs {
+        cmd.arg("--cfg").arg(cfg);
     }
 }
 
@@ -1632,7 +1642,7 @@ fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Com
     // production — removing the loop, dropping the `--cfg` arg shape,
     // or stripping the quoted-feature-name format trips the
     // `apply_feature_cfgs_*` unit tests without needing to spawn rustc.
-    apply_feature_cfgs(&mut cmd, &ctx.features);
+    apply_feature_cfgs(&mut cmd, &ctx.feature_cfgs);
     // lint suppressions as `-A <lint>` pairs. Placement: after feature
     // cfgs and before the source file, matching the "all flags then
     // source file last" ordering. Trips the `apply_allow_lints_*` unit
@@ -2456,7 +2466,7 @@ plain text line
             graph_crates: BTreeSet::from(["consumer".to_string()]),
             dylib_extern_name: "consumer".into(),
             host_triple: "x86_64-unknown-linux-gnu".into(),
-            features: vec![],
+            feature_cfgs: vec![],
             allow_lints: vec![],
             edition: "2021".into(),
             timeout_secs: 90,
@@ -2815,7 +2825,13 @@ plain text line
     #[test]
     fn apply_feature_cfgs_emits_quoted_feature_cfgs() {
         let mut cmd = Command::new("rustc");
-        apply_feature_cfgs(&mut cmd, &["suite_demo".to_string(), "spatial".to_string()]);
+        apply_feature_cfgs(
+            &mut cmd,
+            &[
+                "feature=\"suite_demo\"".to_string(),
+                "feature=\"spatial\"".to_string(),
+            ],
+        );
         let args: Vec<_> = cmd
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2901,6 +2917,7 @@ plain text line
             PathBuf::from("/p"),
             PathBuf::from("/p/target/lihaaf/lib.so"),
             dependencies,
+            "consumer",
             dylib_extern_name,
             suite,
             false,
@@ -2957,6 +2974,24 @@ plain text line
             keep_foreign_span_bodies: keep,
             inherited: Default::default(),
         }
+    }
+
+    /// Fixtures receive a cfg for each of the dylib package's own
+    /// features, qualified or not, and none for a dependency's feature:
+    /// that one configures the dependency, and no build of the dylib sets
+    /// a `feature="serde/derive"` cfg.
+    #[test]
+    fn fixture_cfgs_name_the_dylib_packages_own_features() {
+        let mut suite = plumbing_suite(false);
+        suite.features = ["testing", "consumer/spatial", "serde/derive", "serde?/std"]
+            .iter()
+            .map(|entry| entry.parse().unwrap())
+            .collect();
+        let ctx = worker_ctx_for_suite(&suite);
+        assert_eq!(
+            ctx.feature_cfgs,
+            ["feature=\"testing\"", "feature=\"spatial\""]
+        );
     }
 
     #[test]

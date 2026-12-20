@@ -878,6 +878,105 @@ features = [{features}]
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
 }
 
+/// Each `features` entry is one Cargo feature, read the same way by the
+/// dylib build and by the fixtures, in both build paths: a feature of the
+/// dylib package (bare or qualified with its name) reaches the dylib and
+/// every fixture's `cfg`, and a dependency's feature (`extra/std`) reaches
+/// the dependency — the staged build used to qualify it a second time
+/// (`consumer/extra/std`), which Cargo rejects. The fixture's
+/// `compile_error!` branches prove which features it compiled with. An
+/// entry that lists several features is refused before anything builds.
+#[test]
+fn suite_features_reach_the_dylib_and_its_fixtures_in_both_build_paths() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |features: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+a = []
+b = []
+
+[dependencies]
+extra = {{ path = "extra", optional = true }}
+
+[dev-dependencies]
+fixture-helper = {{ path = "helper" }}
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+fixture_dirs = ["ordinary"]
+features = [{features}]
+
+[[package.metadata.lihaaf.suite]]
+name = "staged"
+build_targets = ["tests"]
+dev_deps = ["fixture-helper"]
+fixture_dirs = ["staged"]
+features = [{features}]
+"#
+        )
+    };
+    write(
+        root,
+        "Cargo.toml",
+        &manifest(r#""a", "consumer/b", "extra/std""#),
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "#[cfg(feature = \"a\")]\npub const A: u8 = 1;\n\
+         #[cfg(feature = \"b\")]\npub const B: u8 = 2;\n\
+         #[cfg(feature = \"extra\")]\npub use extra::STD;\n",
+    );
+    write(
+        root,
+        "extra/Cargo.toml",
+        "[package]\nname = 'extra'\nversion = '0.0.0'\nedition = '2021'\n\n[features]\nstd = []\n",
+    );
+    write(
+        root,
+        "extra/src/lib.rs",
+        "#[cfg(feature = \"std\")]\npub const STD: bool = true;\n",
+    );
+    write_marker_package(root, "helper", "fixture-helper");
+    let fixture = "#[cfg(not(feature = \"a\"))]\n\
+                   compile_error!(\"the fixture was compiled without feature `a`\");\n\
+                   #[cfg(not(feature = \"b\"))]\n\
+                   compile_error!(\"the fixture was compiled without feature `b`\");\n\
+                   fn main() { let _ = (consumer::A, consumer::B, consumer::STD); }\n";
+    write(root, "ordinary/features.rs", fixture);
+    write(root, "staged/features.rs", fixture);
+
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+
+    // Cargo would enable both, while fixtures would see one `cfg` naming
+    // neither.
+    write(root, "Cargo.toml", &manifest(r#""a,b""#));
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("default.features entry \"a,b\" lists several features")
+            && stderr
+                .contains("Fix: list each feature as its own entry: features = [\"a\", \"b\"]."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("built consumer dylib"), "{stderr}");
+}
+
 /// A consumer whose dylib exports `PROBE` only when built with
 /// `--cfg lihaaf_probe`, and whose proc macro reports whether it saw the
 /// cfg: two suites, so a once-per-session message is visible as such.

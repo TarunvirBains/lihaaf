@@ -1408,11 +1408,12 @@ impl DependencyArtifacts {
         // The suite's features reach only the dylib package; another
         // declarer (the staged collector) gets none but `default`.
         let features_reach = |declaration: &&&LinkedDeclaration<'_>| {
-            let features: &[String] = if declaration.declarer.name == request.dylib_crate {
-                &suite.features
-            } else {
-                &[]
-            };
+            let features: &[crate::config::Feature] =
+                if declaration.declarer.name == request.dylib_crate {
+                    &suite.features
+                } else {
+                    &[]
+                };
             declaration
                 .declarer
                 .features_reach(features, declaration.dep.key())
@@ -1447,7 +1448,13 @@ impl DependencyArtifacts {
                     package = package.name,
                     table = declaration.table(),
                     suite_name = suite.name,
-                    suite_features = quoted_list(&suite.features),
+                    suite_features = quoted_list(
+                        &suite
+                            .features
+                            .iter()
+                            .map(|feature| feature.as_str().to_string())
+                            .collect::<Vec<_>>()
+                    ),
                 ),
                 match dep.target.as_deref() {
                     None => format!(
@@ -2512,8 +2519,8 @@ pub fn fixture_dependency_dir_name(suite_name: &str) -> String {
 pub struct BuildParams<'a> {
     /// `dylib_crate` from the metadata.
     pub crate_name: &'a str,
-    /// `features` from the metadata.
-    pub features: &'a [String],
+    /// The suite's `features`, one `--features` value each.
+    pub features: &'a [crate::config::Feature],
     /// Path to the consumer's `Cargo.toml`.
     pub manifest_path: &'a Path,
     /// Where to put the lihaaf-private target directory. Caller chooses;
@@ -2632,8 +2639,8 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         .arg(params.target_dir);
     let (build_dir_env, target_arg) = apply_layout(&mut cmd, &layout);
 
-    for f in params.features {
-        cmd.arg("--features").arg(f);
+    for feature in params.features {
+        cmd.arg("--features").arg(feature.as_str());
     }
 
     // `-C prefer-dynamic` makes the dylib share the dynamically linked
@@ -2656,7 +2663,15 @@ pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
         if params.features.is_empty() {
             String::new()
         } else {
-            format!(" --features {}", params.features.join(","))
+            format!(
+                " --features {}",
+                params
+                    .features
+                    .iter()
+                    .map(crate::config::Feature::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
         }
     );
 
@@ -4926,7 +4941,7 @@ mod tests {
 
         // `with-extra` enables it: the platform is the cause.
         let mut enabled = suite(&["consumer"], &["extra"]);
-        enabled.features = vec!["with-extra".into()];
+        enabled.features = vec!["with-extra".parse().unwrap()];
         let message = resolve(&deps, &enabled, extra.clone());
         assert!(
             message.contains("declared in [target.'cfg(windows)'.dependencies] of `consumer`")

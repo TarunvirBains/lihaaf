@@ -120,7 +120,10 @@ Key points:
   grouped-layout section below.
 - `features` controls which Cargo features are enabled for both the dylib build
   and every per-fixture `rustc` invocation. Use it when test helpers are gated
-  behind a feature (e.g. `features = ["testing"]`).
+  behind a feature (e.g. `features = ["testing"]`). List one feature per entry
+  (`["testing", "spatial"]`, not `["testing,spatial"]`); a dependency's
+  feature (`"serde/derive"`) configures the dependency and gives fixtures no
+  `cfg`.
 - `edition` should match the edition of your fixtures. Defaults to `"2021"`;
   valid values are `"2015"`, `"2018"`, `"2021"`, `"2024"`.
 

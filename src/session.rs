@@ -921,7 +921,11 @@ fn build_suite<'a>(
         dylib_sha256: freshness_snapshot.original_sha256.clone(),
         dylib_mtime_unix_secs: freshness_snapshot.original_mtime_unix_secs,
         use_symlink: cli.use_symlink,
-        features: suite.features.clone(),
+        features: suite
+            .features
+            .iter()
+            .map(|feature| feature.as_str().to_string())
+            .collect(),
         extern_crates: suite.extern_crates.clone(),
         edition: suite.edition.clone(),
         metadata_snapshot,
@@ -996,6 +1000,7 @@ fn dispatch_suite(
         crate_root.to_path_buf(),
         built.managed_path,
         built.fixture_dependencies,
+        &context.config.dylib_crate,
         &built.dylib_lib_name,
         suite,
         cli.effective_bless(),

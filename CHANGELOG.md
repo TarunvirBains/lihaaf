@@ -319,9 +319,32 @@ existing setup.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.
+- **Each `features` entry names one Cargo feature.** `features = ["a,b"]`
+  (or `"a b"`) enabled both features for the dylib — Cargo splits
+  `--features` at commas and whitespace — while fixtures received one
+  `--cfg feature="a,b"` that matched neither, so fixture code behind
+  `#[cfg(feature = "a")]` silently did not compile. Such an entry is now
+  `CONFIG_INVALID` naming the suite and the entries to write instead:
+  change `features = ["a,b"]` to `features = ["a", "b"]`. So is an empty
+  entry, a `dep:` name, or anything that is not a feature name optionally
+  preceded by `<dependency>/` or `<dependency>?/`. A dependency's feature
+  (`serde/derive`) still configures that dependency, but fixtures no
+  longer receive `--cfg feature="serde/derive"`, which no Cargo build
+  sets; list the dylib's own feature as well to compile fixture code
+  behind it. `<dylib_crate>/<feature>` now gives fixtures
+  `--cfg feature="<feature>"`, the cfg Cargo gives the dylib. For Rust
+  callers, `Suite::features` is now a `Vec<lihaaf::config::Feature>`, a
+  string type validated on every construction path (`as_str()`, `FromStr`,
+  and deserialization from a string).
 
 ### Fixed
 
+- **A staged suite accepts a dependency's feature.** A
+  `build_targets = ["tests"]` suite qualified every `features` entry with
+  the dylib package's name, so `serde/derive` became
+  `consumer/serde/derive` and `consumer/b` became `consumer/consumer/b`,
+  which Cargo rejects (`DYLIB_BUILD_FAILED`). The dylib's own features are
+  now qualified once, and a dependency's feature passes as written.
 - **A panic while handling one fixture no longer loses verdicts.** lihaaf
   reports a panic in its own handling of a fixture as that fixture's
   `WORKER_CRASHED` verdict (`lihaaf worker panicked: <message>`) and keeps

@@ -170,11 +170,14 @@ pub struct Suite {
     pub fixture_dirs: Vec<PathBuf>,
 
     /// Cargo features enabled for both this suite's dylib build and its
-    /// per-fixture rustc invocations. Empty by default. A named suite
-    /// that omits `features` does NOT inherit the default suite's
-    /// features — the explicit-replacement rule keeps a "spatial only"
-    /// suite from accidentally pulling in a sibling testing feature.
-    pub features: Vec<String>,
+    /// per-fixture rustc invocations: each entry is one `--features`
+    /// value for Cargo and, for a feature of the dylib package, one
+    /// `--cfg feature="<name>"` for every fixture (see [`Feature`]).
+    /// Empty by default. A named suite that omits `features` does NOT
+    /// inherit the default suite's features — the explicit-replacement
+    /// rule keeps a "spatial only" suite from accidentally pulling in a
+    /// sibling testing feature.
+    pub features: Vec<Feature>,
 
     /// Edition for the per-fixture rustc invocation. Inherits from the
     /// default suite if omitted on a named suite.
@@ -434,6 +437,237 @@ impl TryFrom<Vec<String>> for BuildTargets {
 impl From<BuildTargets> for Vec<String> {
     fn from(targets: BuildTargets) -> Vec<String> {
         targets.0
+    }
+}
+
+/// One entry of a suite's [`features`](Suite::features): exactly one Cargo
+/// feature, in one of the forms `cargo build --features` accepts.
+///
+/// - `name` — a feature of the dylib package. Its fixtures see it as
+///   `#[cfg(feature = "name")]`, exactly as the dylib does.
+/// - `<dylib_crate>/name` — the same feature, qualified with the dylib
+///   package's name.
+/// - `dependency/name` — a feature of one of the dylib package's
+///   dependencies, which also enables that dependency when it is optional
+///   (`serde/derive`). It configures the dependency, not the dylib
+///   package, so it gives fixtures no `cfg`: to compile fixture code
+///   behind one of the dylib's own features, list that feature too.
+/// - `dependency?/name` — the weak form, which Cargo applies only when
+///   something else enables the dependency.
+///
+/// Every construction path validates the entry, deserialization included
+/// (the type deserializes from a string through [`TryFrom<String>`]), so a
+/// `Feature` is always a single token Cargo reads as one feature and
+/// fixtures read as one `cfg`. An entry like `"a,b"` or `"a b"` is
+/// rejected: Cargo splits `--features` at commas and whitespace and would
+/// enable two features, while fixtures would see one `cfg` that matches
+/// neither.
+///
+/// ```
+/// use lihaaf::config::Feature;
+///
+/// let feature: Feature = "testing".parse().unwrap();
+/// assert_eq!(feature.as_str(), "testing");
+/// assert!("serde/derive".parse::<Feature>().is_ok());
+/// // One entry per feature: a list in one string is refused.
+/// assert!("testing,spatial".parse::<Feature>().is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Feature(String);
+
+/// What a [`Feature`] configures, relative to the package Cargo builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureTarget<'a> {
+    /// A feature of the package itself.
+    Package(&'a str),
+    /// `key/feature` (or, `weak`, `key?/feature`): a feature of the
+    /// package's dependency declared under `key`.
+    Dependency {
+        /// The dependency's key in the package's manifest.
+        key: &'a str,
+        /// The dependency's feature.
+        feature: &'a str,
+        /// The `key?/feature` form, which does not enable the dependency.
+        weak: bool,
+    },
+}
+
+impl Feature {
+    /// The entry as written (and as lihaaf passes it to Cargo).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// What this entry configures when Cargo builds the package named
+    /// `package`: `package/name` is the package's own feature `name`.
+    pub(crate) fn target<'a>(&'a self, package: &str) -> FeatureTarget<'a> {
+        match self.0.split_once('/') {
+            None => FeatureTarget::Package(&self.0),
+            Some((qualifier, feature)) => match qualifier.strip_suffix('?') {
+                Some(key) => FeatureTarget::Dependency {
+                    key,
+                    feature,
+                    weak: true,
+                },
+                None if qualifier == package => FeatureTarget::Package(feature),
+                None => FeatureTarget::Dependency {
+                    key: qualifier,
+                    feature,
+                    weak: false,
+                },
+            },
+        }
+    }
+
+    /// The `--features` value for a build that selects several packages
+    /// (the staged suite workspace builds the dylib package and its
+    /// dev-dependency collector together): a feature of the dylib package
+    /// is qualified with `package`, so Cargo applies it to that package
+    /// only; a dependency feature is already qualified by its dependency.
+    pub(crate) fn qualified_for(&self, package: &str) -> String {
+        match self.target(package) {
+            FeatureTarget::Package(name) => format!("{package}/{name}"),
+            FeatureTarget::Dependency { .. } => self.0.clone(),
+        }
+    }
+
+    /// The `feature="<name>"` cfg a fixture of the dylib package `package`
+    /// receives for this entry, or `None` for a dependency's feature.
+    pub(crate) fn fixture_cfg(&self, package: &str) -> Option<String> {
+        match self.target(package) {
+            FeatureTarget::Package(name) => Some(format!("feature=\"{name}\"")),
+            FeatureTarget::Dependency { .. } => None,
+        }
+    }
+}
+
+impl std::str::FromStr for Feature {
+    type Err = String;
+
+    /// Parse one `features` entry.
+    ///
+    /// # Errors
+    ///
+    /// A message saying why `token` is not one Cargo feature and what to
+    /// write instead.
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        match feature_problem(token) {
+            None => Ok(Feature(token.to_string())),
+            Some(problem) => Err(format!(
+                "features entry \"{}\" {problem}",
+                token.escape_debug()
+            )),
+        }
+    }
+}
+
+impl TryFrom<String> for Feature {
+    type Error = String;
+
+    /// Validate `token` as one Cargo feature (see [`Feature`]).
+    ///
+    /// # Errors
+    ///
+    /// The message of [`Feature::from_str`](std::str::FromStr::from_str);
+    /// serde surfaces it as a deserialization error.
+    fn try_from(token: String) -> Result<Self, Self::Error> {
+        token.parse()
+    }
+}
+
+impl From<Feature> for String {
+    fn from(feature: Feature) -> String {
+        feature.0
+    }
+}
+
+impl std::fmt::Display for Feature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why `token` is not one Cargo feature, with the fix, or `None` when it
+/// is one.
+///
+/// A feature name follows Cargo's rule: a letter, digit, or `_`, then
+/// letters, digits, `_`, `-`, `+`, or `.` (Cargo checks the letters
+/// against Unicode's identifier tables and reports a name it rejects when
+/// it builds). A dependency key is ASCII letters, digits, `-`, and `_`.
+fn feature_problem(token: &str) -> Option<String> {
+    let separated: Vec<&str> = token
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if token.contains(|c: char| c == ',' || c.is_whitespace()) {
+        let fix = if separated.is_empty() {
+            "remove the entry".to_string()
+        } else {
+            format!(
+                "list each feature as its own entry: features = [{}]",
+                separated
+                    .iter()
+                    .map(|part| format!("\"{}\"", part.escape_debug()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Some(format!(
+            "lists several features in one entry.\n\
+             Why this matters: Cargo splits `--features` at commas and whitespace, so it would \
+             enable each of them for the dylib, while fixtures would receive one `--cfg \
+             feature=\"...\"` that matches none of them: fixture code behind \
+             `#[cfg(feature = \"...\")]` would silently not compile.\n\
+             Fix: {fix}."
+        ));
+    }
+    let fix = "Fix: write the name of one feature from the dylib package's `[features]` \
+               table (`testing`), or `<dependency>/<feature>` for a feature of one of its \
+               dependencies (`serde/derive`).";
+    if token.is_empty() {
+        return Some(format!("is empty.\n{fix}"));
+    }
+    if token.starts_with("dep:") {
+        return Some(format!(
+            "uses `dep:`, which only a `[features]` table may use to name an optional \
+             dependency; Cargo rejects it in `--features`.\n{fix}"
+        ));
+    }
+    let (feature, qualifier) = match token.split_once('/') {
+        None => (token, None),
+        Some((qualifier, feature)) => (feature, Some(qualifier)),
+    };
+    if let Some(qualifier) = qualifier {
+        let key = qualifier.strip_suffix('?').unwrap_or(qualifier);
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Some(format!(
+                "does not start with a dependency name before its `/`.\n{fix}"
+            ));
+        }
+        if feature.contains('/') {
+            return Some(format!("has more than one `/`.\n{fix}"));
+        }
+    }
+    let mut chars = feature.chars();
+    match chars.next() {
+        None => Some(format!("names no feature after its `/`.\n{fix}")),
+        Some(first) if !(first.is_alphanumeric() || first == '_') => Some(format!(
+            "starts its feature name with `{}`, which no Cargo feature name starts with.\n{fix}",
+            first.escape_debug()
+        )),
+        Some(_) => chars
+            .find(|&c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.')))
+            .map(|c| {
+                format!(
+                    "contains `{}`, which no Cargo feature name contains.\n{fix}",
+                    c.escape_debug()
+                )
+            }),
     }
 }
 
@@ -762,8 +996,7 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
     let allow_lints = raw.allow_lints.clone().unwrap_or_default();
     validate_allow_lints(DEFAULT_SUITE_NAME, &allow_lints)?;
 
-    let features = raw.features.clone().unwrap_or_default();
-    validate_features(DEFAULT_SUITE_NAME, &features)?;
+    let features = finalize_features(DEFAULT_SUITE_NAME, raw.features.clone().unwrap_or_default())?;
 
     let extra_substitutions = finalize_substitutions(
         DEFAULT_SUITE_NAME,
@@ -922,8 +1155,7 @@ fn finalize_named_suite(
     // shouldn't accidentally pull in the default suite's `testing`
     // feature. Adopters who want shared features must list them in
     // both places.
-    let features = raw.features.unwrap_or_default();
-    validate_features(&name, &features)?;
+    let features = finalize_features(&name, raw.features.unwrap_or_default())?;
 
     // Per-suite REPLACE semantics for the three custom normalizer keys
     // (extra_substitutions / strip_lines / strip_line_prefixes) —
@@ -1155,43 +1387,30 @@ fn validate_allow_lints(suite_label: &str, lints: &[String]) -> Result<(), Error
     Ok(())
 }
 
-/// Validate every entry in `features` against the structural rules:
-/// no empty strings and no NUL bytes.
+/// Parse every entry of a suite's `features` into a [`Feature`]: one
+/// Cargo feature per entry.
 ///
-/// Each entry is forwarded as a single argv token to cargo (`--features <f>`)
-/// and to rustc (`--cfg feature="<f>"`). Empty strings and NUL bytes cannot
-/// appear in a POSIX argv token; an interior NUL would cause spawn to reject
-/// the argv and the failure would surface as WORKER_CRASHED instead of an
-/// actionable CONFIG_INVALID.
+/// Each entry becomes one `--features` value for Cargo and, for a feature
+/// of the dylib package, one `--cfg feature="<name>"` for every fixture.
+/// Both readings must name the same features, so an entry Cargo would
+/// split into several (`"a,b"`, `"a b"`) is rejected along with anything
+/// that is not a feature name (`""`, `dep:x`, quotes).
 ///
-/// Other character restrictions (whitespace, shell-meta) are intentionally
-/// out of scope here — Cargo itself validates feature-name syntax and will
-/// surface those errors with precise diagnostics.
-fn validate_features(suite_label: &str, features: &[String]) -> Result<(), Error> {
-    for feature in features {
-        if feature.is_empty() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.features contains an empty string.\n\
-                     Why this matters: each entry must be a single argv token forwarded as \
-                     `--features` to cargo and `--cfg feature=\"...\"` to rustc; an empty \
-                     string is not a valid feature name."
-                ),
-            }));
-        }
-        if feature.contains('\0') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.features entry contains a NUL byte.\n\
-                     Why this matters: each entry must be a single argv token forwarded as \
-                     `--features` to cargo and `--cfg feature=\"...\"` to rustc; an interior \
-                     NUL byte cannot appear in a POSIX argv token and spawn would reject it, \
-                     surfacing as WORKER_CRASHED instead of an actionable CONFIG_INVALID."
-                ),
-            }));
-        }
-    }
-    Ok(())
+/// # Errors
+///
+/// `CONFIG_INVALID` naming the suite and the first offending entry, with
+/// the corrected list when the entry listed several features.
+fn finalize_features(suite_label: &str, features: Vec<String>) -> Result<Vec<Feature>, Error> {
+    features
+        .into_iter()
+        .map(|feature| {
+            feature.parse().map_err(|message: String| {
+                Error::Session(Outcome::ConfigInvalid {
+                    message: format!("{suite_label}.{message}"),
+                })
+            })
+        })
+        .collect()
 }
 
 /// True iff `s` is path-shaped per `docs/spec/lihaaf.md` §6.6:
@@ -1826,6 +2045,11 @@ mod tests {
         }
     }
 
+    /// The entries of a suite's `features`, as written.
+    fn feature_names(features: &[Feature]) -> Vec<&str> {
+        features.iter().map(Feature::as_str).collect()
+    }
+
     /// Parse `toml`, assert it produces a `ConfigInvalid` outcome, and
     /// assert the rendered error message contains every entry in
     /// `expected_substrings`. Used by the cluster of negative-path tests
@@ -1988,7 +2212,7 @@ mod tests {
         assert_eq!(cfg.suites.len(), 2);
         let spatial = &cfg.suites[1];
         assert_eq!(spatial.name, "spatial");
-        assert_eq!(spatial.features, vec!["spatial".to_string()]);
+        assert_eq!(feature_names(&spatial.features), ["spatial"]);
         assert_eq!(spatial.edition, "2024");
         assert_eq!(spatial.dev_deps, vec!["serde".to_string()]);
         assert_eq!(spatial.compile_fail_marker, "compile_fail");
@@ -2021,7 +2245,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert_eq!(cfg.suites[0].features, vec!["testing".to_string()]);
+        assert_eq!(feature_names(&cfg.suites[0].features), ["testing"]);
         assert!(cfg.suites[1].features.is_empty());
     }
 
@@ -2158,7 +2382,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert_eq!(cfg.suites[1].features, vec!["spatial".to_string()]);
+        assert_eq!(feature_names(&cfg.suites[1].features), ["spatial"]);
     }
 
     #[test]
@@ -2708,13 +2932,13 @@ mod tests {
     fn features_rejects_nul_byte() {
         // Same TOML-bypass rationale as allow_lints_rejects_nul_byte above.
         let features = vec![format!("bad{}feat", '\u{0}')];
-        let err = validate_features("default", &features).unwrap_err();
+        let err = finalize_features("default", features).unwrap_err();
         let msg = unwrap_invalid(err);
         assert!(
-            msg.contains("features"),
-            "error did not mention `features`: {msg}"
+            msg.starts_with("default.features entry \"bad\\0feat\" contains `\\0`"),
+            "{msg}"
         );
-        assert!(msg.contains("NUL"), "error did not mention `NUL`: {msg}");
+        assert!(msg.contains("\nFix: "), "{msg}");
     }
 
     #[test]
@@ -2726,7 +2950,154 @@ mod tests {
             extern_crates = ["consumer"]
             features = [""]
         "#,
-            &["features", "empty string"],
+            &["default.features entry \"\" is empty", "Fix: "],
+        );
+    }
+
+    /// Cargo splits `--features "a,b"` into two features, while fixtures
+    /// used to get one `--cfg feature="a,b"` that matched neither: such an
+    /// entry is refused, and the fix lists the entries to write instead.
+    #[test]
+    fn a_features_entry_listing_several_features_is_config_invalid() {
+        for entry in ["a,b", "a b", "a, b", "a\tb", ",a,,b,"] {
+            let err = finalize_features("default", vec![entry.to_string()]).unwrap_err();
+            let msg = unwrap_invalid(err);
+            assert!(msg.contains("lists several features"), "{entry:?}: {msg}");
+            assert!(
+                msg.contains("Fix: list each feature as its own entry: features = [\"a\", \"b\"]."),
+                "{entry:?}: {msg}"
+            );
+        }
+        // A named suite is named, and its entry is checked like the default
+        // suite's.
+        assert_parse_rejects_with(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/spatial"]
+            features = ["spatial,extra"]
+        "#,
+            &[
+                "spatial.features entry \"spatial,extra\" lists several features",
+                "features = [\"spatial\", \"extra\"]",
+            ],
+        );
+    }
+
+    /// Anything that is not one feature in a form `--features` accepts is
+    /// refused with the reason.
+    #[test]
+    fn features_entries_must_be_cargo_feature_names() {
+        for (entry, reason) in [
+            ("dep:extra", "uses `dep:`"),
+            ("a/b/c", "more than one `/`"),
+            ("/x", "dependency name before its `/`"),
+            ("?/x", "dependency name before its `/`"),
+            ("x/", "names no feature after its `/`"),
+            ("a\"b", "contains `\\\"`"),
+            ("-a", "starts its feature name with `-`"),
+            ("a@b", "contains `@`"),
+            ("ser de/derive", "lists several features"),
+        ] {
+            let err = finalize_features("default", vec![entry.to_string()]).unwrap_err();
+            let msg = unwrap_invalid(err);
+            assert!(msg.contains(reason), "{entry:?}: {msg}");
+            assert!(msg.contains("Fix: "), "{entry:?}: {msg}");
+        }
+    }
+
+    /// Valid names and qualified forms are kept as written; what each one
+    /// configures decides the fixture cfg and the staged build's argument.
+    #[test]
+    fn features_entries_keep_their_cargo_meaning() {
+        let feature = |entry: &str| entry.parse::<Feature>().unwrap();
+        for entry in ["testing", "a-b", "a+b", "v1.2", "_x", "1x", "ünï"] {
+            let parsed = feature(entry);
+            assert_eq!(parsed.as_str(), entry);
+            assert_eq!(parsed.target("consumer"), FeatureTarget::Package(entry));
+            assert_eq!(
+                parsed.fixture_cfg("consumer"),
+                Some(format!("feature=\"{entry}\""))
+            );
+            assert_eq!(
+                parsed.qualified_for("consumer"),
+                format!("consumer/{entry}")
+            );
+        }
+        // The dylib package's own feature, qualified with its name.
+        let own = feature("consumer/testing");
+        assert_eq!(own.target("consumer"), FeatureTarget::Package("testing"));
+        assert_eq!(
+            own.fixture_cfg("consumer").as_deref(),
+            Some("feature=\"testing\"")
+        );
+        assert_eq!(own.qualified_for("consumer"), "consumer/testing");
+        // A dependency's feature: no fixture cfg, passed as written.
+        let dependency = feature("serde/derive");
+        assert_eq!(
+            dependency.target("consumer"),
+            FeatureTarget::Dependency {
+                key: "serde",
+                feature: "derive",
+                weak: false
+            }
+        );
+        assert_eq!(dependency.fixture_cfg("consumer"), None);
+        assert_eq!(dependency.qualified_for("consumer"), "serde/derive");
+        let weak = feature("serde?/std");
+        assert_eq!(
+            weak.target("consumer"),
+            FeatureTarget::Dependency {
+                key: "serde",
+                feature: "std",
+                weak: true
+            }
+        );
+        assert_eq!(weak.fixture_cfg("consumer"), None);
+        assert_eq!(weak.qualified_for("consumer"), "serde?/std");
+        // `consumer?/x` is still a weak dependency form, never the
+        // package's own feature.
+        assert!(matches!(
+            feature("consumer?/x").target("consumer"),
+            FeatureTarget::Dependency { weak: true, .. }
+        ));
+    }
+
+    /// Deserializing a suite validates its features like parsing does.
+    #[test]
+    fn features_are_validated_when_a_suite_is_deserialized() {
+        let suite = |features: serde_json::Value| {
+            serde_json::json!({
+                "name": "default",
+                "extern_crates": ["consumer"],
+                "fixture_dirs": [],
+                "features": features,
+                "edition": "2021",
+                "dev_deps": [],
+                "compile_fail_marker": "compile_fail",
+                "fixture_timeout_secs": 90,
+                "per_fixture_memory_mb": 1024,
+                "allow_lints": [],
+                "extra_substitutions": [],
+                "strip_lines": [],
+                "strip_line_prefixes": []
+            })
+        };
+        let error = serde_json::from_value::<Suite>(suite(serde_json::json!(["a,b"])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lists several features"), "{error}");
+        let parsed =
+            serde_json::from_value::<Suite>(suite(serde_json::json!(["serde/derive"]))).unwrap();
+        assert_eq!(feature_names(&parsed.features), ["serde/derive"]);
+        // And they serialize back as the strings they were written as.
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["features"],
+            serde_json::json!(["serde/derive"])
         );
     }
 

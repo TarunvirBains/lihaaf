@@ -298,10 +298,13 @@ impl PackageDeclarations {
     /// feature enables the features it lists, `dep:<key>` and
     /// `<key>/<feature>` enable the dependency (`<key>?/<feature>` does
     /// not), and so does the implicit feature named `<key>` unless some
-    /// feature uses the `dep:` syntax for it. `features` are what lihaaf
-    /// passes as `--features`, read the same way: a feature name, or
-    /// `<key>/<feature>`, which also enables the dependency.
-    pub(crate) fn features_reach(&self, features: &[String], key: &str) -> bool {
+    /// feature uses the `dep:` syntax for it. `features` are the suite's
+    /// `--features` values, read with the meaning `Feature::target` gives
+    /// them for this package: its own feature, or `<key>/<feature>`,
+    /// which also enables the dependency.
+    pub(crate) fn features_reach(&self, features: &[crate::config::Feature], key: &str) -> bool {
+        use crate::config::FeatureTarget;
+
         let explicit = format!("dep:{key}");
         let implicit = !self
             .features
@@ -309,11 +312,16 @@ impl PackageDeclarations {
             .flatten()
             .any(|item| item == &explicit);
         let mut pending: Vec<&str> = vec!["default"];
-        if features
-            .iter()
-            .any(|feature| enables_dependency(feature, key, &explicit, &mut pending))
-        {
-            return true;
+        for feature in features {
+            match feature.target(&self.name) {
+                FeatureTarget::Package(name) => pending.push(name),
+                FeatureTarget::Dependency {
+                    key: dependency,
+                    weak: false,
+                    ..
+                } if dependency == key => return true,
+                FeatureTarget::Dependency { .. } => {}
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         while let Some(feature) = pending.pop() {
@@ -337,8 +345,8 @@ impl PackageDeclarations {
     }
 }
 
-/// Whether `item` — a feature-table entry or a `--features` value —
-/// enables the dependency `key` by itself (`dep:<key>`, `<key>/<feature>`).
+/// Whether `item`, an entry of a `[features]` table, enables the
+/// dependency `key` by itself (`dep:<key>`, `<key>/<feature>`).
 /// A plain feature name is queued on `pending` for the caller to follow;
 /// `<other>/<feature>`, `<key>?/<feature>`, and `dep:<other>` enable
 /// nothing here.
@@ -803,7 +811,10 @@ mod tests {
         };
         let reach = |features: &[&str], key: &str| {
             package.features_reach(
-                &features.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                &features
+                    .iter()
+                    .map(|f| f.parse::<crate::config::Feature>().unwrap())
+                    .collect::<Vec<_>>(),
                 key,
             )
         };
@@ -834,6 +845,10 @@ mod tests {
         assert!(!reach(&["extra?/std"], "extra"));
         assert!(!reach(&["other/std"], "extra"));
         assert!(reach(&["weak", "extra/std"], "extra"));
+        // The package's own feature qualified with its name is followed
+        // like the bare name.
+        assert!(reach(&["consumer/with-extra"], "extra"));
+        assert!(!reach(&["consumer/weak"], "extra"));
     }
 
     #[test]

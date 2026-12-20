@@ -311,6 +311,10 @@ Constraints (validated before anything is built):
 - `dylib_crate` is not per-suite — one consumer crate per session.
 - `features` does not inherit (a named suite that omits `features`
   gets `[]`, not the default suite's features).
+- Each `features` entry is one Cargo feature: `"testing"` (fixtures see
+  `#[cfg(feature = "testing")]`), or `"serde/derive"` for a feature of a
+  dependency, which gives fixtures no cfg. A list in one entry
+  (`["a,b"]`) is rejected; write `["a", "b"]`.
 - `build_targets` does not inherit. A named suite that omits it gets
   `[]`, even if the default suite opts into `["tests"]`.
 - Other keys (`extern_crates`, `dev_deps`, `edition`,

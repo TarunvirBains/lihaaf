@@ -316,7 +316,11 @@ fixture_dirs = ["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pass"]
 
 # DEFAULT: []. Cargo features enabled for both dylib build and per-
 # fixture rustc invocation. Unifies the test-helper-behind-feature
-# pattern (Section 3.5).
+# pattern (Section 3.5). One feature per entry: a feature of the dylib
+# package ("testing", or "<dylib_crate>/testing"), which fixtures see as
+# `--cfg feature="testing"`, or a feature of one of its dependencies
+# ("serde/derive", or the weak "serde?/derive"), which configures that
+# dependency and gives fixtures no cfg.
 features = ["testing"]
 
 # DEFAULT: "2021". Edition passed as `--edition <value>` to fixture
@@ -492,6 +496,14 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
 - `--filter` matches none of the selected suites' fixtures (a filter
   that matches only some suites' fixtures is fine; the other suites run
   none).
+- An entry of `features` is not one Cargo feature: empty, a list in one
+  string (`"a,b"` or `"a b"` — Cargo splits `--features` at commas and
+  whitespace and would enable both, while fixtures would get one cfg
+  matching neither; the message lists the entries to write instead), a
+  `dep:` name, or anything but a feature name (a letter, digit, or `_`,
+  then letters, digits, `_`, `-`, `+`, `.`) optionally preceded by a
+  dependency name and `/` (or `?/`). Deserializing a `Suite` applies the
+  same rule.
 - `edition` not in the allowed set.
 - `fixture_timeout_secs` not a positive integer.
 - `per_fixture_memory_mb` (if set) not a positive integer.

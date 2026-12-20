@@ -95,6 +95,20 @@ pub fn prepare(
     Ok(StagedWorkspace { plan })
 }
 
+/// The `--features` values of a staged build, one per suite feature. The
+/// build selects the dylib package and the collector together, so a
+/// feature of the dylib package is qualified with its name
+/// (`<dylib_crate>/<feature>`), which Cargo applies to that package only;
+/// a dependency's feature (`serde/derive`, `serde?/std`) is already
+/// qualified by its dependency and passes as written — qualifying it again
+/// would put two `/` in it, which Cargo rejects.
+fn staged_feature_args(features: &[crate::config::Feature], dylib_crate: &str) -> Vec<String> {
+    features
+        .iter()
+        .map(|feature| feature.qualified_for(dylib_crate))
+        .collect()
+}
+
 /// Build the staged dylib package and synthetic dev-deps collector of a
 /// workspace [`prepare`] synthesized from the same `params`.
 ///
@@ -123,18 +137,16 @@ pub fn build(staged: &StagedWorkspace, params: &BuildParams<'_>) -> Result<Build
         .arg(params.target_dir);
     let (build_dir_env, target_arg) = dylib::apply_layout(&mut cmd, &layout);
 
-    for feature in &params.suite.features {
-        cmd.arg("--features")
-            .arg(format!("{}/{}", params.dylib_crate, feature));
+    let feature_args = staged_feature_args(&params.suite.features, params.dylib_crate);
+    for feature in &feature_args {
+        cmd.arg("--features").arg(feature);
     }
 
     let rustflags_env = params.rustflags.apply(&mut cmd);
 
-    let feature_args = params
-        .suite
-        .features
+    let feature_args = feature_args
         .iter()
-        .map(|f| format!(" --features {}/{}", params.dylib_crate, f))
+        .map(|feature| format!(" --features {feature}"))
         .collect::<String>();
     let invocation = format!(
         "{rustflags_env} {build_dir_env} {} build -p {} -p {} --release \
@@ -1652,6 +1664,23 @@ mod tests {
             Error::Session(Outcome::ConfigInvalid { message }) => message,
             other => panic!("expected ConfigInvalid, got {other:?}"),
         }
+    }
+
+    /// The staged build selects two packages, so the dylib package's own
+    /// features are qualified with its name, once; a dependency's feature
+    /// is passed as written (qualifying `serde/derive` again gave Cargo
+    /// `core/serde/derive`, which it rejects).
+    #[test]
+    fn staged_features_are_qualified_once() {
+        let features: Vec<crate::config::Feature> =
+            ["testing", "core/spatial", "serde/derive", "serde?/std"]
+                .iter()
+                .map(|entry| entry.parse().unwrap())
+                .collect();
+        assert_eq!(
+            super::staged_feature_args(&features, "core"),
+            ["core/testing", "core/spatial", "serde/derive", "serde?/std"]
+        );
     }
 
     #[test]
