@@ -288,6 +288,12 @@ existing setup.
   `target/lihaaf-build[-<suite>]`, or `target/lihaaf/.session.lock` now stops
   the session with exit code 64 naming the entry; remove it and run again. A
   target directory that is itself a link is unaffected.
+- **A staged suite's paths must be UTF-8.** A `build_targets = ["tests"]`
+  suite whose project, dylib library, or path dependencies live at a path that
+  is not valid UTF-8 is now `CONFIG_INVALID` (exit 64): Cargo manifests hold
+  paths as UTF-8 strings, and lihaaf no longer writes a lossily converted one.
+  A workspace `Cargo.lock` that is not a regular file is now an error instead
+  of being skipped.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.
@@ -383,6 +389,15 @@ existing setup.
   `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
   `rustc -vV` reports instead of one guessed from the platform lihaaf was
   compiled for.
+- **The staged suite workspace is written only inside the suite's build
+  directory.** A `build_targets = ["tests"]` suite's workspace,
+  `target/lihaaf-build-<suite>/lihaaf-suite-workspace/`, is now removed,
+  recreated, and written through the opened build directory without
+  following links, and the workspace's `Cargo.lock` is copied from its open
+  file (a `Cargo.lock` that is not a regular file is now an error; it used to
+  be skipped, so the staged build resolved without it). Paths written into the
+  staged manifests used to go through a lossy conversion, so a path that is
+  not UTF-8 named a different directory; such a path is now `CONFIG_INVALID`.
 - **Libraries reach the fixture dependency directory only from regular
   files.** Libraries were hard-linked or copied by path, so a file replaced
   between the check and the placement — or a symbolic link at Cargo's dylib

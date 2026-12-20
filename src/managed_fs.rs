@@ -114,6 +114,37 @@ impl SourceFile {
         }
     }
 
+    /// Open `path` for reading, following symbolic links all the way —
+    /// for an input the adopter owns (a lockfile) — but still requiring a
+    /// regular file at the end and never waiting on a FIFO.
+    ///
+    /// # Errors
+    ///
+    /// An error naming `path` when it does not resolve to a regular file;
+    /// the I/O error of the open otherwise.
+    pub(crate) fn open_following(path: &Path) -> io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(not_a_regular_file(path));
+        }
+        #[cfg(unix)]
+        let identity = Some(unix::identity_of(&file)?);
+        #[cfg(not(unix))]
+        let identity = None;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            identity,
+        })
+    }
+
     /// The opened file's identity (`None` where the platform reports
     /// none).
     pub(crate) fn identity(&self) -> Option<FileIdentity> {

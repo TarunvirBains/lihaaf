@@ -772,6 +772,7 @@ fn prepare_suite<'a>(
                 toolchain: context.toolchain,
                 rustflags: context.rustflags,
             },
+            &build_dir,
             context.workspace,
         )?)
     };

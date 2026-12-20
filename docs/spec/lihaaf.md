@@ -871,9 +871,16 @@ suite workspace under the suite target dir:
 
 The staged workspace starts from the workspace Cargo reports for the
 configuration package (`cargo metadata --no-deps`): its root's
-`Cargo.lock`, when one exists, is copied into the temp workspace, and a
-`dylib_crate` other than the configuration package is found among its
-members. lihaaf does not force `--offline`, `--frozen`, or `--locked`;
+`Cargo.lock`, when one exists, is copied into the temp workspace (it
+must be a regular file; a symbolic link to one is followed, since the
+lockfile is the adopter's), and a `dylib_crate` other than the
+configuration package is found among its members. The temp workspace is
+`target/lihaaf-build-<suite>/lihaaf-suite-workspace/`: it is removed and
+recreated, and every staged file written, through the suite's build
+directory without following a symbolic link (Section 4.8). Paths written
+into the staged manifests must be valid UTF-8 — Cargo reads manifest
+paths as UTF-8 strings — so a project or path dependency at a path that
+is not is `CONFIG_INVALID` rather than written lossily. lihaaf does not force `--offline`, `--frozen`, or `--locked`;
 ambient Cargo configuration remains the source of truth. Member-local
 `[patch.*]` and `[replace]` tables are rejected. Workspace root
 inheritance carries down `[workspace.dependencies]`,

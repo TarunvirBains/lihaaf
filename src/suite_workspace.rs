@@ -12,6 +12,7 @@ use crate::config::Suite;
 use crate::declarations::WorkspaceLayout;
 use crate::dylib::{self, BuildOutput};
 use crate::error::{Error, Outcome};
+use crate::managed_fs::{ManagedDir, SourceFile};
 
 /// The package name of the synthetic dev-dependency collector.
 pub(crate) const COLLECTOR_PACKAGE: &str = "__lihaaf_dev_deps_collector";
@@ -68,7 +69,10 @@ impl StagedWorkspace {
 /// it ([`crate::declarations::workspace_layout`]): its root manifest
 /// supplies the tables the staged workspace inherits, its `Cargo.lock`
 /// is copied, and a dylib crate other than the configuration package is
-/// found among its members.
+/// found among its members. `build_dir` is the suite's build directory,
+/// opened by the session ([`BuildParams::target_dir`] is its path): the
+/// staged workspace, `lihaaf-suite-workspace/` inside it, is removed,
+/// recreated, and written through that handle without following links.
 ///
 /// # Errors
 ///
@@ -77,6 +81,7 @@ impl StagedWorkspace {
 /// read or the staged workspace cannot be written.
 pub fn prepare(
     params: &BuildParams<'_>,
+    build_dir: &ManagedDir,
     workspace: &WorkspaceLayout,
 ) -> Result<StagedWorkspace, Error> {
     validate_entry_guard(params.suite)?;
@@ -84,7 +89,7 @@ pub fn prepare(
         params.dylib_crate,
         params.suite,
         params.metadata_manifest_path,
-        params.target_dir,
+        build_dir,
         workspace,
     )?;
     Ok(StagedWorkspace { plan })
@@ -203,6 +208,9 @@ struct StagedMember {
 struct SynthesisContext {
     dylib_crate: String,
     workspace_dir: PathBuf,
+    /// The staged workspace directory, opened: every file of the staged
+    /// workspace is written through it.
+    workspace: ManagedDir,
     workspace_dependencies: toml::value::Table,
     staged_by_source: BTreeMap<PathBuf, StagedMember>,
     staged_names: BTreeMap<String, PathBuf>,
@@ -213,7 +221,7 @@ fn synthesize_workspace(
     dylib_crate: &str,
     suite: &Suite,
     metadata_manifest_path: &Path,
-    target_dir: &Path,
+    build_dir: &ManagedDir,
     workspace: &WorkspaceLayout,
 ) -> Result<Synthesis, Error> {
     validate_entry_guard(suite)?;
@@ -223,13 +231,16 @@ fn synthesize_workspace(
     let workspace_context = workspace_context(workspace)?;
     let dylib_manifest =
         resolve_dylib_manifest(dylib_crate, &metadata, &workspace_context, workspace)?;
-    let workspace_dir = target_dir.join("lihaaf-suite-workspace");
-
-    crate::util::remove_path_race_free(&workspace_dir, "suite workspace")?;
-    std::fs::create_dir_all(&workspace_dir)
+    let workspace_name = std::ffi::OsStr::new("lihaaf-suite-workspace");
+    let workspace_dir = build_dir.path().join(workspace_name);
+    build_dir
+        .remove(workspace_name)
+        .map_err(|e| Error::io(e, "removing suite workspace", Some(workspace_dir.clone())))?;
+    let staged = build_dir
+        .create_dir_new(workspace_name)
         .map_err(|e| Error::io(e, "creating suite workspace", Some(workspace_dir.clone())))?;
 
-    let copied_lockfile = copy_workspace_lockfile(workspace, &workspace_dir)?;
+    let copied_lockfile = copy_workspace_lockfile(workspace, &staged)?;
 
     let mut root_workspace = build_root_workspace_table(&workspace_context, dylib_crate)?;
     let workspace_dependencies = root_workspace
@@ -241,6 +252,7 @@ fn synthesize_workspace(
     let mut ctx = SynthesisContext {
         dylib_crate: dylib_crate.to_string(),
         workspace_dir: workspace_dir.clone(),
+        workspace: staged,
         workspace_dependencies,
         staged_by_source: BTreeMap::new(),
         staged_names: BTreeMap::new(),
@@ -286,9 +298,13 @@ fn synthesize_workspace(
     let root_manifest = workspace_dir.join("Cargo.toml");
     let staged_dylib_manifest = workspace_dir.join("dylib/Cargo.toml");
     let collector_manifest = workspace_dir.join("collector/Cargo.toml");
-    write_manifest(&root_manifest, &root)?;
-    write_manifest(&staged_dylib_manifest, &dylib_table)?;
-    write_manifest(&collector_manifest, &collector_table)?;
+    write_manifest(&ctx.workspace, Path::new("Cargo.toml"), &root)?;
+    write_manifest(&ctx.workspace, Path::new("dylib/Cargo.toml"), &dylib_table)?;
+    write_manifest(
+        &ctx.workspace,
+        Path::new("collector/Cargo.toml"),
+        &collector_table,
+    )?;
     // The collector is compiled for the target with the caller's compiler
     // flags, so a lint the caller denies must not reject a crate lihaaf
     // wrote: it carries a crate doc (`-D missing-docs`) and allows
@@ -298,7 +314,8 @@ fn synthesize_workspace(
     // and fails the staged build either way: through the lint, or through
     // the `allow` (E0453).
     write_file(
-        &workspace_dir.join("collector/src/lib.rs"),
+        &ctx.workspace,
+        Path::new("collector/src/lib.rs"),
         COLLECTOR_LIB.as_bytes(),
     )?;
 
@@ -478,7 +495,7 @@ impl SynthesisContext {
                     }
                     spec.insert(
                         "path".to_string(),
-                        toml::Value::String(relative_path_string(staged_dir, &self.dylib_dir())),
+                        toml::Value::String(relative_path_string(staged_dir, &self.dylib_dir())?),
                     );
                     return Ok(());
                 }
@@ -486,7 +503,7 @@ impl SynthesisContext {
                 let staged = self.stage_path_dependency(dep)?;
                 spec.insert(
                     "path".to_string(),
-                    toml::Value::String(relative_path_string(staged_dir, &staged.member_dir)),
+                    toml::Value::String(relative_path_string(staged_dir, &staged.member_dir)?),
                 );
             }
             _ => {
@@ -538,10 +555,9 @@ impl SynthesisContext {
             )));
         }
 
-        let member_dir = self
-            .workspace_dir
-            .join("staged-path-deps")
-            .join(sanitize_member_dir(&package_name));
+        let member_relative =
+            Path::new("staged-path-deps").join(sanitize_member_dir(&package_name));
+        let member_dir = self.workspace_dir.join(&member_relative);
         let manifest_path = member_dir.join("Cargo.toml");
         let staged = StagedMember {
             package_name: package_name.clone(),
@@ -556,7 +572,7 @@ impl SynthesisContext {
         reject_member_local_overrides(&dep.table, &dep.dir)?;
         let mut table = stage_manifest_table(&dep, StageKind::PathDep)?;
         self.rewrite_dependency_sections(&mut table, &dep.dir, &member_dir, CurrentPackage::Other)?;
-        write_manifest(&manifest_path, &table)?;
+        write_manifest(&self.workspace, &member_relative.join("Cargo.toml"), &table)?;
         self.staged_path_dep_manifests.push(manifest_path);
 
         Ok(staged)
@@ -890,7 +906,7 @@ fn stage_manifest_table(
         })?;
     lib.insert(
         "path".to_string(),
-        toml::Value::String(absolute_lib_path.to_string_lossy().into_owned()),
+        toml::Value::String(toml_path(&absolute_lib_path)?),
     );
     if kind == StageKind::Dylib {
         ensure_dylib_crate_types(lib);
@@ -1008,11 +1024,10 @@ fn carry_workspace_root_top_level(
                 {
                     table.insert(
                         "path".to_string(),
-                        toml::Value::String(
-                            absolutize_path(&ctx.dir, Path::new(path))
-                                .to_string_lossy()
-                                .into_owned(),
-                        ),
+                        toml::Value::String(toml_path(&absolutize_path(
+                            &ctx.dir,
+                            Path::new(path),
+                        ))?),
                     );
                 }
             }
@@ -1133,9 +1148,7 @@ fn absolutize_workspace_package_paths(
         if let Some(value) = package.get_mut(key) {
             match value {
                 toml::Value::String(path) => {
-                    *path = absolutize_path(base, Path::new(path))
-                        .to_string_lossy()
-                        .into_owned();
+                    *path = toml_path(&absolutize_path(base, Path::new(path)))?;
                 }
                 toml::Value::Boolean(_) if key == "readme" => {}
                 _ => {
@@ -1164,11 +1177,7 @@ fn absolutize_replace_paths(value: &mut toml::Value, base: &Path) -> Result<(), 
         if let Some(path) = table.get("path").and_then(toml::Value::as_str) {
             table.insert(
                 "path".to_string(),
-                toml::Value::String(
-                    absolutize_path(base, Path::new(path))
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
+                toml::Value::String(toml_path(&absolutize_path(base, Path::new(path)))?),
             );
         } else if table.contains_key("path") {
             return Err(config_invalid(format!(
@@ -1190,11 +1199,7 @@ fn absolutize_dependency_table_paths(
         if let Some(path) = table.get("path").and_then(toml::Value::as_str) {
             table.insert(
                 "path".to_string(),
-                toml::Value::String(
-                    absolutize_path(base, Path::new(path))
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
+                toml::Value::String(toml_path(&absolutize_path(base, Path::new(path)))?),
             );
         } else if table.contains_key("path") {
             return Err(config_invalid(format!(
@@ -1297,22 +1302,34 @@ fn workspace_context(workspace: &WorkspaceLayout) -> Result<Option<WorkspaceCont
 }
 
 /// Copy the workspace's `Cargo.lock` — Cargo keeps it at the workspace
-/// root — into the staged workspace, when there is one.
+/// root — into the staged workspace `staged`, when there is one. The
+/// lockfile is the adopter's (a symbolic link to it is followed); it must
+/// be a regular file, and is copied from its open handle into a new file.
 fn copy_workspace_lockfile(
     workspace: &WorkspaceLayout,
-    workspace_dir: &Path,
+    staged: &ManagedDir,
 ) -> Result<Option<PathBuf>, Error> {
     let lockfile = workspace.root.join("Cargo.lock");
-    if !lockfile.is_file() {
-        return Ok(None);
-    }
-    std::fs::copy(&lockfile, workspace_dir.join("Cargo.lock")).map_err(|e| {
-        Error::io(
-            e,
-            "copying the workspace Cargo.lock into the suite workspace",
-            Some(lockfile.clone()),
-        )
-    })?;
+    let source = match SourceFile::open_following(&lockfile) {
+        Ok(source) => source,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Error::io(
+                e,
+                "reading the workspace Cargo.lock",
+                Some(lockfile.clone()),
+            ));
+        }
+    };
+    staged
+        .copy_new(std::ffi::OsStr::new("Cargo.lock"), &source)
+        .map_err(|e| {
+            Error::io(
+                e,
+                "copying the workspace Cargo.lock into the suite workspace",
+                Some(lockfile.clone()),
+            )
+        })?;
     Ok(Some(lockfile))
 }
 
@@ -1341,18 +1358,43 @@ fn read_manifest(path: &Path) -> Result<ManifestDoc, Error> {
     })
 }
 
-fn write_manifest(path: &Path, table: &toml::value::Table) -> Result<(), Error> {
+/// Write `table` as the manifest at `relative` inside the staged
+/// workspace `staged` (see [`write_file`]).
+fn write_manifest(
+    staged: &ManagedDir,
+    relative: &Path,
+    table: &toml::value::Table,
+) -> Result<(), Error> {
     let bytes = toml::to_string_pretty(table)
         .map_err(|e| Error::JsonParse {
-            context: format!("serializing staged manifest `{}`", path.display()),
+            context: format!(
+                "serializing staged manifest `{}`",
+                staged.path().join(relative).display()
+            ),
             message: e.to_string(),
         })?
         .into_bytes();
-    write_file(path, &bytes)
+    write_file(staged, relative, &bytes)
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    crate::util::write_file_atomic(path, bytes)
+/// Write `bytes` atomically as the file at `relative` inside the staged
+/// workspace `staged`, opening or creating each directory on the way
+/// without following a symbolic link.
+fn write_file(staged: &ManagedDir, relative: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let path = staged.path().join(relative);
+    let io = |e| Error::io(e, "writing the staged suite workspace", Some(path.clone()));
+    let mut components: Vec<&std::ffi::OsStr> = relative.iter().collect();
+    let name = components.pop().ok_or_else(|| {
+        io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "an empty relative path",
+        ))
+    })?;
+    let mut dir = staged.try_clone().map_err(io)?;
+    for component in components {
+        dir = dir.ensure_dir(component).map_err(io)?;
+    }
+    dir.write_file_atomic(name, bytes).map_err(io)
 }
 
 fn append_offline_lockfile_note(stderr: &mut String, plan: &Synthesis) {
@@ -1440,25 +1482,53 @@ fn absolutize_path(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn relative_path_string(from_dir: &Path, to_dir: &Path) -> String {
-    let Ok(from_rel) = from_dir.strip_prefix(common_ancestor(from_dir, to_dir)) else {
-        return to_dir.to_string_lossy().into_owned();
-    };
-    let Ok(to_rel) = to_dir.strip_prefix(common_ancestor(from_dir, to_dir)) else {
-        return to_dir.to_string_lossy().into_owned();
+/// `path` as a string for a staged manifest. Cargo reads manifest paths
+/// as UTF-8 strings, so a path that is not UTF-8 cannot be written without
+/// naming a different path.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] naming `path` when it is not UTF-8.
+fn toml_path(path: &Path) -> Result<String, Error> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        config_invalid(format!(
+            "`{}` is not valid UTF-8, so lihaaf cannot write it into the staged suite \
+             workspace's manifests.\n\
+             Why this matters: Cargo manifests hold paths as UTF-8 strings; a lossily converted \
+             path would point Cargo at a different directory.\n\
+             Fix: move the project, or the dependency the path leads to, to a path that is valid \
+             UTF-8.",
+            path.display()
+        ))
+    })
+}
+
+/// The path from `from_dir` to `to_dir` for a staged manifest: relative
+/// (`..` up to their deepest common ancestor, then down) when they share
+/// one, `to_dir` itself otherwise.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] when the path is not UTF-8 (see
+/// [`toml_path`]).
+fn relative_path_string(from_dir: &Path, to_dir: &Path) -> Result<String, Error> {
+    let common = common_ancestor(from_dir, to_dir);
+    let (Ok(from_rel), Ok(to_rel)) = (from_dir.strip_prefix(common), to_dir.strip_prefix(common))
+    else {
+        return toml_path(to_dir);
     };
     let mut parts = Vec::new();
     for _ in from_rel.components() {
         parts.push("..".to_string());
     }
     for component in to_rel.components() {
-        parts.push(component.as_os_str().to_string_lossy().into_owned());
+        parts.push(toml_path(Path::new(component.as_os_str()))?);
     }
-    if parts.is_empty() {
+    Ok(if parts.is_empty() {
         ".".to_string()
     } else {
         parts.join("/")
-    }
+    })
 }
 
 /// The deepest directory that is an ancestor of both `a` and `b`, by path
@@ -1502,6 +1572,7 @@ mod tests {
     use super::{Synthesis, WorkspaceLayout, synthesize_workspace};
     use crate::config::{DEFAULT_COMPILE_FAIL_MARKER, DEFAULT_EDITION, DEFAULT_SUITE_NAME, Suite};
     use crate::error::{Error, Outcome};
+    use crate::managed_fs::ManagedDir;
     use crate::normalize::Substitution;
 
     fn suite(dev_deps: &[&str]) -> Suite {
@@ -1567,7 +1638,13 @@ mod tests {
             manifest,
             &crate::toolchain::Toolchain::for_tests(),
         )?;
-        synthesize_workspace(dylib_crate, suite, manifest, target_dir, &workspace)
+        synthesize_workspace(
+            dylib_crate,
+            suite,
+            manifest,
+            &ManagedDir::open_root(target_dir).unwrap(),
+            &workspace,
+        )
     }
 
     fn config_invalid_message(err: Error) -> String {
@@ -1594,7 +1671,7 @@ mod tests {
             "core",
             &not_opted,
             &tmp.path().join("missing/Cargo.toml"),
-            tmp.path(),
+            &ManagedDir::open_root(tmp.path()).unwrap(),
             &layout,
         )
         .unwrap_err();
@@ -1604,11 +1681,125 @@ mod tests {
             "core",
             &suite(&[]),
             &tmp.path().join("missing/Cargo.toml"),
-            tmp.path(),
+            &ManagedDir::open_root(tmp.path()).unwrap(),
             &layout,
         )
         .unwrap_err();
         assert!(config_invalid_message(err).contains("dev_deps"));
+    }
+
+    /// A package with one `[dev-dependencies]` path dependency `helper`,
+    /// at `root/metadata`; returns its manifest.
+    fn package_with_path_dev_dependency(root: &Path) -> PathBuf {
+        let manifest = root.join("metadata/Cargo.toml");
+        write(
+            &manifest,
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dev-dependencies]\nhelper = { path = \"local-helper\" }\n",
+        );
+        write(&root.join("metadata/src/lib.rs"), "");
+        write(
+            &root.join("metadata/local-helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root.join("metadata/local-helper/src/lib.rs"), "");
+        manifest
+    }
+
+    /// A path that is not UTF-8 used to reach the staged manifests through
+    /// a lossy conversion, which named a different directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_config_invalid() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join(std::ffi::OsStr::from_bytes(b"proj\xff"));
+        if std::fs::create_dir_all(&root).is_err() {
+            // The filesystem refuses non-UTF-8 names; nothing to check.
+            return;
+        }
+        let manifest = package_with_path_dev_dependency(&root);
+        let layout = WorkspaceLayout {
+            root: root.join("metadata"),
+            members: [("core".to_string(), manifest.clone())].into(),
+            target_directory: root.join("target"),
+        };
+        let err = synthesize_workspace(
+            "core",
+            &suite(&["helper"]),
+            &manifest,
+            &ManagedDir::open_root(tmp.path()).unwrap(),
+            &layout,
+        )
+        .expect_err("a non-UTF-8 path cannot be staged");
+        let message = config_invalid_message(err);
+        assert!(message.contains("is not valid UTF-8"), "{message}");
+    }
+
+    /// The staged workspace directory is lihaaf's: whatever sits at its
+    /// name — here a link to another directory — is removed as an entry,
+    /// and nothing behind a link is touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_staged_workspace_is_replaced_without_following_the_link() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest = package_with_path_dev_dependency(tmp.path());
+        let outside = TempDir::new().expect("tempdir");
+        write(&outside.path().join("Cargo.toml"), "precious");
+        let build_dir = tmp.path().join("build");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), build_dir.join("lihaaf-suite-workspace"))
+            .unwrap();
+        let layout = WorkspaceLayout {
+            root: tmp.path().join("metadata"),
+            members: [("core".to_string(), manifest.clone())].into(),
+            target_directory: tmp.path().join("target"),
+        };
+        let out = synthesize_workspace(
+            "core",
+            &suite(&["helper"]),
+            &manifest,
+            &ManagedDir::open_root(&build_dir).unwrap(),
+            &layout,
+        )
+        .expect("synthesis succeeds");
+        assert!(out.root_manifest.starts_with(&build_dir));
+        assert!(
+            !build_dir
+                .join("lihaaf-suite-workspace")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("Cargo.toml")).unwrap(),
+            "precious"
+        );
+    }
+
+    /// A `Cargo.lock` that is not a regular file used to be skipped
+    /// silently, so the staged build resolved without it.
+    #[test]
+    fn a_lockfile_that_is_not_a_regular_file_is_an_error() {
+        let tmp = TempDir::new().expect("tempdir");
+        let manifest = package_with_path_dev_dependency(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("metadata/Cargo.lock")).unwrap();
+        let layout = WorkspaceLayout {
+            root: tmp.path().join("metadata"),
+            members: [("core".to_string(), manifest.clone())].into(),
+            target_directory: tmp.path().join("target"),
+        };
+        let err = synthesize_workspace(
+            "core",
+            &suite(&["helper"]),
+            &manifest,
+            &ManagedDir::open_root(tmp.path()).unwrap(),
+            &layout,
+        )
+        .expect_err("a directory named Cargo.lock is not a lockfile");
+        let rendered = err.to_string();
+        assert!(rendered.contains("Cargo.lock"), "{rendered}");
     }
 
     #[test]
@@ -1728,7 +1919,13 @@ target_only = "1"
             target_directory: tmp.path().join("target"),
         };
         let synthesize = |entries: &[&str]| {
-            synthesize_workspace("core", &suite(entries), &manifest, tmp.path(), &standalone)
+            synthesize_workspace(
+                "core",
+                &suite(entries),
+                &manifest,
+                &ManagedDir::open_root(tmp.path()).unwrap(),
+                &standalone,
+            )
         };
 
         let missing = synthesize(&["missing"]).unwrap_err();
