@@ -955,6 +955,13 @@ existing setup.
   other kind, or an unknown verdict leaves the result unknown, with the
   reason. A trybuild result line naming a fixture discovery did not
   recognize is recorded too.
+- **Compat's baseline never rewrites the checkout's snapshots.** The baseline
+  `cargo test` inherited lihaaf's environment, so a run started with
+  `TRYBUILD=overwrite` (or `TRYBUILD=wip`) set had trybuild rewrite the
+  checkout's `.stderr` files — or write new ones under `wip/` — during the
+  comparison, which then scored what trybuild had just written. Compat now
+  runs the baseline without `TRYBUILD` in its environment, whatever its
+  value; the rest of the environment is still inherited.
 - **Two suites can no longer share one fixture directory, and fixtures are
   rechecked before they run.** The cross-suite check compared configured
   spellings only, so a symbolic link let two suites use one directory (and

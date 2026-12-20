@@ -24,6 +24,13 @@
 //! See `docs/compatibility-plan.md` §3.1 — "no shell command line" is a
 //! locked invariant.
 //!
+//! ## Environment — inherited, without `TRYBUILD`
+//!
+//! The child inherits lihaaf's environment except `TRYBUILD`, which
+//! trybuild reads to write snapshots (`overwrite`, `wip`) instead of
+//! comparing against them: the baseline is one side of a comparison and
+//! must leave the checkout's snapshots as it found them.
+//!
 //! ## Coarse and per-fixture baselines
 //!
 //! - **Coarse** ([`run_baseline`]): captures the **coarse baseline**
@@ -540,10 +547,38 @@ struct SpawnCapture {
     stderr: String,
 }
 
+/// The environment variable trybuild reads to write snapshots instead of
+/// comparing against them (`overwrite` rewrites each `.stderr`, `wip`
+/// writes new ones into the checkout). The baseline never receives it.
+const TRYBUILD_MODE_VARIABLE: &str = "TRYBUILD";
+
+/// The baseline child for `argv` (program, then its arguments) in `cwd`,
+/// with both output streams captured, configured but not yet spawned.
+/// Shared by both baseline entry points, so they run exactly the same
+/// command.
+///
+/// The environment is inherited — the child needs `PATH` so `cargo` and
+/// `rustc` resolve, `RUSTUP_TOOLCHAIN` so the toolchain selector keeps
+/// working, and `CARGO_HOME` so it sees the Cargo state the adopter's
+/// own `cargo test` sees — except `TRYBUILD`: with `TRYBUILD=overwrite`
+/// (or `wip`) in the environment trybuild rewrites the checkout's
+/// snapshots instead of comparing against them, so a comparison would
+/// modify the files it compares and score whatever trybuild just wrote.
+///
+/// `argv` must not be empty (the caller checks).
+fn baseline_command(argv: &[String], cwd: &Path) -> Command {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .env_remove(TRYBUILD_MODE_VARIABLE)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 /// Argv-only child spawn + capture. Centralizes the empty-argv guard,
-/// the `Command::new().args().current_dir()` build, the piped I/O
-/// setup, the wall-clock measurement, and the
-/// signal-terminated-exit-code sentinel handling.
+/// the command build ([`baseline_command`]), the wall-clock measurement,
+/// and the signal-terminated-exit-code sentinel handling.
 ///
 /// No shell, no `sh -c`, no `cmd /c` — the first argv element is the
 /// program; the remaining elements are direct argv entries the OS
@@ -558,23 +593,11 @@ fn spawn_and_capture(argv: &[String], cwd: &Path) -> Result<SpawnCapture, Error>
         });
     }
 
-    let program = &argv[0];
-    let args = &argv[1..];
-
     let started = Instant::now();
-    // Capture stdout/stderr so the sidecar can record them. Inherit env
-    // by default — the child needs PATH so `cargo` / `rustc` resolve,
-    // RUSTUP_TOOLCHAIN so the +toolchain selector continues to work,
-    // and CARGO_HOME so adopters with non-default cargo state get the
-    // same view their `cargo test` sees outside lihaaf.
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let output = baseline_command(argv, cwd)
         .output()
         .map_err(|e| Error::SubprocessSpawn {
-            program: program.clone(),
+            program: argv[0].clone(),
             source: e,
         })?;
 
@@ -882,6 +905,27 @@ mod tests {
             }
             other => panic!("expected Error::Cli, got {other:?}"),
         }
+    }
+
+    /// Both baseline entry points spawn through [`baseline_command`], which
+    /// removes `TRYBUILD` from the child's environment and inherits the
+    /// rest: with `TRYBUILD=overwrite` (or `wip`) set for the run,
+    /// trybuild would rewrite the checkout's snapshots during the
+    /// comparison.
+    #[test]
+    fn the_baseline_command_never_passes_trybuilds_write_mode() {
+        let tmp = tempdir().unwrap();
+        let argv = ["cargo".to_string(), "test".to_string()];
+        let cmd = baseline_command(&argv, tmp.path());
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        assert_eq!(
+            envs,
+            [(std::ffi::OsStr::new("TRYBUILD"), None)],
+            "TRYBUILD removed, nothing else changed"
+        );
+        assert_eq!(cmd.get_program(), "cargo");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["test"]);
+        assert_eq!(cmd.get_current_dir(), Some(tmp.path()));
     }
 
     /// Sidecar JSON keys land in the documented order:

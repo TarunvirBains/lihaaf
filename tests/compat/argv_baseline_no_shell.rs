@@ -212,6 +212,109 @@ fn child_inherits_parent_env_by_default() {
     );
 }
 
+/// Every file under `root` outside its `target/` directory, with its
+/// bytes: what a comparison must leave as it found it.
+fn checkout_bytes(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative == std::path::Path::new("target") {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A compat run started with `TRYBUILD=overwrite` (or `wip`) in its
+/// environment leaves the checkout's snapshots alone: the baseline runs
+/// without `TRYBUILD`, so trybuild compares against the snapshots instead
+/// of rewriting them. The baseline here behaves as trybuild does with the
+/// variable set — it rewrites the fixture's `.stderr` and writes a `wip/`
+/// copy — and the checkout's bytes are compared before and after.
+#[cfg(unix)]
+#[test]
+fn a_compat_baseline_never_rewrites_the_checkouts_snapshots() {
+    for mode in ["overwrite", "wip"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |name: &str, contents: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"compatkeep\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        );
+        write("src/lib.rs", "pub struct Marker;\n");
+        write(
+            "tests/trybuild.rs",
+            "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+             t.compile_fail(\"tests/ui/a.rs\");\n}\n",
+        );
+        write(
+            "tests/ui/a.rs",
+            "fn main() { let _: u8 = compatkeep::Marker; }\n",
+        );
+        write("tests/ui/a.stderr", "the snapshot as committed\n");
+        let before = checkout_bytes(root);
+
+        // trybuild under `TRYBUILD=overwrite` / `wip`, in miniature.
+        let baseline = serde_json::to_string(&[
+            "sh",
+            "-c",
+            "if [ -n \"${TRYBUILD+set}\" ]; then \
+                 printf 'rewritten by the baseline\\n' > tests/ui/a.stderr; \
+                 mkdir -p wip && printf 'new\\n' > wip/a.stderr; \
+             fi; \
+             printf 'test tests/ui/a.rs ... ok\\n' >&2",
+        ])
+        .unwrap();
+        let report = root.join("target/compat-report.json");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+            .current_dir(root)
+            .env("TRYBUILD", mode)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("LIHAAF_OVERWRITE")
+            .args(["lihaaf", "--compat", "--compat-root"])
+            .arg(root)
+            .arg("--compat-report")
+            .arg(&report)
+            // Nothing selected, so no inner session builds: only the
+            // baseline runs against the checkout.
+            .args(["--compat-filter", "selects-no-fixture"])
+            .args(["--compat-cargo-test-argv", &baseline])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(report.is_file(), "the envelope was written");
+        assert_eq!(
+            checkout_bytes(root),
+            before,
+            "TRYBUILD={mode}: the comparison changed the checkout"
+        );
+    }
+}
+
 /// The `cwd` argument is honored. Spawning `pwd` with `cwd = tmp` must
 /// print the tempdir's path; the runner does not silently fall back to
 /// the lihaaf process's cwd. Path canonicalization (symlink resolution

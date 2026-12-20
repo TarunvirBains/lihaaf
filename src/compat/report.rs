@@ -180,9 +180,10 @@ pub struct FixtureEvidence {
 /// command line (§3.1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Commands {
-    /// The baseline argv that ran: pasted in the compat root, the line
-    /// runs it again (tooling should read the argv the baseline sidecar
-    /// records instead of parsing this).
+    /// The baseline argv that ran: pasted in the compat root, without
+    /// `TRYBUILD` in the environment (compat removes it from the
+    /// baseline's), the line runs it again (tooling should read the argv
+    /// the baseline sidecar records instead of parsing this).
     pub baseline: String,
     /// A description of the inner lihaaf session as a `cargo lihaaf`
     /// command line; not a command to replay, since the session runs

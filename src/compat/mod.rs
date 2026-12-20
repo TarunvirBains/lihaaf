@@ -790,10 +790,11 @@ fn render_inner_command(
 
 /// Render the baseline argv for the §3.3 envelope: each word quoted for a
 /// POSIX shell (see [`crate::command_line::quote`]), so a word holding a
-/// space or quote stays one word, and the line, run in the compat root,
-/// is the command that ran. The baseline itself spawns the argv with no
-/// shell (§3.1); tooling that re-executes it should read the structured
-/// argv the baseline sidecar records, not parse this string.
+/// space or quote stays one word, and the line, run in the compat root
+/// without `TRYBUILD` in the environment, is the command that ran. The
+/// baseline itself spawns the argv with no shell, and without `TRYBUILD`
+/// (§3.1); tooling that re-executes it should read the structured argv
+/// the baseline sidecar records, not parse this string.
 fn render_argv(argv: &[String]) -> String {
     shell_words(argv)
 }
