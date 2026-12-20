@@ -821,12 +821,14 @@ enum Classified {
 struct Classification {
     verdict: Verdict,
     warning: Option<FixtureWarning>,
-    /// The normalized stderr of the run that produced `verdict`, kept for
-    /// a compile_fail fixture whose snapshot differs or is missing. With
-    /// `--bless`, exactly these bytes are written: the snapshot always
-    /// records the run that was classified, never a second rustc run that
-    /// could have seen a different environment.
-    blessable: Option<String>,
+    /// For a compile_fail fixture whose snapshot differs or is missing:
+    /// the normalized stderr of the run that produced `verdict`, and what
+    /// the comparison found at the snapshot's path. With `--bless`,
+    /// exactly these bytes are written — the snapshot always records the
+    /// run that was classified, never a second rustc run that could have
+    /// seen a different environment — and only while the snapshot is still
+    /// what the comparison saw (see [`snapshot::bless`]).
+    blessable: Option<(String, snapshot::Seen)>,
 }
 
 impl Classification {
@@ -1047,17 +1049,18 @@ fn bless_if_requested(
     if !ctx.bless {
         return (verdict, warning);
     }
-    match (&verdict, blessable) {
-        (Verdict::SnapshotDiff { .. }, Some(actual)) => match snapshot::write(&fx.path, &actual) {
-            Ok(snapshot_path) => (Verdict::Blessed { snapshot_path }, warning),
-            Err(_) => (verdict, warning),
-        },
+    let Some((actual, seen)) = blessable else {
+        return (verdict, warning);
+    };
+    match (&verdict, snapshot::bless(fx, &actual, &seen)) {
+        (Verdict::SnapshotDiff { .. }, Ok(snapshot_path)) => {
+            (Verdict::Blessed { snapshot_path }, warning)
+        }
         // SnapshotMissing carries no LARGE_SNAPSHOT signal, so any
         // incidental warning is dropped with the transition.
-        (Verdict::SnapshotMissing { actual }, _) => match snapshot::write(&fx.path, actual) {
-            Ok(snapshot_path) => (Verdict::Blessed { snapshot_path }, None),
-            Err(_) => (verdict, warning),
-        },
+        (Verdict::SnapshotMissing { .. }, Ok(snapshot_path)) => {
+            (Verdict::Blessed { snapshot_path }, None)
+        }
         _ => (verdict, warning),
     }
 }
@@ -1317,8 +1320,11 @@ fn classify_exit(
         (FixtureKind::CompileFail, true) => Classification::plain(Verdict::ExpectedFailButPassed),
         (FixtureKind::CompileFail, false) => {
             // Diff against snapshot.
-            match snapshot::try_read(&fx.path) {
-                Ok(snapshot::ReadOutcome::Found(expected)) => {
+            match snapshot::try_read(fx) {
+                Ok(snapshot::ReadOutcome::Found {
+                    normalized: expected,
+                    seen,
+                }) => {
                     // Snapshot lines pre-normalized to LF on read; post-split
                     // lines are counted on the actual side too so both
                     // numbers match what the diff algorithm sees.
@@ -1341,17 +1347,21 @@ fn classify_exit(
                         Some(v) => v,
                         None => Verdict::Ok,
                     };
-                    let blessable =
-                        matches!(verdict, Verdict::SnapshotDiff { .. }).then_some(normalized);
+                    let blessable = matches!(verdict, Verdict::SnapshotDiff { .. })
+                        .then_some((normalized, seen));
                     Classification {
                         verdict,
                         warning,
                         blessable,
                     }
                 }
-                Ok(snapshot::ReadOutcome::Missing) => {
-                    Classification::plain(Verdict::SnapshotMissing { actual: normalized })
-                }
+                Ok(snapshot::ReadOutcome::Missing) => Classification {
+                    verdict: Verdict::SnapshotMissing {
+                        actual: normalized.clone(),
+                    },
+                    warning: None,
+                    blessable: Some((normalized, snapshot::Seen::Missing)),
+                },
                 Ok(snapshot::ReadOutcome::Malformed { byte_offset, .. }) => {
                     Classification::plain(Verdict::MalformedDiagnostic {
                         byte_offset,
@@ -2219,6 +2229,7 @@ plain text line
                 relative_path: format!("tests/compile_fail/{stem}.rs"),
                 stem: (*stem).to_string(),
                 kind: FixtureKind::CompileFail,
+                dir_identity: None,
             })
             .collect()
     }
@@ -2502,6 +2513,7 @@ plain text line
             relative_path: "tests/lihaaf/compile_fail/foo.rs".into(),
             stem: "foo".into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         };
         let mut bytes: Vec<u8> = b"abc".to_vec();
         bytes.push(0xFE);
@@ -2533,6 +2545,7 @@ plain text line
             relative_path: "tests/lihaaf/compile_fail/x.rs".into(),
             stem: "x".into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         };
         let bytes = vec![0xFE];
         match classify_exit(&fx, &ctx, false, &bytes).verdict {
@@ -2552,6 +2565,7 @@ plain text line
             relative_path: relative_path.into(),
             stem: stem.into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         }
     }
 
@@ -3283,6 +3297,7 @@ plain text line
             relative_path: "tests/compile_fail/uses_consumer.rs".into(),
             stem: "uses_consumer".into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         };
         std::fs::create_dir_all(fx.path.parent().unwrap()).unwrap();
         let stderr = [
@@ -3290,7 +3305,13 @@ plain text line
             aborting(),
         ]
         .join("\n");
-        snapshot::write(&fx.path, &normalize_stderr(&stderr, &fx, &ctx)).unwrap();
+        std::fs::write(&fx.path, "").unwrap();
+        snapshot::bless(
+            &fx,
+            &normalize_stderr(&stderr, &fx, &ctx),
+            &snapshot::Seen::Missing,
+        )
+        .unwrap();
 
         let verdict = classify_exit(&fx, &ctx, false, stderr.as_bytes()).verdict;
         assert!(
@@ -3319,6 +3340,7 @@ plain text line
             relative_path: "tests/compile_fail/bad_attr.rs".into(),
             stem: "bad_attr".into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         };
         let kind = MonitorKind::Exited {
             ok: false,
@@ -3348,6 +3370,7 @@ plain text line
             relative_path: "tests/compile_pass/ok.rs".into(),
             stem: "ok".into(),
             kind: FixtureKind::CompilePass,
+            dir_identity: None,
         };
         for stderr in [
             rustc_error(Some("E0463"), "can't find crate for `consumer`"),
@@ -3380,14 +3403,19 @@ plain text line
             relative_path: "tests/compile_fail/drifted.rs".into(),
             stem: "drifted".into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         };
-        snapshot::write(&fx.path, "error: old\n").unwrap();
+        std::fs::write(&fx.path, "").unwrap();
+        std::fs::write(snapshot::snapshot_path(&fx.path), "error: old\n").unwrap();
         let classification = Classification {
             verdict: Verdict::SnapshotDiff {
                 diff: "--- expected\n+++ actual\n".into(),
             },
             warning: None,
-            blessable: Some("error: new\n".into()),
+            blessable: Some((
+                "error: new\n".into(),
+                snapshot::Seen::Bytes(crate::util::sha256_bytes(b"error: old\n")),
+            )),
         };
         let (verdict, _) = bless_if_requested(&fx, &ctx, classification);
         assert!(matches!(verdict, Verdict::Blessed { .. }), "{verdict:?}");
@@ -3411,20 +3439,25 @@ plain text line
             relative_path: "tests/compile_fail/x.rs".into(),
             stem: "x".into(),
             kind: FixtureKind::CompileFail,
+            dir_identity: None,
         };
         let diff = Classification {
             verdict: Verdict::SnapshotDiff { diff: "d".into() },
             warning: None,
-            blessable: Some("error: new\n".into()),
+            blessable: Some(("error: new\n".into(), snapshot::Seen::Missing)),
         };
         let (verdict, _) = bless_if_requested(&fx, &ctx, diff);
         assert!(
             matches!(verdict, Verdict::SnapshotDiff { .. }),
             "{verdict:?}"
         );
-        let missing = Classification::plain(Verdict::SnapshotMissing {
-            actual: "error: new\n".into(),
-        });
+        let missing = Classification {
+            verdict: Verdict::SnapshotMissing {
+                actual: "error: new\n".into(),
+            },
+            warning: None,
+            blessable: Some(("error: new\n".into(), snapshot::Seen::Missing)),
+        };
         let (verdict, _) = bless_if_requested(&fx, &ctx, missing);
         assert!(
             matches!(verdict, Verdict::SnapshotMissing { .. }),
@@ -3473,6 +3506,7 @@ plain text line
                 relative_path: format!("tests/{dir}/{stem}.rs"),
                 stem: stem.into(),
                 kind,
+                dir_identity: None,
             }
         };
         let broken = |stem: &str| {

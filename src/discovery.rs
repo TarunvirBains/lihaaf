@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Suite;
 use crate::error::{Error, Outcome};
+use crate::managed_fs::{FileIdentity, ManagedDir};
 use crate::util;
 
 /// One discovered fixture.
@@ -42,12 +43,18 @@ pub struct Fixture {
     /// `--filter`, the report, and the snapshot's relative-path
     /// rendering.
     pub relative_path: String,
-    /// Stem (filename without extension), for naming the per-fixture
-    /// output binary.
+    /// Stem (filename without extension). It only labels the fixture's
+    /// work directory for a reader (see `worker::work_dir_name`).
     pub stem: String,
     /// Whether the fixture is compile_pass or compile_fail (per the
     /// directory-name marker).
     pub kind: FixtureKind,
+    /// The identity of the fixture's directory when discovery read it
+    /// (`None` where the platform reports none). Reading and blessing the
+    /// snapshot require the directory to still be that one, so a
+    /// directory replaced during the run — by a symbolic link elsewhere,
+    /// say — is never written into.
+    pub dir_identity: Option<FileIdentity>,
 }
 
 /// Compile-pass vs compile-fail classification.
@@ -116,6 +123,7 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                 continue;
             }
         };
+        let dir_identity = directory_identity(dir)?;
         let entries = std::fs::read_dir(dir)
             .map_err(|e| Error::io(e, "reading fixture_dirs", Some(dir.clone())))?;
         // Stems of every `.rs` entry and of every `.stderr` entry, to find
@@ -129,20 +137,27 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
             let (Some(stem), Some(extension)) = (p.file_stem(), p.extension()) else {
                 continue;
             };
-            if extension == "stderr" {
-                snapshots.push(p.clone());
-                continue;
-            }
-            if extension != "rs" {
+            if extension != "stderr" && extension != "rs" {
                 // Not a fixture: helper modules live in subdirectories,
                 // and READMEs or `.gitkeep` files may sit beside fixtures.
                 continue;
             }
-            fixture_stems.insert(stem.to_os_string());
             let shown = display_path(&p, &canonical_crate_root);
+            // The entry's own type: a symbolic link is not followed.
             let file_type = entry
                 .file_type()
                 .map_err(|e| Error::io(e, "reading a fixture's file type", Some(p.clone())))?;
+            if extension == "stderr" {
+                if !file_type.is_file() {
+                    problems.push(format!(
+                        "{shown}: a snapshot that is not a regular file (a symlink, directory, or \
+                         FIFO); lihaaf reads and blesses only regular snapshot files"
+                    ));
+                }
+                snapshots.push(p.clone());
+                continue;
+            }
+            fixture_stems.insert(stem.to_os_string());
             if !file_type.is_file() {
                 problems.push(format!(
                     "{shown}: not a regular file (a symlink or directory); a fixture must be a \
@@ -183,7 +198,17 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                 },
                 stem: stem.to_string(),
                 kind,
+                dir_identity,
             });
+        }
+        // The directory listed must be the one whose identity the fixtures
+        // carry.
+        if directory_identity(dir)? != dir_identity {
+            return Err(Error::io(
+                std::io::Error::other("the directory was replaced while lihaaf read it"),
+                "reading fixture_dirs",
+                Some(dir.clone()),
+            ));
         }
         for snapshot in snapshots {
             if snapshot
@@ -396,6 +421,13 @@ fn message_path(relative: &Path) -> String {
 fn display_path(path: &Path, canonical_crate_root: &Path) -> String {
     util::relative_to(path, canonical_crate_root)
         .unwrap_or_else(|_| util::to_forward_slash(&path.to_string_lossy()))
+}
+
+/// The identity of the fixture directory `dir` (canonical).
+fn directory_identity(dir: &Path) -> Result<Option<FileIdentity>, Error> {
+    ManagedDir::open_root(dir)
+        .map(|opened| opened.identity())
+        .map_err(|e| Error::io(e, "opening a fixture directory", Some(dir.to_path_buf())))
 }
 
 /// One `  - item` line per entry.
@@ -786,6 +818,45 @@ mod tests {
             message.contains("tests/lihaaf/compile_fail/linked_escape.rs: not a regular file"),
             "{message}"
         );
+    }
+
+    /// A `.stderr` entry that is not a regular file used to pass
+    /// discovery: the comparison then followed a symbolic link out of the
+    /// directory or waited forever on a FIFO, and `--bless` wrote through
+    /// the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_that_is_not_a_regular_file_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let cf = tmp.path().join("tests/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        for stem in ["linked", "fifo", "dir"] {
+            fs::write(cf.join(format!("{stem}.rs")), "").unwrap();
+        }
+        fs::write(outside.path().join("target.stderr"), "error\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("target.stderr"),
+            cf.join("linked.stderr"),
+        )
+        .unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            cf.join("fifo.stderr"),
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        fs::create_dir(cf.join("dir.stderr")).unwrap();
+        let s = suite("default", vec!["tests/compile_fail"], "compile_fail");
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        for stem in ["linked", "fifo", "dir"] {
+            assert!(
+                message.contains(&format!(
+                    "tests/compile_fail/{stem}.stderr: a snapshot that is not a regular file"
+                )),
+                "{message}"
+            );
+        }
     }
 
     #[cfg(unix)]

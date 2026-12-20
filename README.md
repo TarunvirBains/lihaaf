@@ -202,6 +202,8 @@ cargo lihaaf --bless
 
 **Hygiene check**: Always run `git diff` after blessing. Ensure the changed text aligns with your macro edits, rather than masking an unintended compiler regression or panic.
 
+**Concurrent runs**: lihaaf writes a snapshot only while it is still the file the run compared against. Two runs blessing the same fixtures (for example with different `CARGO_TARGET_DIR`s) take turns per fixture directory; when one finds that the other already rewrote a snapshot, it leaves that snapshot alone and keeps the fixture's `SNAPSHOT_DIFF` / `SNAPSHOT_MISSING` verdict, so run again to compare against the current file. Snapshots must be regular files: a `.stderr` entry that is a symbolic link, a directory, or a FIFO stops the run as `CONFIG_INVALID`.
+
 ## Compat mode
 
 `cargo lihaaf --compat` is a migration and validation workflow for proc-macro crates that already have a [trybuild](https://github.com/dtolnay/trybuild) fixture corpus.

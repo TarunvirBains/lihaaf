@@ -464,6 +464,10 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   renamed away from its snapshot, deleted, or given a mistyped
   extension. Other files (a README, a `.gitkeep`) and subdirectories
   (helper modules) are not fixtures and are left alone.
+- A `.stderr` entry in a fixture directory is not a regular file (a
+  symbolic link, a directory, a FIFO): lihaaf reads and blesses only
+  regular snapshot files, so a link could not redirect a comparison or a
+  write, and a FIFO could not stall the run.
 - A fixture's path from the crate root has a component that is not
   UTF-8 or, on Unix, contains a backslash. Reports, `--filter`, and the
   session identify a fixture by that path with `/` separators; a
@@ -2036,6 +2040,21 @@ CI-side scripts that prefer injecting env to rewriting invocations.
 `--bless` is destructive — it overwrites checked-in `.stderr` files
 without confirmation. The harness assumes adopters have version
 control and review diffs before committing.
+
+A snapshot is written only into the fixture's own directory, and only
+while that is still the directory discovery read (a directory replaced
+during the run, for example by a symbolic link to another place, is
+never written into). The write holds an exclusive advisory lock on the
+fixture directory, so lihaaf sessions blessing in the same directory —
+also sessions that use different target directories — take turns. Under
+that lock lihaaf checks that the fixture is still a regular file there
+(a snapshot never outlives its fixture) and that the snapshot is still
+what the comparison read: a snapshot that another writer changed or
+created after the comparison is left as it is, and the fixture keeps its
+`SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` verdict, to be compared again on
+the next run. A missing snapshot is then created only if nothing exists
+at its path; an existing one is replaced through a temporary file
+(Section 7.4).
 
 ### 7.4 Snapshot byte-determinism
 

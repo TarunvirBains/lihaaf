@@ -49,6 +49,36 @@ const TEMP_ATTEMPTS: usize = 16;
 /// or a snapshot.
 const TEMP_PREFIX: &str = ".lihaaf-tmp-";
 
+/// A file's identity: its device and inode numbers. Two paths with one
+/// identity name the same file; a path whose identity changed was
+/// replaced. Only Unix reports identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+/// What a directory entry is, read without following a symbolic link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    /// A regular file.
+    File,
+    /// A real directory.
+    Directory,
+    /// A symbolic link (on Windows, also a junction).
+    Symlink,
+    /// A FIFO, socket, or device.
+    Other,
+}
+
+/// An exclusive advisory lock on a directory, released when dropped. See
+/// [`ManagedDir::lock`].
+pub(crate) struct DirLock {
+    /// The open file description the lock belongs to.
+    #[cfg(unix)]
+    _held: std::os::fd::OwnedFd,
+}
+
 /// A directory lihaaf operates in.
 ///
 /// On Unix it holds an open handle, and every operation below names its
@@ -60,6 +90,8 @@ pub(crate) struct ManagedDir {
     /// The open directory.
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
+    /// The opened directory's identity, when the platform reports one.
+    identity: Option<FileIdentity>,
 }
 
 impl std::fmt::Debug for ManagedDir {
@@ -78,11 +110,133 @@ impl ManagedDir {
     ///
     /// The I/O error when `path` does not name an existing directory.
     pub(crate) fn open_root(path: &Path) -> io::Result<Self> {
-        Ok(Self {
-            path: path.to_path_buf(),
-            #[cfg(unix)]
-            fd: unix::open_root(path)?,
-        })
+        #[cfg(unix)]
+        {
+            let fd = unix::open_root(path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                identity: Some(unix::identity(&fd)?),
+                fd,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            portable::require_directory(path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                identity: None,
+            })
+        }
+    }
+
+    /// Open `path` like [`Self::open_root`], requiring it to still be the
+    /// directory whose identity was recorded as `expected` (for a
+    /// directory lihaaf found earlier in the run). `None` checks nothing.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the open, or an error naming `path` when it now
+    /// names another directory: something replaced it, or one of its
+    /// ancestors, during the run.
+    pub(crate) fn open_expected(path: &Path, expected: Option<FileIdentity>) -> io::Result<Self> {
+        let dir = Self::open_root(path)?;
+        match expected {
+            Some(identity) if dir.identity != Some(identity) => Err(io::Error::other(format!(
+                "`{}` is no longer the directory lihaaf found there when the run started; \
+                 something replaced it during the run",
+                path.display()
+            ))),
+            _ => Ok(dir),
+        }
+    }
+
+    /// The opened directory's identity (`None` where the platform reports
+    /// none).
+    pub(crate) fn identity(&self) -> Option<FileIdentity> {
+        self.identity
+    }
+
+    /// What the entry `name` is, without following a link; `None` when
+    /// it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the lookup.
+    pub(crate) fn entry_kind(&self, name: &OsStr) -> io::Result<Option<EntryKind>> {
+        check_name(name)?;
+        #[cfg(unix)]
+        {
+            unix::entry_kind(&self.fd, name)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::entry_kind(&self.path.join(name))
+        }
+    }
+
+    /// The bytes of the regular file `name`; `None` when it does not
+    /// exist. A symbolic link at `name` is not followed, and a FIFO or
+    /// device is refused without waiting for a writer.
+    ///
+    /// # Errors
+    ///
+    /// An error naming the entry when it is not a regular file; the I/O
+    /// error of the read otherwise.
+    pub(crate) fn read_file(&self, name: &OsStr) -> io::Result<Option<Vec<u8>>> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            unix::read_file(&self.fd, name, &path)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::read_file(&path)
+        }
+    }
+
+    /// Create the file `name` with `contents`, only if nothing exists at
+    /// `name`: the bytes go to a new temporary file that is then linked
+    /// at `name`, which fails rather than replacing an entry that appeared
+    /// in the meantime.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] when `name` exists; the I/O error
+    /// of the step that failed otherwise. The temporary file is removed
+    /// either way.
+    pub(crate) fn write_file_new(&self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
+        check_name(name)?;
+        #[cfg(unix)]
+        {
+            unix::write_file_new(&self.fd, name, contents)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::write_file_new(&self.path, name, contents)
+        }
+    }
+
+    /// Wait for, then hold, an exclusive advisory lock on this directory
+    /// until the returned guard drops. Every lihaaf process that takes it
+    /// — and every thread, each through its own lock — is serialized; it
+    /// does not stop a program that ignores it. On platforms without
+    /// directory locks the guard holds nothing.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of opening or locking the directory.
+    pub(crate) fn lock(&self) -> io::Result<DirLock> {
+        #[cfg(unix)]
+        {
+            Ok(DirLock {
+                _held: unix::lock(&self.fd)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(DirLock {})
+        }
     }
 
     /// The directory's path, as the caller spelled it (for messages and
@@ -105,12 +259,19 @@ impl ManagedDir {
         #[cfg(unix)]
         {
             let fd = unix::create_dir_new(&self.fd, name, &path)?;
-            Ok(ManagedDir { path, fd })
+            Ok(ManagedDir {
+                path,
+                identity: Some(unix::identity(&fd)?),
+                fd,
+            })
         }
         #[cfg(not(unix))]
         {
             portable::create_dir_new(&path)?;
-            Ok(ManagedDir { path })
+            Ok(ManagedDir {
+                path,
+                identity: None,
+            })
         }
     }
 
@@ -242,6 +403,19 @@ fn not_a_directory(path: &Path) -> io::Error {
     )
 }
 
+/// The error for an entry at `path` that lihaaf reads as a regular file
+/// but is a symbolic link, a directory, a FIFO, or a device.
+fn not_a_regular_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "`{}` is not a regular file (it is a symbolic link, a directory, a FIFO, or a \
+             device); lihaaf reads only regular files there",
+            path.display()
+        ),
+    )
+}
+
 /// The error for running out of temporary names.
 fn no_temp_name() -> io::Error {
     io::Error::new(
@@ -290,6 +464,128 @@ mod unix {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?)
+    }
+
+    /// The identity of the open file `fd`.
+    pub(super) fn identity(fd: &OwnedFd) -> io::Result<super::FileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+
+        // A duplicate handle lends the standard library's `fstat` the
+        // descriptor; it closes again at the end of this function.
+        let metadata = File::from(fd.try_clone()?).metadata()?;
+        Ok(super::FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    pub(super) fn entry_kind(dir: &OwnedFd, name: &OsStr) -> io::Result<Option<super::EntryKind>> {
+        use rustix::fs::FileType;
+
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => super::EntryKind::File,
+            FileType::Directory => super::EntryKind::Directory,
+            FileType::Symlink => super::EntryKind::Symlink,
+            _ => super::EntryKind::Other,
+        }))
+    }
+
+    pub(super) fn read_file(
+        dir: &OwnedFd,
+        name: &OsStr,
+        path: &Path,
+    ) -> io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+
+        // `NONBLOCK` makes opening a FIFO return at once instead of
+        // waiting for a writer; it does not change reads of a regular
+        // file.
+        let fd = match rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP | Errno::MLINK) => return Err(super::not_a_regular_file(path)),
+            Err(error) => return Err(error.into()),
+        };
+        let mut file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(super::not_a_regular_file(path));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn write_file_new(dir: &OwnedFd, name: &OsStr, contents: &[u8]) -> io::Result<()> {
+        let (temp, file) = create_temp(dir)?;
+        let published = super::write_and_sync(file, contents).and_then(|()| {
+            match rustix::fs::linkat(dir, &temp, dir, name, AtFlags::empty()) {
+                Ok(()) => Ok(()),
+                Err(Errno::EXIST) => Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "the file appeared while lihaaf was writing it",
+                )),
+                // A filesystem without hard links: an exclusive rename
+                // where the platform has one.
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                // (`ENOTSUP` and `EOPNOTSUPP` are one value on some platforms.)
+                Err(errno)
+                    if [Errno::PERM, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS]
+                        .contains(&errno) =>
+                {
+                    rustix::fs::renameat_with(
+                        dir,
+                        &temp,
+                        dir,
+                        name,
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    )
+                    .map_err(|errno| match errno {
+                        Errno::EXIST => io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "the file appeared while lihaaf was writing it",
+                        ),
+                        other => other.into(),
+                    })
+                }
+                Err(error) => Err(error.into()),
+            }
+        });
+        // After a link, `name` holds the bytes and the temporary name is
+        // redundant; after a failure, it is garbage. Either way the result
+        // above is what matters, and a temporary that survives is hidden
+        // and ignored by fixture discovery.
+        let _cleanup: rustix::io::Result<()> = rustix::fs::unlinkat(dir, &temp, AtFlags::empty());
+        published
+    }
+
+    pub(super) fn lock(dir: &OwnedFd) -> io::Result<OwnedFd> {
+        // A lock belongs to an open file description: opening `.` again
+        // gives this lock its own, so it conflicts with every other
+        // holder, including another thread of this process, and ends when
+        // the guard drops.
+        let held = rustix::fs::openat(
+            dir,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        loop {
+            match rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive) {
+                Ok(()) => return Ok(held),
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Open the directory `name` in `dir` without following a link;
@@ -413,6 +709,59 @@ mod portable {
             }
         }
         Err(super::no_temp_name())
+    }
+
+    pub(super) fn require_directory(path: &Path) -> io::Result<()> {
+        if std::fs::metadata(path)?.is_dir() {
+            Ok(())
+        } else {
+            Err(super::not_a_directory(path))
+        }
+    }
+
+    pub(super) fn entry_kind(path: &Path) -> io::Result<Option<super::EntryKind>> {
+        let file_type = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(if file_type.is_symlink() {
+            super::EntryKind::Symlink
+        } else if file_type.is_dir() {
+            super::EntryKind::Directory
+        } else if file_type.is_file() {
+            super::EntryKind::File
+        } else {
+            super::EntryKind::Other
+        }))
+    }
+
+    pub(super) fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        match entry_kind(path)? {
+            None => Ok(None),
+            Some(super::EntryKind::File) => std::fs::read(path).map(Some),
+            Some(_) => Err(super::not_a_regular_file(path)),
+        }
+    }
+
+    pub(super) fn write_file_new(dir: &Path, name: &OsStr, contents: &[u8]) -> io::Result<()> {
+        let (temp, file) = create_temp(dir)?;
+        let temp = dir.join(temp);
+        let published = super::write_and_sync(file, contents).and_then(|()| {
+            std::fs::hard_link(&temp, dir.join(name)).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the file appeared while lihaaf was writing it",
+                    )
+                } else {
+                    error
+                }
+            })
+        });
+        // See the Unix implementation.
+        let _cleanup: io::Result<()> = std::fs::remove_file(&temp);
+        published
     }
 
     pub(super) fn create_dir_new(path: &Path) -> io::Result<()> {
@@ -596,6 +945,56 @@ mod tests {
             std::fs::read(outside.path().join("victim/sentinel")).unwrap(),
             b"precious"
         );
+    }
+
+    /// `write_file_new` publishes only into an empty name: an existing
+    /// file, or a symbolic link (dangling or not), stays as it was.
+    #[test]
+    fn exclusive_write_never_replaces_an_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        dir.write_file_new(OsStr::new("new"), b"first").unwrap();
+        assert_eq!(std::fs::read(tmp.path().join("new")).unwrap(), b"first");
+        let error = dir
+            .write_file_new(OsStr::new("new"), b"second")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(tmp.path().join("new")).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let dangling = outside.path().join("would-be-created");
+            std::os::unix::fs::symlink(&dangling, tmp.path().join("link")).unwrap();
+            dir.write_file_new(OsStr::new("link"), b"bytes")
+                .unwrap_err();
+            assert!(!dangling.exists());
+        }
+        assert!(temporaries(tmp.path()).is_empty());
+    }
+
+    /// Entry kinds come from the entry itself, never from a link target,
+    /// and a read refuses anything but a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn entry_kinds_and_reads_do_not_follow_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("file"), b"bytes").unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("file"), tmp.path().join("link")).unwrap();
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        let kind = |name: &str| dir.entry_kind(OsStr::new(name)).unwrap();
+        assert_eq!(kind("file"), Some(EntryKind::File));
+        assert_eq!(kind("dir"), Some(EntryKind::Directory));
+        assert_eq!(kind("link"), Some(EntryKind::Symlink));
+        assert_eq!(kind("absent"), None);
+        assert_eq!(
+            dir.read_file(OsStr::new("file")).unwrap(),
+            Some(b"bytes".to_vec())
+        );
+        assert_eq!(dir.read_file(OsStr::new("absent")).unwrap(), None);
+        for refused in ["link", "dir"] {
+            dir.read_file(OsStr::new(refused)).unwrap_err();
+        }
     }
 
     #[test]

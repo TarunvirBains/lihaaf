@@ -283,6 +283,9 @@ existing setup.
   such a path lossily or read the backslash as a separator, so two fixtures
   could share a name, and a directory named `..\..` produced a work directory
   outside the session's tree. Rename the directory or file.
+- **A `.stderr` entry must be a regular file.** A snapshot path that is a
+  symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
+  Replace a symlinked snapshot with the file itself.
 
 ### Fixed
 
@@ -375,6 +378,18 @@ existing setup.
   `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
   `rustc -vV` reports instead of one guessed from the platform lihaaf was
   compiled for.
+- **Snapshots are read and blessed only as regular files in the fixture's own
+  directory.** The comparison followed a symbolic link at the snapshot's path,
+  and waited forever on a FIFO; `--bless` wrote through such a link, into a
+  fixture directory that had been replaced during the run, or beside a fixture
+  that had been deleted. Discovery now rejects a `.stderr` entry that is not a
+  regular file; reads never follow a link or wait on a FIFO; and a snapshot is
+  written only into the directory discovery read, while its fixture is still
+  there. Concurrent sessions blessing the same snapshots — for example with
+  different target directories — take turns through an advisory lock on the
+  fixture directory, and a snapshot that changed after a session compared
+  against it is left as the other writer recorded it (the fixture keeps its
+  `SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` verdict until the next run).
 - **Writing a file never writes through a link planted beside it.**
   Snapshots, `manifest.json`, generated manifests, and compat reports were
   written to `<name>.lihaaf.tmp` with a truncating create that follows
