@@ -178,15 +178,13 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         .upstream_crate_name
         .clone()
         .unwrap_or_else(|| basename_fallback(&member_root));
-    // `guard.track` relativizes the tracked path against the supplied
-    // root for the §3.3 envelope's `generated_paths` field. We use
-    // `compat_root` (= workspace_root) here so the envelope reports
-    // paths relative to the dir the adopter passed. In the workspace-
-    // member case, the overlay sibling at
-    // `<member_root>/target/lihaaf-overlay/Cargo.toml` is rendered as
-    // `<member-subdir>/target/lihaaf-overlay/Cargo.toml` relative to
-    // the workspace root, which is the natural form for the envelope.
-    guard.track(overlay_plan.sibling_manifest.clone(), &compat_root);
+    // The overlay lives in the member's `target/`, so it is tracked
+    // against the member root: like the converted fixtures, cargo's
+    // `target/` holds it, and cleanup never removes from there. The
+    // envelope still reports it relative to `compat_root` (=
+    // workspace_root, the dir the adopter passed), as
+    // `<member-subdir>/target/lihaaf-overlay/Cargo.toml` for a member.
+    guard.track(overlay_plan.sibling_manifest.clone(), &member_root);
 
     // Discovery walks `<member_root>/tests/*.rs`. The
     // workspace root has no `tests/` of its own in the virtual-
@@ -263,10 +261,25 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     );
 
     let generated_paths_envelope = match guard.finalize() {
-        Ok(entries) => entries
-            .iter()
-            .map(|e| report::generated_path_from_cleanup(e, &compat_root))
-            .collect::<Vec<_>>(),
+        Ok(entries) => {
+            // A path cleanup left in place because it could not prove the
+            // removal safe is residue the operator must see.
+            for entry in &entries {
+                if let Some(reason) = &entry.kept_because {
+                    envelope_errors.push(report::EnvelopeError {
+                        error_type: "cleanup_kept".into(),
+                        fixture: None,
+                        file: report::generated_path_from_cleanup(entry, &compat_root).path,
+                        line: 0,
+                        detail: reason.clone(),
+                    });
+                }
+            }
+            entries
+                .iter()
+                .map(|e| report::generated_path_from_cleanup(e, &compat_root))
+                .collect::<Vec<_>>()
+        }
         Err(e) => {
             // Cleanup failure is recorded in the envelope's `errors`
             // list rather than aborting the run — the §3.3 contract is

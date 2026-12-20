@@ -506,8 +506,48 @@ impl ManagedDir {
         copied
     }
 
+    /// The names in this directory, without `.` and `..`.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of reading the directory.
+    pub(crate) fn child_names(&self) -> io::Result<Vec<OsString>> {
+        #[cfg(unix)]
+        {
+            unix::child_names(&self.fd)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read_dir(&self.path)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        }
+    }
+
+    /// The target of the symbolic link `name` in this directory.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of reading the link (`name` is not a link, or is
+    /// missing).
+    pub(crate) fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        check_name(name)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            let target = rustix::fs::readlinkat(&self.fd, name, Vec::new())?;
+            Ok(PathBuf::from(OsString::from_vec(target.into_bytes())))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read_link(self.path.join(name))
+        }
+    }
+
     /// Create a symbolic link `name` in this directory pointing at
-    /// `target`, never replacing an entry.
+    /// `target`, never replacing an entry. (On Windows the link's kind —
+    /// file or directory — follows what `target` is.)
     ///
     /// # Errors
     ///
@@ -521,7 +561,11 @@ impl ManagedDir {
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::symlink_file(target, self.path.join(name))
+            if std::fs::metadata(target)?.is_dir() {
+                std::os::windows::fs::symlink_dir(target, self.path.join(name))
+            } else {
+                std::os::windows::fs::symlink_file(target, self.path.join(name))
+            }
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -1059,7 +1103,7 @@ mod unix {
     }
 
     /// The names in `dir`, without `.` and `..`.
-    fn child_names(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+    pub(super) fn child_names(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
         use std::os::unix::ffi::OsStrExt;
 
         let mut names = Vec::new();

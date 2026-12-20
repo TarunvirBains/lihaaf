@@ -308,6 +308,12 @@ existing setup.
   paths as UTF-8 strings, and lihaaf no longer writes a lossily converted one.
   A workspace `Cargo.lock` that is not a regular file is now an error instead
   of being skipped.
+- **Compat mode refuses what it used to overwrite or guess at.** Two
+  recognized trybuild fixtures that convert to the same file (same basename
+  and kind) now stop the run naming both instead of one silently replacing the
+  other; a symbolic link at `target/lihaaf-overlay` stops the run; and a
+  generated path git cannot classify inside a repository is kept and reported
+  (`cleanup_kept`) instead of removed.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.
@@ -434,6 +440,23 @@ existing setup.
   links (through directory handles on Unix), refuses a link at any of those
   names, and removes trees entry by entry without leaving them. The session
   temp dir is created and removed the same way.
+- **Compat staging and cleanup stay inside their directories.** The staged
+  overlay was written, mirrored, and pruned after resolving
+  `target/lihaaf-overlay` with `canonicalize`, so a symbolic link there sent the
+  overlay manifest elsewhere and the stale-entry pass deleted that directory's
+  files; a stale link inside the overlay was left in place; the copy fallback
+  copied by path; fixture conversion overwrote one fixture with another of the
+  same name; and cleanup removed a generated path whenever git failed, even
+  inside a repository, by path through any link. Now the overlay, its mirror,
+  and the converted fixtures are written and pruned through the opened overlay
+  directory (a link at its name is refused; a stale link is removed as a link),
+  files are copied from opened regular files, two fixtures converting to one
+  file stop the run naming both, and cleanup removes a path only when git
+  answers (or outside a git work tree), through its root without following
+  links — otherwise the path is reported `kept` with an `errors[]` entry of
+  type `cleanup_kept`. The overlay manifest is classified against the member
+  root that holds it, so for a `--package` member it is now `ignored` (it
+  lives in the member's `target/`) rather than removed.
 - **Compat runs on one checkout take turns, and their roots are canonical.**
   The staged overlay, the converted fixtures, and the baseline sidecar have
   fixed locations, and a second `--compat` run replaced them while the first

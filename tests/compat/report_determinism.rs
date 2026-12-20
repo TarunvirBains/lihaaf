@@ -696,6 +696,7 @@ fn generated_path_from_cleanup_round_trip() {
                 .join("lihaaf-overlay")
                 .join("Cargo.toml"),
             class: cleanup_class,
+            kept_because: None,
         };
         let envelope_entry = from_cleanup(&cleanup_entry, &compat_root);
         assert_eq!(envelope_entry.path, "target/lihaaf-overlay/Cargo.toml");
@@ -709,6 +710,7 @@ fn generated_path_from_cleanup_round_trip() {
     let cleanup_entry = CleanupGeneratedPath {
         path: nested,
         class: CleanupGeneratedPathClass::Cleaned,
+        kept_because: None,
     };
     let envelope_entry = from_cleanup(&cleanup_entry, &compat_root);
     assert!(

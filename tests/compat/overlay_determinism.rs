@@ -116,6 +116,76 @@ fn read_overlay(sibling_path: &Path) -> String {
     String::from_utf8(bytes).expect("staged overlay must be valid UTF-8")
 }
 
+/// Every entry under `dir`, recursively, with file contents, for
+/// before/after comparisons.
+#[cfg(unix)]
+fn snapshot_tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            let rel = path.strip_prefix(dir).unwrap().display().to_string();
+            if meta.is_dir() {
+                pending.push(path);
+                entries.push((rel, Vec::new()));
+            } else if meta.is_file() {
+                entries.push((rel, std::fs::read(&path).unwrap()));
+            } else {
+                entries.push((rel, b"<link>".to_vec()));
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// `target/lihaaf-overlay` as a symbolic link to another directory: the
+/// overlay used to be written behind it, and its stale-entry pass removed
+/// that directory's files as orphans. The link is refused and nothing
+/// behind it changes.
+#[cfg(unix)]
+#[test]
+fn a_linked_overlay_directory_is_refused() {
+    let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("Cargo.toml"), "precious").unwrap();
+    std::fs::write(outside.path().join("orphan.txt"), "precious").unwrap();
+    let before = snapshot_tree(outside.path());
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("target/lihaaf-overlay")).unwrap();
+
+    let error = materialize_overlay(&manifest).expect_err("a linked overlay dir is refused");
+    let rendered = error.to_string();
+    assert!(rendered.contains("lihaaf-overlay"), "{rendered}");
+    assert_eq!(snapshot_tree(outside.path()), before);
+}
+
+/// A stale symbolic link in the overlay — with no upstream counterpart —
+/// is removed as a link; the directory it points at keeps its files. (It
+/// used to be skipped as an "escaping" entry and left in place.)
+#[cfg(unix)]
+#[test]
+fn a_stale_link_in_the_overlay_is_removed_as_a_link() {
+    let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("precious.txt"), "precious").unwrap();
+    let before = snapshot_tree(outside.path());
+    let overlay = tmp.path().join("target/lihaaf-overlay");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::os::unix::fs::symlink(outside.path(), overlay.join("stale")).unwrap();
+
+    materialize_overlay(&manifest).expect("materialize");
+    assert!(overlay.join("stale").symlink_metadata().is_err());
+    assert_eq!(snapshot_tree(outside.path()), before);
+    assert!(overlay.join("src").symlink_metadata().unwrap().is_symlink());
+}
+
 #[test]
 fn idempotent_rerun_no_byte_change() {
     let input = r#"[package]

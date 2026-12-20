@@ -52,6 +52,7 @@
 //! adopter's converted-fixtures tree stays consistent
 //! with the on-exit envelope.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::compat::cleanup::CleanupGuard;
@@ -125,9 +126,19 @@ pub struct ConvertedFixture {
 /// idempotency — the converted tree always matches the current
 /// fixture set.
 ///
+/// The tree is removed, recreated, and filled through the staged overlay
+/// directory, opened without following links (see
+/// [`crate::compat::overlay::open_staged_overlay`]): a symbolic link at
+/// `target/lihaaf-overlay`, its `target`, or the converted tree is
+/// removed as a link or refused, never followed. Each fixture and snapshot
+/// is opened once as a regular file and copied from that open file into a
+/// new file.
+///
 /// **Errors.** Returns `Error::Io` on the first directory-creation or
 /// file-copy failure; the partial tree is left behind for the cleanup
-/// guard's Drop safety net to remove on exit.
+/// guard's Drop safety net to remove on exit. Two recognized fixtures (or
+/// snapshots) that would be copied to the same converted file are an
+/// error naming both: neither is overwritten by the other.
 pub fn convert_fixtures(
     compat_root: &Path,
     fixtures: &[DiscoveredFixture],
@@ -136,49 +147,101 @@ pub fn convert_fixtures(
     let converted_root = converted_fixtures_root(compat_root);
     let compile_pass_dir = converted_root.join("compile_pass");
     let compile_fail_dir = converted_root.join("compile_fail");
+    let io =
+        |e, context: &str, path: &Path| Error::io(e, context.to_string(), Some(path.to_path_buf()));
+
+    let overlay = crate::compat::overlay::open_staged_overlay(compat_root)?;
+    let overlay_target = overlay.ensure_dir(OsStr::new("target")).map_err(|e| {
+        io(
+            e,
+            "opening the staged overlay's target directory",
+            &converted_root,
+        )
+    })?;
+    let converted_name = OsStr::new("lihaaf-compat-converted");
 
     // Nuke the previous run's converted tree. Idempotency: the new
     // run rebuilds exactly the fixture set present today, so any
     // child file/dir that existed before this call must go. Without
     // this, a `.stderr` whose source was deleted or renamed would
-    // linger and corrupt the inner session's snapshot read. The
-    // `match` collapses the "already absent" case (NotFound) into a
-    // no-op so a clean-state first run still works.
-    match std::fs::remove_dir_all(&converted_root) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(Error::io(
+    // linger and corrupt the inner session's snapshot read. A tree
+    // that is already absent is a no-op, so a clean-state first run
+    // still works.
+    overlay_target.remove(converted_name).map_err(|e| {
+        io(
+            e,
+            "clearing prior compat-converted tree before re-conversion",
+            &converted_root,
+        )
+    })?;
+    let converted = overlay_target
+        .create_dir_new(converted_name)
+        .map_err(|e| io(e, "creating the compat-converted tree", &converted_root))?;
+    let pass_dir = converted
+        .create_dir_new(OsStr::new("compile_pass"))
+        .map_err(|e| {
+            io(
                 e,
-                "clearing prior compat-converted tree before re-conversion",
-                Some(converted_root.clone()),
-            ));
-        }
-    }
-
-    std::fs::create_dir_all(&compile_pass_dir).map_err(|e| {
-        Error::io(
-            e,
-            "creating compat-converted compile_pass directory",
-            Some(compile_pass_dir.clone()),
-        )
-    })?;
+                "creating compat-converted compile_pass directory",
+                &compile_pass_dir,
+            )
+        })?;
     cleanup.track(compile_pass_dir.clone(), compat_root);
-    std::fs::create_dir_all(&compile_fail_dir).map_err(|e| {
-        Error::io(
-            e,
-            "creating compat-converted compile_fail directory",
-            Some(compile_fail_dir.clone()),
-        )
-    })?;
+    let fail_dir = converted
+        .create_dir_new(OsStr::new("compile_fail"))
+        .map_err(|e| {
+            io(
+                e,
+                "creating compat-converted compile_fail directory",
+                &compile_fail_dir,
+            )
+        })?;
     cleanup.track(compile_fail_dir.clone(), compat_root);
     cleanup.track(converted_root.clone(), compat_root);
+
+    // Converted path → the fixture copied there, to name both when a
+    // second one would need the same file.
+    let mut copied_from: std::collections::BTreeMap<PathBuf, PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut copy_into = |dir: &crate::managed_fs::ManagedDir,
+                         name: &OsStr,
+                         source: &crate::managed_fs::SourceFile,
+                         source_path: &Path|
+     -> Result<PathBuf, Error> {
+        let dest = dir.path().join(name);
+        match dir.copy_new(name, source) {
+            Ok(()) => {
+                copied_from.insert(dest.clone(), source_path.to_path_buf());
+                Ok(dest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(io(
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "`{}` and `{}` convert to the same file; lihaaf does not overwrite one \
+                         fixture with another",
+                        copied_from
+                            .get(&dest)
+                            .map_or_else(|| "another fixture".into(), |p| p.display().to_string()),
+                        source_path.display()
+                    ),
+                ),
+                "copying trybuild fixture to compat-converted tree",
+                &dest,
+            )),
+            Err(e) => Err(io(
+                e,
+                "copying trybuild fixture to compat-converted tree",
+                source_path,
+            )),
+        }
+    };
 
     let mut out: Vec<ConvertedFixture> = Vec::with_capacity(fixtures.len());
     for fixture in fixtures {
         let subdir = match fixture.kind {
-            FixtureKind::Pass => &compile_pass_dir,
-            FixtureKind::CompileFail => &compile_fail_dir,
+            FixtureKind::Pass => &pass_dir,
+            FixtureKind::CompileFail => &fail_dir,
         };
         let basename = fixture.fixture_path.file_name().ok_or_else(|| {
             Error::io(
@@ -188,31 +251,33 @@ pub fn convert_fixtures(
             )
         })?;
 
-        let dest_path = subdir.join(basename);
-        std::fs::copy(&fixture.fixture_path, &dest_path).map_err(|e| {
-            Error::io(
-                e,
-                "copying trybuild fixture to compat-converted tree",
-                Some(fixture.fixture_path.clone()),
-            )
-        })?;
+        // The fixture is the adopter's file: a symbolic link to it is
+        // followed, but it must be a regular file (never a FIFO the copy
+        // would wait on).
+        let source =
+            crate::managed_fs::SourceFile::open_following(&fixture.fixture_path).map_err(|e| {
+                io(
+                    e,
+                    "copying trybuild fixture to compat-converted tree",
+                    &fixture.fixture_path,
+                )
+            })?;
+        let dest_path = copy_into(subdir, basename, &source, &fixture.fixture_path)?;
         cleanup.track(dest_path.clone(), compat_root);
 
-        // Copy the `.stderr` snapshot when present. Avoid the
-        // `src_stderr.exists()` pre-check: the file could be removed
-        // between the check and the copy syscall (TOCTOU). The
-        // copy-then-handle-NotFound pattern collapses the race window
-        // to zero — the syscall returns ENOENT when the snapshot is
-        // missing, which is the expected case for compile_pass
-        // fixtures and an acceptable no-op for compile_fail fixtures
-        // whose snapshot was deleted mid-run.
+        // Copy the `.stderr` snapshot when present. A missing one is the
+        // expected case for compile_pass fixtures and an acceptable no-op
+        // for compile_fail fixtures whose snapshot was deleted mid-run;
+        // opening (rather than checking first) leaves no window between
+        // the check and the copy.
         let mut dest_stderr: Option<PathBuf> = None;
         let src_stderr = fixture.fixture_path.with_extension("stderr");
-        let dest_stderr_path = dest_path.with_extension("stderr");
-        match std::fs::copy(&src_stderr, &dest_stderr_path) {
-            Ok(_) => {
-                cleanup.track(dest_stderr_path.clone(), compat_root);
-                dest_stderr = Some(dest_stderr_path);
+        match crate::managed_fs::SourceFile::open_following(&src_stderr) {
+            Ok(source) => {
+                let stderr_name = Path::new(basename).with_extension("stderr");
+                let copied = copy_into(subdir, stderr_name.as_os_str(), &source, &src_stderr)?;
+                cleanup.track(copied.clone(), compat_root);
+                dest_stderr = Some(copied);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -351,6 +416,41 @@ mod tests {
             out[0].dest_path,
             out[1].dest_path,
         );
+    }
+
+    /// Two recognized fixtures with one basename and kind used to be
+    /// copied to one converted file, the later overwriting the earlier
+    /// (keeping the earlier's snapshot beside it). The conversion now stops
+    /// naming both, and the first copy is left as it was.
+    #[test]
+    fn two_fixtures_converting_to_one_file_are_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let compat_root = tmp.path();
+        let fixture = |dir: &str, body: &str| {
+            let src_dir = compat_root.join("tests").join(dir);
+            std::fs::create_dir_all(&src_dir).expect("create src dir");
+            let src = src_dir.join("check.rs");
+            std::fs::write(&src, body).expect("write fixture");
+            DiscoveredFixture {
+                fixture_path: src,
+                relative_path: format!("tests/{dir}/check.rs"),
+                kind: FixtureKind::Pass,
+                call_site: dummy_call_site(src_dir.join("trybuild.rs")),
+            }
+        };
+        let fixtures = vec![fixture("a", "// first"), fixture("b", "// second")];
+        let cleanup = CleanupGuard::new(false);
+        let error = convert_fixtures(compat_root, &fixtures, &cleanup)
+            .expect_err("two fixtures need one converted file");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("tests/a/check.rs") && rendered.contains("tests/b/check.rs"),
+            "{rendered}"
+        );
+        let dest = converted_fixtures_root(compat_root)
+            .join("compile_pass")
+            .join("check.rs");
+        assert_eq!(std::fs::read_to_string(dest).unwrap(), "// first");
     }
 
     #[test]

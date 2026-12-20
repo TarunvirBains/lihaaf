@@ -834,24 +834,34 @@ where
     // `write_file_atomic` calls `create_dir_all` on the parent, so the
     // subdirectory is created on first use without a separate call here.
     let sibling_path = staged_overlay_dir.join("Cargo.toml");
+    let overlay = open_staged_overlay(&upstream_dir)?;
+    let manifest_name = std::ffi::OsStr::new("Cargo.toml");
+    let io = |e, stage: &str| {
+        Error::io(
+            e,
+            format!("{stage} the staged overlay manifest"),
+            Some(sibling_path.clone()),
+        )
+    };
 
     // Idempotent rerun guard — skip the write when bytes match. This
     // preserves mtime so a clean-state second invocation does not
-    // appear as a worktree change to fork-CI greppers.
-    let need_write = match std::fs::read(&sibling_path) {
-        Ok(existing) => existing != serialized,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => {
-            return Err(Error::io(
-                e,
-                "checking existing staged overlay for idempotent rerun",
-                Some(sibling_path.clone()),
-            ));
-        }
+    // appear as a worktree change to fork-CI greppers. Anything but a
+    // regular file at the name (a symbolic link, say) is replaced as an
+    // entry by the write, never written through.
+    let need_write = match overlay.entry_kind(manifest_name) {
+        Ok(Some(crate::managed_fs::EntryKind::File)) => overlay
+            .read_file(manifest_name)
+            .map_err(|e| io(e, "checking"))?
+            .is_none_or(|existing| existing != serialized),
+        Ok(_) => true,
+        Err(e) => return Err(io(e, "checking")),
     };
 
     if need_write {
-        util::write_file_atomic(&sibling_path, &serialized)?;
+        overlay
+            .write_file_atomic(manifest_name, &serialized)
+            .map_err(|e| io(e, "writing"))?;
     }
 
     // Staged package-root mirror (self-patch policy). After the
@@ -874,7 +884,7 @@ where
     // `Cargo.lock` (must-be-absent). Idempotency contract Option B:
     // skip-on-canonical-symlink, reconcile-by-replacement
     // for all other states, exact-sync copy fallback.
-    mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)?;
+    mirror_upstream_into_overlay(&upstream_dir, &overlay)?;
 
     Ok(OverlayPlan {
         upstream_manifest: upstream_manifest_path.to_path_buf(),
@@ -3340,6 +3350,42 @@ fn apply_self_patch_policy(
     }
 }
 
+/// Open the staged overlay directory of the package in `upstream_dir`
+/// (see [`staged_overlay_dir`]), creating it when it does not exist:
+/// `<upstream_dir>/target` is opened as the root — Cargo's `target/`, which
+/// may be the adopter's symbolic link to another disk — and
+/// `lihaaf-overlay` inside it is opened without following a link. A
+/// symbolic link or a file at `lihaaf-overlay` is refused, so neither the
+/// overlay manifest, the mirror, nor its stale-entry cleanup can reach a
+/// directory outside it.
+///
+/// # Errors
+///
+/// [`Error::Io`] naming the directory that could not be created or
+/// opened.
+pub(crate) fn open_staged_overlay(
+    upstream_dir: &Path,
+) -> Result<crate::managed_fs::ManagedDir, Error> {
+    let target = upstream_dir.join("target");
+    std::fs::create_dir_all(&target).map_err(|e| {
+        Error::io(
+            e,
+            "creating the compat target directory",
+            Some(target.clone()),
+        )
+    })?;
+    let name = std::ffi::OsStr::new("lihaaf-overlay");
+    crate::managed_fs::ManagedDir::open_root(&target)
+        .and_then(|target| target.ensure_dir(name))
+        .map_err(|e| {
+            Error::io(
+                e,
+                "opening the staged overlay directory",
+                Some(target.join(name)),
+            )
+        })
+}
+
 /// A path written into the overlay manifest, exactly as the operating
 /// system spells it. Every such path is a TOML string from an upstream
 /// manifest, possibly joined to a directory [`require_utf8`] accepted, so
@@ -3507,33 +3553,30 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// CASE 15 post-condition assertion.
 fn mirror_upstream_into_overlay(
     upstream_dir: &Path,
-    staged_overlay_dir: &Path,
+    overlay: &crate::managed_fs::ManagedDir,
 ) -> Result<(), Error> {
-    // Canonicalize both dirs upfront (Alert #10): prevents symlink-based
-    // path confusion so the stale-cleanup pass can validate containment.
+    use crate::managed_fs::EntryKind;
+
+    // Canonicalize the upstream dir upfront (Alert #10) so its entries
+    // are read from one place. The staged overlay is the opened
+    // directory: every write, link, and removal below goes through it and
+    // never leaves it.
     let canonical_upstream = std::fs::canonicalize(upstream_dir).map_err(|e| {
         Error::overlay_mirror_failed(
             upstream_dir.to_path_buf(),
-            staged_overlay_dir.to_path_buf(),
+            overlay.path().to_path_buf(),
             "canonicalize-upstream-dir",
             Some(e),
         )
     })?;
-    let canonical_staged = std::fs::canonicalize(staged_overlay_dir).map_err(|e| {
-        Error::overlay_mirror_failed(
-            upstream_dir.to_path_buf(),
-            staged_overlay_dir.to_path_buf(),
-            "canonicalize-staged-dir",
-            Some(e),
-        )
-    })?;
+    let staged = overlay.path().to_path_buf();
 
     // Per-entry forward pass: reconcile every non-excluded top-level
     // upstream entry into the staged overlay dir.
     let upstream_entries = std::fs::read_dir(&canonical_upstream).map_err(|e| {
         Error::overlay_mirror_failed(
             canonical_upstream.clone(),
-            canonical_staged.clone(),
+            staged.clone(),
             "read-upstream-dir",
             Some(e),
         )
@@ -3545,7 +3588,7 @@ fn mirror_upstream_into_overlay(
         let entry = entry_res.map_err(|e| {
             Error::overlay_mirror_failed(
                 canonical_upstream.clone(),
-                canonical_staged.clone(),
+                staged.clone(),
                 "iter-upstream-dir",
                 Some(e),
             )
@@ -3579,7 +3622,7 @@ fn mirror_upstream_into_overlay(
         let entry_meta = std::fs::symlink_metadata(&upstream_path).map_err(|e| {
             Error::overlay_mirror_failed(
                 upstream_path.clone(),
-                canonical_staged.join(name).to_path_buf(),
+                staged.join(name),
                 "stat-upstream-entry",
                 Some(e),
             )
@@ -3588,196 +3631,154 @@ fn mirror_upstream_into_overlay(
             continue; // defense-in-depth: skip symlinked upstream entries
         }
 
-        let staged_path = canonical_staged.join(name);
-        reconcile_one_entry(&upstream_path, &staged_path)?;
+        reconcile_one_entry(&upstream_path, overlay, name_os.as_os_str())?;
     }
 
     // Stale-cleanup pass (CASE 9 + CASE 14b): remove staged entries
     // that have no upstream counterpart, plus the must-be-absent
-    // entries even if they have an upstream counterpart.
-    if canonical_staged.is_dir() {
-        let staged_iter = std::fs::read_dir(&canonical_staged).map_err(|e| {
+    // entries even if they have an upstream counterpart. Each is removed
+    // as an entry of the overlay directory: a stale symbolic link goes as
+    // a link, and nothing it points at is touched.
+    let staged_names = overlay.child_names().map_err(|e| {
+        Error::overlay_mirror_failed(staged.clone(), staged.clone(), "read-staged-dir", Some(e))
+    })?;
+    for name_os in staged_names {
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+
+        // Keep the overlay's generated Cargo.toml (post-condition
+        // CASE 15 below asserts type) and the disposable target/.
+        if name == "Cargo.toml" || name == "target" {
+            continue;
+        }
+
+        // CASE 14b: explicit must-be-absent removal even if the
+        // upstream carries one; CASE 9: no upstream counterpart.
+        let stage = if MIRROR_MUST_REMOVE_IF_PRESENT.contains(&name) {
+            "stale-cleanup-must-absent"
+        } else if !upstream_names.contains(name) {
+            "stale-cleanup-orphan"
+        } else {
+            continue;
+        };
+        overlay.remove(&name_os).map_err(|e| {
             Error::overlay_mirror_failed(
-                canonical_staged.clone(),
-                canonical_staged.clone(),
-                "read-staged-dir",
+                canonical_upstream.join(name),
+                staged.join(name),
+                stage,
                 Some(e),
             )
         })?;
-        for entry_res in staged_iter {
-            let entry = entry_res.map_err(|e| {
-                Error::overlay_mirror_failed(
-                    canonical_staged.clone(),
-                    canonical_staged.clone(),
-                    "iter-staged-dir",
-                    Some(e),
-                )
-            })?;
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
-
-            // Keep the overlay's generated Cargo.toml (post-condition
-            // CASE 15 below asserts type) and the disposable target/.
-            if name == "Cargo.toml" || name == "target" {
-                continue;
-            }
-
-            // CASE 14b: explicit must-be-absent removal even if the
-            // upstream carries one.
-            if MIRROR_MUST_REMOVE_IF_PRESENT.contains(&name) {
-                let stale = canonical_staged.join(name);
-                remove_path_any(&stale).map_err(|e| {
-                    Error::overlay_mirror_failed(
-                        canonical_upstream.join(name),
-                        stale.clone(),
-                        "stale-cleanup-must-absent",
-                        Some(e),
-                    )
-                })?;
-                continue;
-            }
-
-            // CASE 9: staged entry without an upstream counterpart.
-            if !upstream_names.contains(name) {
-                let stale = canonical_staged.join(name);
-                // Validate stale path stays within staged dir (Alert #11).
-                if util::canonicalize_within_base(&canonical_staged, &stale).is_err() {
-                    continue; // skip entries that escaped via symlink
-                }
-                remove_path_any(&stale).map_err(|e| {
-                    Error::overlay_mirror_failed(
-                        canonical_upstream.join(name),
-                        stale.clone(),
-                        "stale-cleanup-orphan",
-                        Some(e),
-                    )
-                })?;
-            }
-        }
     }
 
     // CASE 15 post-condition: `<staged-overlay>/Cargo.toml` MUST be a
     // regular file, not a symlink. Type-only structural check; content
-    // correctness is `write_file_atomic`'s contract (overlay.rs:527-543
-    // bytes-match skip path).
-    let manifest = canonical_staged.join("Cargo.toml");
-    let meta = std::fs::symlink_metadata(&manifest).map_err(|e| {
-        Error::overlay_mirror_failed(
+    // correctness is the atomic write's contract.
+    let manifest = staged.join("Cargo.toml");
+    match overlay.entry_kind(std::ffi::OsStr::new("Cargo.toml")) {
+        Ok(Some(EntryKind::File)) => Ok(()),
+        Ok(Some(EntryKind::Symlink)) => Err(Error::overlay_mirror_failed(
             canonical_upstream.join("Cargo.toml"),
-            manifest.clone(),
-            "post-condition-stat",
-            Some(e),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(Error::overlay_mirror_failed(
-            canonical_upstream.join("Cargo.toml"),
-            manifest.clone(),
+            manifest,
             "post-condition-cargo-toml-is-symlink",
             None,
-        ));
-    }
-    if !meta.file_type().is_file() {
-        return Err(Error::overlay_mirror_failed(
+        )),
+        Ok(_) => Err(Error::overlay_mirror_failed(
             canonical_upstream.join("Cargo.toml"),
-            manifest.clone(),
+            manifest,
             "post-condition-cargo-toml-not-regular-file",
             None,
-        ));
+        )),
+        Err(e) => Err(Error::overlay_mirror_failed(
+            canonical_upstream.join("Cargo.toml"),
+            manifest,
+            "post-condition-stat",
+            Some(e),
+        )),
     }
-
-    Ok(())
 }
 
-/// Reconcile a single staged-overlay mirror entry against its upstream
-/// counterpart, applying the Option B per-case decision tree.
+/// Reconcile a single staged-overlay mirror entry `name` against its
+/// upstream counterpart, applying the Option B per-case decision tree.
 ///
 /// Used by [`mirror_upstream_into_overlay`] for each non-excluded
 /// upstream top-level entry; the case classification is per the
 /// 15-case rerun-state table (CASEs 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 in
 /// this function; CASE 9 + CASE 14b in the parent function's stale-
-/// cleanup pass).
-fn reconcile_one_entry(upstream_path: &Path, staged_path: &Path) -> Result<(), Error> {
+/// cleanup pass). Every step acts on the entry of the opened overlay
+/// directory: a stale entry of any kind is removed as itself.
+fn reconcile_one_entry(
+    upstream_path: &Path,
+    overlay: &crate::managed_fs::ManagedDir,
+    name: &std::ffi::OsStr,
+) -> Result<(), Error> {
+    use crate::managed_fs::EntryKind;
+
+    let staged_path = overlay.path().join(name);
     // Helper: structured error wrapper for I/O calls below.
     let mirror_err = |stage: &str, e: std::io::Error| {
         Error::overlay_mirror_failed(
             upstream_path.to_path_buf(),
-            staged_path.to_path_buf(),
+            staged_path.clone(),
             stage.to_string(),
             Some(e),
         )
     };
 
-    let staged_meta = std::fs::symlink_metadata(staged_path);
-    match staged_meta {
-        // CASE 1 / CASE 10: staged path absent → create canonical
-        // mirror.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            create_canonical_mirror(upstream_path, staged_path)
-        }
-        Err(e) => Err(mirror_err("stat-staged", e)),
-        Ok(meta) => {
-            let ftype = meta.file_type();
-            if ftype.is_symlink() {
-                // Symlink already exists; decide whether it is
-                // canonical (CASE 2 skip) or needs reconciliation
-                // (CASE 3 wrong-target, CASE 4 broken).
-                let link_target = std::fs::read_link(staged_path)
-                    .map_err(|e| mirror_err("readlink-staged", e))?;
-                // Canonical state: the symlink target matches the
-                // upstream path exactly. We compare against the
-                // absolute upstream path because `create_canonical_
-                // mirror` always emits an absolute target.
-                if link_target == upstream_path {
-                    // CASE 2: idempotent skip.
-                    return Ok(());
-                }
-                // CASE 3 or CASE 4: stale symlink (wrong target or
-                // broken). Unlink and recreate.
-                std::fs::remove_file(staged_path)
-                    .map_err(|e| mirror_err("stale-symlink-unlink", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
-            } else if ftype.is_file() {
-                // CASE 5 or CASE 7: real file in staged path. If
-                // upstream is also a file, this is CASE 5; otherwise
-                // CASE 7 (type mismatch). Either way we remove and
-                // recreate canonically.
-                std::fs::remove_file(staged_path)
-                    .map_err(|e| mirror_err("stale-file-remove", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
-            } else if ftype.is_dir() {
-                // CASE 6 or CASE 7: real directory in staged path.
-                // Remove and recreate canonically.
-                std::fs::remove_dir_all(staged_path)
-                    .map_err(|e| mirror_err("stale-dir-remove", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
-            } else {
-                // CASE 8: unrecognised file type (block device, fifo,
-                // etc. — extremely unusual at a Cargo package root).
-                // Treat as stale and remove.
-                std::fs::remove_file(staged_path)
-                    .map_err(|e| mirror_err("stale-other-remove", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
+    let kind = overlay
+        .entry_kind(name)
+        .map_err(|e| mirror_err("stat-staged", e))?;
+    let stale_stage = match kind {
+        // CASE 1 / CASE 10: staged path absent → create canonical mirror.
+        None => return create_canonical_mirror(upstream_path, overlay, name),
+        Some(EntryKind::Symlink) => {
+            // Symlink already exists; decide whether it is canonical
+            // (CASE 2 skip) or needs reconciliation (CASE 3 wrong-target,
+            // CASE 4 broken). `create_canonical_mirror` always emits an
+            // absolute target, so canonical means equal to the upstream
+            // path.
+            let link_target = overlay
+                .read_link(name)
+                .map_err(|e| mirror_err("readlink-staged", e))?;
+            if link_target == upstream_path {
+                // CASE 2: idempotent skip.
+                return Ok(());
             }
+            "stale-symlink-unlink"
         }
-    }
+        // CASE 5 / CASE 7: a real file in the staged path.
+        Some(EntryKind::File) => "stale-file-remove",
+        // CASE 6 / CASE 7: a real directory in the staged path.
+        Some(EntryKind::Directory) => "stale-dir-remove",
+        // CASE 8: unrecognised file type (block device, fifo, etc. —
+        // extremely unusual at a Cargo package root).
+        Some(EntryKind::Other) => "stale-other-remove",
+    };
+    overlay
+        .remove(name)
+        .map_err(|e| mirror_err(stale_stage, e))?;
+    create_canonical_mirror(upstream_path, overlay, name)
 }
 
-/// Create the canonical mirror entry for one upstream path: a symlink
-/// from `staged_path` → `upstream_path`, with copy fallback on
-/// platforms / configurations where symlink creation fails.
+/// Create the canonical mirror entry `name` for one upstream path: a
+/// symlink in the overlay pointing at `upstream_path`, with copy fallback
+/// on platforms / configurations where symlink creation fails.
 ///
 /// The fallback is selected at I/O time per-entry, not by an upfront
 /// platform check, because symlink availability is a runtime property
 /// (Windows Developer Mode, `nosymlink` mounts, filesystem
 /// configuration, container restrictions).
-fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(), Error> {
+fn create_canonical_mirror(
+    upstream_path: &Path,
+    overlay: &crate::managed_fs::ManagedDir,
+    name: &std::ffi::OsStr,
+) -> Result<(), Error> {
+    let staged_path = overlay.path().join(name);
     let mirror_err = |stage: &str, e: std::io::Error| {
         Error::overlay_mirror_failed(
             upstream_path.to_path_buf(),
-            staged_path.to_path_buf(),
+            staged_path.clone(),
             stage.to_string(),
             Some(e),
         )
@@ -3798,7 +3799,7 @@ fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(
     }
 
     // Try symlink first; on failure fall back to a recursive copy.
-    match symlink_platform(upstream_path, staged_path) {
+    match overlay.symlink(name, upstream_path) {
         Ok(()) => Ok(()),
         Err(e)
             if matches!(
@@ -3809,126 +3810,82 @@ fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(
             ) =>
         {
             // PermissionDenied / Unsupported: copy fallback.
-            // AlreadyExists is treated as a race window — we
-            // unlink and retry once via copy fallback to keep the
-            // operation idempotent (`reconcile_one_entry` should
-            // have cleared the staged path, but a concurrent
-            // process might have rewritten it).
+            // AlreadyExists is treated as a race window — the entry that
+            // appeared is removed (as an entry, never followed) and the
+            // copy fallback runs.
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                let _ = std::fs::remove_file(staged_path);
+                overlay
+                    .remove(name)
+                    .map_err(|e| mirror_err("copy-fallback", e))?;
             }
-            let staged_root = staged_path.parent().unwrap_or_else(|| Path::new("."));
-            copy_fallback_within(upstream_path, staged_path, staged_root)
+            let mut visited = Vec::new();
+            copy_fallback_into(upstream_path, overlay, name, &mut visited)
                 .map_err(|e| mirror_err("copy-fallback", e))
         }
         Err(e) => Err(mirror_err("symlink", e)),
     }
 }
 
-/// Recursive copy fallback used when symlink creation is unavailable.
+/// Recursive copy fallback used when symlink creation is unavailable:
+/// copy the upstream entry `src` (a file or a directory tree) as `name`
+/// in `dst`, which must not hold `name` yet.
 ///
-/// Copies one upstream entry (file or directory tree) into the staged
-/// overlay. Directory copies are exact-sync: any pre-existing staged
-/// subdirectory is removed before the copy to honour decision 5 of
-/// the idempotency contract (no merge — destination-only files must
-/// not persist).
-fn copy_fallback_within(src: &Path, dst: &Path, dst_base: &Path) -> std::io::Result<()> {
-    fn copy_fallback_inner(
-        base_src: &Path,
-        base_dst: &Path,
-        src: &Path,
-        dst: &Path,
-    ) -> std::io::Result<()> {
-        let canonical_src = util::canonicalize_within_base(base_src, src)?;
-        let canonical_dst = util::canonicalize_within_base(base_dst, dst)?;
-
-        let meta = std::fs::symlink_metadata(&canonical_src)?;
-        let ftype = meta.file_type();
-        if ftype.is_file() {
-            // Ensure parent dir exists; on the staged-overlay top level
-            // the parent is the staged-overlay-dir itself, but the helper
-            // is also used recursively for nested entries below.
-            if let Some(parent) = canonical_dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&canonical_src, &canonical_dst)?;
-            Ok(())
-        } else if ftype.is_dir() {
-            // Exact-sync: if `dst` already exists (e.g. from a partial
-            // prior run), remove it before re-copying. NO MERGE —
-            // destination-only files must not persist.
-            if canonical_dst.exists() {
-                std::fs::remove_dir_all(&canonical_dst)?;
-            }
-            std::fs::create_dir_all(&canonical_dst)?;
-            for entry in std::fs::read_dir(&canonical_src)? {
-                let entry = entry?;
-                let child_src = entry.path();
-                let child_dst = canonical_dst.join(entry.file_name());
-                copy_fallback_inner(base_src, base_dst, &child_src, &child_dst)?;
-            }
-            Ok(())
-        } else if ftype.is_symlink() {
-            // Reject symlinks: the symlink target may resolve outside
-            // base_src. copy_fallback is a fallback for platforms where
-            // symlink creation fails; on such platforms, rejecting
-            // upstream symlinks is conservative correct.
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "copy-fallback: refusing to follow source symlink (potential containment escape)",
-            ))
-        } else {
-            // Other (block device, fifo, socket): unrecognised at the
-            // Cargo-package level. Surface as an I/O error.
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "copy-fallback: unsupported file type at upstream path",
-            ))
-        }
-    }
-
-    let canonical_base_src = src.canonicalize()?;
-    copy_fallback_inner(&canonical_base_src, dst_base, src, dst)
-}
-
-/// Platform-dispatched symlink creation.
-///
-/// Unix: always `std::os::unix::fs::symlink` (single-call API).
-///
-/// Windows: `symlink_dir` for directories, `symlink_file` for files —
-/// Windows distinguishes the two at the kernel level. Both may fail
-/// with `ERROR_PRIVILEGE_NOT_HELD` (`PermissionDenied` in Rust terms)
-/// on machines without Developer Mode; the caller falls back to copy.
-#[cfg(unix)]
-fn symlink_platform(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-/// Windows variant of [`symlink_platform`].
-#[cfg(windows)]
-fn symlink_platform(target: &Path, link: &Path) -> std::io::Result<()> {
-    let meta = std::fs::metadata(target)?;
-    if meta.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
-
-/// Remove a filesystem entry regardless of its type (file / dir /
-/// symlink). Used by the stale-cleanup pass which may encounter any
-/// of these types at a single name.
-fn remove_path_any(path: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
+/// Every file is opened once as a regular file and copied from that open
+/// file into a new file (see [`crate::managed_fs::ManagedDir::copy_new`]);
+/// every directory is created new. A symbolic link anywhere in the
+/// upstream tree is refused (it could lead outside the trusted source
+/// tree), and a directory met twice — a loop through a mount, or the
+/// overlay itself inside the tree — stops the copy instead of recursing
+/// forever. `visited` holds the identities of the upstream directories
+/// on the way down.
+fn copy_fallback_into(
+    src: &Path,
+    dst: &crate::managed_fs::ManagedDir,
+    name: &std::ffi::OsStr,
+    visited: &mut Vec<crate::managed_fs::FileIdentity>,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
     let ftype = meta.file_type();
-    if ftype.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        // Files and symlinks both go through `remove_file` — the file-
-        // type check above ensured we are not asked to remove a dir
-        // through this path.
-        std::fs::remove_file(path)
+    if ftype.is_symlink() {
+        // Reject symlinks: the symlink target may resolve outside the
+        // upstream tree. copy_fallback is a fallback for platforms where
+        // symlink creation fails; on such platforms, rejecting upstream
+        // symlinks is conservative correct.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "copy-fallback: refusing to follow source symlink (potential containment escape)",
+        ));
     }
+    if ftype.is_file() {
+        let source = crate::managed_fs::SourceFile::open(src)?;
+        return dst.copy_new(name, &source);
+    }
+    if !ftype.is_dir() {
+        // Other (block device, fifo, socket): unrecognised at the
+        // Cargo-package level. Surface as an I/O error.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "copy-fallback: unsupported file type at upstream path",
+        ));
+    }
+    if let Some(identity) = crate::managed_fs::ManagedDir::open_root(src)?.identity() {
+        if visited.contains(&identity) || dst.identity() == Some(identity) {
+            return Err(std::io::Error::other(format!(
+                "copy-fallback: `{}` contains itself (a directory loop), so it cannot be copied",
+                src.display()
+            )));
+        }
+        visited.push(identity);
+    }
+    // Exact-sync: the destination is created new, so files the upstream
+    // no longer has cannot persist.
+    let child = dst.create_dir_new(name)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        copy_fallback_into(&entry.path(), &child, &entry.file_name(), visited)?;
+    }
+    visited.pop();
+    Ok(())
 }
 
 /// Return `true` when `value` is a workspace-root manifest: declares a
@@ -6936,8 +6893,11 @@ demo = { path = "." }
         .expect("seed stale include as file");
 
         // Run mirror.
-        mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)
-            .expect("mirror must reconcile stale state");
+        mirror_upstream_into_overlay(
+            &upstream_dir,
+            &crate::managed_fs::ManagedDir::open_root(&staged_overlay_dir).unwrap(),
+        )
+        .expect("mirror must reconcile stale state");
 
         // CASE 3: `src` must now be a symlink → upstream/src.
         let src_meta = std::fs::symlink_metadata(staged_overlay_dir.join("src"))
@@ -7011,8 +6971,11 @@ demo = { path = "." }
         std::os::unix::fs::symlink(unrelated2.path(), staged_overlay_dir.join("src"))
             .expect("seed second wrong-target src");
 
-        mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)
-            .expect("second mirror must succeed");
+        mirror_upstream_into_overlay(
+            &upstream_dir,
+            &crate::managed_fs::ManagedDir::open_root(&staged_overlay_dir).unwrap(),
+        )
+        .expect("second mirror must succeed");
 
         let inc_ino_after = std::fs::symlink_metadata(staged_overlay_dir.join("include"))
             .unwrap()
@@ -7053,9 +7016,13 @@ demo = { path = "." }
         std::fs::write(upstream_src.join("a.rs"), "// upstream a.rs\n").expect("write a.rs");
         std::fs::write(upstream_src.join("b.rs"), "// upstream b.rs\n").expect("write b.rs");
 
-        let staged_src = tmp.path().join("staged-src");
+        let staged_root = tmp.path().join("staged");
+        std::fs::create_dir(&staged_root).unwrap();
+        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
+        let staged_src = staged_root.join("staged-src");
+        let name = std::ffi::OsStr::new("staged-src");
         // First copy: both files land in staged.
-        copy_fallback_within(&upstream_src, &staged_src, tmp.path())
+        copy_fallback_into(&upstream_src, &staged, name, &mut Vec::new())
             .expect("first copy must succeed");
         assert!(staged_src.join("a.rs").exists());
         assert!(staged_src.join("b.rs").exists());
@@ -7063,8 +7030,10 @@ demo = { path = "." }
         // Simulate upstream removing b.rs between runs.
         std::fs::remove_file(upstream_src.join("b.rs")).expect("remove upstream b.rs");
 
-        // Second copy: exact-sync must purge b.rs from staged.
-        copy_fallback_within(&upstream_src, &staged_src, tmp.path())
+        // Second run: the reconcile step removes the stale real directory,
+        // then the copy recreates it from scratch — exact sync.
+        staged.remove(name).unwrap();
+        copy_fallback_into(&upstream_src, &staged, name, &mut Vec::new())
             .expect("second copy must succeed");
         assert!(
             staged_src.join("a.rs").exists(),
@@ -9240,7 +9209,10 @@ demo = { path = "." }
         .unwrap();
 
         // Run the mirror.
-        let result = mirror_upstream_into_overlay(&upstream_dir, &staged_dir);
+        let result = mirror_upstream_into_overlay(
+            &upstream_dir,
+            &crate::managed_fs::ManagedDir::open_root(&staged_dir).unwrap(),
+        );
         assert!(result.is_ok(), "mirror should succeed: {result:?}");
 
         // The symlink entry should NOT have been removed as an orphan
@@ -9282,9 +9254,16 @@ demo = { path = "." }
         // Also add a regular file so the dir is non-empty.
         std::fs::write(upstream_src.join("real.txt"), "real content").unwrap();
 
-        let staged_dst = tmp.path().join("staged-dst");
+        let staged_root = tmp.path().join("staged");
+        std::fs::create_dir(&staged_root).unwrap();
+        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
 
-        match copy_fallback_within(&upstream_src, &staged_dst, tmp.path()) {
+        match copy_fallback_into(
+            &upstream_src,
+            &staged,
+            std::ffi::OsStr::new("staged-dst"),
+            &mut Vec::new(),
+        ) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
             other => {
                 panic!("expected PermissionDenied when source contains symlinks, got {other:?}")
@@ -9294,8 +9273,9 @@ demo = { path = "." }
 
     #[test]
     fn copy_fallback_rejects_destination_escape() {
-        // Verifies that copy_fallback rejects a destination path that escapes
-        // the intended staged root via `..`.
+        // The copy names its destination as one entry of the opened
+        // staged directory, so a name that would climb out of it is
+        // refused before anything is created.
         let tmp = tempfile::tempdir().unwrap();
         let upstream_src = tmp.path().join("upstream-src");
         std::fs::create_dir(&upstream_src).unwrap();
@@ -9303,13 +9283,16 @@ demo = { path = "." }
 
         let staged_root = tmp.path().join("staged-root");
         std::fs::create_dir(&staged_root).unwrap();
+        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
 
-        // This destination resolves outside staged_root.
-        let escaped_dst = staged_root.join("..").join("escape");
-
-        match copy_fallback_within(&upstream_src, &escaped_dst, &staged_root) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-            other => panic!("expected PermissionDenied for escaped destination, got {other:?}"),
+        match copy_fallback_into(
+            &upstream_src,
+            &staged,
+            std::ffi::OsStr::new("../escape"),
+            &mut Vec::new(),
+        ) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            other => panic!("expected InvalidInput for an escaping name, got {other:?}"),
         }
 
         assert!(
@@ -9331,9 +9314,16 @@ demo = { path = "." }
         let symlink_path = tmp.path().join("link.txt");
         std::os::unix::fs::symlink(&real_file, &symlink_path).unwrap();
 
-        let staged_dst = tmp.path().join("staged_link.txt");
+        let staged_root = tmp.path().join("staged");
+        std::fs::create_dir(&staged_root).unwrap();
+        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
+        let staged_dst = staged_root.join("staged_link.txt");
 
-        match create_canonical_mirror(&symlink_path, &staged_dst) {
+        match create_canonical_mirror(
+            &symlink_path,
+            &staged,
+            std::ffi::OsStr::new("staged_link.txt"),
+        ) {
             Err(Error::OverlayMirrorFailed {
                 source: Some(e), ..
             }) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
