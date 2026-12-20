@@ -948,13 +948,19 @@ existing setup.
   fixture's baseline result was unknown and the baseline totals were 0.
   It also folded `::`, separators, and `.rs` when matching names (two
   fixtures could take one line) and counted a fixture again for every
-  line naming it. The baseline now reads both streams and decides a
-  fixture's result from exactly one line naming a path trybuild printed
-  for it (`ok` passes; `error`, `mismatch`, and `wip` fail), checking the
-  kind trybuild names when it names one; no line, several lines, the
-  other kind, or an unknown verdict leaves the result unknown, with the
-  reason. A trybuild result line naming a fixture discovery did not
-  recognize is recorded too.
+  line naming it. The baseline now reads both streams, as bytes, and
+  decides a fixture's result from exactly one line naming a path trybuild
+  printed for it, whose verdict is the whole rest of the line (`ok`
+  passes; `error`, `mismatch`, and `wip` fail), checking the kind trybuild
+  names when it names one; no line, several lines, the other kind, an
+  unknown verdict (`ok, but` included), or a path printed for two
+  recognized fixtures leaves the result unknown, with the reason. Only
+  libtest's own summary line is skipped, so a fixture under `results/` is
+  read like any other, and a line that is not UTF-8 decides nothing. A
+  trybuild result line naming a fixture discovery did not recognize is
+  recorded from either stream (libtest's names for its own tests — Rust
+  paths and doc tests, with ` - should panic` or a doc test's mode — are
+  not).
 - **Compat's baseline never rewrites the checkout's snapshots.** The baseline
   `cargo test` inherited lihaaf's environment, so a run started with
   `TRYBUILD=overwrite` (or `TRYBUILD=wip`) set had trybuild rewrite the

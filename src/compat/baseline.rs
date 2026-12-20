@@ -311,33 +311,31 @@ pub struct ParsedBaseline {
     pub mismatch_entries: Vec<BaselineMismatch>,
 }
 
-/// Strip ANSI CSI escape sequences from `s` in place, returning a new
-/// owned [`String`]. Used by [`parse_baseline_output`] so a libtest
-/// build that emits `\x1b[31mFAILED\x1b[0m` (color-on terminal) is
-/// indistinguishable from the CI/cargo-test-with-`--color=never`
-/// form.
+/// `line` without its ANSI CSI escape sequences. Used by
+/// [`parse_baseline_output`] so a libtest build that emits
+/// `\x1b[31mFAILED\x1b[0m` (color-on terminal) is indistinguishable from
+/// the CI/cargo-test-with-`--color=never` form.
 ///
 /// Implementation is byte-level (per §6.1 — no regex). Walks the
 /// input forward, skipping any run that starts with `\x1b[` and
 /// continues until the first byte in `0x40..=0x7e` (the SGR final
 /// byte range per ECMA-48 §5.4), inclusive of that byte. Lone
 /// `\x1b` not followed by `[` are passed through verbatim — they are
-/// not CSI escapes and may be legitimate output content.
-///
-/// The function is `pub(crate)` so the test module can unit-test it.
-pub(crate) fn strip_ansi(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// not CSI escapes and may be legitimate output content. A sequence the
+/// input ends inside is dropped. Only ASCII bytes are removed, so valid
+/// UTF-8 stays valid.
+pub(crate) fn strip_ansi_bytes(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
     let mut i = 0;
-    while i < bytes.len() {
+    while i < line.len() {
         // CSI: ESC '[' ... <final byte 0x40..=0x7e>.
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+        if line[i] == 0x1b && line.get(i + 1) == Some(&b'[') {
             // Skip past ESC '['.
             i += 2;
             // Eat parameter and intermediate bytes, then the final
             // byte. ECMA-48 final-byte range is 0x40..=0x7e.
-            while i < bytes.len() {
-                let b = bytes[i];
+            while i < line.len() {
+                let b = line[i];
                 i += 1;
                 if (0x40..=0x7e).contains(&b) {
                     break;
@@ -345,53 +343,78 @@ pub(crate) fn strip_ansi(s: &str) -> String {
             }
             continue;
         }
-        out.push(bytes[i]);
+        out.push(line[i]);
         i += 1;
     }
-    // `bytes` started life as valid UTF-8; we only ever dropped a
-    // pure-ASCII subsequence (`ESC [ ... final`) which itself is
-    // 7-bit-clean, so what remains is still valid UTF-8. The
-    // `from_utf8_unchecked` path is tempting but `from_utf8` is the
-    // safe call and the cost is a single linear scan.
-    String::from_utf8(out).unwrap_or_default()
+    out
 }
 
-/// What a result line's verdict word says, for a fixture.
-fn verdict_of(word: &str) -> Option<BaselineVerdict> {
-    match word {
+/// What a result line's verdict says, for a fixture: the whole verdict,
+/// one of the words trybuild prints, or nothing it stands behind
+/// (`ok garbage` is not `ok`).
+fn verdict_of(verdict: &str) -> Option<BaselineVerdict> {
+    match verdict {
         "ok" => Some(BaselineVerdict::Pass),
         "error" | "mismatch" | "wip" => Some(BaselineVerdict::Fail),
         _ => None,
     }
 }
 
-/// Whether `name` (a result line's test name) is a libtest test name —
-/// a Rust path (`ui`, `tests::ui`) or a doc test
-/// (`src/lib.rs - item (line 3)`) — rather than a path trybuild printed.
+/// Whether `name` (a result line's test name) is one libtest prints for
+/// a test of its own, rather than a path trybuild printed: a Rust path
+/// (`ui`, `tests::ui`, every segment an identifier) or a doc test
+/// (`src/lib.rs - item (line 3)`), either followed by the mode libtest
+/// names (` - should panic`, and for doc tests ` - compile fail` or
+/// ` - compile`).
 fn libtest_name(name: &str) -> bool {
-    let rust_path = !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':');
-    let doc_test = name.contains(" - ") && name.ends_with(')');
-    rust_path || doc_test
+    let name = [" - should panic", " - compile fail", " - compile"]
+        .iter()
+        .find_map(|mode| name.strip_suffix(mode))
+        .unwrap_or(name);
+    rust_path(name) || doc_test_name(name)
+}
+
+/// Whether `name` is a Rust path: identifiers joined by `::`.
+fn rust_path(name: &str) -> bool {
+    let identifier = |segment: &str| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_')
+    };
+    name.split("::").all(identifier)
+}
+
+/// Whether `name` is a doc test's name: `<file> - <item> (line <n>)`,
+/// the item path empty for crate-level docs.
+fn doc_test_name(name: &str) -> bool {
+    let Some((head, line)) = name
+        .strip_suffix(')')
+        .and_then(|inner| inner.rsplit_once("(line "))
+    else {
+        return false;
+    };
+    !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) && head.contains(" - ")
 }
 
 /// One result line: the test name, the kind trybuild named (when it did),
-/// and the verdict word.
+/// and the verdict (everything after ` ... `, trailing whitespace
+/// removed).
 struct ResultLine<'a> {
     name: &'a str,
     kind: Option<FixtureKind>,
-    word: &'a str,
+    verdict: &'a str,
 }
 
 /// Read `line` as a result line: `test <name>[ [should pass]| [should
-/// fail to compile]] ... <word>...`. `None` for a line that is not one;
+/// fail to compile]] ... <verdict>`. `None` for a line that is not one —
+/// libtest's summary (`test result: ok. 3 passed; ...`, exactly that
+/// shape: a fixture path such as `results/foo.rs` is a result line);
 /// `Some(Err(()))` for a line starting `test ` that is malformed.
 fn result_line(line: &str) -> Option<Result<ResultLine<'_>, ()>> {
     let rest = line.trim_start().strip_prefix("test ")?;
-    // libtest's summary line (`test result: ok. 3 passed; ...`).
-    if rest.starts_with("result") {
+    if is_libtest_summary(rest) {
         return None;
     }
     let Some((mut name, verdict)) = rest.rsplit_once(" ... ") else {
@@ -405,8 +428,27 @@ fn result_line(line: &str) -> Option<Result<ResultLine<'_>, ()>> {
         name = stripped;
         kind = Some(FixtureKind::CompileFail);
     }
-    let word = verdict.split_whitespace().next().unwrap_or("");
-    Some(Ok(ResultLine { name, kind, word }))
+    Some(Ok(ResultLine {
+        name,
+        kind,
+        verdict: verdict.trim_end(),
+    }))
+}
+
+/// Whether `rest` (a line after `test `) is libtest's summary:
+/// `result: ok. ...` or `result: FAILED. ...`, with no ` ... ` separator
+/// a result line has.
+fn is_libtest_summary(rest: &str) -> bool {
+    rest.strip_prefix("result: ").is_some_and(|summary| {
+        (summary.starts_with("ok.") || summary.starts_with("FAILED.")) && !summary.contains(" ... ")
+    })
+}
+
+/// What one line said about a recognized fixture.
+#[derive(Debug, Clone)]
+struct Observation {
+    kind: Option<FixtureKind>,
+    verdict: String,
 }
 
 /// Conservative parser for the baseline's output. See module-level docs
@@ -422,40 +464,61 @@ fn result_line(line: &str) -> Option<Result<ResultLine<'_>, ()>> {
 /// naming the fixture by the path it was registered (or a glob expanded
 /// it) as, with ` [should pass]` / ` [should fail to compile]` when the
 /// run holds both kinds, and the verdict `ok`, `error`, `mismatch`, or
-/// `wip` (a snapshot it wrote: the run fails). libtest prints its own
-/// result lines (`test ui ... ok`, the `#[test]` wrapper) to stdout.
-/// Both streams are read, so an argv that merges them still works; ANSI
-/// escapes are stripped first.
+/// `wip` (a snapshot it wrote: the run fails) as the rest of the line.
+/// libtest prints its own result lines (`test ui ... ok`, the `#[test]`
+/// wrapper) to stdout. Both streams are read alike, so an argv that
+/// merges them still works. Each line is read as bytes; ANSI escapes are
+/// stripped first, and a line that is not then UTF-8 (trybuild prints
+/// fixture paths lossily, so it never prints one) is never matched to a
+/// fixture.
 ///
 /// A recognized fixture's result comes from lines naming one of its
 /// [`FixtureId::trybuild_paths`] exactly. It is decided only by exactly
-/// one such line whose verdict is known and whose kind, when named, is
-/// the fixture's; otherwise it is unknown, with the reason — no result
-/// (the baseline did not run it), several (duplicate evidence, which
-/// would otherwise be counted twice), the other kind, or an unknown
-/// verdict. Every other result line counts toward `unknown_count`; one on
-/// stderr naming a path with a trybuild verdict is also listed in
-/// [`ParsedBaseline::unrecognized_results`]: trybuild ran a fixture
-/// discovery did not recognize.
+/// one such line whose verdict is exactly a known word and whose kind,
+/// when named, is the fixture's; otherwise it is unknown, with the
+/// reason — no result (the baseline did not run it), several (duplicate
+/// evidence, which would otherwise be counted twice), the other kind, an
+/// unknown verdict, or a printed path that names several recognized
+/// fixtures (their results cannot be told apart). Every other result
+/// line counts toward `unknown_count`; one naming a path with a trybuild
+/// verdict, on either stream, is also listed in
+/// [`ParsedBaseline::unrecognized_results`] (unless libtest prints that
+/// name for a test of its own): trybuild ran a fixture discovery did not
+/// recognize.
 pub fn parse_baseline_output(
-    stdout: &str,
-    stderr: &str,
+    stdout: impl AsRef<[u8]>,
+    stderr: impl AsRef<[u8]>,
     recognized: &[FixtureId],
 ) -> ParsedBaseline {
-    // Each printed path names exactly one recognized fixture: two
-    // fixtures are two files, and one file is one fixture.
-    let mut by_path: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    // The recognized fixtures each printed path names. Two fixtures are
+    // two files, so one path naming several is contradictory evidence:
+    // none of them gets the path's results.
+    let mut by_path: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (index, fixture) in recognized.iter().enumerate() {
         for path in &fixture.trybuild_paths {
-            by_path.insert(path.as_str(), index);
+            let owners = by_path.entry(path.as_str()).or_default();
+            if !owners.contains(&index) {
+                owners.push(index);
+            }
         }
     }
 
-    let mut observed: Vec<Vec<(Option<FixtureKind>, String)>> = vec![Vec::new(); recognized.len()];
+    let mut observed: Vec<Vec<Observation>> = vec![Vec::new(); recognized.len()];
     let mut unknown_count: u32 = 0;
     let mut unrecognized_results: Vec<String> = Vec::new();
-    for (text, is_stderr) in [(strip_ansi(stdout), false), (strip_ansi(stderr), true)] {
-        for line in text.lines() {
+    for stream in [stdout.as_ref(), stderr.as_ref()] {
+        for raw in stream.split(|&b| b == b'\n') {
+            let bytes = strip_ansi_bytes(raw);
+            let Ok(line) = std::str::from_utf8(&bytes) else {
+                // Not UTF-8, so it names no recognized path exactly: a
+                // result line is unknown, never coerced into a verdict.
+                if bytes.trim_ascii_start().starts_with(b"test ") {
+                    unknown_count = unknown_count.saturating_add(1);
+                }
+                continue;
+            };
+            let line = line.strip_suffix('\r').unwrap_or(line);
             let Some(parsed) = result_line(line) else {
                 continue;
             };
@@ -464,12 +527,17 @@ pub fn parse_baseline_output(
                 unknown_count = unknown_count.saturating_add(1);
                 continue;
             };
-            if let Some(&index) = by_path.get(result.name) {
-                observed[index].push((result.kind, result.word.to_string()));
+            if let Some(owners) = by_path.get(result.name) {
+                for &index in owners {
+                    observed[index].push(Observation {
+                        kind: result.kind,
+                        verdict: result.verdict.to_string(),
+                    });
+                }
                 continue;
             }
             unknown_count = unknown_count.saturating_add(1);
-            if is_stderr && verdict_of(result.word).is_some() && !libtest_name(result.name) {
+            if verdict_of(result.verdict).is_some() && !libtest_name(result.name) {
                 unrecognized_results.push(result.name.to_string());
             }
         }
@@ -478,22 +546,39 @@ pub fn parse_baseline_output(
     let mut fixtures: Vec<(String, BaselineEvidence)> = Vec::with_capacity(recognized.len());
     let mut mismatch_entries: Vec<BaselineMismatch> = Vec::new();
     let (mut pass_count, mut fail_count) = (0u32, 0u32);
-    for (fixture, results) in recognized.iter().zip(observed) {
-        let evidence = match results.as_slice() {
-            [] => BaselineEvidence::Unknown(
+    for (index, (fixture, results)) in recognized.iter().zip(observed).enumerate() {
+        let shared = fixture.trybuild_paths.iter().find(|path| {
+            by_path
+                .get(path.as_str())
+                .is_some_and(|owners| owners.iter().any(|&owner| owner != index))
+        });
+        let evidence = match (shared, results.as_slice()) {
+            (Some(path), _) => BaselineEvidence::Unknown(format!(
+                "trybuild prints `{path}` for {} recognized fixtures, so its results cannot be \
+                 told apart",
+                by_path.get(path.as_str()).map_or(0, Vec::len)
+            )),
+            (None, []) => BaselineEvidence::Unknown(
                 "trybuild printed no result for it (the baseline did not run it)".to_string(),
             ),
-            [(Some(kind), _)] if *kind != fixture.kind => BaselineEvidence::Unknown(format!(
+            (
+                None,
+                [
+                    Observation {
+                        kind: Some(kind), ..
+                    },
+                ],
+            ) if *kind != fixture.kind => BaselineEvidence::Unknown(format!(
                 "trybuild ran it as {}, not {}",
                 kind.method(),
                 fixture.kind.method()
             )),
-            [(_, word)] => match verdict_of(word) {
+            (None, [Observation { verdict, .. }]) => match verdict_of(verdict) {
                 Some(BaselineVerdict::Pass) => BaselineEvidence::Pass,
                 Some(BaselineVerdict::Fail) => BaselineEvidence::Fail,
-                None => BaselineEvidence::Unknown(format!("trybuild printed `{word}` for it")),
+                None => BaselineEvidence::Unknown(format!("trybuild printed `{verdict}` for it")),
             },
-            several => BaselineEvidence::Unknown(format!(
+            (None, several) => BaselineEvidence::Unknown(format!(
                 "trybuild printed {} results for it",
                 several.len()
             )),
@@ -543,8 +628,24 @@ pub fn parse_baseline_output(
 struct SpawnCapture {
     exit_code: i32,
     dur_ms: u64,
-    stdout: String,
-    stderr: String,
+    /// The child's stdout, as written: the parser reads these bytes.
+    stdout: Vec<u8>,
+    /// The child's stderr, as written.
+    stderr: Vec<u8>,
+}
+
+impl SpawnCapture {
+    /// The two streams as text for the sidecar. Libtest output is
+    /// well-formed UTF-8 in practice; a lossy decode tolerates a fixture
+    /// that emits non-UTF-8 noise (those bytes are replaced in the
+    /// sidecar, which the parser never reads). The alternative (base64)
+    /// would add a dependency the compat surface does not need.
+    fn text(&self) -> (String, String) {
+        (
+            String::from_utf8_lossy(&self.stdout).into_owned(),
+            String::from_utf8_lossy(&self.stderr).into_owned(),
+        )
+    }
 }
 
 /// The environment variable trybuild reads to write snapshots instead of
@@ -613,21 +714,11 @@ fn spawn_and_capture(argv: &[String], cwd: &Path) -> Result<SpawnCapture, Error>
         .code()
         .unwrap_or(SIGNAL_TERMINATED_EXIT_SENTINEL);
 
-    // Libtest stdout is well-formed UTF-8 in practice (cargo + rustc
-    // emit it as such, and the `--format=json` mode if used would
-    // round-trip cleanly). Lossy decode tolerates a binary fixture
-    // that emits non-UTF-8 noise — those bytes are lost in the
-    // sidecar but the rest of the capture stays readable. The
-    // alternative (base64) would add a dependency the compat surface
-    // does not need.
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
     Ok(SpawnCapture {
         exit_code,
         dur_ms,
-        stdout,
-        stderr,
+        stdout: output.stdout,
+        stderr: output.stderr,
     })
 }
 
@@ -664,12 +755,9 @@ pub fn run_baseline(
     cwd: &Path,
     sidecar_path: &Path,
 ) -> Result<BaselineResult, Error> {
-    let SpawnCapture {
-        exit_code,
-        dur_ms,
-        stdout,
-        stderr,
-    } = spawn_and_capture(argv, cwd)?;
+    let capture = spawn_and_capture(argv, cwd)?;
+    let (exit_code, dur_ms) = (capture.exit_code, capture.dur_ms);
+    let (stdout, stderr) = capture.text();
 
     write_sidecar(sidecar_path, argv, exit_code, &stdout, &stderr)?;
 
@@ -715,16 +803,14 @@ pub fn run_baseline_with_recognized_fixtures(
     sidecar_path: &Path,
     recognized_fixtures: &[FixtureId],
 ) -> Result<BaselineResult, Error> {
-    let SpawnCapture {
-        exit_code,
-        dur_ms,
-        stdout,
-        stderr,
-    } = spawn_and_capture(argv, cwd)?;
+    let capture = spawn_and_capture(argv, cwd)?;
+    let (exit_code, dur_ms) = (capture.exit_code, capture.dur_ms);
 
-    // trybuild prints its results to stderr, libtest to stdout.
-    let parsed = parse_baseline_output(&stdout, &stderr, recognized_fixtures);
+    // trybuild prints its results to stderr, libtest to stdout; the
+    // parser reads the bytes as written.
+    let parsed = parse_baseline_output(&capture.stdout, &capture.stderr, recognized_fixtures);
 
+    let (stdout, stderr) = capture.text();
     write_sidecar_v2(sidecar_path, argv, exit_code, &stdout, &stderr, &parsed)?;
 
     Ok(BaselineResult {
@@ -1011,6 +1097,11 @@ mod tests {
         let s = "prefix\x1b[31";
         let out = strip_ansi(s);
         assert_eq!(out, "prefix");
+    }
+
+    /// [`strip_ansi_bytes`] on text.
+    fn strip_ansi(s: &str) -> String {
+        String::from_utf8(strip_ansi_bytes(s.as_bytes())).unwrap()
     }
 
     fn fixture(name: &str, kind: FixtureKind) -> FixtureId {

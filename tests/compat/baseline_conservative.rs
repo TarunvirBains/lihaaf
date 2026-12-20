@@ -211,6 +211,156 @@ fn unrecognized_trybuild_results_are_listed() {
     assert_eq!(parsed.unknown_count, 4);
 }
 
+/// Only libtest's summary (`test result: ok. ...`) is skipped as one: a
+/// fixture whose path starts with `result` — `results/foo.rs` — is a
+/// result line like any other. The parser skipped every name beginning
+/// `result`, so such a fixture never had a baseline result and a fixture
+/// trybuild ran there was never reported.
+#[test]
+fn fixtures_named_like_the_summary_are_result_lines() {
+    let recognized = [
+        fid("results/foo.rs", CompatFixtureKind::Pass),
+        fid("result_x.rs", CompatFixtureKind::CompileFail),
+    ];
+    let parsed = parse(
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\
+         test result: FAILED. 0 passed; 1 failed\n",
+        "test results/foo.rs ... ok\n\
+         test result_x.rs ... mismatch\n\
+         test results/unregistered.rs ... ok\n",
+        &recognized,
+    );
+    assert_eq!(*evidence(&parsed, "results/foo.rs"), Evidence::Pass);
+    assert_eq!(*evidence(&parsed, "result_x.rs"), Evidence::Fail);
+    assert_eq!(parsed.unrecognized_results, ["results/unregistered.rs"]);
+    assert_eq!(
+        parsed.unknown_count, 1,
+        "the unregistered fixture; the summaries are not result lines"
+    );
+}
+
+/// A fixture trybuild ran that discovery did not recognize is listed
+/// whichever stream names it: an argv that merges the streams puts
+/// trybuild's lines on stdout. The parser listed only stderr lines, so a
+/// fixture printed to stdout was missing from the comparison silently.
+#[test]
+fn an_unrecognized_fixture_is_listed_from_either_stream() {
+    let recognized = [fid("tests/ui/known.rs", CompatFixtureKind::Pass)];
+    let parsed = parse(
+        "test ui ... ok\ntest tests/ui/on_stdout.rs ... mismatch\n",
+        "test tests/ui/known.rs ... ok\ntest tests/ui/on_stderr.rs ... ok\n",
+        &recognized,
+    );
+    assert_eq!(
+        parsed.unrecognized_results,
+        ["tests/ui/on_stderr.rs", "tests/ui/on_stdout.rs"]
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/known.rs"), Evidence::Pass);
+}
+
+/// A printed path that names two recognized fixtures decides neither:
+/// the parser kept the last owner and gave it the path's result, while
+/// the other was reported as never run.
+#[test]
+fn a_path_printed_for_two_recognized_fixtures_decides_neither() {
+    let shared = |fixture: &str| CompatFixtureId {
+        fixture: fixture.to_string(),
+        trybuild_paths: vec!["tests/ui/a.rs".to_string()],
+        kind: CompatFixtureKind::Pass,
+    };
+    let recognized = [shared("tests/ui/a.rs"), shared("member/tests/ui/a.rs")];
+    let parsed = parse("", "test tests/ui/a.rs ... ok\n", &recognized);
+    for fixture in ["tests/ui/a.rs", "member/tests/ui/a.rs"] {
+        assert!(
+            matches!(evidence(&parsed, fixture), Evidence::Unknown(why) if why.contains("cannot be told apart")),
+            "{fixture}: {:?}",
+            parsed.fixtures
+        );
+    }
+    assert_eq!((parsed.pass, parsed.fail), (Some(0), Some(0)));
+    assert!(parsed.mismatch_entries.is_empty());
+}
+
+/// trybuild prints its verdict as the rest of the line, so only exactly
+/// `ok`, `error`, `mismatch`, or `wip` decides a fixture: the parser took
+/// the first word, so `ok, but` passed.
+#[test]
+fn only_the_exact_verdict_decides_a_fixture() {
+    let recognized = [
+        fid("tests/ui/a.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/b.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/c.rs", CompatFixtureKind::Pass),
+    ];
+    let parsed = parse(
+        "",
+        "test tests/ui/a.rs ... ok, but not really\n\
+         test tests/ui/b.rs ... mismatch (forged)\n\
+         test tests/ui/c.rs ... ok   \n",
+        &recognized,
+    );
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/a.rs"), Evidence::Unknown(why) if why.contains("`ok, but not really`")),
+        "{:?}",
+        parsed.fixtures
+    );
+    assert!(matches!(
+        evidence(&parsed, "tests/ui/b.rs"),
+        Evidence::Unknown(_)
+    ));
+    assert_eq!(
+        *evidence(&parsed, "tests/ui/c.rs"),
+        Evidence::Pass,
+        "trailing whitespace is not part of the verdict"
+    );
+}
+
+/// The output is read as bytes: a result line that is not UTF-8 names no
+/// recognized path, so it decides nothing — trybuild prints its fixture
+/// paths lossily and never writes one. The parser decoded the streams
+/// lossily first, so such a line could take the result of a fixture
+/// whose name holds U+FFFD. Lines around it, CRLF endings included, are
+/// read as usual.
+#[test]
+fn a_result_line_that_is_not_utf8_decides_nothing() {
+    let recognized = [
+        fid("tests/ui/a\u{fffd}.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/b.rs", CompatFixtureKind::Pass),
+    ];
+    let stderr: &[u8] = b"test tests/ui/a\xff.rs ... ok\ntest tests/ui/b.rs ... ok\r\n";
+    let parsed = parse(&b""[..], stderr, &recognized);
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/a\u{fffd}.rs"), Evidence::Unknown(why) if why.contains("no result")),
+        "{:?}",
+        parsed.fixtures
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/b.rs"), Evidence::Pass);
+    assert_eq!(parsed.unknown_count, 2, "the line and the fixture");
+    assert!(parsed.unrecognized_results.is_empty());
+}
+
+/// The names libtest prints for its own tests — Rust paths (Unicode
+/// identifiers too), doc tests, and either with the mode libtest names —
+/// are not fixtures trybuild ran, on either stream; anything else with a
+/// trybuild verdict is.
+#[test]
+fn libtest_names_with_modes_are_not_unrecognized_fixtures() {
+    let parsed = parse(
+        "",
+        "test tests::panics - should panic ... ok\n\
+         test src/lib.rs - (line 1) ... ok\n\
+         test src/lib.rs - widget::Widget (line 12) - compile fail ... ok\n\
+         test src/lib.rs - widget (line 3) - compile ... ok\n\
+         test caf\u{e9}::t ... ok\n\
+         test tests/ui/run_by_a_macro.rs ... ok\n\
+         test 1::2 ... ok\n",
+        &[],
+    );
+    assert_eq!(
+        parsed.unrecognized_results,
+        ["1::2", "tests/ui/run_by_a_macro.rs"]
+    );
+}
+
 /// A fixture registered under another spelling is matched by it.
 #[test]
 fn every_printed_path_of_a_fixture_matches() {
