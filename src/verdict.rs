@@ -200,6 +200,22 @@ pub struct FixtureResult {
     /// what the session's `rust-src` warning needs, without reading the
     /// snapshot again.
     pub(crate) output_points_into_std: bool,
+    /// When rustc could not find the dylib crate under its package name in
+    /// a run whose fixtures receive it under its library name: what the
+    /// session's upgrade note names (see [`LibraryNameImport`]).
+    pub(crate) library_name_import: Option<LibraryNameImport>,
+}
+
+/// A fixture that imports the dylib crate by its package name, which
+/// fixtures do not receive: lihaaf passes the dylib under its library
+/// name (`[lib] name`), as Cargo passes it to every crate that depends on
+/// it. 0.2 passed it under the package name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LibraryNameImport {
+    /// The dylib's package name, as `dylib_crate` spells it.
+    pub(crate) package: String,
+    /// The library name fixtures receive it under.
+    pub(crate) library: String,
 }
 
 impl FixtureResult {
@@ -214,6 +230,7 @@ impl FixtureResult {
             warning: None,
             bless_failure: None,
             output_points_into_std: false,
+            library_name_import: None,
         }
     }
 }

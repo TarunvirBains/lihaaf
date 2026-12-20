@@ -300,7 +300,9 @@ configuration is the cost of the architectural simplifications elsewhere.
 ```toml
 [package.metadata.lihaaf]
 
-# REQUIRED. Workspace member crate to build as the dylib.
+# REQUIRED. Workspace member crate to build as the dylib, by its
+# package name. Fixtures import it under its library name (`[lib] name`,
+# or the package name with `-` written `_`), as a dependent crate would.
 dylib_crate = "consumer"
 
 # REQUIRED. Crate names fixtures may `use ...::*` from. One

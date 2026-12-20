@@ -1828,7 +1828,10 @@ fn emit_fixture_warnings(r: &FixtureResult) {
 ///
 /// - `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`;
 /// - `lihaaf: warning: <path>: the snapshot was not blessed: <why>
-///   (<snapshot path>)`.
+///   (<snapshot path>)`;
+/// - `lihaaf: warning: <path>: rustc cannot find `<package>`: ...` when
+///   the fixture imports the dylib crate by its package name, which
+///   fixtures do not receive (it is passed under its library name).
 ///
 /// Neither alters the fixture's verdict or the session's exit code; a
 /// snapshot that was not blessed keeps its `SNAPSHOT_DIFF` /
@@ -1852,6 +1855,17 @@ fn fixture_notes(r: &FixtureResult) -> Vec<String> {
             r.relative_path,
             failure.message,
             failure.snapshot_path.display()
+        ));
+    }
+    if let Some(import) = &r.library_name_import {
+        lines.push(format!(
+            "lihaaf: warning: {}: rustc cannot find `{package_crate}`: fixtures receive the dylib \
+             crate under its library name `{library}`, not its package name `{package}` — write \
+             `{library}::...` in the fixture, then re-bless if its snapshot recorded this error",
+            r.relative_path,
+            package_crate = import.package.replace('-', "_"),
+            library = import.library,
+            package = import.package,
         ));
     }
     lines

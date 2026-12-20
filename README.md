@@ -101,6 +101,13 @@ allow_lints = ["unused_imports", "dead_code"]
 # strip_line_prefixes = ["note: this error originates from"]
 ```
 
+`dylib_crate` (and `extern_crates[0]`) is the package's name, its
+`[package] name`; fixtures import the crate under its library name — the
+`[lib] name`, or the package name with `-` written `_` — exactly as a crate
+depending on it would. A package `widget-tools` with
+`[lib] name = "widget_core"` is configured as `dylib_crate = "widget-tools"`
+and imported as `use widget_core::...`.
+
 Layout:
 
 ```

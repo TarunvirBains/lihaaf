@@ -83,6 +83,9 @@ pub struct WorkerContext {
     /// The dylib's library name in rustc's spelling: the name its
     /// `--extern` carries and fixtures write.
     pub dylib_extern_name: String,
+    /// The dylib's package name (`dylib_crate`): fixtures do not receive
+    /// the dylib under it unless it is also the library name.
+    pub dylib_package: String,
     /// The `--cfg` value for each of the suite's features of the dylib
     /// package, `feature="<name>"` (see [`crate::config::Feature`]). A
     /// feature of one of its dependencies configures that dependency and
@@ -214,6 +217,7 @@ impl WorkerContext {
             provided_crates,
             graph_crates,
             dylib_extern_name: dylib_extern_name.to_string(),
+            dylib_package: dylib_crate.to_string(),
             feature_cfgs: suite
                 .features
                 .iter()
@@ -684,6 +688,9 @@ struct Classification {
     /// Whether the normalized output that was compared points into the
     /// standard library (see [`FixtureResult::output_points_into_std`]).
     output_points_into_std: bool,
+    /// The fixture imports the dylib crate by its package name (see
+    /// [`library_name_import`]).
+    library_name_import: Option<crate::verdict::LibraryNameImport>,
 }
 
 impl Classification {
@@ -693,6 +700,7 @@ impl Classification {
             warning: None,
             blessable: None,
             output_points_into_std: false,
+            library_name_import: None,
         }
     }
 }
@@ -849,6 +857,7 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
             })
         }
         Classified::Verdict(classification) => {
+            let library_name_import = classification.library_name_import.clone();
             let settled = bless_if_requested(fx, ctx, classification);
             RunCompletion::Finished(FixtureResult {
                 relative_path: fx.relative_path.clone(),
@@ -858,6 +867,7 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
                 warning: settled.warning,
                 bless_failure: settled.bless_failure,
                 output_points_into_std: settled.output_points_into_std,
+                library_name_import,
             })
         }
     }
@@ -968,12 +978,14 @@ fn classify_exit(
         }
         Assessment::Compiled { failed: true } => {
             let normalized = normalize_output(&output, fx, ctx);
-            Classified::Verdict(match fx.kind {
+            let mut classification = match fx.kind {
                 FixtureKind::CompilePass => {
                     Classification::plain(Verdict::ExpectedPassButFailed { stderr: normalized })
                 }
                 FixtureKind::CompileFail => compare_with_snapshot(fx, normalized),
-            })
+            };
+            classification.library_name_import = library_name_import(&output, ctx);
+            Classified::Verdict(classification)
         }
     }
 }
@@ -1038,6 +1050,7 @@ fn bless_if_requested(
         warning,
         blessable,
         output_points_into_std,
+        library_name_import: _,
     } = classification;
     let (true, Some((actual, seen))) = (ctx.bless, blessable) else {
         return Settled {
@@ -1067,6 +1080,38 @@ fn bless_if_requested(
             output_points_into_std,
         },
     }
+}
+
+/// The dylib crate's package name when a fixture's errors say rustc could
+/// not find a crate of that name — an unresolved import (E0432), an
+/// unresolved path (E0433), or a missing crate (E0463) naming it — while
+/// fixtures receive the dylib under a different library name; `None`
+/// otherwise. Such a fixture was written for a lihaaf that passed the
+/// dylib under its package name, and its output describes that, not the
+/// code under test: the session says so, so it is migrated, not blessed.
+fn library_name_import(
+    output: &RustcOutput,
+    ctx: &WorkerContext,
+) -> Option<crate::verdict::LibraryNameImport> {
+    let package = ctx.dylib_package.replace('-', "_");
+    if package == ctx.dylib_extern_name {
+        return None;
+    }
+    let quoted = format!("`{package}`");
+    output
+        .diagnostics()
+        .any(|diagnostic| {
+            diagnostic.level.starts_with("error")
+                && matches!(
+                    diagnostic.code.as_deref(),
+                    Some("E0432" | "E0433" | "E0463")
+                )
+                && diagnostic.message.contains(&quoted)
+        })
+        .then(|| crate::verdict::LibraryNameImport {
+            package: ctx.dylib_package.clone(),
+            library: ctx.dylib_extern_name.clone(),
+        })
 }
 
 /// When `cause` is a duplicate crate that an entry's `@<version>`
@@ -1135,6 +1180,7 @@ fn compare_with_snapshot(fx: &Fixture, normalized: String) -> Classification {
     {
         return Classification {
             output_points_into_std,
+            library_name_import: None,
             ..Classification::plain(Verdict::SnapshotDiffTooLarge {
                 actual_lines,
                 expected_lines,
@@ -1159,6 +1205,7 @@ fn compare_with_snapshot(fx: &Fixture, normalized: String) -> Classification {
             warning,
             blessable: Some((normalized, snapshot::Seen::Missing)),
             output_points_into_std,
+            library_name_import: None,
         };
     };
     let (verdict, blessable) = match crate::diff::unified_diff(&expected, &normalized) {
@@ -1187,6 +1234,7 @@ fn compare_with_snapshot(fx: &Fixture, normalized: String) -> Classification {
         warning,
         blessable,
         output_points_into_std,
+        library_name_import: None,
     }
 }
 
@@ -2305,6 +2353,7 @@ mod tests {
             provided_crates: BTreeSet::from(["consumer".to_string()]),
             graph_crates: BTreeSet::from(["consumer".to_string()]),
             dylib_extern_name: "consumer".into(),
+            dylib_package: "consumer".into(),
             feature_cfgs: vec![],
             allow_lints: vec![],
             edition: "2021".into(),
@@ -3581,6 +3630,7 @@ mod tests {
             warning: None,
             blessable: Some(("error: new\n".into(), seen)),
             output_points_into_std: false,
+            library_name_import: None,
         }
     }
 
@@ -4002,6 +4052,70 @@ mod tests {
         assert!(
             !ctx.provided_crates.contains("consumer"),
             "the dylib is supplied under its library name only"
+        );
+    }
+
+    /// A fixture importing the dylib crate by its package name, which
+    /// fixtures do not receive when the library name differs, is flagged
+    /// for the session's upgrade note — for each way rustc reports the
+    /// missing crate, and only then.
+    #[test]
+    fn imports_of_the_dylib_by_its_package_name_are_flagged() {
+        use crate::rustc_output::tests::{source_error, summary};
+        let mut ctx = unit_test_ctx();
+        ctx.dylib_package = "widget-tools".into();
+        ctx.dylib_extern_name = "widget_core".into();
+        let ctx = ctx;
+        let flagged_with = |ctx: &WorkerContext, lines: &[String]| {
+            let output = rustc_output::parse(lines.join("\n").as_bytes()).unwrap();
+            library_name_import(&output, ctx)
+        };
+        let flagged = |lines: &[String]| flagged_with(&ctx, lines);
+        for line in [
+            source_error(Some("E0432"), "unresolved import `widget_tools`"),
+            source_error(
+                Some("E0433"),
+                "failed to resolve: use of unresolved module or unlinked crate `widget_tools`",
+            ),
+            source_error(Some("E0463"), "can't find crate for `widget_tools`"),
+        ] {
+            assert_eq!(
+                flagged(&[line.clone(), summary()]),
+                Some(crate::verdict::LibraryNameImport {
+                    package: "widget-tools".into(),
+                    library: "widget_core".into(),
+                }),
+                "{line}"
+            );
+        }
+        // Another crate, or another kind of error naming it, is not.
+        assert_eq!(
+            flagged(&[
+                source_error(Some("E0432"), "unresolved import `serde`"),
+                summary()
+            ]),
+            None
+        );
+        assert_eq!(
+            flagged(&[
+                source_error(Some("E0308"), "mismatched types: `widget_tools`"),
+                summary()
+            ]),
+            None
+        );
+        // When the package and library names agree, there is nothing to say.
+        let mut same = unit_test_ctx();
+        same.dylib_package = "widget-tools".into();
+        same.dylib_extern_name = "widget_tools".into();
+        assert_eq!(
+            flagged_with(
+                &same,
+                &[
+                    source_error(Some("E0432"), "unresolved import `widget_tools`"),
+                    summary()
+                ]
+            ),
+            None
         );
     }
 

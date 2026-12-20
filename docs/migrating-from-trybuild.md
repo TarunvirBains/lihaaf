@@ -86,7 +86,11 @@ edition       = "2021"
 fixture_dirs  = ["tests/compile_fail"]
 ```
 
-`dylib_crate` is the workspace member (or current crate) built as a dylib.
+`dylib_crate` is the workspace member (or current crate) built as a dylib,
+named by its package name. Fixtures import it under its library name — the
+`[lib] name`, or the package name with `-` written `_` — just as trybuild's
+test crates did: a package `widget-tools` with `[lib] name = "widget_core"`
+is listed as `"widget-tools"` and imported as `use widget_core::...`.
 `extern_crates[0]` **must** equal `dylib_crate` — this is enforced at startup.
 `fixture_dirs` overrides the spec default (`tests/lihaaf/compile_fail` and
 `tests/lihaaf/compile_pass`); the recommended no-infix layout uses

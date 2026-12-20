@@ -2564,6 +2564,71 @@ fixture_dirs = ["fixtures/compile_pass"]
     );
 }
 
+/// A package named `widget-tools` whose library is `widget_core`: the
+/// configuration names the package, fixtures import the library — as any
+/// crate depending on the package would. A fixture still importing the
+/// package's name (what 0.2 passed) gets a warning saying so, also when
+/// `--bless` records its error.
+#[test]
+fn fixtures_import_the_dylib_by_its_library_name() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "widget-tools"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+name = "widget_core"
+
+[package.metadata.lihaaf]
+dylib_crate = "widget-tools"
+extern_crates = ["widget-tools"]
+fixture_dirs = ["fixtures/compile_pass", "fixtures/compile_fail"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Widget;\n");
+    write(
+        root,
+        "fixtures/compile_pass/by_library.rs",
+        "use widget_core::Widget;\nfn main() { let _ = Widget; }\n",
+    );
+    write(
+        root,
+        "fixtures/compile_fail/by_package.rs",
+        "use widget_tools::Widget;\nfn main() { let _ = Widget; }\n",
+    );
+
+    let output = run_lihaaf(root, &["--verbose", "-j", "1", "--bless"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        externs(&stderr)
+            .iter()
+            .all(|(name, _)| name == "widget_core"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "lihaaf: warning: fixtures/compile_fail/by_package.rs: rustc cannot find \
+             `widget_tools`: fixtures receive the dylib crate under its library name \
+             `widget_core`, not its package name `widget-tools`"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("warning: fixtures/compile_pass/by_library.rs"),
+        "{stderr}"
+    );
+}
+
 /// lihaaf reads dependency declarations with `cargo metadata --no-deps`,
 /// which needs no dependency sources. A full metadata run fails offline
 /// when a dev-dependency's source was never downloaded — here a

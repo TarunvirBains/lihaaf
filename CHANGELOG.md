@@ -322,6 +322,20 @@ existing setup.
   `dev_deps` entry that is not a crate name (ASCII letters, digits, `-`, `_`)
   with an optional `@<version>` is `CONFIG_INVALID` when the configuration
   loads.
+- **Fixtures import the dylib crate by its library name.** 0.2 passed the
+  dylib to fixtures as `--extern <dylib_crate>` (the package name, `-`
+  written `_`); 0.3 passes it under its library name, as Cargo passes it to
+  any crate that depends on the package. For a package whose `[lib] name`
+  differs — `widget-tools` with `[lib] name = "widget_core"` — fixtures
+  that wrote `use widget_tools::...` must now write
+  `use widget_core::...`; the configuration still names the package
+  (`dylib_crate = "widget-tools"`). Until a fixture is changed, rustc
+  reports `widget_tools` unresolved (E0432, E0433, or E0463), and lihaaf
+  prints `lihaaf: warning: <fixture>: rustc cannot find `widget_tools`:
+  fixtures receive the dylib crate under its library name ...` — also under
+  `--bless`, which would record that error as the snapshot. Change the
+  imports first, then re-bless the compile_fail fixtures whose snapshots
+  changed. Packages whose library name is the package name are unaffected.
 - **`dylib_crate` must name a member of the workspace.** A `dylib_crate`
   that is not one package name (a version such as `"consumer@1.0"`, a name
   starting with a digit or holding other characters) is `CONFIG_INVALID`
@@ -612,7 +626,8 @@ existing setup.
   longer mistaken for it, and when Cargo reports several matching dylibs
   the session stops with `DYLIB_NOT_FOUND` listing them instead of taking the
   last one. The dylib's `--extern` uses its library name, so a package with a
-  `[lib] name` different from the package name works.
+  `[lib] name` different from the package name works (see the upgrade note
+  on imports above).
 - **Compat mode runs its fixtures again.** Since 0.2.0, which accepts
   fixture directories only inside the crate a session runs on, every
   `--compat` inner session stopped with `CONFIG_INVALID` ("zero existing

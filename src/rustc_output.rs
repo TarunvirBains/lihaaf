@@ -271,7 +271,7 @@ impl RustcOutput {
     }
 
     /// The diagnostics, in order.
-    fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
+    pub(crate) fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
         self.lines.iter().filter_map(|line| match line {
             Line::Diagnostic(diagnostic) => Some(diagnostic),
             Line::Text(_) => None,
