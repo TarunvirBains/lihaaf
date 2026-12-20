@@ -24,15 +24,22 @@
 //! run from, where Cargo looks for its configuration, and without the
 //! `RUSTC` lihaaf passes to its suite builds, so it also reports the
 //! compiler plain `cargo` commands resolve there (see
-//! [`CargoCompiler::warning`]). When that compiler cannot build the probe,
-//! lihaaf builds it once more with its own compiler, which every suite
-//! build uses anyway, and says that it could not compare the two.
+//! [`CargoCompiler::warning`]). The flags Cargo resolves can depend on the
+//! compiler — a `target.'cfg(...)'.rustflags` table matches against the
+//! compiler's target configuration — so when that compiler is not lihaaf's
+//! (compared by `rustc -vV` identity), cannot build the probe, or is not
+//! named, lihaaf builds the probe once more with its own compiler, which
+//! every suite build uses, and takes the flags from that build.
+//!
+//! Only the probe's own report counts: a `build-script-executed` message
+//! of the package `lihaaf-cargo-probe` in the probe's directory, whose
+//! values must be well formed.
 //!
 //! The probe is written for any toolchain that can build a suite: the 2018
 //! edition, and only long-stable standard-library APIs.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
@@ -107,19 +114,35 @@ const PROBE_LIB: &str = "//! Reports the compiler flags and the compiler Cargo r
 /// What the probe learned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CargoProbe {
-    /// The target compiler flags Cargo resolved, separated by `\x1f` (the
-    /// `CARGO_ENCODED_RUSTFLAGS` encoding); empty when there are none.
+    /// The target compiler flags Cargo resolves for a build with lihaaf's
+    /// compiler, separated by `\x1f` (the `CARGO_ENCODED_RUSTFLAGS`
+    /// encoding); empty when there are none.
     pub(crate) rustflags: String,
-    /// The compiler plain `cargo` commands resolve there.
+    /// The compiler plain `cargo` commands resolve there, compared with
+    /// lihaaf's.
     pub(crate) compiler: CargoCompiler,
 }
 
-/// The compiler Cargo resolves on its own, as far as the probe learned it.
+/// The compiler Cargo resolves on its own, compared with lihaaf's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CargoCompiler {
-    /// Cargo named the compiler it runs.
-    Named(OsString),
-    /// Cargo ran the probe's build script but named no compiler there.
+    /// Cargo resolves the compiler lihaaf runs: the same `rustc -vV`
+    /// release, host, and commit hash.
+    Same,
+    /// Cargo resolves another compiler (or one that cannot report its
+    /// identity). The flags Cargo resolves can depend on the compiler — a
+    /// `target.'cfg(...)'.rustflags` table matches against its target
+    /// configuration — so lihaaf resolved them again with its own
+    /// compiler, which every suite build uses.
+    Differs {
+        /// The compiler Cargo named.
+        rustc: OsString,
+        /// Its `rustc -vV` release line, or why it has none.
+        described: String,
+    },
+    /// Cargo ran the probe's build script but named no compiler there (a
+    /// compiler path that is not Unicode, off Unix), so lihaaf could not
+    /// compare; it resolved the flags with its own compiler.
     Unnamed,
     /// The compiler Cargo resolves on its own could not build the probe,
     /// so lihaaf built it with its own compiler (`RUSTC`) instead and
@@ -131,19 +154,31 @@ pub(crate) enum CargoCompiler {
 }
 
 impl CargoCompiler {
-    /// The warning a session prints about this compiler, or `None`: a
-    /// named compiler that is not lihaaf's (see
-    /// [`compiler_mismatch_warning`]), or a skipped comparison.
+    /// The warning a session prints about this compiler, or `None` when
+    /// Cargo resolves lihaaf's.
     pub(crate) fn warning(&self, toolchain: &Toolchain) -> Option<String> {
+        let own = Path::new(&toolchain.rustc).display();
         match self {
-            Self::Named(rustc) => compiler_mismatch_warning(toolchain, rustc),
-            Self::Unnamed => None,
+            Self::Same => None,
+            Self::Differs { rustc, described } => Some(format!(
+                "Cargo resolves its compiler here to `{}` ({described}), but lihaaf runs `{own}` \
+                 ({}). lihaaf passes its compiler to its own Cargo builds as RUSTC and resolved \
+                 the compiler flags for it, so the dylib and the fixtures share one compiler, but \
+                 plain `cargo` commands here use the other (a `build.rustc` setting, say). Set \
+                 RUSTC to the compiler both should use.",
+                Path::new(rustc).display(),
+                toolchain.release_line,
+            )),
+            Self::Unnamed => Some(format!(
+                "Cargo did not name the compiler it resolves here, so lihaaf could not compare it \
+                 with its own (`{own}`); it resolved the compiler flags for its own compiler, which \
+                 every suite build uses (passed as RUSTC)."
+            )),
             Self::Unbuildable { stderr } => Some(format!(
                 "The compiler Cargo resolves here on its own could not build lihaaf's probe of \
-                 the compiler flags, so lihaaf built it with its own compiler (`{}`, passed as \
+                 the compiler flags, so lihaaf built it with its own compiler (`{own}`, passed as \
                  RUSTC, as every suite build is) and did not compare the two; plain `cargo` \
                  commands here may use another compiler. Cargo's output for the first build:\n{}",
-                Path::new(&toolchain.rustc).display(),
                 stderr.trim_end()
             )),
         }
@@ -176,17 +211,28 @@ struct Attempt {
 /// layout, so Cargo resolves the flags exactly as for a suite build. A
 /// probe library that fails to compile under the caller's flags still
 /// reports them: the build script runs first, and the suite build reports
-/// that failure itself. The first build runs without lihaaf's `RUSTC`, so
-/// Cargo resolves its compiler as a plain `cargo` command would; when that
-/// build reports nothing, a second one runs with lihaaf's compiler
-/// ([`CargoCompiler::Unbuildable`]).
+/// that failure itself.
+///
+/// The first build runs without lihaaf's `RUSTC`, so Cargo resolves its
+/// compiler as a plain `cargo` command would, and reports it. When that is
+/// lihaaf's compiler (the same `rustc -vV` identity), its flags are the
+/// suite builds' flags. Otherwise — another compiler, none named, or a
+/// first build that reports nothing — a second build runs with lihaaf's
+/// compiler as `RUSTC`, as every suite build does, and its flags are used:
+/// a `target.'cfg(...)'.rustflags` table can match one compiler's target
+/// configuration and not the other's.
+///
+/// Only the probe's own report counts: a `build-script-executed` message
+/// of the package `lihaaf-cargo-probe` at exactly the probe's directory.
 ///
 /// # Errors
 ///
 /// [`Outcome::DylibBuildFailed`] carrying the second build's invocation and
 /// both builds' stderr when neither reports (Cargo could not run the build
-/// script); [`Error::SubprocessSpawn`] when Cargo cannot be run;
-/// [`Error::Io`] when the probe cannot be written.
+/// script), or a build's invocation and what is wrong when its report is
+/// malformed (a value that is not hex, a missing value, flags that are not
+/// Unicode, several reports); [`Error::SubprocessSpawn`] when Cargo cannot
+/// be run; [`Error::Io`] when the probe cannot be written.
 pub(crate) fn probe(toolchain: &Toolchain, lihaaf_dir: &ManagedDir) -> Result<CargoProbe, Error> {
     let probe_name = OsStr::new("cargo-probe");
     let probe = lihaaf_dir.ensure_dir(probe_name).map_err(|e| {
@@ -231,24 +277,43 @@ pub(crate) fn probe(toolchain: &Toolchain, lihaaf_dir: &ManagedDir) -> Result<Ca
     // Deliberately not `toolchain.cargo_command()`: without lihaaf's
     // `RUSTC`, Cargo resolves its compiler as a plain `cargo` command would.
     let own = run_probe(toolchain, toolchain.plain_cargo_command(), probe_dir)?;
-    if let Some(report) = own.report {
+    let compiler = match &own.report {
+        Some(Report {
+            rustc: Some(rustc), ..
+        }) => match toolchain::identify(rustc, &toolchain.cwd) {
+            Ok(identity) if identity.same_compiler(&own_identity(toolchain)) => CargoCompiler::Same,
+            Ok(identity) => CargoCompiler::Differs {
+                rustc: rustc.clone(),
+                described: identity.release_line,
+            },
+            Err(error) => CargoCompiler::Differs {
+                rustc: rustc.clone(),
+                described: format!("not identifiable: {error}"),
+            },
+        },
+        Some(Report { rustc: None, .. }) => CargoCompiler::Unnamed,
+        None => CargoCompiler::Unbuildable {
+            stderr: own.stderr.clone(),
+        },
+    };
+    if let (CargoCompiler::Same, Some(report)) = (&compiler, own.report) {
         return Ok(CargoProbe {
             rustflags: report.rustflags,
-            compiler: report
-                .rustc
-                .map_or(CargoCompiler::Unnamed, CargoCompiler::Named),
+            compiler,
         });
     }
+    // The flags of a build with lihaaf's compiler, which every suite build
+    // runs.
     let retry = run_probe(toolchain, toolchain.cargo_command(), probe_dir)?;
     match retry.report {
         Some(report) => Ok(CargoProbe {
             rustflags: report.rustflags,
-            compiler: CargoCompiler::Unbuildable { stderr: own.stderr },
+            compiler,
         }),
         None => Err(Error::Session(Outcome::DylibBuildFailed {
             invocation: retry.invocation,
             stderr: format!(
-                "{}\nWithout lihaaf's RUSTC ({}), the probe failed too:\n{}",
+                "{}\nWithout lihaaf's RUSTC ({}):\n{}",
                 retry.stderr.trim_end(),
                 own.invocation,
                 own.stderr
@@ -257,8 +322,23 @@ pub(crate) fn probe(toolchain: &Toolchain, lihaaf_dir: &ManagedDir) -> Result<Ca
     }
 }
 
+/// The identity of lihaaf's own compiler, as captured.
+fn own_identity(toolchain: &Toolchain) -> RustcIdentity {
+    RustcIdentity {
+        release_line: toolchain.release_line.clone(),
+        release: toolchain.release.clone(),
+        host: toolchain.host.clone(),
+        commit_hash: toolchain.commit_hash.clone(),
+    }
+}
+
 /// Build the probe once with `cmd` (Cargo in the session's directory,
 /// with or without lihaaf's `RUSTC`).
+///
+/// # Errors
+///
+/// [`Error::SubprocessSpawn`] when Cargo cannot run, and
+/// [`Outcome::DylibBuildFailed`] when its output holds a malformed report.
 fn run_probe(toolchain: &Toolchain, mut cmd: Command, probe_dir: &Path) -> Result<Attempt, Error> {
     let manifest = probe_dir.join("Cargo.toml");
     let target_dir = probe_dir.join("target");
@@ -278,10 +358,20 @@ fn run_probe(toolchain: &Toolchain, mut cmd: Command, probe_dir: &Path) -> Resul
         program: Path::new(&toolchain.cargo).display().to_string(),
         source: e,
     })?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let report = parse_probe_messages(&String::from_utf8_lossy(&output.stdout), probe_dir)
+        .map_err(|problem| {
+            Error::Session(Outcome::DylibBuildFailed {
+                invocation: invocation.clone(),
+                stderr: format!(
+                    "lihaaf could not read its probe's report: {problem}\nCargo's stderr:\n{stderr}"
+                ),
+            })
+        })?;
     Ok(Attempt {
-        report: parse_probe_messages(&String::from_utf8_lossy(&output.stdout)),
+        report,
         invocation,
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stderr,
     })
 }
 
@@ -296,44 +386,120 @@ struct Message {
     env: Vec<(String, String)>,
 }
 
-/// The probe's report in Cargo's `--message-format=json` stdout, or
-/// `None` when its `build-script-executed` message is missing or
-/// malformed.
-fn parse_probe_messages(stdout: &str) -> Option<Report> {
-    stdout.lines().find_map(|line| {
-        let message: Message = serde_json::from_str(line).ok()?;
-        if message.reason != "build-script-executed" || !message.package_id.contains(PROBE_PACKAGE)
-        {
-            return None;
-        }
-        let value = |key: &str| {
-            message
-                .env
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, hex)| unhex(hex))
+/// The probe's report in Cargo's `--message-format=json` stdout: `Ok(None)`
+/// when no build script of the probe ran.
+///
+/// Only a `build-script-executed` message whose package id names exactly
+/// the package `lihaaf-cargo-probe` in `probe_dir` counts: another
+/// package, or a probe elsewhere, is not this probe — a name merely
+/// containing the probe's is not either.
+///
+/// # Errors
+///
+/// What is wrong with the probe's report: several reports, a missing
+/// value, a value that is not hex, or flags that are not Unicode (Cargo's
+/// flags always are). A malformed report is never taken for an absent one.
+fn parse_probe_messages(stdout: &str, probe_dir: &Path) -> Result<Option<Report>, String> {
+    let mut reports = Vec::new();
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<Message>(line) else {
+            continue;
         };
-        let rustflags = String::from_utf8(value(RUSTFLAGS_KEY)?).ok()?;
-        let rustc = value(RUSTC_KEY)
-            .filter(|bytes| !bytes.is_empty())
-            .and_then(os_string);
-        Some(Report { rustflags, rustc })
-    })
+        if message.reason == "build-script-executed"
+            && is_probe_package(&message.package_id, probe_dir)
+        {
+            reports.push(message);
+        }
+    }
+    let message = match reports.as_slice() {
+        [] => return Ok(None),
+        [message] => message,
+        _ => {
+            return Err(format!(
+                "{} reports of the probe in one build",
+                reports.len()
+            ));
+        }
+    };
+    let value = |key: &str| -> Result<Vec<u8>, String> {
+        let mut values = message.env.iter().filter(|(name, _)| name == key);
+        let (_, hex) = values
+            .next()
+            .ok_or_else(|| format!("the report has no `{key}` value"))?;
+        if values.next().is_some() {
+            return Err(format!("the report has several `{key}` values"));
+        }
+        unhex(hex).ok_or_else(|| format!("the `{key}` value `{hex}` is not hex"))
+    };
+    let rustflags = String::from_utf8(value(RUSTFLAGS_KEY)?)
+        .map_err(|_| "the reported compiler flags are not valid Unicode".to_string())?;
+    let rustc = Some(value(RUSTC_KEY)?)
+        .filter(|bytes| !bytes.is_empty())
+        .map(os_string)
+        .transpose()?;
+    Ok(Some(Report { rustflags, rustc }))
 }
 
-/// The compiler path the build script reported: its bytes on Unix,
-/// Unicode elsewhere (see [`PROBE_BUILD_SCRIPT`]).
+/// Whether `package_id` names the package `lihaaf-cargo-probe` at
+/// `probe_dir` (as given, or canonicalized): Cargo reports a path package
+/// as `path+file://<directory>`, percent-encoded, followed by
+/// `#<name>@<version>` (or, before Cargo 1.77, `<name> <version>
+/// (path+file://<directory>)`).
+fn is_probe_package(package_id: &str, probe_dir: &Path) -> bool {
+    let Some(id) = dylib::parse_package_id(package_id) else {
+        return false;
+    };
+    if id.name != PROBE_PACKAGE {
+        return false;
+    }
+    let Some(dir) = id
+        .source
+        .strip_prefix("path+file://")
+        .and_then(percent_decoded)
+    else {
+        return false;
+    };
+    dir == probe_dir
+        || probe_dir
+            .canonicalize()
+            .is_ok_and(|canonical| dir == canonical)
+}
+
+/// `encoded` (a file URL's path) with every `%XX` escape decoded, as a
+/// path; `None` when an escape is malformed or (off Unix) the result is
+/// not Unicode.
+fn percent_decoded(encoded: &str) -> Option<PathBuf> {
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = encoded.get(i + 1..i + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    os_string(decoded).ok().map(PathBuf::from)
+}
+
+/// Bytes the build script reported as a path: exactly on Unix, Unicode
+/// elsewhere (see [`PROBE_BUILD_SCRIPT`]).
 #[cfg(unix)]
-fn os_string(bytes: Vec<u8>) -> Option<OsString> {
+fn os_string(bytes: Vec<u8>) -> Result<OsString, String> {
     use std::os::unix::ffi::OsStringExt;
-    Some(OsString::from_vec(bytes))
+    Ok(OsString::from_vec(bytes))
 }
 
-/// The compiler path the build script reported: its bytes on Unix,
-/// Unicode elsewhere (see [`PROBE_BUILD_SCRIPT`]).
+/// Bytes the build script reported as a path: exactly on Unix, Unicode
+/// elsewhere (see [`PROBE_BUILD_SCRIPT`]).
 #[cfg(not(unix))]
-fn os_string(bytes: Vec<u8>) -> Option<OsString> {
-    String::from_utf8(bytes).ok().map(OsString::from)
+fn os_string(bytes: Vec<u8>) -> Result<OsString, String> {
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| "a reported path is not valid Unicode".to_string())
 }
 
 /// Decode lowercase or uppercase hex; `None` for anything else.
@@ -385,47 +551,6 @@ impl SuiteRustflags {
     }
 }
 
-/// The warning a session prints when the compiler Cargo resolves on its
-/// own (`cargo_rustc`, from [`probe`]) is not the compiler lihaaf runs,
-/// or `None`.
-///
-/// Compilers are compared by `rustc --version --verbose` identity —
-/// release, host, and commit hash — not by path: a rustup proxy and the
-/// toolchain binary it runs are one compiler. lihaaf passes its compiler
-/// to its own Cargo builds as `RUSTC`, so the dylib and the fixtures still
-/// share one compiler; the warning says that plain `cargo` commands there
-/// use another, typically through a `build.rustc` setting, and how to make
-/// them agree.
-fn compiler_mismatch_warning(toolchain: &Toolchain, cargo_rustc: &OsStr) -> Option<String> {
-    let lihaaf = RustcIdentity {
-        release_line: toolchain.release_line.clone(),
-        release: toolchain.release.clone(),
-        host: toolchain.host.clone(),
-        commit_hash: toolchain.commit_hash.clone(),
-    };
-    let described = |identity: Result<RustcIdentity, Error>| match identity {
-        Ok(identity) => identity.release_line,
-        Err(error) => format!("not identifiable: {error}"),
-    };
-    let cargo_identity = toolchain::identify(cargo_rustc, &toolchain.cwd);
-    if cargo_identity
-        .as_ref()
-        .is_ok_and(|identity| identity.same_compiler(&lihaaf))
-    {
-        return None;
-    }
-    Some(format!(
-        "Cargo resolves its compiler here to `{}` ({}), but lihaaf runs `{}` ({}). lihaaf \
-         passes its compiler to its own Cargo builds as RUSTC, so the dylib and the fixtures \
-         share one compiler, but plain `cargo` commands here use the other (a `build.rustc` \
-         setting, say). Set RUSTC to the compiler both should use.",
-        Path::new(cargo_rustc).display(),
-        described(cargo_identity),
-        Path::new(&toolchain.rustc).display(),
-        lihaaf.release_line,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,53 +559,178 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn script_message(package: &str, rustflags: &str, rustc: &str) -> String {
+    /// A `build-script-executed` message for the package id `package_id`
+    /// with the given `cargo:rustc-env` pairs.
+    fn message(package_id: &str, env: &[(&str, String)]) -> String {
         serde_json::json!({
             "reason": "build-script-executed",
-            "package_id": format!("path+file:///p/{package}#{package}@0.0.0"),
+            "package_id": package_id,
             "linked_libs": [],
             "linked_paths": [],
             "cfgs": [],
-            "env": [
-                [RUSTFLAGS_KEY, hex(rustflags.as_bytes())],
-                [RUSTC_KEY, hex(rustc.as_bytes())],
-            ],
+            "env": env.iter().map(|(k, v)| [k.to_string(), v.clone()]).collect::<Vec<_>>(),
             "out_dir": "/p/out",
         })
         .to_string()
     }
 
+    /// The probe's package id at `dir`, in Cargo's current form.
+    fn probe_id(dir: &str) -> String {
+        format!("path+file://{dir}#{PROBE_PACKAGE}@0.0.0")
+    }
+
+    /// A well-formed report of `rustflags` and `rustc` for `package_id`.
+    fn script_message(package_id: &str, rustflags: &str, rustc: &str) -> String {
+        message(
+            package_id,
+            &[
+                (RUSTFLAGS_KEY, hex(rustflags.as_bytes())),
+                (RUSTC_KEY, hex(rustc.as_bytes())),
+            ],
+        )
+    }
+
+    const PROBE_DIR: &str = "/t/target/lihaaf/cargo-probe";
+
     #[test]
     fn the_report_comes_from_the_probes_build_script_message() {
+        let dir = Path::new(PROBE_DIR);
         let stdout = [
-            script_message("other", "--cfg\x1fwrong", "/wrong/rustc"),
+            script_message(
+                "path+file:///p/other#other@0.0.0",
+                "--cfg\x1fwrong",
+                "/wrong/rustc",
+            ),
             "not json".to_string(),
             script_message(
-                PROBE_PACKAGE,
+                &probe_id(PROBE_DIR),
                 "--cfg\x1fa b\x1f-D\x1fwarnings",
                 "/t/bin/rustc",
             ),
         ]
         .join("\n");
         assert_eq!(
-            parse_probe_messages(&stdout),
-            Some(Report {
+            parse_probe_messages(&stdout, dir),
+            Ok(Some(Report {
                 rustflags: "--cfg\x1fa b\x1f-D\x1fwarnings".to_string(),
                 rustc: Some(OsString::from("/t/bin/rustc")),
-            })
+            }))
         );
+        // No flags at all is a report too, and an empty compiler is none.
         assert_eq!(
-            parse_probe_messages(&script_message(PROBE_PACKAGE, "", "")),
-            Some(Report {
+            parse_probe_messages(&script_message(&probe_id(PROBE_DIR), "", ""), dir),
+            Ok(Some(Report {
                 rustflags: String::new(),
                 rustc: None,
-            })
+            }))
         );
-        assert_eq!(parse_probe_messages(&script_message("other", "", "")), None);
-        assert_eq!(parse_probe_messages(""), None);
+        // Cargo before 1.77 wrote `<name> <version> (<source>)`.
+        assert!(matches!(
+            parse_probe_messages(
+                &script_message(
+                    &format!("{PROBE_PACKAGE} 0.0.0 (path+file://{PROBE_DIR})"),
+                    "",
+                    "/r"
+                ),
+                dir
+            ),
+            Ok(Some(_))
+        ));
+        assert_eq!(parse_probe_messages("", dir), Ok(None));
         assert_eq!(unhex("2d43"), Some(b"-C".to_vec()));
         assert_eq!(unhex("2D4"), None);
         assert_eq!(unhex("zz"), None);
+    }
+
+    /// A package id that merely contains the probe's name, the probe's
+    /// name in another directory (a stale or foreign build), or another
+    /// package in the probe's directory is not the probe's report.
+    #[test]
+    fn only_the_exact_probe_package_in_its_directory_reports() {
+        let dir = Path::new(PROBE_DIR);
+        for package_id in [
+            format!("path+file:///x/{PROBE_PACKAGE}-evil#{PROBE_PACKAGE}-evil@0.0.0"),
+            format!("path+file:///elsewhere/cargo-probe#{PROBE_PACKAGE}@0.0.0"),
+            format!("path+file://{PROBE_DIR}#impostor@0.0.0"),
+            format!("registry+https://example.com/index#{PROBE_PACKAGE}@0.0.0"),
+        ] {
+            assert_eq!(
+                parse_probe_messages(&script_message(&package_id, "--cfg\x1fx", "/r"), dir),
+                Ok(None),
+                "{package_id}"
+            );
+        }
+    }
+
+    /// Cargo percent-encodes the directory in a path package's id; the
+    /// probe at a directory with a space or a `%` still reports.
+    #[test]
+    fn a_percent_encoded_probe_directory_is_recognized() {
+        let dir = Path::new("/t/my target/100%/cargo-probe");
+        let id = format!("path+file:///t/my%20target/100%25/cargo-probe#{PROBE_PACKAGE}@0.0.0");
+        assert!(matches!(
+            parse_probe_messages(&script_message(&id, "", "/r"), dir),
+            Ok(Some(_))
+        ));
+        assert_eq!(percent_decoded("/a%zz"), None);
+        assert_eq!(percent_decoded("/a%2"), None);
+    }
+
+    /// A report that is there but malformed is an error, never taken for a
+    /// probe that did not run (which would let a second build's flags
+    /// replace the first's without comparing them).
+    #[test]
+    fn a_malformed_report_is_an_error() {
+        let dir = Path::new(PROBE_DIR);
+        let id = probe_id(PROBE_DIR);
+        let cases = [
+            (
+                message(
+                    &id,
+                    &[(RUSTFLAGS_KEY, "zz".into()), (RUSTC_KEY, String::new())],
+                ),
+                "is not hex",
+            ),
+            (
+                message(
+                    &id,
+                    &[(RUSTFLAGS_KEY, "2d4".into()), (RUSTC_KEY, String::new())],
+                ),
+                "is not hex",
+            ),
+            (message(&id, &[(RUSTC_KEY, String::new())]), "has no"),
+            (
+                message(
+                    &id,
+                    &[
+                        (RUSTFLAGS_KEY, String::new()),
+                        (RUSTFLAGS_KEY, String::new()),
+                        (RUSTC_KEY, String::new()),
+                    ],
+                ),
+                "several",
+            ),
+            (
+                message(
+                    &id,
+                    &[
+                        (RUSTFLAGS_KEY, hex(b"\xff\xfe")),
+                        (RUSTC_KEY, String::new()),
+                    ],
+                ),
+                "not valid Unicode",
+            ),
+            (
+                [script_message(&id, "", "/r"), script_message(&id, "", "/r")].join("\n"),
+                "2 reports",
+            ),
+        ];
+        for (stdout, expected) in cases {
+            match parse_probe_messages(&stdout, dir) {
+                Err(problem) => assert!(problem.contains(expected), "{expected}: {problem}"),
+                other => panic!("expected an error mentioning {expected}, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -579,6 +829,14 @@ mod tests {
                 "[build]\nrustflags = [\"--cfg\", \"x\", \"-D\", \"missing-docs\"]\n",
                 "--cfg\x1fx\x1f-D\x1fmissing-docs",
             ),
+            // Flags the probe's library cannot compile under (an unused
+            // crate it is told to deny): the build script reported them
+            // before the library failed.
+            (
+                "[build]\nrustflags = [\"-D\", \"unused-crate-dependencies\", \"--extern\", \
+                 \"lihaaf_unused=/nonexistent/libx.rlib\"]\n",
+                "-D\x1funused-crate-dependencies\x1f--extern\x1flihaaf_unused=/nonexistent/libx.rlib",
+            ),
         ];
         for (index, (config, expected)) in cases.iter().enumerate() {
             let cwd = tmp.path().join(format!("cwd-{index}"));
@@ -588,47 +846,97 @@ mod tests {
             toolchain.cwd = cwd;
             let report = probe(&toolchain, &lihaaf_dir).unwrap();
             assert_eq!(report.rustflags, *expected, "{config}");
-            assert!(
-                matches!(report.compiler, CargoCompiler::Named(_)),
-                "{config}: {:?}",
-                report.compiler
-            );
+            assert_eq!(report.compiler, CargoCompiler::Same, "{config}");
         }
     }
 
-    /// Cargo's own compiler is compared with lihaaf's by identity, not by
-    /// path, and a different one is named in a warning.
+    /// The warnings name both compilers when they differ, and say so when
+    /// Cargo named none; the same compiler warns about nothing.
+    #[test]
+    fn compiler_warnings_say_what_was_compared() {
+        let toolchain = Toolchain::for_tests();
+        assert_eq!(CargoCompiler::Same.warning(&toolchain), None);
+        let differs = CargoCompiler::Differs {
+            rustc: OsString::from("/other/rustc"),
+            described: "rustc 0.0.1 (other 2000-01-01)".into(),
+        }
+        .warning(&toolchain)
+        .unwrap();
+        assert!(
+            differs.contains("`/other/rustc` (rustc 0.0.1 (other 2000-01-01))")
+                && differs.contains(&toolchain.release_line)
+                && differs.contains("resolved the compiler flags for it")
+                && differs.contains("Set RUSTC"),
+            "{differs}"
+        );
+        let unnamed = CargoCompiler::Unnamed.warning(&toolchain).unwrap();
+        assert!(unnamed.contains("could not compare"), "{unnamed}");
+    }
+
+    /// When Cargo resolves another compiler here (a `build.rustc`), the
+    /// flags it resolves for that compiler may differ from those for
+    /// lihaaf's: a `target.'cfg(...)'.rustflags` table matches one
+    /// compiler's target configuration and not the other's. The suite
+    /// builds run lihaaf's compiler, so the probe takes their flags from a
+    /// build with it, and names both compilers.
     #[cfg(unix)]
     #[test]
-    fn a_different_cargo_compiler_is_reported_by_identity() {
+    fn flags_come_from_lihaafs_compiler_when_cargo_resolves_another() {
         use std::os::unix::fs::PermissionsExt;
 
-        let toolchain = crate::toolchain::capture().expect("rustc is on PATH");
-        assert_eq!(
-            CargoCompiler::Named(toolchain.rustc.clone()).warning(&toolchain),
-            None,
-            "lihaaf's own compiler matches itself"
-        );
-        assert_eq!(CargoCompiler::Unnamed.warning(&toolchain), None);
-
+        let toolchain = crate::toolchain::capture().expect("rustc and cargo are on PATH");
+        let real = toolchain.sysroot.join("bin/rustc");
+        assert!(real.is_file(), "{}", real.display());
         let tmp = tempfile::tempdir().unwrap();
-        let other = tmp.path().join("other-rustc");
+        // A compiler that is the real one, except that it reports another
+        // commit hash and one more cfg of the target.
+        let wrapper = tmp.path().join("other-rustc");
         std::fs::write(
-            &other,
-            "#!/bin/sh\nprintf 'rustc 0.0.1 (other 2000-01-01)\\nhost: other-host\\n\
-             release: 0.0.1\\ncommit-hash: 1111111111111111111111111111111111111111\\n'\n",
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 real='{real}'\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     -vV|--version) \"$real\" \"$@\" | sed 's/^commit-hash: .*/commit-hash: \
+                 0000000000000000000000000000000000000000/'; exit 0 ;;\n\
+                     --print=cfg) \"$real\" \"$@\" && echo lihaaf_probe_marker; exit $? ;;\n\
+                   esac\n\
+                 done\n\
+                 exec \"$real\" \"$@\"\n",
+                real = real.display()
+            ),
         )
         .unwrap();
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let warning = CargoCompiler::Named(other.into_os_string())
-            .warning(&toolchain)
-            .unwrap();
-        assert!(
-            warning.contains("rustc 0.0.1 (other 2000-01-01)")
-                && warning.contains(&toolchain.release_line)
-                && warning.contains("Set RUSTC"),
-            "{warning}"
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = tmp.path().join("cwd");
+        std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
+        std::fs::write(
+            cwd.join(".cargo/config.toml"),
+            format!(
+                "[build]\nrustc = '{}'\n\n\
+                 [target.'cfg(lihaaf_probe_marker)']\nrustflags = ['--cfg', 'from_wrapper']\n",
+                wrapper.display()
+            ),
+        )
+        .unwrap();
+        let lihaaf_dir = tmp.path().join("lihaaf");
+        std::fs::create_dir_all(&lihaaf_dir).unwrap();
+        let lihaaf_dir = ManagedDir::open_root(&lihaaf_dir).unwrap();
+        let mut toolchain = toolchain.clone();
+        toolchain.cwd = cwd;
+        let report = probe(&toolchain, &lihaaf_dir).unwrap();
+        assert_eq!(
+            report.rustflags, "",
+            "the flags are those Cargo resolves for lihaaf's compiler"
         );
+        match &report.compiler {
+            CargoCompiler::Differs { rustc, described } => {
+                assert_eq!(Path::new(rustc), wrapper);
+                assert_eq!(described, &toolchain.release_line);
+            }
+            other => panic!("expected Differs, got {other:?}"),
+        }
     }
 
     /// When Cargo's own compiler could not build the probe, the warning

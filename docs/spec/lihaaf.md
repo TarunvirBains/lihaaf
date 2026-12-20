@@ -848,15 +848,28 @@ The suite build must satisfy these behavioral requirements:
   without the adopter's compiler flags.
 - The probe runs without the `RUSTC` lihaaf passes to its suite builds,
   so the compiler it reports is the one plain `cargo` resolves there.
-  lihaaf compares it with its own by `rustc --version --verbose`
-  identity (release, host, commit hash — not path) and, when they
-  differ, prints one `lihaaf: warning:` line naming both and saying to
-  set `RUSTC`. When that build reports nothing (the compiler Cargo
-  resolves on its own cannot build the probe — a broken `build.rustc`,
-  say), lihaaf builds the probe once more with its own compiler as
-  `RUSTC`, as every suite build runs, takes the flags from that build,
-  and prints one `lihaaf: warning:` line saying the compilers were not
-  compared, with the first build's output.
+  lihaaf compares it with its own by `rustc --version --verbose` identity
+  (release, host, commit hash — not path). Comparing the compilers and
+  choosing the flags are separate steps: the flags Cargo resolves can
+  depend on the compiler (a `target.'cfg(...)'.rustflags` table matches
+  the compiler's target configuration), and every suite build runs
+  lihaaf's compiler, so the flags come from a probe build with lihaaf's
+  compiler. When the two compilers are the same, the first build's flags
+  are those; otherwise lihaaf builds the probe once more with its own
+  compiler as `RUSTC`, as every suite build runs, and takes the flags
+  from that build. It prints one `lihaaf: warning:` line: naming both
+  compilers and saying to set `RUSTC` when they differ; saying the
+  compilers were not compared when Cargo named none; or, when the first
+  build reports nothing (the compiler Cargo resolves on its own cannot
+  build the probe — a broken `build.rustc`, say), saying so with the first
+  build's output.
+- Only the probe's own report counts: a `build-script-executed` message of
+  the package `lihaaf-cargo-probe` whose package id names the probe's own
+  directory (a package whose name merely contains the probe's, or a probe
+  elsewhere, is not it). A report that is there but malformed — a value
+  that is not hex, a missing or repeated value, flags that are not
+  Unicode, or two reports — is `DYLIB_BUILD_FAILED` naming the problem,
+  never taken for a build that reported nothing.
 - The crates lihaaf writes compile under the lints the adopter's target
   flags deny. The probe's library and a staged suite's dev-dependency
   collector each carry a crate doc; the collector, which names its

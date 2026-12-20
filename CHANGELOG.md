@@ -417,6 +417,17 @@ existing setup.
 
 ### Fixed
 
+- **Compiler flags are resolved for the compiler the build runs.** When
+  plain `cargo` resolves another compiler than lihaaf's (a `build.rustc`),
+  lihaaf took the compiler flags its probe saw under that compiler, while
+  every suite build runs lihaaf's — and a `target.'cfg(...)'.rustflags`
+  table can match one compiler's target configuration and not the other's.
+  lihaaf now builds the probe again with its own compiler in that case, and
+  when Cargo names no compiler, and takes the flags from that build. The
+  probe's report must also be the probe's: a package whose name merely
+  contains `lihaaf-cargo-probe`, or a probe in another directory, no longer
+  counts, and a malformed report (not hex, a missing value, flags that are
+  not Unicode) is `DYLIB_BUILD_FAILED` instead of being read as no report.
 - **The sysroot is read exactly.** lihaaf decoded the path `rustc --print
   sysroot` reports lossily, so a toolchain installed at a path that is not
   valid Unicode gave fixtures another directory as the standard library's

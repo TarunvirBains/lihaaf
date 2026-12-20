@@ -2446,15 +2446,15 @@ fn describe_library(library: &LibraryArtifact) -> String {
 
 /// The parts of a Cargo package id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PackageIdParts<'a> {
+pub(crate) struct PackageIdParts<'a> {
     /// The package name.
-    name: &'a str,
+    pub(crate) name: &'a str,
     /// The package version.
-    version: &'a str,
+    pub(crate) version: &'a str,
     /// The source, in the spelling `cargo metadata` uses for a
     /// dependency's `source` (`registry+https://...`, `git+https://...`,
     /// `path+file:///...`), without a git revision.
-    source: &'a str,
+    pub(crate) source: &'a str,
 }
 
 /// Split a Cargo package id into its name, version, and source.
@@ -2464,7 +2464,7 @@ struct PackageIdParts<'a> {
 /// equals the source's last path segment) and the earlier
 /// `<name> <version> (<source>)` form, whose git sources carry the
 /// revision after `#`.
-fn parse_package_id(package_id: &str) -> Option<PackageIdParts<'_>> {
+pub(crate) fn parse_package_id(package_id: &str) -> Option<PackageIdParts<'_>> {
     if let Some(rest) = package_id.strip_suffix(')')
         && let Some((head, source)) = rest.split_once(" (")
     {
