@@ -121,7 +121,14 @@ declaration, read from the suite build's `Cargo.lock`, or none: a
 declaration the build does not compile — an optional dependency its
 features leave off, one declared for another platform than the host — is
 `CONFIG_INVALID` naming why, even when another dependency brings a
-library of the same name into the build.
+library of the same name into the build. A registry or git declaration
+receives only a build from the source it names, or the build a `[patch]`
+in the workspace root's `Cargo.toml` puts in its place: two declarations
+of one package from different sources (crates.io and a git fork, two
+repositories) never receive each other's builds. lihaaf reads `[patch]`
+only from that manifest; a dependency that a `[patch]` in Cargo
+configuration, or one keyed by an alternate registry's name, redirected
+is `CONFIG_INVALID`.
 
 Layout:
 

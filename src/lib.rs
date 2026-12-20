@@ -76,7 +76,7 @@
 //! | `manifest` | `target/lihaaf/manifest.json` schema + atomic write. (pub(crate)) |
 //! | `freshness` | Per-dispatch freshness re-check (mtime / SHA-256 / rustc). (pub(crate)) |
 //! | `lock` | Session-wide advisory file lock on `target/lihaaf/.session.lock`. (pub(crate)) |
-//! | `lockfile` | The package each dependency resolved to, from the `Cargo.lock` a suite build wrote. (pub(crate)) |
+//! | `lockfile` | The package each dependency resolved to, from the `Cargo.lock` a suite build wrote and the `[patch]` tables of its workspace root manifest. (pub(crate)) |
 //! | `platform` | Whether a `[target.<platform>]` dependency declaration applies to the target a suite builds for. (pub(crate)) |
 //! | `managed_fs` | Writes, reads, and removals in the directories lihaaf manages, without following links beneath an explicitly chosen root. (pub(crate)) |
 //! | `discovery` | Walk `fixture_dirs`, classify pass/fail, sort. (pub(crate)) |

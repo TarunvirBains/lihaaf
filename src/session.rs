@@ -1265,16 +1265,18 @@ fn build_suite<'a>(
         )?);
     }
     // The lockfile the build just wrote: it says which package each
-    // registry or git declaration resolved to, patches included. A staged
-    // suite builds in its own workspace, with its own lockfile.
-    let lockfile = match &prepared.staged {
-        None => context.workspace.root.join("Cargo.lock"),
-        Some(staged) => staged
-            .root_manifest()
-            .parent()
-            .map_or_else(|| PathBuf::from("Cargo.lock"), |dir| dir.join("Cargo.lock")),
+    // registry or git declaration resolved to, and the root manifest's
+    // `[patch]` tables say which sources Cargo may have redirected. A
+    // staged suite builds in its own workspace, with its own lockfile and
+    // a root manifest carrying the workspace root's patches.
+    let root_manifest = match &prepared.staged {
+        None => context.workspace.root.join("Cargo.toml"),
+        Some(staged) => staged.root_manifest().to_path_buf(),
     };
-    let lock = crate::lockfile::BuildLock::read(lockfile);
+    let lockfile = root_manifest
+        .parent()
+        .map_or_else(|| PathBuf::from("Cargo.lock"), |dir| dir.join("Cargo.lock"));
+    let lock = crate::lockfile::BuildLock::read(lockfile, &root_manifest);
     let host_lib_dir = toolchain
         .sysroot
         .join("lib")

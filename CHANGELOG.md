@@ -325,6 +325,29 @@ existing setup.
   for, and a platform lihaaf cannot read are `CONFIG_INVALID` rather than
   a guess, and two records of one library file that disagree about its
   package are two libraries.
+- **A declaration is matched only to packages of its own source.** Two
+  declarations of one package from different sources — `published = {
+  package = "leaf", version = "1" }` from crates.io beside `forked = {
+  package = "leaf", version = "1", git = "..." }`, or two git repositories —
+  could receive each other's builds: every listed `leaf` a requirement
+  accepted was a candidate for either key, so `published@1.7` passed the fork
+  as `published`, and when the crates.io package built only a `cdylib`, the
+  fork was `published`'s only candidate even without a version. A registry or
+  git declaration now resolves only to a package of the source it names (its
+  registry, or its git repository and branch, tag, or revision) or to the
+  package a `[patch]` of that source in the workspace root's `Cargo.toml`
+  builds instead; a `[patch]` path names the directory the package must be
+  built from. lihaaf does not read `[patch]` from Cargo configuration
+  (`.cargo/config.toml`, `--config`), nor a `[patch.<registry-name>]` table,
+  whose URL only configuration holds: a dependency either redirected is
+  `CONFIG_INVALID` naming the package and the declarations — move the patch
+  into the root manifest, keyed `crates-io` or by the patched source's URL. A
+  git branch with characters a URL encodes (`branch = "feature/x"`) now
+  resolves whichever way the lockfile spells it (a version 3 lockfile writes
+  it as written, package ids percent-encode it), and a `[replace]`d
+  dependency whose replacement shares its version — which lihaaf read as
+  naming no package, because the lockfile names the replacement without its
+  pinned commit — resolves to the replacement.
 - **`cargo metadata` output is read strictly.** A dependency field
   lihaaf decides with that the output lacks, a package without its
   version, and a dependency kind lihaaf does not know used to become a

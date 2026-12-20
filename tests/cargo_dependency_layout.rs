@@ -3938,3 +3938,447 @@ fn bless_records_the_classified_run_without_rerunning_rustc() {
     );
     assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "1");
 }
+
+/// Run `git` in `dir` with an identity of its own and without signing,
+/// whatever the caller's configuration says.
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.email=lihaaf@example.invalid",
+            "-c",
+            "user.name=lihaaf",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} in {}", dir.display());
+}
+
+/// A git repository at `dir` whose one commit, on `main`, holds the
+/// package `leaf` at `version` with `lib` as its library; its `file://`
+/// URL.
+fn git_leaf(dir: &Path, version: &str, lib: &str) -> String {
+    write(
+        dir,
+        "Cargo.toml",
+        &format!("[package]\nname = 'leaf'\nversion = '{version}'\nedition = '2021'\n"),
+    );
+    write(dir, "src/lib.rs", lib);
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "leaf"]);
+    format!("file://{}", dir.display())
+}
+
+/// [`run_lihaaf`] allowed to fetch the test's local git repositories
+/// (Cargo counts any git fetch as network access), with a Cargo home of
+/// its own in `cargo_home`, so the checkouts stay in the test's directory.
+fn run_lihaaf_fetching(root: &Path, cargo_home: &Path, args: &[&str]) -> Output {
+    run_lihaaf(
+        root,
+        args,
+        &[
+            ("CARGO_NET_OFFLINE", std::ffi::OsStr::new("false")),
+            ("CARGO_HOME", cargo_home.as_os_str()),
+        ],
+    )
+}
+
+/// `consumer` declares the package `leaf` under two keys requiring `1`,
+/// `published` from `published_source` (a manifest fragment) and `forked`
+/// from `forked_source`; a fixture uses each key's own export. Every
+/// requirement accepts both builds, so only the source tells them apart:
+/// each key reaches fixtures as its own declaration's build, and a version
+/// naming the other declaration's build is CONFIG_INVALID — a fixture
+/// importing the other build's export under the key used to compile.
+fn assert_aliases_receive_their_own_builds(
+    root: &Path,
+    cargo_home: &Path,
+    published_source: &str,
+    forked_source: &str,
+    (published_version, forked_version): (&str, &str),
+) {
+    let manifest = |dev_dep: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+published = {{ package = "leaf", version = "1", {published_source} }}
+forked = {{ package = "leaf", version = "1", {forked_source} }}
+
+[workspace]
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = [{dev_dep}]
+fixture_dirs = ["fixtures"]
+"#
+        )
+    };
+    write(
+        root,
+        "src/lib.rs",
+        "pub const BOTH: (u8, u8) = (published::PUBLISHED, forked::FORKED);\n",
+    );
+    write(root, "Cargo.toml", &manifest("\"published\", \"forked\""));
+    write(
+        root,
+        "fixtures/uses_both.rs",
+        "fn main() { assert_eq!((published::PUBLISHED, forked::FORKED), consumer::BOTH); }",
+    );
+    let output = run_lihaaf_fetching(root, cargo_home, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+
+    for (entry, fixture, own) in [
+        (
+            format!("published@{forked_version}"),
+            "fn main() { let _ = published::FORKED; }",
+            format!("`published` in [dependencies] of `consumer` is leaf@{published_version}"),
+        ),
+        (
+            format!("forked@{published_version}"),
+            "fn main() { let _ = forked::PUBLISHED; }",
+            format!("`forked` in [dependencies] of `consumer` is leaf@{forked_version}"),
+        ),
+    ] {
+        write(root, "Cargo.toml", &manifest(&format!("\"{entry}\"")));
+        fs::remove_file(root.join("fixtures/uses_both.rs")).ok();
+        write(root, "fixtures/uses_other.rs", fixture);
+        let output = run_lihaaf_fetching(root, cargo_home, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(64), "{entry}: {stderr}");
+        assert!(stderr.contains(&own), "{entry}: {stderr}");
+    }
+}
+
+/// A crates.io package and a git fork of it, declared side by side.
+#[test]
+fn aliases_from_a_registry_and_git_receive_their_own_builds() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    write_vendored_crate(&root, "leaf", "1.2.0", "pub const PUBLISHED: u8 = 1;\n");
+    use_vendored_registry(&root);
+    let fork = git_leaf(
+        &dir.path().join("repos/fork"),
+        "1.7.0",
+        "pub const FORKED: u8 = 2;\n",
+    );
+    assert_aliases_receive_their_own_builds(
+        &root,
+        &dir.path().join("cargo-home"),
+        "registry = \"crates-io\"",
+        &format!("git = \"{fork}\""),
+        ("1.2.0", "1.7.0"),
+    );
+}
+
+/// Two git repositories of one package, declared side by side.
+#[test]
+fn aliases_from_two_repositories_receive_their_own_builds() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let one = git_leaf(
+        &dir.path().join("repos/one"),
+        "1.2.0",
+        "pub const PUBLISHED: u8 = 1;\n",
+    );
+    let two = git_leaf(
+        &dir.path().join("repos/two"),
+        "1.7.0",
+        "pub const FORKED: u8 = 2;\n",
+    );
+    assert_aliases_receive_their_own_builds(
+        &root,
+        &dir.path().join("cargo-home"),
+        &format!("git = \"{one}\""),
+        &format!("git = \"{two}\", branch = \"main\""),
+        ("1.2.0", "1.7.0"),
+    );
+}
+
+/// The crates.io `leaf` builds only a `cdylib`, so the git fork another
+/// key declares is the only `leaf` library fixtures could link: the
+/// crates.io key used to receive it, and a fixture importing the fork's
+/// export under that key compiled. It is CONFIG_INVALID saying the
+/// declaration's own build has no linkable library.
+#[test]
+fn a_declaration_whose_package_builds_only_a_cdylib_never_receives_a_fork() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    write(
+        &root,
+        "vendor/leaf-1.2.0/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '1.2.0'\nedition = '2021'\n\n\
+         [lib]\ncrate-type = ['cdylib']\n",
+    );
+    write(&root, "vendor/leaf-1.2.0/src/lib.rs", "");
+    write(
+        &root,
+        "vendor/leaf-1.2.0/.cargo-checksum.json",
+        r#"{"files":{},"package":null}"#,
+    );
+    use_vendored_registry(&root);
+    let fork = git_leaf(
+        &dir.path().join("repos/fork"),
+        "1.7.0",
+        "pub const FORKED: u8 = 2;\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        &format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+published = {{ package = "leaf", version = "1" }}
+forked = {{ package = "leaf", version = "1", git = "{fork}" }}
+
+[workspace]
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["published"]
+fixture_dirs = ["fixtures"]
+"#
+        ),
+    );
+    write(
+        &root,
+        "src/lib.rs",
+        "pub const FORKED: u8 = forked::FORKED;\n",
+    );
+    write(
+        &root,
+        "fixtures/uses_published.rs",
+        "fn main() { let _ = published::FORKED; }",
+    );
+    let output = run_lihaaf_fetching(&root, &dir.path().join("cargo-home"), &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("and Cargo built its library only as `cdylib`"),
+        "{stderr}"
+    );
+}
+
+/// A crates.io dependency `[replace]`d by a git build of the same version.
+/// The lockfile names the replacement without the commit its own source
+/// pins, which lihaaf used to read as no package at all; fixtures receive
+/// the replacement.
+#[test]
+fn a_replaced_dependency_reaches_fixtures_as_its_replacement() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    write_vendored_crate(
+        &root,
+        "leaf",
+        "1.2.0",
+        "pub const FROM: &str = \"registry\";\n",
+    );
+    use_vendored_registry(&root);
+    let replacement = git_leaf(
+        &dir.path().join("repos/replacement"),
+        "1.2.0",
+        "pub const FROM: &str = \"replacement\";\npub const REPLACED: bool = true;\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        &format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = "1"
+
+[replace]
+"leaf:1.2.0" = {{ git = "{replacement}" }}
+
+[workspace]
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["leaf"]
+fixture_dirs = ["fixtures"]
+"#
+        ),
+    );
+    write(&root, "src/lib.rs", "pub const FROM: &str = leaf::FROM;\n");
+    write(
+        &root,
+        "fixtures/uses_replacement.rs",
+        "fn main() { assert!(leaf::REPLACED); assert_eq!(consumer::FROM, \"replacement\"); }",
+    );
+    let output = run_lihaaf_fetching(&root, &dir.path().join("cargo-home"), &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// A git branch with a `/` is spelled as written by `cargo metadata`, and
+/// percent-encoded by package ids and a version 4 lockfile; a version 3
+/// lockfile, which Cargo keeps as it is, writes it as written. The entry
+/// resolves with either lockfile — with the version 3 one it used to find
+/// no build of the declaration.
+#[test]
+fn a_git_branch_with_a_slash_resolves_with_either_lockfile_spelling() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let repo = dir.path().join("repos/leaf");
+    let url = git_leaf(&repo, "1.7.0", "pub const BRANCH: &str = \"main\";\n");
+    git(&repo, &["checkout", "-q", "-b", "feature/x"]);
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub const BRANCH: &str = \"feature/x\";\n",
+    );
+    git(&repo, &["commit", "-q", "-a", "-m", "feature"]);
+    write(
+        &root,
+        "Cargo.toml",
+        &format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = {{ git = "{url}", branch = "feature/x" }}
+
+[workspace]
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["leaf"]
+fixture_dirs = ["fixtures"]
+"#
+        ),
+    );
+    write(
+        &root,
+        "src/lib.rs",
+        "pub const BRANCH: &str = leaf::BRANCH;\n",
+    );
+    write(
+        &root,
+        "fixtures/uses_branch.rs",
+        "fn main() { assert_eq!(leaf::BRANCH, \"feature/x\"); }",
+    );
+    let cargo_home = dir.path().join("cargo-home");
+    let output = run_lihaaf_fetching(&root, &cargo_home, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("version = 4") && lock.contains("?branch=feature%2Fx#"),
+        "{lock}"
+    );
+
+    let older = lock
+        .replace("version = 4", "version = 3")
+        .replace("feature%2Fx", "feature/x");
+    fs::write(root.join("Cargo.lock"), &older).unwrap();
+    let output = run_lihaaf_fetching(&root, &cargo_home, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+        older,
+        "Cargo kept the version 3 lockfile"
+    );
+}
+
+/// A staged suite builds in its own workspace, whose root carries the
+/// workspace root's `[patch]`: a patched `[dev-dependencies]` entry reaches
+/// fixtures as the patch the staged build compiled.
+#[test]
+fn a_staged_suite_follows_the_workspace_roots_patch() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_vendored_crate(
+        root,
+        "leaf",
+        "1.0.0",
+        "pub const FROM: &str = \"registry\";\n",
+    );
+    use_vendored_registry(root);
+    write(
+        root,
+        "patched/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '1.1.5'\nedition = '2021'\n",
+    );
+    write(
+        root,
+        "patched/src/lib.rs",
+        "pub const FROM: &str = \"patch\";\npub const PATCHED: bool = true;\n",
+    );
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dev-dependencies]
+leaf = "1"
+
+[patch.crates-io]
+leaf = { path = "patched" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["leaf"]
+build_targets = ["tests"]
+fixture_dirs = ["fixtures"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub struct Marker;\n");
+    write(
+        root,
+        "fixtures/uses_patch.rs",
+        "fn main() { assert!(leaf::PATCHED); }",
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}

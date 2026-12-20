@@ -1497,26 +1497,40 @@ Where:
      told apart from what the package's other declarations of the same
      package resolved to: each declaration resolved to exactly one listed
      dependency of that package, a path declaration to a path package and
-     any other to one its requirement accepts under Cargo's rules (`*`
-     accepts pre-releases too; a `[patch]` can redirect it to any
-     source), and each listed one came from a declaration. A listed
-     dependency is the declaration's when some such assignment of every
-     declaration gives it to it — the only one, unless two declarations
-     whose requirements accept the same listed versions leave several
+     any other to a package its requirement accepts under Cargo's rules
+     (`*` accepts pre-releases too) from the source it names — its
+     registry, or its git repository and branch, tag, or revision,
+     compared as Cargo compares sources (a lockfile's pinned commit, a
+     trailing `/` or `.git`, and the percent-encoding of a reference do not
+     tell two apart) — or to the package a `[patch]` of that source in
+     the build's workspace root `Cargo.toml` builds instead (a path patch
+     names its directory, so its package must be built from there), and
+     each listed one came from a declaration. A listed dependency is the
+     declaration's when some such assignment of every declaration gives
+     it to it — the only one, unless two declarations of one source whose
+     requirements accept the same listed versions leave several
      possible. The lockfile is Cargo's record of the resolution —
      written by the build lihaaf just ran, readable offline — so a
      `[patch]` or `[replace]` that builds the dependency from another
-     source gives fixtures the patched package, and a build of the crate
-     that something else depends on, or another declaration of the
-     package resolved to, is never taken for it. A declared dependency is
-     therefore never confused with another version of the same crate
-     elsewhere in the graph, or with another package of the same name and
-     version, and needs no version. When lihaaf cannot tell whether the
-     build compiles a declaration — a platform it cannot read, a target
-     configuration rustc did not print — or which package it resolved to
-     — no lockfile, one whose dependencies no assignment accounts for, or
-     two path packages of one name and version in the graph — the entry
-     is `CONFIG_INVALID` rather than resolved by a guess. Fixtures receive it under the
+     source gives fixtures the patched package or the replacement, and a
+     build of the crate that something else depends on, or another
+     declaration of the package resolved to — from another source, too —
+     is never taken for it. A declared dependency is therefore never
+     confused with another version of the same crate elsewhere in the
+     graph, or with another package of the same name and version, and
+     needs no version. Cargo reads `[patch]` from the root manifest and
+     from its configuration; lihaaf follows the root manifest's tables,
+     keyed `crates-io` or by a source's URL, and nothing else, so a
+     dependency a `[patch]` in Cargo configuration (or one keyed by an
+     alternate registry's name, which only configuration maps to a URL)
+     redirected matches no declaration. When lihaaf cannot tell whether
+     the build compiles a declaration — a platform it cannot read, a
+     target configuration rustc did not print — or which package it
+     resolved to — no lockfile, one whose dependencies no assignment
+     accounts for, a listed package from a source no declaration names
+     that no `[patch]` lihaaf follows redirects to, or two path packages
+     of one name and version in the graph — the entry is
+     `CONFIG_INVALID` rather than resolved by a guess. Fixtures receive it under the
      name Cargo passes it to the declaring crate: a renamed dependency
      (`alias = { package = "realpkg" }`) becomes
      `--extern alias=<librealpkg>` whether the entry says `alias` or
