@@ -2247,6 +2247,226 @@ fixture_dirs = ["fixtures/staged"]
     assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
 }
 
+/// A path package `leaf` 1.0.0 in `leafpath/` (with `pub const FROM: &str
+/// = "path"`) and a `mid` package that depends on it.
+fn write_mid_with_path_leaf(root: &Path) {
+    write(
+        root,
+        "leafpath/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '1.0.0'\nedition = '2021'\n",
+    );
+    write(
+        root,
+        "leafpath/src/lib.rs",
+        "pub const FROM: &str = \"path\";\npub struct Marker;\n",
+    );
+    write(
+        root,
+        "mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.1.0'\nedition = '2021'\n\n\
+         [dependencies]\nleaf = { path = '../leafpath' }\n",
+    );
+    write(root, "mid/src/lib.rs", "pub use leaf::FROM;\n");
+}
+
+/// An optional registry dependency the suite leaves off, renamed `alias`,
+/// while another dependency brings a path package of the same name and
+/// version: the entry is CONFIG_INVALID naming the optional dependency.
+/// Binding the path package — what a name-and-version match picked —
+/// would hand fixtures a crate the declaration does not name.
+#[test]
+fn an_optional_declaration_left_off_never_binds_another_package_of_its_name() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_vendored_crate(
+        root,
+        "leaf",
+        "1.0.0",
+        "pub const FROM: &str = \"registry\";\n",
+    );
+    use_vendored_registry(root);
+    write_mid_with_path_leaf(root);
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+with-alias = ["dep:alias"]
+
+[dependencies]
+alias = { package = "leaf", version = "1", optional = true }
+mid = { path = "mid" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["alias"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(root, "src/lib.rs", "pub use mid::FROM;\n");
+    write(
+        root,
+        "fixtures/compile_pass/registry_alias.rs",
+        "fn main() { let _: &str = alias::FROM; }",
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("`alias` is an optional dependency of `consumer`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`consumer` enables `alias` through feature `with-alias`"),
+        "{stderr}"
+    );
+}
+
+/// A registry dependency `[patch]`ed to a path package, while another
+/// dependency links an unpatched registry version: fixtures receive the
+/// patch — the build the dylib links — under the declared name. Before,
+/// the declared source picked the unpatched version, which the
+/// requirement does not accept, and the entry did not resolve.
+#[test]
+fn a_patched_dependency_reaches_fixtures_beside_an_unpatched_version() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_vendored_crate(
+        root,
+        "leaf",
+        "0.9.0",
+        "pub const FROM: &str = \"registry\";\n",
+    );
+    write_vendored_crate(
+        root,
+        "leaf",
+        "1.0.0",
+        "pub const FROM: &str = \"registry\";\n",
+    );
+    use_vendored_registry(root);
+    write(
+        root,
+        "mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.1.0'\nedition = '2021'\n\n\
+         [dependencies]\nleaf = '0.9'\n",
+    );
+    write(root, "mid/src/lib.rs", "pub use leaf::FROM;\n");
+    write(
+        root,
+        "patched/Cargo.toml",
+        "[package]\nname = 'leaf'\nversion = '1.1.5'\nedition = '2021'\n",
+    );
+    write(
+        root,
+        "patched/src/lib.rs",
+        "pub const FROM: &str = \"patch\";\npub const PATCHED: bool = true;\npub struct Marker;\n",
+    );
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = "1"
+mid = { path = "mid" }
+
+[patch.crates-io]
+leaf = { path = "patched" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["leaf"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub use leaf::Marker;\npub const MID: &str = mid::FROM;\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/uses_patch.rs",
+        "fn main() { let _: consumer::Marker = leaf::Marker; let _: bool = leaf::PATCHED; }",
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
+/// The dylib declares the registry `leaf` 1.0.0 while another dependency
+/// brings a path package `leaf` 1.0.0: one name, one version, two sources.
+/// Fixtures receive the registry build — the declared one — whose items
+/// only that build has.
+#[test]
+fn a_declared_registry_dependency_beats_a_path_package_of_the_same_version() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_vendored_crate(
+        root,
+        "leaf",
+        "1.0.0",
+        "pub const REGISTRY: bool = true;\npub struct Marker;\n",
+    );
+    use_vendored_registry(root);
+    write_mid_with_path_leaf(root);
+    write(
+        root,
+        "Cargo.toml",
+        r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+leaf = "1"
+mid = { path = "mid" }
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["leaf"]
+fixture_dirs = ["fixtures/compile_pass"]
+"#,
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "pub use leaf::Marker;\npub const MID: &str = mid::FROM;\n",
+    );
+    write(
+        root,
+        "fixtures/compile_pass/uses_registry.rs",
+        "fn main() { let _: consumer::Marker = leaf::Marker; let _: bool = leaf::REGISTRY; }",
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
 /// lihaaf reads dependency declarations with `cargo metadata --no-deps`,
 /// which needs no dependency sources. A full metadata run fails offline
 /// when a dev-dependency's source was never downloaded — here a

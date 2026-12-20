@@ -1372,26 +1372,37 @@ Where:
      staged suite they are read from the staged workspace, whose path
      dependencies point at what Cargo built. A staged suite's `dev_deps`
      entry looks at the collected entries first, every other entry at
-     the dylib's. The candidates are the declaration's own build: its
-     package, from its directory (a path dependency) or its source (a
-     registry or git dependency — or, when `[patch]` built it from
-     another source and nothing came from the declared one, any
-     source), at a version its requirement accepts under Cargo's rules
-     (`*` accepts pre-releases too). A declared dependency is therefore
-     never confused with another version of the same crate elsewhere
-     in the graph, and needs no version. Fixtures receive it under the
+     the dylib's. The candidates are the declaration's own build: for a
+     path dependency, the package built from its directory; for a
+     registry or git dependency, the package the suite build's
+     `Cargo.lock` lists as that dependency of the package declaring it
+     (the staged dylib package or the dev-dependency collector, for a
+     staged suite), at a version its requirement accepts under Cargo's
+     rules (`*` accepts pre-releases too). The lockfile is Cargo's record
+     of the resolution — written by the build lihaaf just ran, readable
+     offline — so a `[patch]` or `[replace]` that builds the dependency
+     from another source gives fixtures the patched package, and a build
+     of the crate from the declared source that something else depends
+     on is never taken for it. A declared dependency is therefore never
+     confused with another version of the same crate elsewhere in the
+     graph, or with another package of the same name and version, and
+     needs no version. When lihaaf cannot tell which package a registry
+     or git declaration resolved to — no lockfile, or one that lists no
+     matching dependency — the entry is `CONFIG_INVALID` rather than
+     resolved by a guess. Fixtures receive it under the
      name Cargo passes it to the declaring crate: a renamed dependency
      (`alias = { package = "realpkg" }`) becomes
      `--extern alias=<librealpkg>` whether the entry says `alias` or
      `realpkg`; any other under its library name. An `@<version>` must
      agree with the declaration's build — one that does not is
      `CONFIG_INVALID` naming the declaration (and the declaration that
-     has that version, when there is one); only a requirement loose
-     enough to accept several builds needs one. A declaration whose
-     package Cargo did not build is an error naming why — an optional
-     dependency the suite's features leave off, or a dependency
-     declared for another platform — rather than a match on some other
-     library of that name, and so is the key of a renamed dependency
+     has that version, when there is one); only a declaration with two
+     resolved packages its requirement accepts needs one. A declaration
+     whose package Cargo did not build is an error naming why — an
+     optional dependency the build leaves off (judged from the features
+     Cargo reports it enabled for the dylib package's build), or a
+     dependency declared for another platform — rather than a match on
+     some other library of that name, and so is the key of a renamed dependency
      the suite build does not compile (a `[dev-dependencies]` or
      `[build-dependencies]` entry, or a dependency of a configuration
      package other than the dylib's): a library called like that key
@@ -1425,7 +1436,12 @@ Where:
   suggested first; builds sharing a version, which no version can tell
   apart, are explained instead of offered. The dylib crate itself always
   uses `<managed_dylib_path>` so fixture workers never link the
-  cargo-managed original.
+  cargo-managed original, and its name in fixtures — its library name —
+  is taken before any entry resolves: an entry naming the dylib crate
+  (by package or library name) passes nothing, but one whose
+  `@<version>` is not the dylib's, one that also names a dependency of
+  the suite build, and one that would pass another library under the
+  dylib's name are `CONFIG_INVALID`.
 - The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the fixture
   dependency directory (the managed dylib and every Rust `dylib`
   dependency), then the build-script search directories that lie inside

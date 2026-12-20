@@ -244,6 +244,27 @@ existing setup.
   `[dev-dependencies]` / `[build-dependencies]` entry the suite build does not
   compile is `CONFIG_INVALID` too, rather than matched against a library that
   happens to share the key's name.
+- **Declared registry and git dependencies resolve through `Cargo.lock`.**
+  lihaaf now reads which package a registry or git declaration resolved to
+  from the lockfile the suite build wrote (Cargo's record of the
+  resolution, readable offline), instead of guessing from the graph. An
+  optional dependency the build leaves off could be bound to another
+  package of the same name that something else brought in, and a
+  dependency `[patch]`ed to another source could be bound to an unpatched
+  build from the declared source (or not resolve at all); both now get the
+  declaration's own package or a `CONFIG_INVALID` naming why it was not
+  built — the explanation of an optional dependency now comes from the
+  features Cargo reports it enabled for the dylib package. A requirement
+  that accepts several builds no longer needs a version unless the
+  lockfile lists two of them for the dylib. When the lockfile cannot be
+  read, or lists no matching dependency, such an entry is
+  `CONFIG_INVALID` rather than a guess.
+- **The dylib crate's name in fixtures is reserved.** An entry naming the
+  dylib crate used to be skipped whatever it said. It still passes nothing
+  (fixtures always receive the managed dylib), but `"consumer@2"` for a
+  dylib at another version, an entry that names both the dylib crate and
+  a dependency renamed to its name, and an entry whose library fixtures
+  would receive under the dylib's library name are now `CONFIG_INVALID`.
 - **Ambiguous `extern_crates` / `dev_deps` entries are rejected.** An entry
   for a crate the suite build does not declare that matches several
   libraries — typically two semver-incompatible versions — is

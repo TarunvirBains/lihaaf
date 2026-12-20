@@ -73,6 +73,7 @@ use crate::declarations::{
     PackageDeclarations,
 };
 use crate::error::{Error, Outcome, VersionSelection};
+use crate::lockfile::{BuildLock, LockedPackage};
 use crate::managed_fs::{ManagedDir, PlaceError, Placement, SourceFile};
 use crate::toolchain::Toolchain;
 
@@ -206,9 +207,9 @@ pub struct DependencyArtifacts {
     libraries: Vec<LibraryArtifact>,
     /// Library files Cargo reported that lihaaf refused to use.
     rejected: Vec<RejectedArtifact>,
-    /// The primary dylib's package name and library name, for skipping
-    /// entries that name the dylib crate itself.
-    primary_names: Vec<String>,
+    /// The dylib's own unit: entries naming it are the managed dylib, and
+    /// its name in fixtures is taken before any entry resolves.
+    primary: Option<PrimaryUnit>,
     /// Native library search paths build scripts reported
     /// (`cargo:rustc-link-search`), in Cargo's message order.
     native_paths: Vec<NativeSearchPath>,
@@ -216,6 +217,23 @@ pub struct DependencyArtifacts {
     /// cannot link (`cdylib`, `staticlib`), with those crate types — so a
     /// resolution error can say why an entry naming one found no library.
     unlinkable: Vec<(String, Vec<String>)>,
+}
+
+/// The dylib's own unit, as its `compiler-artifact` message reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrimaryUnit {
+    /// The library name in rustc's spelling: the name of the dylib's
+    /// `--extern`, which no entry may pass another library under.
+    lib_name: String,
+    /// The package name (`dylib_crate`).
+    package: String,
+    /// The package version.
+    version: String,
+    /// The features Cargo enabled for the build, every feature another
+    /// enabled one implies included: which optional dependencies the dylib
+    /// package's build turned on (see
+    /// [`PackageDeclarations::optional_enabled`]).
+    features: Vec<String>,
 }
 
 /// One `linked_paths` entry of a `build-script-executed` message: a
@@ -403,6 +421,11 @@ pub struct FixtureDependencyRequest<'a> {
     /// workspace); `None` when the suite requests no crate beyond the
     /// dylib.
     pub declarations: Option<&'a Declarations>,
+    /// The lockfile the suite build wrote, which says which package each
+    /// registry or git declaration resolved to (see
+    /// `DependencyArtifacts::declared_build`); `None` only where no build
+    /// wrote one.
+    pub lock: Option<&'a BuildLock>,
     /// The host triple, for messages about platform-specific
     /// dependencies.
     pub host_triple: &'a str,
@@ -793,6 +816,15 @@ impl DependencyArtifacts {
             let Some((name, chosen)) = self.resolve_entry(request, &entry)? else {
                 continue;
             };
+            // The dylib's name in fixtures is taken before any entry: no
+            // other library may be passed under it.
+            if self
+                .primary
+                .as_ref()
+                .is_some_and(|primary| primary.lib_name == name)
+            {
+                return Err(self.reserved_name_error(request, &entry, chosen));
+            }
             match externs.iter().find(|(existing, _, _)| *existing == name) {
                 Some((_, existing, _)) if *existing == chosen => {}
                 Some((_, existing, _)) => {
@@ -840,7 +872,7 @@ impl DependencyArtifacts {
             .iter()
             .filter(|library| !library.fixture_files().is_empty())
             .map(|library| library.crate_name.clone())
-            .chain(self.primary_names.iter().cloned())
+            .chain(self.primary.iter().map(|primary| primary.lib_name.clone()))
             .collect();
         library_crates.sort();
         library_crates.dedup();
@@ -945,39 +977,29 @@ impl DependencyArtifacts {
         entry: &Entry<'_>,
     ) -> Result<Option<(String, usize)>, Error> {
         let crate_name = entry.spec.crate_name();
-        if self.primary_names.contains(&crate_name)
-            || crate_name == request.dylib_crate.replace('-', "_")
-        {
-            return Ok(None);
+        let named = request
+            .declarations
+            .map(|declarations| self.named_declarations(request, entry, declarations))
+            .unwrap_or_default();
+
+        // 0. The dylib crate, named by its package or library name: the
+        //    managed dylib, which every fixture already receives under its
+        //    library name.
+        if self.names_primary(request, &crate_name) {
+            return match named.first() {
+                Some(declaration) => {
+                    Err(self.primary_and_declaration_error(request, entry, declaration))
+                }
+                None => self.check_primary_version(request, entry).map(|()| None),
+            };
         }
 
         // 1. A dependency the suite build compiles, named by its key or —
         //    for a renamed dependency — by its package name.
+        if !named.is_empty() {
+            return self.resolve_declared(request, entry, &named).map(Some);
+        }
         if let Some(declarations) = request.declarations {
-            let linked = declarations.linked();
-            // A staged suite's `dev_deps` entry names a collected
-            // `[dev-dependencies]` entry (checked before the build); every
-            // other entry names a dependency of the dylib first.
-            let groups = if entry.key == EntryKey::DevDeps && is_staged(request.suite) {
-                [LinkGroup::Collected, LinkGroup::Dylib]
-            } else {
-                [LinkGroup::Dylib, LinkGroup::Collected]
-            };
-            for group in groups {
-                let in_group = || linked.iter().filter(move |d| d.group == group);
-                let by_key: Vec<&LinkedDeclaration<'_>> =
-                    in_group().filter(|d| d.dep.has_key(&crate_name)).collect();
-                let named = if by_key.is_empty() {
-                    in_group()
-                        .filter(|d| d.dep.renames_package(&crate_name))
-                        .collect()
-                } else {
-                    by_key
-                };
-                if !named.is_empty() {
-                    return self.resolve_declared(request, entry, &named).map(Some);
-                }
-            }
             // A renamed key the build does not compile names a package
             // other than the one any library called `crate_name` is.
             if let Some(error) = self.unlinked_renamed_key_error(request, entry, declarations) {
@@ -1013,59 +1035,221 @@ impl DependencyArtifacts {
         }
     }
 
-    /// The libraries fixtures can use that `dep` declares: built from its
-    /// package, narrowed to its path (a path dependency is that
-    /// directory), else to its source, then to versions its requirement
-    /// accepts.
-    ///
-    /// When no library of the package comes from the declared source, a
-    /// `[patch]` or `[replace]` table built it from another one, and the
-    /// requirement alone narrows — Cargo only applies a patch whose
-    /// version the requirement accepts.
-    fn narrow(&self, dep: &DeclaredDependency) -> Vec<usize> {
-        let of_package: Vec<usize> = self
-            .libraries
-            .iter()
-            .enumerate()
-            .filter(|(_, library)| {
-                library.usable_by_fixtures() && library.package_name() == Some(dep.package.as_str())
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let placed: Vec<usize> = match (&dep.path, &dep.source) {
-            (Some(path), _) => {
-                let declared = crate::declarations::canonical(path);
-                of_package
-                    .into_iter()
-                    .filter(|&index| {
-                        self.libraries[index]
-                            .source_dir()
-                            .is_some_and(|dir| crate::declarations::canonical(dir) == declared)
-                    })
-                    .collect()
-            }
-            (None, Some(source)) => {
-                let same_source: Vec<usize> = of_package
-                    .iter()
-                    .copied()
-                    .filter(|&index| self.libraries[index].source() == Some(source.as_str()))
-                    .collect();
-                if same_source.is_empty() {
-                    of_package
-                } else {
-                    same_source
-                }
-            }
-            (None, None) => of_package,
+    /// The declarations of the suite build `entry` names — by key, or by
+    /// the package of a renamed dependency — in the first group that has
+    /// any: a staged suite's `dev_deps` entry looks at the collected
+    /// `[dev-dependencies]` first, every other entry at the dylib's
+    /// `[dependencies]` first.
+    fn named_declarations<'d>(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        declarations: &'d Declarations,
+    ) -> Vec<LinkedDeclaration<'d>> {
+        let crate_name = entry.spec.crate_name();
+        let linked = declarations.linked();
+        let groups = if entry.key == EntryKey::DevDeps && is_staged(request.suite) {
+            [LinkGroup::Collected, LinkGroup::Dylib]
+        } else {
+            [LinkGroup::Dylib, LinkGroup::Collected]
         };
-        placed
+        for group in groups {
+            let in_group = || linked.iter().copied().filter(move |d| d.group == group);
+            let by_key: Vec<LinkedDeclaration<'d>> =
+                in_group().filter(|d| d.dep.has_key(&crate_name)).collect();
+            let named: Vec<LinkedDeclaration<'d>> = if by_key.is_empty() {
+                in_group()
+                    .filter(|d| d.dep.renames_package(&crate_name))
+                    .collect()
+            } else {
+                by_key
+            };
+            if !named.is_empty() {
+                return named;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether `crate_name` (rustc spelling) names the dylib crate: its
+    /// package or its library.
+    fn names_primary(&self, request: &FixtureDependencyRequest<'_>, crate_name: &str) -> bool {
+        crate_name == request.dylib_crate.replace('-', "_")
+            || self
+                .primary
+                .as_ref()
+                .is_some_and(|primary| primary.lib_name == crate_name)
+    }
+
+    /// An entry naming the dylib crate passes nothing: the managed dylib
+    /// already reaches every fixture. Its `@<version>` must still be the
+    /// dylib's: a contradicting one asked for a build that is not there.
+    fn check_primary_version(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+    ) -> Result<(), Error> {
+        let (Some(selector), Some(primary)) = (&entry.spec.version, &self.primary) else {
+            return Ok(());
+        };
+        if selector.matches(&primary.version) {
+            return Ok(());
+        }
+        Err(self.entry_error(
+            request,
+            entry,
+            &format!(
+                "it names the dylib crate at version {selector}, but `{package}` is {version}; \
+                 fixtures always receive this build of it, as `{lib}`.",
+                package = primary.package,
+                version = primary.version,
+                lib = primary.lib_name,
+            ),
+            &format!(
+                "Fix: remove the entry — every fixture receives the dylib crate as `{lib}` — \
+                 or, if it names a dependency rather than the dylib, list that dependency's key.",
+                lib = primary.lib_name,
+            ),
+        ))
+    }
+
+    /// The `CONFIG_INVALID` error for an entry that names both the dylib
+    /// crate and a declaration of the suite build (a dependency whose key
+    /// is the dylib's package or library name): lihaaf cannot tell which
+    /// crate the entry means.
+    fn primary_and_declaration_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        declaration: &LinkedDeclaration<'_>,
+    ) -> Error {
+        let lib = self.primary.as_ref().map_or_else(
+            || request.dylib_crate.replace('-', "_"),
+            |p| p.lib_name.clone(),
+        );
+        self.entry_error(
+            request,
+            entry,
+            &format!(
+                "it names the dylib crate (package `{dylib}`, library `{lib}`), and also {label}, \
+                 a different crate; fixtures receive the dylib crate as `{lib}` already.",
+                dylib = request.dylib_crate,
+                label = Self::declaration_label(declaration),
+            ),
+            &format!(
+                "Fix: rename the dependency in Cargo.toml (its key is the name fixtures import) \
+                 so it differs from `{dylib}` and `{lib}`, and list the new key; or remove the \
+                 entry if fixtures only need the dylib crate.",
+                dylib = request.dylib_crate,
+            ),
+        )
+    }
+
+    /// The `CONFIG_INVALID` error for an entry that resolves to a library
+    /// under the dylib's name in fixtures (`--extern <lib>` is the managed
+    /// dylib, so no other library may take it).
+    fn reserved_name_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        chosen: usize,
+    ) -> Error {
+        let lib = self
+            .primary
+            .as_ref()
+            .map_or("", |primary| primary.lib_name.as_str());
+        self.entry_error(
+            request,
+            entry,
+            &format!(
+                "it resolves to {library}, which fixtures would receive as `{lib}` — the name of \
+                 the dylib crate, which every fixture already receives.",
+                library = describe_library(&self.libraries[chosen]),
+            ),
+            "Fix: rename the dependency in Cargo.toml so its key differs from the dylib's \
+             library name, and list the new key; or remove the entry.",
+        )
+    }
+
+    /// The libraries fixtures can use that are the package Cargo resolved
+    /// `declaration` to — empty when Cargo built no such library.
+    ///
+    /// A path dependency is its directory: the units built from it. A
+    /// registry or git dependency is the package the build's lockfile
+    /// lists for the declaring package's build (see [`crate::lockfile`]):
+    /// among its dependencies of that name, the ones the requirement
+    /// accepts. That is the patched package when a `[patch]` or
+    /// `[replace]` redirects the dependency, and never another build of
+    /// the crate from the declared source that something else depends on.
+    ///
+    /// # Errors
+    ///
+    /// Why lihaaf cannot tell which package Cargo resolved the declaration
+    /// to: no lockfile, or one that names no matching dependency.
+    fn declared_build(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        declaration: &LinkedDeclaration<'_>,
+    ) -> Result<Vec<usize>, String> {
+        let dep = declaration.dep;
+        let usable = |library: &LibraryArtifact| {
+            library.usable_by_fixtures() && library.package_name() == Some(dep.package.as_str())
+        };
+        if let Some(path) = &dep.path {
+            let declared = crate::declarations::canonical(path);
+            return Ok(self.unique_indexes(|library| {
+                usable(library)
+                    && library
+                        .source_dir()
+                        .is_some_and(|dir| crate::declarations::canonical(dir) == declared)
+            }));
+        }
+        let lock = request.lock.ok_or_else(|| {
+            "no lockfile of the suite build was available to tell which package Cargo resolved \
+             it to"
+                .to_string()
+        })?;
+        let owner = declaration.built_by;
+        let resolved: Vec<LockedPackage> = lock
+            .dependencies_of(&owner.name, &owner.version)?
             .into_iter()
-            .filter(|&index| {
-                self.libraries[index]
-                    .version()
-                    .is_some_and(|version| dep.req.matches(version))
-            })
-            .collect()
+            .filter(|locked| locked.name == dep.package && dep.req.matches(&locked.version))
+            .collect();
+        if resolved.is_empty() {
+            return Err(format!(
+                "{} lists no dependency `{}` of `{}` {} that `{}` accepts",
+                lock.path().display(),
+                dep.package,
+                owner.name,
+                owner.version,
+                dep.req
+            ));
+        }
+        Ok(self.unique_indexes(|library| {
+            usable(library)
+                && resolved.iter().any(|locked| {
+                    library.version() == Some(locked.version.as_str())
+                        && library
+                            .source()
+                            .is_some_and(|source| locked.has_source(source))
+                })
+        }))
+    }
+
+    /// The indexes of the libraries `keep` accepts, one per file (a unit
+    /// reported twice is one library).
+    fn unique_indexes(&self, keep: impl Fn(&LibraryArtifact) -> bool) -> Vec<usize> {
+        let mut indexes: Vec<usize> = Vec::new();
+        for (index, library) in self.libraries.iter().enumerate() {
+            if keep(library)
+                && !indexes
+                    .iter()
+                    .any(|&kept| self.libraries[kept].path == library.path)
+            {
+                indexes.push(index);
+            }
+        }
+        indexes
     }
 
     /// Resolve an entry that names the declarations `named` (all of one
@@ -1077,13 +1261,17 @@ impl DependencyArtifacts {
         &self,
         request: &FixtureDependencyRequest<'_>,
         entry: &Entry<'_>,
-        named: &[&LinkedDeclaration<'_>],
+        named: &[LinkedDeclaration<'_>],
     ) -> Result<(String, usize), Error> {
-        let built: Vec<(&LinkedDeclaration<'_>, Vec<usize>)> = named
-            .iter()
-            .map(|declaration| (*declaration, self.narrow(declaration.dep)))
-            .filter(|(_, libraries)| !libraries.is_empty())
-            .collect();
+        let mut built: Vec<(&LinkedDeclaration<'_>, Vec<usize>)> = Vec::new();
+        for declaration in named {
+            let libraries = self.declared_build(request, declaration).map_err(|why| {
+                self.uncertain_declaration_error(request, entry, declaration, &why)
+            })?;
+            if !libraries.is_empty() {
+                built.push((declaration, libraries));
+            }
+        }
         if built.is_empty() {
             return Err(self.unbuilt_declaration_error(request, entry, named));
         }
@@ -1228,8 +1416,11 @@ impl DependencyArtifacts {
                 {
                     continue;
                 }
+                // Offered only when listing that key alone resolves to
+                // exactly the build with this version.
                 let matching: Vec<usize> = self
-                    .narrow(other.dep)
+                    .declared_build(request, &other)
+                    .unwrap_or_default()
                     .into_iter()
                     .filter(|&index| {
                         self.libraries[index]
@@ -1237,7 +1428,10 @@ impl DependencyArtifacts {
                             .is_some_and(|version| selector.matches(version))
                     })
                     .collect();
-                if !matching.is_empty() {
+                let resolves_alone = self
+                    .declared_build(request, &other)
+                    .is_ok_and(|all| all.len() == 1);
+                if matching.len() == 1 && resolves_alone {
                     let _ = write!(
                         fix,
                         " For {}, list \"{}\": {} is that build.",
@@ -1393,6 +1587,30 @@ impl DependencyArtifacts {
         }
     }
 
+    /// The `CONFIG_INVALID` error for an entry naming `declaration` when
+    /// lihaaf cannot tell which package Cargo resolved it to (`why`):
+    /// guessing could hand fixtures another build of the crate.
+    fn uncertain_declaration_error(
+        &self,
+        request: &FixtureDependencyRequest<'_>,
+        entry: &Entry<'_>,
+        declaration: &LinkedDeclaration<'_>,
+        why: &str,
+    ) -> Error {
+        self.entry_error(
+            request,
+            entry,
+            &format!(
+                "lihaaf cannot tell which package Cargo resolved {label} to: {why}. Another \
+                 build of the crate in the graph would be a guess.",
+                label = Self::declaration_label(declaration),
+            ),
+            "Fix: run the build again so Cargo rewrites Cargo.lock (`cargo generate-lockfile` \
+             when it is missing), then run lihaaf again; if this persists, report it with the \
+             `--verbose` output.",
+        )
+    }
+
     /// The `CONFIG_INVALID` error for an entry naming declarations the
     /// suite build compiles (see [`Declarations::linked`]) none of which
     /// Cargo built a library for: an optional dependency the suite's
@@ -1402,28 +1620,27 @@ impl DependencyArtifacts {
         &self,
         request: &FixtureDependencyRequest<'_>,
         entry: &Entry<'_>,
-        named: &[&LinkedDeclaration<'_>],
+        named: &[LinkedDeclaration<'_>],
     ) -> Error {
         let suite = request.suite;
-        // The suite's features reach only the dylib package; another
-        // declarer (the staged collector) gets none but `default`.
-        let features_reach = |declaration: &&&LinkedDeclaration<'_>| {
-            let features: &[crate::config::Feature] =
-                if declaration.declarer.name == request.dylib_crate {
-                    &suite.features
-                } else {
-                    &[]
-                };
-            declaration
-                .declarer
-                .features_reach(features, declaration.dep.key())
-        };
+        // Whether the build turned the dependency on, from the features
+        // Cargo enabled for the dylib package's build. The collector's
+        // dependencies (dev-dependencies) are never optional.
+        let enabled =
+            |declaration: &&LinkedDeclaration<'_>| match (declaration.group, &self.primary) {
+                (LinkGroup::Dylib, Some(primary)) => declaration.declarer.optional_enabled(
+                    &primary.features,
+                    &suite.features,
+                    declaration.dep.key(),
+                ),
+                _ => false,
+            };
         // An optional dependency is the cause only when no enabled feature
         // turns it on; one the features do turn on that Cargo still did
         // not build is declared for another platform.
         let optional = named
             .iter()
-            .find(|declaration| declaration.dep.optional && !features_reach(declaration));
+            .find(|declaration| declaration.dep.optional && !enabled(declaration));
         let platform = named
             .iter()
             .find(|declaration| declaration.dep.target.is_some());
@@ -1487,7 +1704,7 @@ impl DependencyArtifacts {
                     .to_string(),
             )
         } else {
-            let declaration = named[0];
+            let declaration = &named[0];
             match self
                 .unlinkable
                 .iter()
@@ -1600,7 +1817,8 @@ impl DependencyArtifacts {
             .linked()
             .into_iter()
             .find(|declaration| {
-                self.narrow(declaration.dep)
+                self.declared_build(request, declaration)
+                    .unwrap_or_default()
                     .iter()
                     .any(|&index| self.libraries[index].path == library.path)
             })
@@ -2700,6 +2918,9 @@ struct CompilerArtifact {
     manifest_path: Option<PathBuf>,
     target: ArtifactTarget,
     filenames: Vec<PathBuf>,
+    /// The features Cargo enabled for the unit.
+    #[serde(default)]
+    features: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2792,7 +3013,17 @@ pub fn parse_build_output(
         }));
     };
     let dylib_lib_name = primary.target.name.replace('-', "_");
-    dependencies.primary_names = vec![dylib_lib_name.clone(), crate_name.replace('-', "_")];
+    dependencies.primary = Some(PrimaryUnit {
+        lib_name: dylib_lib_name.clone(),
+        package: crate_name.to_string(),
+        version: primary
+            .package_id
+            .as_deref()
+            .and_then(package_name_and_version)
+            .map(|(_, version)| version.to_string())
+            .unwrap_or_default(),
+        features: primary.features.clone(),
+    });
     // Fixtures load the dylib crate only as the managed copy. Other builds
     // of its package — a host-side build for a proc macro that depends on
     // it, in a `build_targets = ["tests"]` suite — are never placed or
@@ -2906,6 +3137,7 @@ mod tests {
                 dylib_crate,
                 suite,
                 declarations: None,
+                lock: None,
                 host_triple: TRIPLE,
                 lihaaf_dir: &lihaaf_dir,
                 dir_name: dir.file_name().unwrap().to_str().unwrap(),
@@ -2939,9 +3171,15 @@ mod tests {
         crate_types: &[&str],
         files: &[PathBuf],
     ) -> String {
+        // Cargo reports a path package's manifest beside its id.
+        let manifest_path = package_id
+            .strip_prefix("path+file://")
+            .and_then(|rest| rest.split_once('#'))
+            .map(|(dir, _)| format!("{dir}/Cargo.toml"));
         json!({
             "reason": "compiler-artifact",
             "package_id": package_id,
+            "manifest_path": manifest_path,
             "target": {"kind": crate_types, "crate_types": crate_types, "name": name},
             "profile": {"opt_level": "3", "debuginfo": 0, "debug_assertions": false,
                         "overflow_checks": false, "test": false},
@@ -3684,6 +3922,7 @@ mod tests {
                 dylib_crate: "consumer",
                 suite: &suite(&["consumer", "consumer-derive"], &[]),
                 declarations: Some(&declarations),
+                lock: None,
                 host_triple: TRIPLE,
                 lihaaf_dir: &request_dirs(&tmp.path().join("fixture-deps"), managed_name()).0,
                 dir_name: "fixture-deps",
@@ -4270,6 +4509,7 @@ mod tests {
                 dylib_crate: "consumer",
                 suite: &suite(&["consumer"], &[]),
                 declarations: None,
+                lock: None,
                 host_triple: TRIPLE,
                 lihaaf_dir: &lihaaf_dir,
                 dir_name: "deps",
@@ -4711,7 +4951,9 @@ mod tests {
             optional: false,
             req: crate::declarations::Requirement::Any,
             source: None,
-            path: None,
+            // A path dependency at `/w/<package>`, where the synthetic
+            // graphs put the package of that name.
+            path: Some(PathBuf::from(format!("/w/{package}"))),
         }
     }
 
@@ -4721,6 +4963,7 @@ mod tests {
         Declarations {
             dylib: Some(PackageDeclarations {
                 name: "consumer".into(),
+                version: "0.1.0".into(),
                 features: std::collections::BTreeMap::from([(
                     "with-extra".to_string(),
                     vec!["dep:extra".to_string()],
@@ -4730,6 +4973,29 @@ mod tests {
             metadata: None,
             staged: None,
         }
+    }
+
+    /// The lockfile of a build in which `consumer` 0.1.0 depends on `deps`
+    /// (lockfile dependency strings) and the lockfile lists `packages`
+    /// (`(name, version, source)`) besides it.
+    fn consumer_lock(deps: &[&str], packages: &[(&str, &str, Option<&str>)]) -> BuildLock {
+        let mut text = format!(
+            "version = 4\n\n[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\n\
+             dependencies = [{}]\n",
+            deps.iter()
+                .map(|dep| format!("\"{dep}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for (name, version, source) in packages {
+            text.push_str(&format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"
+            ));
+            if let Some(source) = source {
+                text.push_str(&format!("source = \"{source}\"\n"));
+            }
+        }
+        BuildLock::from_text(Path::new("/w/Cargo.lock"), &text)
     }
 
     /// A graph holding the target-side library `realpkg` and the dylib.
@@ -4774,11 +5040,23 @@ mod tests {
         declarations: &Declarations,
         dir: &Path,
     ) -> Result<ResolvedDependencies, Error> {
+        resolve_with_lock(deps, suite, declarations, None, dir)
+    }
+
+    /// [`resolve_with`] with the build's lockfile.
+    fn resolve_with_lock(
+        deps: &DependencyArtifacts,
+        suite: &Suite,
+        declarations: &Declarations,
+        lock: Option<&BuildLock>,
+        dir: &Path,
+    ) -> Result<ResolvedDependencies, Error> {
         let (lihaaf_dir, primary) = request_dirs(dir, managed_name());
         deps.fixture_dependencies(&FixtureDependencyRequest {
             dylib_crate: "consumer",
             suite,
             declarations: Some(declarations),
+            lock,
             host_triple: TRIPLE,
             lihaaf_dir: &lihaaf_dir,
             dir_name: dir.file_name().unwrap().to_str().unwrap(),
@@ -4787,6 +5065,97 @@ mod tests {
                 symlink: false,
             },
         })
+    }
+
+    /// An entry naming the dylib crate passes nothing (the managed dylib is
+    /// always passed), but its version must be the dylib's: a contradicting
+    /// one was consumed silently.
+    #[test]
+    fn an_entry_naming_the_dylib_crate_must_agree_with_its_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = realpkg_graph(tmp.path());
+        let declarations = consumer_declarations(vec![]);
+        let dir = tmp.path().join("fixture-deps");
+        for entry in ["consumer", "consumer@0.1", "consumer@0.1.0"] {
+            let resolved =
+                resolve_with(&deps, &suite(&["consumer"], &[entry]), &declarations, &dir).unwrap();
+            assert!(resolved.fixture.externs.is_empty(), "{entry}");
+        }
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["consumer@2"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "it names the dylib crate at version 2, but `consumer` is 0.1.0; fixtures always \
+                 receive this build of it, as `consumer`."
+            ),
+            "{message}"
+        );
+        assert!(message.contains("\nFix: remove the entry"), "{message}");
+    }
+
+    /// The dylib's name in fixtures is reserved: an entry that names both
+    /// the dylib crate and a dependency of it, or one that would pass
+    /// another library under the dylib's name, is CONFIG_INVALID instead of
+    /// being skipped or shadowing the managed dylib.
+    #[test]
+    fn the_dylib_crates_name_is_reserved_before_any_entry_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture-deps");
+        let deps = realpkg_graph(tmp.path());
+        // A dependency renamed to the dylib's own name.
+        let declarations = consumer_declarations(vec![declared(
+            "realpkg",
+            Some("consumer"),
+            DependencyKind::Normal,
+        )]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["consumer"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains(
+                "it names the dylib crate (package `consumer`, library `consumer`), and also \
+                 `consumer` in [dependencies] of `consumer`, a different crate"
+            ),
+            "{message}"
+        );
+
+        // A dependency whose library is called like the dylib.
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[UnitSpec {
+                id: "path+file:///w/realpkg#realpkg@0.1.0",
+                name: "consumer",
+                dir: "/w/realpkg",
+            }],
+        );
+        let declarations =
+            consumer_declarations(vec![declared("realpkg", None, DependencyKind::Normal)]);
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["realpkg"]),
+                &declarations,
+                &dir,
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("which fixtures would receive as `consumer` — the name of the dylib"),
+            "{message}"
+        );
     }
 
     /// A renamed dependency is passed under its key, as Cargo passes it to
@@ -4911,10 +5280,15 @@ mod tests {
         extra.optional = true;
         extra.target = Some("cfg(windows)".into());
 
-        // `with-extra` enables it: the platform is the cause.
+        // `with-extra` enables it (Cargo reports the feature enabled for the
+        // dylib's build): the platform is the cause.
         let mut enabled = suite(&["consumer"], &["extra"]);
         enabled.features = vec!["with-extra".parse().unwrap()];
-        let message = resolve(&deps, &enabled, extra.clone());
+        let mut with_extra = realpkg_graph(tmp.path());
+        if let Some(primary) = with_extra.primary.as_mut() {
+            primary.features = vec!["with-extra".to_string()];
+        }
+        let message = resolve(&with_extra, &enabled, extra.clone());
         assert!(
             message.contains("declared in [target.'cfg(windows)'.dependencies] of `consumer`")
                 && !message.contains("add the feature"),
@@ -5051,11 +5425,13 @@ mod tests {
                 name: "consumer".into(),
                 features: std::collections::BTreeMap::new(),
                 dependencies: vec![],
+                ..PackageDeclarations::default()
             }),
             metadata: Some(PackageDeclarations {
                 name: "consumer-macros".into(),
                 features: std::collections::BTreeMap::new(),
                 dependencies: vec![declared("syn", None, DependencyKind::Normal)],
+                ..PackageDeclarations::default()
             }),
             staged: None,
         };
@@ -5130,6 +5506,7 @@ mod tests {
 
     fn registry_dep(package: &str, req: &str) -> DeclaredDependency {
         let mut dep = declared(package, None, DependencyKind::Normal);
+        dep.path = None;
         dep.source = Some(CRATES_IO.into());
         dep.req = crate::declarations::Requirement::parse(req);
         dep
@@ -5177,18 +5554,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let deps = rand_core_graph(tmp.path());
         let declarations = consumer_declarations(vec![registry_dep("rand_core", "^0.6")]);
+        let lock = consumer_lock(
+            &["rand_core 0.6.4"],
+            &[
+                ("rand_core", "0.6.4", Some(CRATES_IO)),
+                ("rand_core", "0.10.1", Some(CRATES_IO)),
+            ],
+        );
         let dir = tmp.path().join("fixture-deps");
         for entry in ["rand_core", "rand-core", "rand_core@0.6", "rand_core@0.6.4"] {
-            let resolved =
-                resolve_with(&deps, &suite(&["consumer"], &[entry]), &declarations, &dir).unwrap();
+            let resolved = resolve_with_lock(
+                &deps,
+                &suite(&["consumer"], &[entry]),
+                &declarations,
+                Some(&lock),
+                &dir,
+            )
+            .unwrap();
             assert_eq!(resolved.fixture.externs[0].name, "rand_core", "{entry}");
             assert_eq!(extern_file(&resolved, 0), "librand_core-0.rlib", "{entry}");
         }
         let message = config_invalid_message(
-            resolve_with(
+            resolve_with_lock(
                 &deps,
                 &suite(&["consumer"], &["rand_core@0.10"]),
                 &declarations,
+                Some(&lock),
                 &dir,
             )
             .unwrap_err(),
@@ -5223,24 +5614,143 @@ mod tests {
             ],
         );
         let mut from_git = declared("leaf", None, DependencyKind::Normal);
+        from_git.path = None;
         from_git.source = Some(git.into());
         let declarations = consumer_declarations(vec![from_git]);
-        let resolved = resolve_with(
+        // The lockfile names the git build (its source carries the
+        // revision, which package ids leave out).
+        let git_locked = format!("{git}#0123abcd");
+        let lock = consumer_lock(
+            &[&format!("leaf 0.1.0 ({git_locked})")],
+            &[
+                ("leaf", "0.1.0", Some(CRATES_IO)),
+                ("leaf", "0.1.0", Some(&git_locked)),
+            ],
+        );
+        let resolved = resolve_with_lock(
             &deps,
             &suite(&["consumer"], &["leaf"]),
             &declarations,
+            Some(&lock),
             &tmp.path().join("fixture-deps"),
         )
         .unwrap();
         assert_eq!(extern_file(&resolved, 0), "libleaf-1.rlib");
+        // Without a lockfile there is no telling the two builds apart.
+        let message = config_invalid_message(
+            resolve_with(
+                &deps,
+                &suite(&["consumer"], &["leaf"]),
+                &declarations,
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("lihaaf cannot tell which package Cargo resolved `leaf`"),
+            "{message}"
+        );
     }
 
-    /// `[patch]` builds a registry dependency from another source; with
-    /// nothing from the declared source, the requirement alone narrows —
-    /// and a requirement the patched build does not meet leaves the
-    /// declaration unbuilt.
+    /// `[patch]` builds a registry dependency from another source. The
+    /// lockfile names the patched package as the dylib's dependency, so it
+    /// is the declaration's build — also beside an unpatched build of the
+    /// crate from the declared source that another package depends on, and
+    /// even when that build also satisfies the requirement.
     #[test]
-    fn a_patched_dependency_resolves_by_its_requirement() {
+    fn a_patched_dependency_resolves_to_the_patch_the_lockfile_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture-deps");
+        for (registry_version, req) in [("0.9.0", "1"), ("1.0.0", ">=1")] {
+            let deps = synthetic_graph(
+                tmp.path(),
+                &[
+                    UnitSpec {
+                        id: &format!("{CRATES_IO}#leaf@{registry_version}"),
+                        name: "leaf",
+                        dir: "/r/leaf",
+                    },
+                    UnitSpec {
+                        id: "path+file:///w/patched/leaf#leaf@1.1.5",
+                        name: "leaf",
+                        dir: "/w/patched/leaf",
+                    },
+                ],
+            );
+            let declarations = consumer_declarations(vec![registry_dep("leaf", req)]);
+            let lock = consumer_lock(
+                &["leaf 1.1.5"],
+                &[
+                    ("leaf", registry_version, Some(CRATES_IO)),
+                    ("leaf", "1.1.5", None),
+                ],
+            );
+            let resolved = resolve_with_lock(
+                &deps,
+                &suite(&["consumer"], &["leaf"]),
+                &declarations,
+                Some(&lock),
+                &dir,
+            )
+            .unwrap();
+            assert_eq!(extern_file(&resolved, 0), "libleaf-1.rlib", "{req}");
+        }
+    }
+
+    /// An optional registry dependency the build leaves off is not bound to
+    /// another package of that name in the graph — here a path package of
+    /// the same version that another dependency brings in. The lockfile
+    /// names the registry package, which Cargo did not build.
+    #[test]
+    fn an_unbuilt_declaration_never_binds_another_package_of_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = synthetic_graph(
+            tmp.path(),
+            &[UnitSpec {
+                id: "path+file:///w/vendored/leaf#leaf@1.0.0",
+                name: "leaf",
+                dir: "/w/vendored/leaf",
+            }],
+        );
+        let mut alias = registry_dep("leaf", "1");
+        alias.rename = Some("alias".into());
+        alias.optional = true;
+        let declarations = consumer_declarations(vec![alias]);
+        // `consumer` depends on the registry `leaf` (its optional alias)
+        // and on `mid`, which depends on the path `leaf`.
+        let lock = consumer_lock(
+            &[
+                "leaf 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                "mid",
+            ],
+            &[
+                ("leaf", "1.0.0", Some(CRATES_IO)),
+                ("leaf", "1.0.0", None),
+                ("mid", "0.1.0", None),
+            ],
+        );
+        for entry in ["alias", "leaf"] {
+            let message = config_invalid_message(
+                resolve_with_lock(
+                    &deps,
+                    &suite(&["consumer"], &[entry]),
+                    &declarations,
+                    Some(&lock),
+                    &tmp.path().join("fixture-deps"),
+                )
+                .unwrap_err(),
+            );
+            assert!(
+                message.contains("`alias` is an optional dependency of `consumer`"),
+                "{entry}: {message}"
+            );
+        }
+    }
+
+    /// A requirement the lockfile's dependency does not meet means the
+    /// lockfile is not the build's: the entry is not resolved by a guess.
+    #[test]
+    fn a_lockfile_that_contradicts_the_declaration_resolves_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let deps = synthetic_graph(
             tmp.path(),
@@ -5250,20 +5760,25 @@ mod tests {
                 dir: "/w/patched/leaf",
             }],
         );
-        let dir = tmp.path().join("fixture-deps");
-        let declarations = consumer_declarations(vec![registry_dep("leaf", "^0.1")]);
-        let resolved =
-            resolve_with(&deps, &suite(&["consumer"], &["leaf"]), &declarations, &dir).unwrap();
-        assert_eq!(extern_file(&resolved, 0), "libleaf-0.rlib");
-
         let declarations = consumer_declarations(vec![registry_dep("leaf", "^0.2")]);
+        let lock = consumer_lock(&["leaf"], &[("leaf", "0.1.2", None)]);
         let message = config_invalid_message(
-            resolve_with(&deps, &suite(&["consumer"], &["leaf"]), &declarations, &dir).unwrap_err(),
+            resolve_with_lock(
+                &deps,
+                &suite(&["consumer"], &["leaf"]),
+                &declarations,
+                Some(&lock),
+                &tmp.path().join("fixture-deps"),
+            )
+            .unwrap_err(),
         );
         assert!(
-            message.contains("Cargo built no library for it"),
+            message.contains(
+                "/w/Cargo.lock lists no dependency `leaf` of `consumer` 0.1.0 that `^0.2` accepts"
+            ),
             "{message}"
         );
+        assert!(message.contains("\nFix: run the build again"), "{message}");
     }
 
     /// Two path dependencies of one package name, renamed apart: each key
@@ -5382,13 +5897,48 @@ mod tests {
     fn a_loose_requirement_that_accepts_several_builds_needs_a_version() {
         let tmp = tempfile::tempdir().unwrap();
         let deps = rand_core_graph(tmp.path());
-        let declarations = consumer_declarations(vec![registry_dep("rand_core", ">=0.6")]);
+        let packages = [
+            ("rand_core", "0.6.4", Some(CRATES_IO)),
+            ("rand_core", "0.10.1", Some(CRATES_IO)),
+        ];
         let dir = tmp.path().join("fixture-deps");
+        // The lockfile says which build `>=0.6` resolved to: no version is
+        // needed, and another one contradicts the declaration.
+        let declarations = consumer_declarations(vec![registry_dep("rand_core", ">=0.6")]);
+        let lock = consumer_lock(&["rand_core 0.10.1"], &packages);
+        let resolved = resolve_with_lock(
+            &deps,
+            &suite(&["consumer"], &["rand_core"]),
+            &declarations,
+            Some(&lock),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(extern_file(&resolved, 0), "librand_core-1.rlib");
+        assert!(
+            resolve_with_lock(
+                &deps,
+                &suite(&["consumer"], &["rand_core@0.6"]),
+                &declarations,
+                Some(&lock),
+                &dir,
+            )
+            .is_err()
+        );
+
+        // Two of the dylib's dependencies on `rand_core` resolved apart (a
+        // dev-dependency pins the other version), and the requirement
+        // accepts both: only a version can say which one this is.
+        let mut pinned = registry_dep("rand_core", "=0.6.4");
+        pinned.kind = DependencyKind::Dev;
+        let declarations = consumer_declarations(vec![registry_dep("rand_core", ">=0.6"), pinned]);
+        let lock = consumer_lock(&["rand_core 0.6.4", "rand_core 0.10.1"], &packages);
         let message = config_invalid_message(
-            resolve_with(
+            resolve_with_lock(
                 &deps,
                 &suite(&["consumer"], &["rand_core"]),
                 &declarations,
+                Some(&lock),
                 &dir,
             )
             .unwrap_err(),
@@ -5398,10 +5948,11 @@ mod tests {
             message.contains("\"rand_core@0.6\" or \"rand_core@0.10\""),
             "{message}"
         );
-        let resolved = resolve_with(
+        let resolved = resolve_with_lock(
             &deps,
             &suite(&["consumer"], &["rand_core@0.10"]),
             &declarations,
+            Some(&lock),
             &dir,
         )
         .unwrap();
@@ -5426,6 +5977,7 @@ mod tests {
                 name: "__lihaaf_dev_deps_collector".into(),
                 features: Default::default(),
                 dependencies: vec![path_dep("realpkg", Some("alias"), collected_dir)],
+                ..PackageDeclarations::default()
             },
         });
         declarations
@@ -5627,6 +6179,7 @@ mod tests {
                     vec!["dep:extra".to_string()],
                 )]),
                 dependencies: vec![extra],
+                ..PackageDeclarations::default()
             }),
             staged: None,
         };
@@ -5672,11 +6225,19 @@ mod tests {
             ],
         );
         let declarations = consumer_declarations(vec![registry_dep("md-5", "^0.10")]);
+        let lock = consumer_lock(
+            &["md-5 0.10.6"],
+            &[
+                ("md-5", "0.9.0", Some(CRATES_IO)),
+                ("md-5", "0.10.6", Some(CRATES_IO)),
+            ],
+        );
         let message = config_invalid_message(
-            resolve_with(
+            resolve_with_lock(
                 &deps,
                 &suite(&["consumer"], &["md5"]),
                 &declarations,
+                Some(&lock),
                 &tmp.path().join("fixture-deps"),
             )
             .unwrap_err(),

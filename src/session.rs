@@ -1067,6 +1067,17 @@ fn build_suite<'a>(
     } else {
         None
     };
+    // The lockfile the build just wrote: it says which package each
+    // registry or git declaration resolved to, patches included. A staged
+    // suite builds in its own workspace, with its own lockfile.
+    let lockfile = match &prepared.staged {
+        None => context.workspace.root.join("Cargo.lock"),
+        Some(staged) => staged
+            .root_manifest()
+            .parent()
+            .map_or_else(|| PathBuf::from("Cargo.lock"), |dir| dir.join("Cargo.lock")),
+    };
+    let lock = crate::lockfile::BuildLock::read(lockfile);
     let resolved =
         build_out
             .dependencies
@@ -1074,6 +1085,7 @@ fn build_suite<'a>(
                 dylib_crate: &config.dylib_crate,
                 suite,
                 declarations: declarations.as_ref(),
+                lock: Some(&lock),
                 host_triple: &toolchain.host,
                 lihaaf_dir: context.lihaaf_dir,
                 dir_name: &dylib::fixture_dependency_dir_name(&suite.name),

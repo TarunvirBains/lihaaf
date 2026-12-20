@@ -83,6 +83,11 @@ pub(crate) struct LinkedDeclaration<'a> {
     /// The package whose `Cargo.toml` declares it (the original one for a
     /// staged suite), for messages and its feature table.
     pub(crate) declarer: &'a PackageDeclarations,
+    /// The package Cargo built with this declaration: the declarer, or for
+    /// a staged suite the staged dylib package or the dev-dependency
+    /// collector. Its entry in the build's lockfile lists the package the
+    /// declaration resolved to (see [`crate::lockfile`]).
+    pub(crate) built_by: &'a PackageDeclarations,
     /// Which part of the build it belongs to.
     pub(crate) group: LinkGroup,
 }
@@ -104,6 +109,8 @@ impl LinkedDeclaration<'_> {
 pub(crate) struct PackageDeclarations {
     /// The package name.
     pub(crate) name: String,
+    /// The package version.
+    pub(crate) version: String,
     /// `[features]`: feature name → what it enables.
     pub(crate) features: BTreeMap<String, Vec<String>>,
     /// Every `[dependencies]`, `[dev-dependencies]`, and
@@ -223,25 +230,30 @@ pub(crate) enum Requirement {
     /// Any other requirement, with semver's rules (a pre-release matches
     /// only a comparator that names the same `MAJOR.MINOR.PATCH`).
     Req(semver::VersionReq),
+    /// A requirement lihaaf cannot read (Cargo writes requirements in the
+    /// grammar `semver` parses, so this is unexpected). It narrows nothing:
+    /// every version may match, so where it would decide between builds,
+    /// the entry is ambiguous rather than resolved by a guess.
+    Unreadable(String),
 }
 
 impl Requirement {
-    /// Parse Cargo's spelling of a requirement. Cargo writes requirements
-    /// with the grammar `semver` parses; one that does not parse anyway
-    /// cannot narrow anything and is treated as [`Requirement::Any`] —
-    /// the source and path still identify the dependency.
+    /// Parse Cargo's spelling of a requirement. One that does not parse is
+    /// kept as written ([`Requirement::Unreadable`]).
     pub(crate) fn parse(text: &str) -> Self {
         match text.trim() {
             "*" | "" => Self::Any,
-            text => semver::VersionReq::parse(text).map_or(Self::Any, Self::Req),
+            text => semver::VersionReq::parse(text)
+                .map_or_else(|_| Self::Unreadable(text.to_string()), Self::Req),
         }
     }
 
-    /// True when `version` (as in a Cargo package id) satisfies the
-    /// requirement. A version that does not parse satisfies only `*`.
+    /// True when `version` (as in a Cargo package id) may satisfy the
+    /// requirement. A version that does not parse satisfies only `*` and
+    /// an unreadable requirement.
     pub(crate) fn matches(&self, version: &str) -> bool {
         match self {
-            Self::Any => true,
+            Self::Any | Self::Unreadable(_) => true,
             Self::Req(req) => semver::Version::parse(version).is_ok_and(|v| req.matches(&v)),
         }
     }
@@ -252,6 +264,7 @@ impl std::fmt::Display for Requirement {
         match self {
             Self::Any => f.write_str("*"),
             Self::Req(req) => write!(f, "{req}"),
+            Self::Unreadable(text) => f.write_str(text),
         }
     }
 }
@@ -292,17 +305,24 @@ impl PackageDeclarations {
 }
 
 impl PackageDeclarations {
-    /// Whether building this package with `features` — and `default`,
-    /// which lihaaf's builds keep — turns on the optional dependency
-    /// `key`, following the package's feature table as Cargo does: a
-    /// feature enables the features it lists, `dep:<key>` and
-    /// `<key>/<feature>` enable the dependency (`<key>?/<feature>` does
-    /// not), and so does the implicit feature named `<key>` unless some
-    /// feature uses the `dep:` syntax for it. `features` are the suite's
-    /// `--features` values, read with the meaning `Feature::target` gives
-    /// them for this package: its own feature, or `<key>/<feature>`,
-    /// which also enables the dependency.
-    pub(crate) fn features_reach(&self, features: &[crate::config::Feature], key: &str) -> bool {
+    /// Whether this package's build turned on the optional dependency
+    /// `key`, given `enabled` — the features Cargo enabled for the build
+    /// (its `compiler-artifact` message lists them, each feature another
+    /// one enables included) — and `requested`, the build's `--features`
+    /// values.
+    ///
+    /// An enabled feature turns the dependency on when it lists
+    /// `dep:<key>` or `<key>/<feature>` (a weak `<key>?/<feature>` does
+    /// not), or is the implicit feature `<key>`, which exists unless some
+    /// feature names `dep:<key>`. A requested `<key>/<feature>` turns it on
+    /// as well. This explains why a declaration was not built; which
+    /// package a declaration names never depends on it.
+    pub(crate) fn optional_enabled(
+        &self,
+        enabled: &[String],
+        requested: &[crate::config::Feature],
+        key: &str,
+    ) -> bool {
         use crate::config::FeatureTarget;
 
         let explicit = format!("dep:{key}");
@@ -311,62 +331,27 @@ impl PackageDeclarations {
             .values()
             .flatten()
             .any(|item| item == &explicit);
-        let mut pending: Vec<&str> = vec!["default"];
-        for feature in features {
-            match feature.target(&self.name) {
-                FeatureTarget::Package(name) => pending.push(name),
-                FeatureTarget::Dependency {
-                    key: dependency,
-                    weak: false,
-                    ..
-                } if dependency == key => return true,
-                FeatureTarget::Dependency { .. } => {}
-            }
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(feature) = pending.pop() {
-            if !seen.insert(feature) {
-                continue;
-            }
-            if implicit && feature == key {
-                return true;
-            }
-            if self
-                .features
-                .get(feature)
-                .into_iter()
-                .flatten()
-                .any(|item| enables_dependency(item, key, &explicit, &mut pending))
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// Whether `item`, an entry of a `[features]` table, enables the
-/// dependency `key` by itself (`dep:<key>`, `<key>/<feature>`).
-/// A plain feature name is queued on `pending` for the caller to follow;
-/// `<other>/<feature>`, `<key>?/<feature>`, and `dep:<other>` enable
-/// nothing here.
-fn enables_dependency<'a>(
-    item: &'a str,
-    key: &str,
-    explicit: &str,
-    pending: &mut Vec<&'a str>,
-) -> bool {
-    if item == explicit {
-        return true;
-    }
-    match item.split_once('/') {
-        Some((dependency, _)) => dependency == key,
-        None => {
-            if !item.starts_with("dep:") {
-                pending.push(item);
-            }
-            false
-        }
+        let by_request = requested.iter().any(|feature| {
+            matches!(
+                feature.target(&self.name),
+                FeatureTarget::Dependency { key: dependency, weak: false, .. } if dependency == key
+            )
+        });
+        by_request
+            || enabled.iter().any(|feature| {
+                (implicit && feature == key)
+                    || self
+                        .features
+                        .get(feature)
+                        .into_iter()
+                        .flatten()
+                        .any(|item| {
+                            item == &explicit
+                                || item
+                                    .split_once('/')
+                                    .is_some_and(|(dependency, _)| dependency == key)
+                        })
+            })
     }
 }
 
@@ -401,6 +386,7 @@ impl Declarations {
                         .map(move |dep| LinkedDeclaration {
                             dep,
                             declarer: package,
+                            built_by: package,
                             group: LinkGroup::Dylib,
                         })
                 })
@@ -416,6 +402,7 @@ impl Declarations {
                     .map(|dep| LinkedDeclaration {
                         dep,
                         declarer: dylib_declarer,
+                        built_by: &staged.dylib,
                         group: LinkGroup::Dylib,
                     })
                     .chain(
@@ -426,6 +413,7 @@ impl Declarations {
                             .map(|dep| LinkedDeclaration {
                                 dep,
                                 declarer: collected_declarer,
+                                built_by: &staged.collector,
                                 group: LinkGroup::Collected,
                             }),
                     )
@@ -548,6 +536,8 @@ pub(crate) fn workspace_layout(
 #[derive(Debug, Deserialize)]
 struct MetadataPackage {
     name: String,
+    #[serde(default)]
+    version: String,
     manifest_path: PathBuf,
     #[serde(default)]
     dependencies: Vec<MetadataDependency>,
@@ -578,6 +568,7 @@ impl From<MetadataPackage> for PackageDeclarations {
     fn from(package: MetadataPackage) -> Self {
         Self {
             name: package.name,
+            version: package.version,
             features: package.features,
             dependencies: package
                 .dependencies
@@ -762,6 +753,7 @@ mod tests {
             name: name.into(),
             features: BTreeMap::new(),
             dependencies,
+            ..PackageDeclarations::default()
         }
     }
 
@@ -818,7 +810,15 @@ mod tests {
             !caret.matches("not-a-version"),
             "an unparseable version only satisfies `*`"
         );
-        assert_eq!(Requirement::parse("not a requirement"), Requirement::Any);
+        // A requirement lihaaf cannot read is kept as written and narrows
+        // nothing, rather than passing for `*`.
+        let unreadable = Requirement::parse("not a requirement");
+        assert_eq!(
+            unreadable,
+            Requirement::Unreadable("not a requirement".to_string())
+        );
+        assert!(unreadable.matches("0.1.0") && unreadable.matches("7.0.0-rc.1"));
+        assert_eq!(unreadable.to_string(), "not a requirement");
         assert_eq!(caret.to_string(), "^0.2");
         assert_eq!(Requirement::Any.to_string(), "*");
     }
@@ -862,8 +862,13 @@ mod tests {
         assert_eq!(d.table(), "[target.'cfg(windows)'.dev-dependencies]");
     }
 
+    /// Whether an optional dependency was on comes from the features Cargo
+    /// enabled for the build (every feature another enabled one implies is
+    /// in that list), not from the suite's `features` alone — `default`
+    /// and features enabled through other features count without lihaaf
+    /// following the table.
     #[test]
-    fn features_reach_follows_the_feature_table_like_cargo() {
+    fn optional_dependencies_are_enabled_by_the_features_cargo_enabled() {
         let package = PackageDeclarations {
             name: "consumer".into(),
             features: BTreeMap::from([
@@ -871,50 +876,43 @@ mod tests {
                 ("full".to_string(), vec!["with-extra".to_string()]),
                 ("weak".to_string(), vec!["extra?/std".to_string()]),
                 ("strong".to_string(), vec!["other/std".to_string()]),
+                ("other".to_string(), vec!["dep:other".to_string()]),
                 ("default".to_string(), vec![]),
             ]),
-            dependencies: Vec::new(),
+            ..PackageDeclarations::default()
         };
-        let reach = |features: &[&str], key: &str| {
-            package.features_reach(
-                &features
-                    .iter()
-                    .map(|f| f.parse::<crate::config::Feature>().unwrap())
-                    .collect::<Vec<_>>(),
+        let features = |requested: &[&str]| -> Vec<crate::config::Feature> {
+            requested.iter().map(|f| f.parse().unwrap()).collect()
+        };
+        let enabled = |list: &[&str], key: &str| {
+            package.optional_enabled(
+                &list.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                &[],
                 key,
             )
         };
-        assert!(reach(&["with-extra"], "extra"));
-        assert!(reach(&["full"], "extra"), "through another feature");
+        // `full` enables `with-extra`; Cargo reports both.
+        assert!(enabled(&["full", "with-extra"], "extra"));
+        assert!(enabled(&["with-extra"], "extra"));
         assert!(
-            !reach(&["weak"], "extra"),
+            !enabled(&["full"], "extra"),
+            "only the listed features count"
+        );
+        assert!(
+            !enabled(&["weak"], "extra"),
             "a weak feature does not enable it"
         );
-        assert!(!reach(&[], "extra"));
-        assert!(reach(&["strong"], "other"), "`other/std` enables `other`");
+        assert!(!enabled(&[], "extra"));
+        assert!(enabled(&["strong"], "other"), "`other/std` enables `other`");
         // `dep:extra` exists, so `extra` is no implicit feature; `other`
-        // has none, so its implicit feature enables it.
-        assert!(!reach(&["extra"], "extra"));
-        assert!(reach(&["other"], "other"));
-        let mut defaulted = package.clone();
-        defaulted
-            .features
-            .insert("default".into(), vec!["full".into()]);
-        assert!(defaulted.features_reach(&[], "extra"), "`default` is on");
-        // The suite's own features are `--features` values: a
-        // `<key>/<feature>` there enables the dependency as well, a weak
-        // one does not, and another dependency's feature is not `key`'s.
-        assert!(
-            reach(&["extra/std"], "extra"),
-            "`--features extra/std` enables `extra`"
-        );
-        assert!(!reach(&["extra?/std"], "extra"));
-        assert!(!reach(&["other/std"], "extra"));
-        assert!(reach(&["weak", "extra/std"], "extra"));
-        // The package's own feature qualified with its name is followed
-        // like the bare name.
-        assert!(reach(&["consumer/with-extra"], "extra"));
-        assert!(!reach(&["consumer/weak"], "extra"));
+        // is named by Cargo's own implicit entry (`other = ["dep:other"]`).
+        assert!(!enabled(&["extra"], "extra"));
+        assert!(enabled(&["other"], "other"));
+        // A requested `<key>/<feature>` enables the dependency even when no
+        // feature of the package names it; a weak one does not.
+        assert!(package.optional_enabled(&[], &features(&["extra/std"]), "extra"));
+        assert!(!package.optional_enabled(&[], &features(&["extra?/std"]), "extra"));
+        assert!(!package.optional_enabled(&[], &features(&["other/std"]), "extra"));
     }
 
     #[test]
@@ -928,6 +926,7 @@ mod tests {
                 ("old".to_string(), vec!["legacy".to_string()]),
             ]),
             dependencies: vec![],
+            ..PackageDeclarations::default()
         };
         assert_eq!(package.features_enabling("extra"), ["with-extra"]);
         // No `dep:serde` anywhere, so the implicit `serde` feature exists;
@@ -939,6 +938,7 @@ mod tests {
             name: "consumer".into(),
             features: BTreeMap::from([("fmt".to_string(), vec!["log/std".to_string()])]),
             dependencies: vec![],
+            ..PackageDeclarations::default()
         };
         assert_eq!(strong.features_enabling("log"), ["fmt", "log"]);
     }
