@@ -2210,12 +2210,9 @@ plain text line
         let session = dir.join("session");
         std::fs::create_dir_all(&session).unwrap();
         ctx.work_root = Arc::new(ManagedDir::open_root(&session).unwrap());
-        ctx.freshness_snapshot = FreshnessSnapshot {
-            managed_dylib_path: dylib.clone(),
-            original_mtime_unix_secs: crate::dylib::mtime_unix_secs(&dylib).unwrap(),
-            original_sha256: crate::util::sha256_file(&dylib).unwrap(),
-            original_toolchain: crate::toolchain::capture().unwrap(),
-        };
+        ctx.freshness_snapshot =
+            FreshnessSnapshot::capture(&dylib, false, &crate::toolchain::capture().unwrap())
+                .unwrap();
         ctx
     }
 
@@ -2495,6 +2492,8 @@ plain text line
                     rustc: "rustc".into(),
                     cargo: "cargo".into(),
                 },
+                original_identity: None,
+                follows_link: false,
             },
         }
     }
@@ -2931,6 +2930,8 @@ plain text line
                     rustc: "rustc".into(),
                     cargo: "cargo".into(),
                 },
+                original_identity: None,
+                follows_link: false,
             },
         )
     }
@@ -3489,12 +3490,7 @@ plain text line
         ctx.managed_dylib = managed.clone();
         ctx.sysroot_lib_dir = toolchain.sysroot.join("lib");
         ctx.bless = true;
-        ctx.freshness_snapshot = FreshnessSnapshot {
-            managed_dylib_path: managed.clone(),
-            original_mtime_unix_secs: crate::dylib::mtime_unix_secs(&managed).unwrap(),
-            original_sha256: crate::util::sha256_file(&managed).unwrap(),
-            original_toolchain: toolchain,
-        };
+        ctx.freshness_snapshot = FreshnessSnapshot::capture(&managed, false, &toolchain).unwrap();
 
         let write_fixture = |dir: &str, stem: &str, source: &str, kind: FixtureKind| {
             let fixture_dir = tmp.path().join("tests").join(dir);

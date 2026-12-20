@@ -383,6 +383,18 @@ existing setup.
   `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
   `rustc -vV` reports instead of one guessed from the platform lihaaf was
   compiled for.
+- **Libraries reach the fixture dependency directory only from regular
+  files.** Libraries were hard-linked or copied by path, so a file replaced
+  between the check and the placement — or a symbolic link at Cargo's dylib
+  path — could put another file in the directory, a failed copy left a
+  partial library behind, and the managed dylib was copied in after the other
+  libraries, so a library whose name differed from it only in letter case
+  could take its place on a case-insensitive filesystem. Each file is now
+  opened once as a regular file; a hard link is checked to be that very file,
+  a copy is read from the open file and removed again if it fails, and the
+  managed dylib is placed first. The freshness check also reads the managed
+  copy through one open file and reports a copy replaced by another file —
+  even with the same bytes — as drift of `managed_dylib_path`.
 - **Nothing is written or deleted through a link in the target directory.**
   The session lock, `--no-cache`, the probe package, and the build followed a
   symbolic link planted at `target/lihaaf`, `target/lihaaf/.session.lock`,

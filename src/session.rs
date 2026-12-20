@@ -847,14 +847,10 @@ fn build_suite<'a>(
     }
 
     // Resolve the suite's extern crates against the graph Cargo just
-    // reported, and recreate the suite's fixture dependency directory.
-    // Warnings print even under `--quiet`: each one describes a
+    // reported, and recreate the suite's fixture dependency directory with
+    // the managed dylib (copied, or linked with `--use-symlink`) placed
+    // first. Warnings print even under `--quiet`: each one describes a
     // dependency choice the adopter cannot otherwise see.
-    let dependency_dir = context
-        .lihaaf_dir
-        .path()
-        .join(dylib::fixture_dependency_dir_name(&suite.name));
-    let managed_path = dylib::managed_dylib_path(&dependency_dir, &build_out.cargo_dylib_path);
     // Dependency declarations are only needed to resolve entries beyond
     // the dylib crate itself. A staged suite's are read from the staged
     // workspace too: its path dependencies point at the copies Cargo
@@ -887,24 +883,27 @@ fn build_suite<'a>(
                 suite,
                 declarations: declarations.as_ref(),
                 host_triple: &toolchain.host,
-                dir: &dependency_dir,
-                managed_file_name: managed_path.file_name().unwrap_or_default(),
+                lihaaf_dir: context.lihaaf_dir,
+                dir_name: &dylib::fixture_dependency_dir_name(&suite.name),
+                primary: dylib::PrimaryDylib {
+                    cargo_path: &build_out.cargo_dylib_path,
+                    symlink: cli.use_symlink,
+                },
             })?;
     for warning in &resolved.warnings {
         eprintln!("lihaaf: warning: {warning}");
     }
+    let managed_path = resolved.managed_dylib.clone();
 
-    // Stage 4b — dylib copy (or symlink) into the dependency directory.
-    if cli.use_symlink {
-        dylib::symlink_dylib(&build_out.cargo_dylib_path, &managed_path)?;
-    } else {
-        dylib::copy_dylib(&build_out.cargo_dylib_path, &managed_path)?;
-    }
+    // Capture the four freshness invariants from per-suite startup state:
+    // the managed dylib's mtime, SHA-256, and identity, read through one
+    // open handle. Re-checked per-fixture inside the worker pool dispatch
+    // loop. The snapshot is per-suite because each suite has its own
+    // managed dylib (different feature sets produce different SHA-256s).
+    let freshness_snapshot = FreshnessSnapshot::capture(&managed_path, cli.use_symlink, toolchain)?;
 
     // Stage 4c — manifest refresh. Per-suite path so different suite
     // builds do not stomp on each other's cached state.
-    let dylib_sha = util::sha256_file(&managed_path)?;
-    let dylib_mtime = dylib::mtime_unix_secs(&managed_path)?;
     let metadata_snapshot = toml_value_to_json(&config.raw_metadata);
     let manifest_obj = Manifest {
         lihaaf_version: crate::VERSION.to_string(),
@@ -916,8 +915,8 @@ fn build_suite<'a>(
         dylib_crate: config.dylib_crate.clone(),
         cargo_dylib_path: build_out.cargo_dylib_path.clone(),
         managed_dylib_path: managed_path.clone(),
-        dylib_sha256: dylib_sha.clone(),
-        dylib_mtime_unix_secs: dylib_mtime,
+        dylib_sha256: freshness_snapshot.original_sha256.clone(),
+        dylib_mtime_unix_secs: freshness_snapshot.original_mtime_unix_secs,
         use_symlink: cli.use_symlink,
         features: suite.features.clone(),
         extern_crates: suite.extern_crates.clone(),
@@ -928,17 +927,6 @@ fn build_suite<'a>(
         context.lihaaf_dir,
         &manifest::manifest_file_name(&suite.name),
     )?;
-
-    // Capture the four freshness invariants from per-suite startup state.
-    // Re-checked per-fixture inside the worker pool dispatch loop. The
-    // snapshot is per-suite because each suite has its own managed dylib
-    // (different feature sets produce different SHA-256s).
-    let freshness_snapshot = FreshnessSnapshot {
-        managed_dylib_path: managed_path.clone(),
-        original_mtime_unix_secs: dylib_mtime,
-        original_sha256: dylib_sha,
-        original_toolchain: toolchain.clone(),
-    };
 
     Ok(BuiltSuite {
         suite,

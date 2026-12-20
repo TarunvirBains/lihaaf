@@ -39,8 +39,10 @@
 //! --verbose` subprocess — small enough that paying it on every
 //! dispatch is the right call given the blast radius of a stale dylib.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::error::Error;
+use crate::managed_fs::{FileIdentity, SourceFile};
 use crate::toolchain;
 use crate::util;
 
@@ -72,6 +74,66 @@ pub struct FreshnessSnapshot {
     /// a same-release-line drift on host / commit_hash / sysroot still
     /// trips here.
     pub original_toolchain: toolchain::Toolchain,
+    /// The managed copy's identity when the session placed it. Invariant
+    /// 1 then also requires the file at `managed_dylib_path` to be that
+    /// very file: a copy replaced by another file — even one with the
+    /// same bytes — is drift. `None` checks no identity (with
+    /// `--use-symlink`, or where the platform reports none).
+    pub original_identity: Option<FileIdentity>,
+    /// `--use-symlink`: `managed_dylib_path` is a link to Cargo's dylib and
+    /// is followed. Otherwise it must be the regular file lihaaf copied,
+    /// and a symbolic link there is drift.
+    pub follows_link: bool,
+}
+
+impl FreshnessSnapshot {
+    /// Capture the four invariants for the managed dylib the session just
+    /// placed at `managed_dylib`. The mtime, the SHA-256, and the identity
+    /// all come from one open handle, so they describe the same file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the managed dylib cannot be opened or read (in
+    /// copy mode, also when it is not a regular file).
+    pub fn capture(
+        managed_dylib: &Path,
+        follows_link: bool,
+        toolchain: &toolchain::Toolchain,
+    ) -> Result<Self, Error> {
+        let io = |e| {
+            Error::io(
+                e,
+                "reading the managed dylib",
+                Some(managed_dylib.to_path_buf()),
+            )
+        };
+        let (metadata, sha256, identity) = if follows_link {
+            let metadata = std::fs::metadata(managed_dylib).map_err(io)?;
+            (metadata, util::sha256_file(managed_dylib)?, None)
+        } else {
+            let source = SourceFile::open(managed_dylib).map_err(io)?;
+            let sha256 = util::sha256_bytes(&source.read_all().map_err(io)?);
+            (source.metadata().map_err(io)?, sha256, source.identity())
+        };
+        Ok(Self {
+            managed_dylib_path: managed_dylib.to_path_buf(),
+            original_mtime_unix_secs: mtime_secs(&metadata),
+            original_sha256: sha256,
+            original_toolchain: toolchain.clone(),
+            original_identity: identity,
+            follows_link,
+        })
+    }
+}
+
+/// `metadata`'s mtime in Unix seconds (0 when the platform reports none,
+/// or one before the epoch).
+fn mtime_secs(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs() as i64)
 }
 
 /// One of the four policy invariants and its drift detail.
@@ -84,6 +146,15 @@ pub enum FreshnessFailure {
     DylibMissing {
         /// Path that was expected to exist.
         path: PathBuf,
+    },
+    /// Invariant 1, too: a file is at the captured path, but not the one
+    /// lihaaf placed there — another file replaced the managed copy, or a
+    /// symbolic link or other non-regular file sits where the copy was.
+    DylibReplaced {
+        /// Path of the managed copy.
+        path: PathBuf,
+        /// What was found there.
+        found: String,
     },
     /// Invariant 2: the managed dylib's mtime moved backward relative
     /// to the captured value. Implies clock skew, an external file
@@ -133,7 +204,7 @@ impl FreshnessFailure {
     /// fixed token rather than a free-form message body.
     pub fn invariant_label(&self) -> &'static str {
         match self {
-            Self::DylibMissing { .. } => "managed_dylib_path",
+            Self::DylibMissing { .. } | Self::DylibReplaced { .. } => "managed_dylib_path",
             Self::DylibMtimeBackward { .. } => "dylib_mtime",
             Self::DylibShaMismatch { .. } => "dylib_sha256",
             Self::RustcDrift { .. } => "rustc_release",
@@ -146,6 +217,12 @@ impl FreshnessFailure {
         match self {
             Self::DylibMissing { path } => {
                 format!("managed dylib no longer exists at {}", path.display())
+            }
+            Self::DylibReplaced { path, found } => {
+                format!(
+                    "managed dylib at {} is no longer the file lihaaf placed there: {found}",
+                    path.display()
+                )
             }
             Self::DylibMtimeBackward {
                 path,
@@ -222,23 +299,56 @@ impl FreshnessFailure {
 /// check, so a same-release-line drift on host / commit_hash / sysroot
 /// trips here too — no shadow comparator with a narrower key.
 pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
-    // Invariant 1: existence.
+    // Invariant 1: existence — in copy mode, of the very file lihaaf
+    // placed. Invariants 2 and 3 read the same open file.
     let path = &snapshot.managed_dylib_path;
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => {
-            return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+    let (meta, observed_sha) = if snapshot.follows_link {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
+        };
+        match util::sha256_file(path) {
+            Ok(sha) => (meta, sha),
+            Err(_) => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
+        }
+    } else {
+        let source = match SourceFile::open(path) {
+            Ok(source) => source,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
+            Err(e) => {
+                return Err(FreshnessFailure::DylibReplaced {
+                    path: path.clone(),
+                    found: e.to_string(),
+                });
+            }
+        };
+        if snapshot.original_identity.is_some() && source.identity() != snapshot.original_identity {
+            return Err(FreshnessFailure::DylibReplaced {
+                path: path.clone(),
+                found: "another file (a different inode)".to_string(),
+            });
+        }
+        let read = source.metadata().and_then(|meta| {
+            source
+                .read_all()
+                .map(|bytes| (meta, util::sha256_bytes(&bytes)))
+        });
+        match read {
+            Ok(read) => read,
+            Err(_) => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
         }
     };
 
     // Invariant 2: mtime not moved backward.
-    let observed_mtime = match meta.modified() {
-        Ok(t) => t
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-        Err(_) => 0,
-    };
+    let observed_mtime = mtime_secs(&meta);
     if observed_mtime < snapshot.original_mtime_unix_secs {
         return Err(FreshnessFailure::DylibMtimeBackward {
             path: path.clone(),
@@ -248,12 +358,6 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
     }
 
     // Invariant 3: SHA-256 unchanged.
-    let observed_sha = match util::sha256_file(path) {
-        Ok(s) => s,
-        Err(_) => {
-            return Err(FreshnessFailure::DylibMissing { path: path.clone() });
-        }
-    };
     if observed_sha != snapshot.original_sha256 {
         return Err(FreshnessFailure::DylibShaMismatch {
             path: path.clone(),
@@ -351,6 +455,8 @@ mod tests {
             original_mtime_unix_secs: mtime,
             original_sha256: sha,
             original_toolchain,
+            original_identity: None,
+            follows_link: false,
         }
     }
 
@@ -361,6 +467,8 @@ mod tests {
             original_mtime_unix_secs: 0,
             original_sha256: "deadbeef".into(),
             original_toolchain: placeholder_toolchain(),
+            original_identity: None,
+            follows_link: false,
         };
         let r = check(&snap).unwrap_err();
         assert_eq!(r.invariant_label(), "managed_dylib_path");
@@ -384,6 +492,8 @@ mod tests {
             original_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
                 .into(),
             original_toolchain: placeholder_toolchain(),
+            original_identity: None,
+            follows_link: false,
         };
         let err = check(&snap).unwrap_err();
         match &err {
@@ -391,6 +501,35 @@ mod tests {
             other => panic!("expected DylibShaMismatch, got {other:?}"),
         }
         assert_eq!(err.invariant_label(), "dylib_sha256");
+    }
+
+    /// The managed copy replaced by another file — even one with the
+    /// same bytes and a newer mtime — is drift of invariant 1, as is a
+    /// symbolic link where the copy was.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_managed_copy_is_drift() {
+        let tmp = tempdir().unwrap();
+        let p = write_dylib_stub(tmp.path(), b"hello world");
+        let snap = FreshnessSnapshot::capture(&p, false, &placeholder_toolchain()).unwrap();
+        assert!(snap.original_identity.is_some());
+
+        let replacement = tmp.path().join("replacement");
+        std::fs::write(&replacement, b"hello world").unwrap();
+        std::fs::rename(&replacement, &p).unwrap();
+        let err = check(&snap).unwrap_err();
+        assert!(
+            matches!(err, FreshnessFailure::DylibReplaced { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.invariant_label(), "managed_dylib_path");
+
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &p).unwrap();
+        assert!(matches!(
+            check(&snap).unwrap_err(),
+            FreshnessFailure::DylibReplaced { .. }
+        ));
     }
 
     #[test]

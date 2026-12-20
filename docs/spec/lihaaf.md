@@ -912,8 +912,14 @@ Cargo gave the dylib (for example `libconsumer.so`). Each suite has its
 own directory, so suites never overwrite each other's copy. The
 directory is recreated and the copy made unconditionally on every
 session start — lihaaf does not check whether the file at the
-destination is already identical. The implementer chooses the file-copy
-primitive.
+destination is already identical. The managed dylib is placed before
+anything else: Cargo's file is opened once — it must be a regular file,
+and a symbolic link at its name is refused rather than followed — and
+copied from that open file into a new file in the freshly created
+directory. Its name is then taken in the filesystem's own terms, so a
+library that would need the same name, or (on a case-insensitive
+filesystem) one that differs only in letter case, is reported as a clash
+with it.
 
 **The fixture dependency directory.** Besides the managed dylib, the
 directory holds a hard link to every other library a fixture's rustc may
@@ -926,16 +932,25 @@ its dynamic library — when it also has the `dylib` crate type — would
 take the file name of the target-side build fixtures need. Where the
 filesystem cannot hard-link (another device, no hard-link support, the
 link-count limit), the file is copied instead and the session warns
-once; any other link failure stops the session. Nothing of Cargo's own
+once; any other link failure stops the session. Each library file is
+opened once as a regular file before it is placed: a hard link is
+checked to be that very file (a file replaced between the check and the
+link is caught, and the link removed), and a copy is read from the open
+file into a new file, which is removed again when the copy fails — a
+failed copy never leaves a partial library behind. Nothing of Cargo's own
 builds of the dylib crate is linked in — neither the dylib build itself
 nor a build of the dylib package for a proc macro that depends on it —
 and neither is the staged workspace's dev-dependency collector. The
 directory is the fixtures' only dependency search path (Section 5.3), so
 every library rustc can find — including the dylib crate, when another
 library depends on it and rustc loads it as that library's dependency —
-is lihaaf's. Hard links also pin the bytes: a later Cargo build that
-replaces a file in its own directories cannot change what the session
-links. A file name is never overwritten: two different libraries (or a
+is lihaaf's. Hard links also keep the session's files when Cargo
+replaces its own: a later Cargo build that writes a new file under the
+same name in its own directories (Cargo's normal way of updating an
+artifact) cannot change what the session links. A hard link is the same
+file, though, so a program that modified one of Cargo's files in place
+would change the session's copy too; Cargo does not do that, and a
+filesystem that cannot link gets a copy instead. A file name is never overwritten: two different libraries (or a
 library and the managed dylib) that would need the same file name in
 the directory stop the session with `CONFIG_INVALID`, naming both
 packages and the fix — an `rlib` crate type when one package is built
@@ -1014,7 +1029,14 @@ Fixture workers always receive `managed_dylib_path`.
 Before each fixture worker dispatches, the harness re-checks four
 invariants against the in-memory manifest captured at startup:
 
-- The lihaaf-managed dylib file at `managed_dylib_path` exists.
+- The lihaaf-managed dylib file at `managed_dylib_path` exists and, by
+  default (a copy), is still the very file lihaaf placed there: a regular
+  file with the same identity (device and inode, where the platform
+  reports them), not another file — even one with the same bytes — and
+  not a symbolic link. The mtime and SHA-256 below are read from that
+  same open file. (With `--use-symlink` the entry is a link to Cargo's
+  file and is followed.) A replaced copy is reported under the
+  `managed_dylib_path` invariant.
 - Its mtime has not moved backward (a backward jump implies clock
   skew or external file replacement of the managed copy itself).
 - Its SHA-256 still matches `dylib_sha256` (defensive against

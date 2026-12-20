@@ -71,6 +71,141 @@ pub(crate) enum EntryKind {
     Other,
 }
 
+/// A file opened for reading after checking that it is a regular file: a
+/// symbolic link at its last path component is refused rather than
+/// followed (on Unix; elsewhere the check precedes the open), as is a FIFO
+/// or a device. Placing it (see [`ManagedDir::place_file`]) links or copies
+/// this opened file, not whatever its path names later.
+pub(crate) struct SourceFile {
+    path: PathBuf,
+    file: File,
+    identity: Option<FileIdentity>,
+}
+
+impl SourceFile {
+    /// Open `path` (symbolic links in its directories are followed: the
+    /// caller chose it) for reading.
+    ///
+    /// # Errors
+    ///
+    /// An error naming `path` when it is not a regular file; the I/O
+    /// error of the open otherwise.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let file = unix::open_regular(path)?;
+            let identity = Some(unix::identity_of(&file)?);
+            Ok(Self {
+                path: path.to_path_buf(),
+                file,
+                identity,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            if portable::entry_kind(path)? != Some(EntryKind::File) {
+                return Err(not_a_regular_file(path));
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+                file: File::open(path)?,
+                identity: None,
+            })
+        }
+    }
+
+    /// The opened file's identity (`None` where the platform reports
+    /// none).
+    pub(crate) fn identity(&self) -> Option<FileIdentity> {
+        self.identity
+    }
+
+    /// The opened file's metadata.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of `fstat`.
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
+    /// All bytes of the opened file, read from its start.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the read.
+    pub(crate) fn read_all(&self) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut reader = &self.file;
+        reader.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// A source whose open handle cannot be read (opened for writing
+    /// only), to exercise a copy that fails part-way.
+    #[cfg(test)]
+    pub(crate) fn unreadable_for_tests(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: std::fs::OpenOptions::new().write(true).open(path)?,
+            identity: None,
+        })
+    }
+}
+
+/// How [`ManagedDir::place_file`] placed a file.
+#[derive(Debug)]
+pub(crate) enum Placement {
+    /// As a hard link to the source file.
+    Linked,
+    /// As a copy, because the filesystem could not link it there.
+    Copied {
+        /// Why the hard link failed.
+        link_error: io::Error,
+    },
+}
+
+/// Why [`ManagedDir::place_file`] did not place a file.
+#[derive(Debug)]
+pub(crate) enum PlaceError {
+    /// The name is taken (on a case-insensitive filesystem, possibly by a
+    /// name that differs only in case). The entry there is never replaced.
+    Taken,
+    /// Linking failed for a reason a copy cannot fix, the linked file is
+    /// not the source file (it was replaced meanwhile), or the copy
+    /// failed. Nothing is left at the name.
+    Io(io::Error),
+}
+
+/// True when a hard-link failure means the filesystem cannot link the
+/// file at the destination at all — the files are on different devices,
+/// the filesystem has no hard links, or the source reached the link-count
+/// limit — so a copy is the right fallback.
+pub(crate) fn link_unsupported(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        // `EPERM` is how Linux reports a filesystem without hard-link
+        // support; a missing permission is `EACCES`, which a copy would
+        // hit too.
+        return [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EMLINK,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+        ]
+        .contains(&code);
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported | io::ErrorKind::TooManyLinks
+    )
+}
+
 /// An exclusive advisory lock on a directory, released when dropped. See
 /// [`ManagedDir::lock`].
 pub(crate) struct DirLock {
@@ -214,6 +349,155 @@ impl ManagedDir {
         #[cfg(not(unix))]
         {
             portable::write_file_new(&self.path, name, contents)
+        }
+    }
+
+    /// Place `source` at `name` in this directory, never replacing an
+    /// entry: as a hard link, verified to be `source`'s very file (a
+    /// source replaced between its opening and the link is caught, and the
+    /// link removed), or — when [`link_unsupported`] says the filesystem
+    /// cannot link it there — as a copy read from `source`'s open handle
+    /// into a new file, which is removed again when the copy fails.
+    ///
+    /// # Errors
+    ///
+    /// [`PlaceError::Taken`] when `name` exists; [`PlaceError::Io`] for
+    /// any other failure, with nothing left at `name`.
+    pub(crate) fn place_file(
+        &self,
+        name: &OsStr,
+        source: &SourceFile,
+    ) -> Result<Placement, PlaceError> {
+        self.place_file_with(name, source, |dir, name, source| {
+            dir.hard_link(name, source)
+        })
+    }
+
+    /// [`Self::place_file`] with the hard-link step supplied, so tests can
+    /// make it fail as a filesystem without hard links would.
+    pub(crate) fn place_file_with(
+        &self,
+        name: &OsStr,
+        source: &SourceFile,
+        hard_link: impl FnOnce(&ManagedDir, &OsStr, &SourceFile) -> io::Result<()>,
+    ) -> Result<Placement, PlaceError> {
+        check_name(name).map_err(PlaceError::Io)?;
+        let link_error = match hard_link(self, name, source) {
+            Ok(()) => return self.verify_link(name, source).map(|()| Placement::Linked),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(PlaceError::Taken);
+            }
+            Err(error) if link_unsupported(&error) => error,
+            Err(error) => return Err(PlaceError::Io(error)),
+        };
+        match self.copy_new(name, source) {
+            Ok(()) => Ok(Placement::Copied { link_error }),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(PlaceError::Taken),
+            Err(error) => Err(PlaceError::Io(error)),
+        }
+    }
+
+    /// Hard-link `source`'s path at `name` without following a symbolic
+    /// link at either end.
+    fn hard_link(&self, name: &OsStr, source: &SourceFile) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(rustix::fs::linkat(
+                rustix::fs::CWD,
+                &source.path,
+                &self.fd,
+                name,
+                rustix::fs::AtFlags::empty(),
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::hard_link(&source.path, self.path.join(name))
+        }
+    }
+
+    /// Check that the link at `name` is `source`'s file; remove it when it
+    /// is not.
+    fn verify_link(&self, name: &OsStr, source: &SourceFile) -> Result<(), PlaceError> {
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        let linked = unix::open_regular_at(&self.fd, name, &path)
+            .and_then(|file| unix::identity_of(&file))
+            .map(Some);
+        #[cfg(not(unix))]
+        let linked = SourceFile::open(&path).map(|linked| linked.identity);
+        match (linked, source.identity) {
+            (Ok(linked), expected) if linked == expected => Ok(()),
+            (result, _) => {
+                // The entry at `name` is not the opened source: whatever
+                // was linked goes again, and the mismatch is the error.
+                let _cleanup: io::Result<()> = self.remove(name);
+                Err(PlaceError::Io(result.err().unwrap_or_else(|| {
+                    io::Error::other(format!(
+                        "`{}` was replaced while lihaaf linked it",
+                        source.path.display()
+                    ))
+                })))
+            }
+        }
+    }
+
+    /// Copy `source`'s bytes from its open handle into a new file `name`
+    /// with `source`'s permissions; the new file is removed again when the
+    /// copy fails.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] when `name` exists; the I/O error
+    /// of the copy otherwise.
+    pub(crate) fn copy_new(&self, name: &OsStr, source: &SourceFile) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        check_name(name)?;
+        #[cfg(unix)]
+        let mut destination = unix::create_new(&self.fd, name)?;
+        #[cfg(not(unix))]
+        let mut destination = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        let copied = (|| {
+            let mut reader = &source.file;
+            reader.seek(SeekFrom::Start(0))?;
+            io::copy(&mut reader, &mut destination)?;
+            destination.set_permissions(source.file.metadata()?.permissions())
+        })();
+        if copied.is_err() {
+            // A partly written copy must not stay behind under the
+            // library's name.
+            let _cleanup: io::Result<()> = self.remove(name);
+        }
+        copied
+    }
+
+    /// Create a symbolic link `name` in this directory pointing at
+    /// `target`, never replacing an entry.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] when `name` exists; the I/O error
+    /// otherwise.
+    pub(crate) fn symlink(&self, name: &OsStr, target: &Path) -> io::Result<()> {
+        check_name(name)?;
+        #[cfg(unix)]
+        {
+            Ok(rustix::fs::symlinkat(target, &self.fd, name)?)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, self.path.join(name))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "symbolic links are not supported on this platform",
+            ))
         }
     }
 
@@ -562,6 +846,29 @@ mod unix {
         }))
     }
 
+    /// Open the entry `name` of `dir` for reading only when it is a
+    /// regular file. `NONBLOCK` makes opening a FIFO return at once
+    /// instead of waiting for a writer; it does not change reads of a
+    /// regular file.
+    pub(super) fn open_regular_at(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<File> {
+        let fd = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| match errno {
+            Errno::LOOP | Errno::MLINK => super::not_a_regular_file(path),
+            other => other.into(),
+        })?;
+        let file = File::from(fd);
+        if file.metadata()?.is_file() {
+            Ok(file)
+        } else {
+            Err(super::not_a_regular_file(path))
+        }
+    }
+
     pub(super) fn read_file(
         dir: &OwnedFd,
         name: &OsStr,
@@ -569,24 +876,11 @@ mod unix {
     ) -> io::Result<Option<Vec<u8>>> {
         use std::io::Read;
 
-        // `NONBLOCK` makes opening a FIFO return at once instead of
-        // waiting for a writer; it does not change reads of a regular
-        // file.
-        let fd = match rustix::fs::openat(
-            dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP | Errno::MLINK) => return Err(super::not_a_regular_file(path)),
-            Err(error) => return Err(error.into()),
+        let mut file = match open_regular_at(dir, name, path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
         };
-        let mut file = File::from(fd);
-        if !file.metadata()?.is_file() {
-            return Err(super::not_a_regular_file(path));
-        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(Some(bytes))
@@ -653,6 +947,49 @@ mod unix {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Open `path` for reading only when it is a regular file, without
+    /// following a symbolic link at its last component or waiting on a
+    /// FIFO.
+    pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| match errno {
+            Errno::LOOP | Errno::MLINK => super::not_a_regular_file(path),
+            other => other.into(),
+        })?;
+        let file = File::from(fd);
+        if file.metadata()?.is_file() {
+            Ok(file)
+        } else {
+            Err(super::not_a_regular_file(path))
+        }
+    }
+
+    /// The identity of the open file `file`.
+    pub(super) fn identity_of(file: &File) -> io::Result<super::FileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = file.metadata()?;
+        Ok(super::FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    /// Create the new file `name` in `dir` for writing: exclusively,
+    /// without following a link at the name.
+    pub(super) fn create_new(dir: &OwnedFd, name: &OsStr) -> io::Result<File> {
+        Ok(File::from(rustix::fs::openat(
+            dir,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            FILE_MODE,
+        )?))
     }
 
     pub(super) fn open_lock_file(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<File> {
@@ -1080,6 +1417,192 @@ mod tests {
         assert_eq!(dir.read_file(OsStr::new("absent")).unwrap(), None);
         for refused in ["link", "dir"] {
             dir.read_file(OsStr::new(refused)).unwrap_err();
+        }
+    }
+
+    /// A source file opened for placement, holding `bytes`.
+    fn source_with(dir: &Path, name: &str, bytes: &[u8]) -> SourceFile {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        SourceFile::open(&path).unwrap()
+    }
+
+    /// Hard links are the normal case; a taken name is never overwritten.
+    #[test]
+    fn placement_links_and_never_overwrites_a_taken_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = tmp.path().join("src");
+        let destination = tmp.path().join("dst");
+        std::fs::create_dir_all(&sources).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let source = source_with(&sources, "liba.rlib", b"new bytes");
+        let dir = ManagedDir::open_root(&destination).unwrap();
+
+        assert!(matches!(
+            dir.place_file(OsStr::new("libb.rlib"), &source),
+            Ok(Placement::Linked)
+        ));
+        assert_eq!(
+            std::fs::read(destination.join("libb.rlib")).unwrap(),
+            b"new bytes"
+        );
+        std::fs::write(destination.join("liba.rlib"), b"old bytes").unwrap();
+        assert!(matches!(
+            dir.place_file(OsStr::new("liba.rlib"), &source),
+            Err(PlaceError::Taken)
+        ));
+        assert_eq!(
+            std::fs::read(destination.join("liba.rlib")).unwrap(),
+            b"old bytes"
+        );
+    }
+
+    /// A filesystem that cannot hard-link (simulated: another device)
+    /// gets a copy with the source's permissions, and the link error is
+    /// kept for the warning.
+    #[cfg(unix)]
+    #[test]
+    fn placement_copies_when_the_filesystem_cannot_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("liba.so");
+        std::fs::write(&path, b"library bytes").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let source = SourceFile::open(&path).unwrap();
+        let destination = tmp.path().join("dst");
+        std::fs::create_dir(&destination).unwrap();
+        let dir = ManagedDir::open_root(&destination).unwrap();
+        for (code, kind) in [
+            (libc::EXDEV, io::ErrorKind::CrossesDevices),
+            (libc::EPERM, io::ErrorKind::PermissionDenied),
+            (libc::EMLINK, io::ErrorKind::TooManyLinks),
+        ] {
+            let name = format!("copy-{code}.so");
+            match dir.place_file_with(OsStr::new(&name), &source, |_, _, _| {
+                Err(io::Error::from_raw_os_error(code))
+            }) {
+                Ok(Placement::Copied { link_error }) => assert_eq!(link_error.kind(), kind),
+                other => panic!("{code}: expected a copy, got {other:?}"),
+            }
+            let copy = destination.join(&name);
+            assert_eq!(std::fs::read(&copy).unwrap(), b"library bytes");
+            assert_eq!(
+                std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    /// A link failure a copy cannot fix (here: missing permission) is an
+    /// error, and nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn placement_reports_other_link_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = source_with(tmp.path(), "liba.rlib", b"bytes");
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        match dir.place_file_with(OsStr::new("dst.rlib"), &source, |_, _, _| {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        }) {
+            Err(PlaceError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert!(!tmp.path().join("dst.rlib").exists());
+    }
+
+    /// The copy fallback reads the opened source, not whatever its path
+    /// names when the copy runs: a file swapped in after the source was
+    /// checked is never copied.
+    #[test]
+    fn a_copy_reads_the_opened_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = source_with(tmp.path(), "liba.so", b"checked bytes");
+        std::fs::write(tmp.path().join("other"), b"swapped bytes").unwrap();
+        std::fs::rename(tmp.path().join("other"), tmp.path().join("liba.so")).unwrap();
+        let destination = tmp.path().join("dst");
+        std::fs::create_dir(&destination).unwrap();
+        let dir = ManagedDir::open_root(&destination).unwrap();
+        dir.place_file_with(OsStr::new("liba.so"), &source, |_, _, _| {
+            Err(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                "another device",
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("liba.so")).unwrap(),
+            b"checked bytes"
+        );
+    }
+
+    /// A hard link must be the opened source's very file: when the path
+    /// was replaced after the source was checked, the link is removed and
+    /// the placement fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_replaced_source_is_refused_and_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = source_with(tmp.path(), "liba.so", b"checked bytes");
+        std::fs::write(tmp.path().join("other"), b"swapped bytes").unwrap();
+        std::fs::rename(tmp.path().join("other"), tmp.path().join("liba.so")).unwrap();
+        let destination = tmp.path().join("dst");
+        std::fs::create_dir(&destination).unwrap();
+        let dir = ManagedDir::open_root(&destination).unwrap();
+        match dir.place_file(OsStr::new("liba.so"), &source) {
+            Err(PlaceError::Io(error)) => {
+                assert!(error.to_string().contains("was replaced"), "{error}")
+            }
+            other => panic!("expected a refused link, got {other:?}"),
+        }
+        assert!(!destination.join("liba.so").exists());
+    }
+
+    /// A copy that fails part-way leaves nothing under the name.
+    #[test]
+    fn a_failed_copy_leaves_no_partial_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("liba.so");
+        std::fs::write(&path, b"library bytes").unwrap();
+        let source = SourceFile::unreadable_for_tests(&path).unwrap();
+        let destination = tmp.path().join("dst");
+        std::fs::create_dir(&destination).unwrap();
+        let dir = ManagedDir::open_root(&destination).unwrap();
+        let result = dir.place_file_with(OsStr::new("liba.so"), &source, |_, _, _| {
+            Err(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                "another device",
+            ))
+        });
+        assert!(matches!(result, Err(PlaceError::Io(_))), "{result:?}");
+        assert!(!destination.join("liba.so").exists());
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+    }
+
+    /// A source that is a symbolic link, a directory, or a FIFO is refused
+    /// when it is opened.
+    #[cfg(unix)]
+    #[test]
+    fn sources_must_be_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("file"), b"bytes").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("file"), tmp.path().join("link")).unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            tmp.path().join("fifo"),
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        SourceFile::open(&tmp.path().join("file")).unwrap();
+        for refused in ["link", "dir", "fifo"] {
+            let error = SourceFile::open(&tmp.path().join(refused)).err().unwrap();
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{refused}: {error}"
+            );
         }
     }
 
