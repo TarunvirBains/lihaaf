@@ -51,10 +51,10 @@ on:
   workflow_dispatch:
     inputs:
       lihaaf_version:
-        description: 'lihaaf version each pilot installs via `cargo install` (published crates.io version)'
+        description: 'lihaaf version each pilot installs via `cargo install` (published crates.io version; the current template requires 0.3.0 or later)'
         required: false
         type: string
-        default: '0.1.0-beta.9'
+        default: '0.3.0'
 
 permissions:
   contents: read

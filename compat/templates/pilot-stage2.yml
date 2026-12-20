@@ -45,6 +45,17 @@ name: lihaaf compat stage-2 (pilot)
 # - `lihaaf_version` is passed through a step `env:` block and quoted in
 #   shell to defeat injection; a strict semver regex rejects any
 #   non-conforming input before `cargo install` runs.
+#
+# Evidence:
+# - The envelope is read only when THIS run's `cargo lihaaf --compat`
+#   exited 0 (it exits 0 exactly when it wrote the envelope), after any
+#   earlier report at the path was deleted, and only when its `commit`
+#   is the fork commit this run checked out.
+# - The parse step validates the envelope's shape and its per-fixture
+#   evidence (`fixtures`, written by lihaaf 0.3.0 and later) the way the
+#   §5 gate does, fails the job when the comparison is incomplete, and
+#   proposes a stage-3 `compat/baseline.toml` row only for a run the gate
+#   could score.
 
 on:
   workflow_call:
@@ -63,10 +74,10 @@ on:
         type: string
         default: 'main'
       lihaaf_version:
-        description: 'lihaaf version to `cargo install` (must be a published crates.io version)'
+        description: 'lihaaf version to `cargo install` (a published crates.io version, 0.3.0 or later: earlier versions do not record the per-fixture evidence the parse step requires)'
         required: false
         type: string
-        default: '0.1.0-beta.4'
+        default: '0.3.0'
       package:
         description: 'Optional --package flag for workspace-member entry (e.g. axum-macros for the axum monorepo). Empty = lihaaf treats root manifest as the entry, which is correct for single-crate forks.'
         required: false
@@ -85,6 +96,9 @@ on:
       lihaaf_exit_code:
         description: 'results.lihaaf.exit_code from the §3.3 envelope (string-formatted integer)'
         value: ${{ jobs.compat-run.outputs.lihaaf_exit_code }}
+      scoreable:
+        description: '`true` when the envelope is from this run and shows a complete comparison the §5 gate can score; `false` otherwise'
+        value: ${{ jobs.compat-run.outputs.scoreable }}
       envelope_artifact_name:
         description: 'Name of the uploaded envelope artifact (download via `gh run download`)'
         value: ${{ jobs.compat-run.outputs.envelope_artifact_name }}
@@ -108,6 +122,7 @@ jobs:
       mismatch_count: ${{ steps.parse.outputs.mismatch_count }}
       baseline_exit_code: ${{ steps.parse.outputs.baseline_exit_code }}
       lihaaf_exit_code: ${{ steps.parse.outputs.lihaaf_exit_code }}
+      scoreable: ${{ steps.parse.outputs.scoreable }}
       envelope_artifact_name: ${{ steps.artifact-name.outputs.name }}
       # Native `commit` output from actions/checkout (pinned SHA above
       # is v6.0.2; the action exposes the resolved HEAD SHA as
@@ -186,18 +201,22 @@ jobs:
       - name: Run cargo lihaaf --compat
         id: compat
         # `--compat-report <PATH>` is REQUIRED — no default exists.
-        # `continue-on-error: true` is intentional: some pilots
-        # legitimately exit non-zero (see `expected_exit_code` in
-        # lihaaf's compat/baseline.toml). Envelope-write semantics
-        # (`src/compat/mod.rs:78-274`): envelope is written iff the
-        # overlay, discovery, baseline, and conversion stages all
-        # succeed; early-stage errors in those phases short-circuit
-        # before write. The parse step's `if [ ! -f ENVELOPE ]` branch
-        # handles that case.
+        # `cargo lihaaf --compat` exits 0 exactly when it wrote the
+        # envelope, whatever the comparison found (failing fixtures,
+        # `errors[]` entries, an `expected_exit_code` pilot): the envelope
+        # is the result, and the parse step judges it. A non-zero exit
+        # means no envelope was written — an early-stage failure (overlay,
+        # discovery, baseline, conversion) or a failed write — so this
+        # step fails the job, and the parse step, which runs regardless,
+        # reads nothing.
+        #
+        # Any report left at the path (a cache, a committed file, an
+        # earlier run on a reused runner) is deleted first, so the file
+        # the parse step reads can only be this run's.
         #
         # `--compat-commit "$FORK_SHA"` writes the fork's resolved HEAD
-        # SHA into the envelope's `commit` field; stage-3 PR reviewers
-        # need that to reproduce.
+        # SHA into the envelope's `commit` field; the parse step checks
+        # it, and stage-3 PR reviewers need it to reproduce.
         #
         # Workspace-member entry: when `package` input is non-empty,
         # `--package "$PACKAGE"` is appended via a bash array (cleaner
@@ -207,22 +226,13 @@ jobs:
         # even though `package` is operator-supplied. Empty PACKAGE is
         # the documented default — lihaaf then treats the root
         # manifest as the entry (correct for single-crate forks).
-        #
-        # We intentionally OMIT `set -e` in the run block: the
-        # `continue-on-error: true` directive above is the
-        # error-handling primitive, and we want any non-zero cargo
-        # exit to reach the next `if: always()` step. `set -uo
-        # pipefail` retains the safety-belts that do not abort on
-        # non-zero exit. The PACKAGE-validation guard exits 1
-        # explicitly on a regex miss so cargo never sees a malformed
-        # value.
-        continue-on-error: true
         env:
           FORK_SHA: ${{ steps.checkout.outputs.commit }}
           PACKAGE: ${{ inputs.package }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir -p target/lihaaf-compat
+          rm -f target/lihaaf-compat/compat-report.json
           ARGS=(
             lihaaf
             --compat
@@ -240,53 +250,250 @@ jobs:
           fi
           cargo "${ARGS[@]}"
 
-      - name: Parse §3.3 envelope
+      - name: Parse and validate §3.3 envelope
         id: parse
-        # Run even if the previous step exited non-zero — the envelope
-        # is written before lihaaf returns its exit code, and the
-        # parse-side fields (`results.mismatch_count`,
-        # `results.baseline.exit_code`, `results.lihaaf.exit_code`,
-        # `crate_name`) are exactly the fields a §5 gate consumer needs.
+        # Runs even when an earlier step failed, so the outputs (empty
+        # when there is no usable envelope) and the step summary are
+        # always produced. The envelope is read only when the compat
+        # step succeeded — `steps.compat.outcome` is `success` only when
+        # this run wrote it — and only when its `commit` is this run's
+        # fork commit.
+        #
+        # The checks mirror the §5 gate (`src/compat/gate.rs`): the
+        # envelope's shape, `errors == []`, and per-fixture evidence
+        # (`fixtures`) that shows a complete comparison the counts,
+        # `mismatch_count`, `mismatch_examples`, and `excluded_fixtures`
+        # match exactly. A missing, stale, malformed, or incomplete
+        # envelope fails the job. A complete one whose exit codes the
+        # gate would not accept (they differ) passes with a warning and
+        # no stage-3 row.
+        #
         # Python 3.11+ stdlib `json` only — no `jq` dep — to keep parse
-        # behavior deterministic across runner image upgrades.
+        # behavior deterministic across runner image upgrades. Outputs
+        # are written to `$GITHUB_OUTPUT` directly; annotations go to
+        # stdout with workflow-command escaping, so envelope text cannot
+        # start a workflow command of its own.
         if: always()
+        env:
+          COMPAT_OUTCOME: ${{ steps.compat.outcome }}
+          FORK_SHA: ${{ steps.checkout.outputs.commit }}
         run: |
           set -euo pipefail
-
-          ENVELOPE=target/lihaaf-compat/compat-report.json
-          if [ ! -f "$ENVELOPE" ]; then
-            echo "::error::§3.3 envelope not produced at $ENVELOPE"
-            echo "crate_name=" >> "$GITHUB_OUTPUT"
-            echo "mismatch_count=" >> "$GITHUB_OUTPUT"
-            echo "baseline_exit_code=" >> "$GITHUB_OUTPUT"
-            echo "lihaaf_exit_code=" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
           import json
+          import os
           import sys
 
-          with open("target/lihaaf-compat/compat-report.json", "rb") as f:
-              env = json.load(f)
+          ENVELOPE = "target/lihaaf-compat/compat-report.json"
+          outputs = {
+              "crate_name": "",
+              "mismatch_count": "",
+              "baseline_exit_code": "",
+              "lihaaf_exit_code": "",
+              "scoreable": "false",
+              "enrollable": "false",
+              "expected_exit_code": "",
+          }
 
-          # Defensive field reads — if the envelope is malformed (e.g.
-          # an old lihaaf version writing a stale schema), surface the
-          # missing keys directly rather than crashing with a KeyError.
+
+          def annotate(level, message):
+              escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::{level}::{escaped}")
+
+
+          def finish(code):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  for key, value in outputs.items():
+                      out.write(f"{key}={value}\n")
+              sys.exit(code)
+
+
+          def rejected(message):
+              annotate("error", f"§3.3 envelope rejected: {message}")
+              finish(1)
+
+
+          def unscoreable(message):
+              annotate("error", f"the comparison cannot score: {message}")
+              finish(1)
+
+
+          def is_int(value):
+              return isinstance(value, int) and not isinstance(value, bool)
+
+
+          outcome = os.environ.get("COMPAT_OUTCOME", "")
+          if outcome != "success":
+              rejected(
+                  f"the compat step did not write it (outcome: {outcome or 'not run'}), "
+                  "so no report at the path is from this run"
+              )
+
           try:
-              crate_name = env["crate_name"]
-              results = env["results"]
-              mismatch_count = results["mismatch_count"]
-              baseline_exit_code = results["baseline"]["exit_code"]
-              lihaaf_exit_code = results["lihaaf"]["exit_code"]
-          except KeyError as exc:
-              print(f"missing_field={exc!s}", file=sys.stderr)
-              sys.exit(1)
+              with open(ENVELOPE, "rb") as f:
+                  env = json.load(f)
+          except FileNotFoundError:
+              rejected(f"not produced at {ENVELOPE}")
+          except (OSError, ValueError) as exc:
+              rejected(f"not readable JSON: {exc}")
+          if not isinstance(env, dict):
+              rejected("the top level is not an object")
 
-          print(f"crate_name={crate_name}")
-          print(f"mismatch_count={mismatch_count}")
-          print(f"baseline_exit_code={baseline_exit_code}")
-          print(f"lihaaf_exit_code={lihaaf_exit_code}")
+
+          def field(*path):
+              value = env
+              for key in path:
+                  if not isinstance(value, dict) or key not in value:
+                      rejected(f"missing field `{'.'.join(path)}`")
+                  value = value[key]
+              return value
+
+
+          def count(*path):
+              value = field(*path)
+              if not is_int(value) or value < 0:
+                  rejected(f"`{'.'.join(path)}` is not a non-negative integer: {value!r}")
+              return value
+
+
+          def exit_code(*path):
+              value = field(*path)
+              if not is_int(value):
+                  rejected(f"`{'.'.join(path)}` is not an integer: {value!r}")
+              return value
+
+
+          def entries(name, keys):
+              value = field(name)
+              if not isinstance(value, list):
+                  rejected(f"`{name}` is not a list")
+              for entry in value:
+                  if not isinstance(entry, dict) or not all(
+                      isinstance(entry.get(key), str) for key in keys
+                  ):
+                      rejected(f"a `{name}` entry lacks a string {' / '.join(keys)}")
+              return value
+
+
+          schema_version = field("schema_version")
+          if not is_int(schema_version) or schema_version != 1:
+              rejected(f"`schema_version` is {schema_version!r}, not 1")
+          if field("mode") != "compat":
+              rejected(f"`mode` is {env['mode']!r}, not 'compat'")
+          fork_sha = os.environ.get("FORK_SHA", "")
+          if not fork_sha or field("commit") != fork_sha:
+              rejected(f"`commit` is {env.get('commit')!r}, not this run's fork commit {fork_sha!r}")
+          crate_name = field("crate_name")
+          if (
+              not isinstance(crate_name, str)
+              or not crate_name
+              or not all(c.isascii() and (c.isalnum() or c in "-_") for c in crate_name)
+          ):
+              rejected(f"`crate_name` is not a Cargo package name: {crate_name!r}")
+
+          baseline_pass = count("results", "baseline", "pass")
+          baseline_fail = count("results", "baseline", "fail")
+          count("results", "baseline", "unknown_count")
+          baseline_exit = exit_code("results", "baseline", "exit_code")
+          lihaaf_pass = count("results", "lihaaf", "pass")
+          lihaaf_fail = count("results", "lihaaf", "fail")
+          lihaaf_exit = exit_code("results", "lihaaf", "exit_code")
+          mismatch_count = count("results", "mismatch_count")
+          mismatches = entries("mismatch_examples", ("fixture", "mismatch_type"))
+          errors = entries("errors", ("error_type",))
+          excluded = entries("excluded_fixtures", ("fixture", "reason"))
+          if "fixtures" not in env:
+              rejected(
+                  "it has no per-fixture evidence (`fixtures`): it was written by a lihaaf "
+                  "older than 0.3.0, which does not record the comparison"
+              )
+          fixtures = entries("fixtures", ("fixture", "baseline", "lihaaf", "outcome"))
+          if mismatch_count != len(mismatches):
+              rejected(
+                  f"`results.mismatch_count` is {mismatch_count}, but `mismatch_examples` "
+                  f"lists {len(mismatches)}"
+              )
+
+          outputs.update(
+              crate_name=crate_name,
+              mismatch_count=str(mismatch_count),
+              baseline_exit_code=str(baseline_exit),
+              lihaaf_exit_code=str(lihaaf_exit),
+          )
+
+          if errors:
+              kinds = ", ".join(sorted({e["error_type"] for e in errors}))
+              unscoreable(f"{len(errors)} `errors` entries ({kinds})")
+          if not fixtures:
+              unscoreable("the per-fixture evidence is empty: no fixture was compared")
+          names = [e["fixture"] for e in fixtures]
+          if len(set(names)) != len(names):
+              unscoreable("a fixture is listed twice in `fixtures`")
+          for e in fixtures:
+              if e["outcome"] == "incomplete":
+                  unscoreable(f"`{e['fixture']}` was not compared: {e.get('detail', '')}")
+              if e["outcome"] not in ("match", "mismatch", "excluded"):
+                  unscoreable(f"`{e['fixture']}` has an unknown outcome {e['outcome']!r}")
+          run = [e for e in fixtures if e["outcome"] != "excluded"]
+          if not run:
+              unscoreable("every recognized fixture is excluded")
+
+
+          def lihaaf_passed(e):
+              return e["lihaaf"] in ("OK", "BLESSED")
+
+
+          def lihaaf_failed(e):
+              return not lihaaf_passed(e) and e["lihaaf"] not in ("not_run", "unfinished")
+
+
+          shown = {
+              "results.baseline.pass": (baseline_pass, sum(e["baseline"] == "pass" for e in fixtures)),
+              "results.baseline.fail": (baseline_fail, sum(e["baseline"] == "fail" for e in fixtures)),
+              "results.lihaaf.pass": (lihaaf_pass, sum(lihaaf_passed(e) for e in run)),
+              "results.lihaaf.fail": (lihaaf_fail, sum(lihaaf_failed(e) for e in run)),
+              "results.mismatch_count": (
+                  mismatch_count,
+                  sum(e["outcome"] == "mismatch" for e in fixtures),
+              ),
+          }
+          for name, (claimed, evidenced) in shown.items():
+              if claimed != evidenced:
+                  unscoreable(f"`{name}` is {claimed}, but the per-fixture evidence shows {evidenced}")
+          if sorted(m["fixture"] for m in mismatches) != sorted(
+              e["fixture"] for e in fixtures if e["outcome"] == "mismatch"
+          ):
+              unscoreable(
+                  "`mismatch_examples` does not name exactly the fixtures the evidence shows "
+                  "as mismatches"
+              )
+          if sorted(x["fixture"] for x in excluded) != sorted(
+              e["fixture"] for e in fixtures if e["outcome"] == "excluded"
+          ):
+              unscoreable(
+                  "`excluded_fixtures` does not name exactly the fixtures the evidence shows "
+                  "as excluded"
+              )
+          if baseline_pass + baseline_fail != lihaaf_pass + lihaaf_fail + len(excluded):
+              unscoreable(
+                  f"per-side totals diverge: baseline {baseline_pass + baseline_fail}, lihaaf "
+                  f"{lihaaf_pass + lihaaf_fail} with {len(excluded)} excluded"
+              )
+          outputs["scoreable"] = "true"
+
+          # The §5 gate accepts both exit codes at 0, or both at a value
+          # the crate's row documents as `expected_exit_code`.
+          if baseline_exit == lihaaf_exit:
+              outputs["enrollable"] = "true"
+              if baseline_exit != 0:
+                  outputs["expected_exit_code"] = str(baseline_exit)
+          else:
+              annotate(
+                  "warning",
+                  f"no stage-3 row: the exit codes differ (baseline {baseline_exit}, lihaaf "
+                  f"{lihaaf_exit}), which the §5 gate does not accept for any row",
+              )
+          finish(0)
           PY
 
       - name: Compute envelope artifact name
@@ -312,7 +519,10 @@ jobs:
         run: echo "name=compat-envelope-$PILOT_NAME-$RUN_ID" >> "$GITHUB_OUTPUT"
 
       - name: Upload §3.3 envelope artifact
-        if: always()
+        # Only an envelope this run wrote is uploaded: a run whose compat
+        # step failed wrote none, and the path was cleared before it.
+        # An envelope that cannot score is still uploaded, for diagnosis.
+        if: always() && steps.compat.outcome == 'success'
         # SHA `043fb46d1a93c77aae656e7c1c64a875d1fc6a0a` resolves to
         # actions/upload-artifact v7.0.1 (2026-04-10, node24). Bumped
         # from v4.6.2 (node20) ahead of the GitHub Actions forced
@@ -347,12 +557,12 @@ jobs:
         # protects `cargo install`, not subsequent step bodies. The
         # env: block defeats that vector for the whole step.
         #
-        # The TOML-row gate moves INSIDE the run body as a shell-side
-        # `if [ -n "$CRATE_NAME" ]` test rather than a step-level
-        # `if:` predicate, so the diagnostic table is still rendered
-        # even when crate_name is empty (envelope missing/malformed)
-        # — operators get the exit codes and artifact name even on
-        # the failure path.
+        # The TOML-row condition sits INSIDE the run body as a
+        # shell-side test of the parse step's `enrollable` output rather
+        # than a step-level `if:` predicate, so the diagnostic table is
+        # still rendered when there is no row (envelope missing,
+        # rejected, or unscoreable) — operators get the exit codes and
+        # artifact name even on the failure path.
         env:
           PILOT_NAME: ${{ inputs.pilot_name }}
           FORK_REPO: ${{ inputs.fork_repo }}
@@ -364,6 +574,9 @@ jobs:
           MISMATCH_COUNT: ${{ steps.parse.outputs.mismatch_count }}
           BASELINE_EXIT: ${{ steps.parse.outputs.baseline_exit_code }}
           LIHAAF_EXIT: ${{ steps.parse.outputs.lihaaf_exit_code }}
+          SCOREABLE: ${{ steps.parse.outputs.scoreable }}
+          ENROLLABLE: ${{ steps.parse.outputs.enrollable }}
+          EXPECTED_EXIT: ${{ steps.parse.outputs.expected_exit_code }}
           ARTIFACT_NAME: ${{ steps.artifact-name.outputs.name }}
         run: |
           set -euo pipefail
@@ -383,16 +596,22 @@ jobs:
             echo "| mismatch_count | \`$MISMATCH_COUNT\` |"
             echo "| baseline.exit_code | \`$BASELINE_EXIT\` |"
             echo "| lihaaf.exit_code | \`$LIHAAF_EXIT\` |"
+            echo "| scoreable | \`$SCOREABLE\` |"
             echo "| envelope artifact | \`$ARTIFACT_NAME\` |"
             echo
-            if [ -n "$CRATE_NAME" ]; then
+            if [ "$ENROLLABLE" = "true" ]; then
               echo "Stage-3 enrollment: open a PR to \`TarunvirBains/lihaaf\` adding a row to \`compat/baseline.toml\`:"
               echo
               echo "\`\`\`toml"
               echo "[$CRATE_NAME]"
               echo "n_max = $MISMATCH_COUNT"
+              if [ -n "$EXPECTED_EXIT" ]; then
+                echo "expected_exit_code = $EXPECTED_EXIT"
+              fi
               echo "\`\`\`"
+            elif [ "$SCOREABLE" = "true" ]; then
+              echo "Stage-3 enrollment row NOT generated: the comparison is complete, but its exit codes differ, which the §5 gate does not accept. See the parse step's warning."
             else
-              echo "Stage-3 enrollment row NOT generated: the parse step did not produce a crate_name (envelope missing or malformed). Inspect the previous step's logs."
+              echo "Stage-3 enrollment row NOT generated: there is no envelope from this run, or it was rejected or cannot score. See the parse step's annotations."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

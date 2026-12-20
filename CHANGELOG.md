@@ -931,6 +931,24 @@ existing setup.
   `--compat-cargo-test-argv`, the baseline ran `cargo test` from `PATH`;
   it now runs the Cargo the rest of the session uses (`CARGO`, which Cargo
   sets when it runs `cargo lihaaf`, else `cargo` on `PATH`) with `test`.
+- **The pilot workflows read only fresh, complete compat evidence.** The
+  stage-2 pilot template (`compat/templates/pilot-stage2.yml`) deletes any
+  report at its path before the run, reads the envelope only when its own
+  `cargo lihaaf --compat` exited 0 (which it does exactly when it wrote
+  one), and rejects an envelope whose `commit` is not the checked-out fork
+  commit; before, a failed run could leave an earlier report to be parsed
+  and uploaded. It then checks the envelope's shape and per-fixture
+  evidence as the §5 gate does: a missing, stale, malformed, or
+  incomplete envelope fails the job, and the stage-3 `compat/baseline.toml`
+  row (with `expected_exit_code` when both exit codes are the same
+  non-zero value) is proposed only for a run the gate could score. Its
+  default `lihaaf_version`, and the pilot orchestrator's, is now `0.3.0`,
+  the first release that records that evidence. The gate workflow's
+  `compat/baseline.toml` check now accepts exactly what the gate's parser
+  accepts — it passed an `n_max` beyond the u32 range and an
+  `expected_exit_code` that is not an integer or does not fit an i32 — and
+  its log no longer prints a gate verdict for the envelope it never
+  evaluates.
 - **`--compat` names the normalization keys it ignores.** Compat mode runs
   lihaaf with synthetic metadata, so an upstream manifest's
   `extra_substitutions`, `strip_lines`, `strip_line_prefixes`, and

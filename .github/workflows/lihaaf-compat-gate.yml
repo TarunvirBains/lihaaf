@@ -3,11 +3,12 @@ name: lihaaf compat gate (§5 dry-run)
 # Dry-run wiring for the §5 pilot gate (see `docs/compatibility-plan.md`
 # §5 and `compat/PILOTS.md`).
 #
-# This is a NO-OP gate: no pilot crate is enrolled in
-# `compat/baseline.toml`, the workflow does not download a pilot's
-# §3.3 envelope, and the gate-evaluation step is documentation only. The workflow
-# itself is wired up so subsequent pilot-PR additions don't need to add
-# net-new CI machinery.
+# This workflow evaluates NO §3.3 envelope and so reaches no gate
+# verdict: it does not download a pilot's envelope. What it checks is
+# that the BASE-ref `compat/baseline.toml` holds exactly what the gate's
+# own parser (`src/compat/gate.rs::parse_baseline`) accepts. A pilot's
+# envelope is scored by `lihaaf::compat_check_gate`; the workflow is wired
+# up so adding that step needs no net-new CI machinery.
 #
 # Security:
 # - Trigger is `pull_request_target` per the project's repo-wide GH
@@ -16,9 +17,10 @@ name: lihaaf compat gate (§5 dry-run)
 #   context.
 # - `permissions: contents: read` is the only token grant. No issue
 #   comments, no PR comments, no checks-API writes.
-# - The dry-run step is `echo` and a small TOML-parse sanity check
-#   against the BASE-ref `compat/baseline.toml` via the Python 3.11+
-#   stdlib `tomllib`. No cargo, no rustup, no untrusted code.
+# - The steps are a TOML schema check of the BASE-ref
+#   `compat/baseline.toml` via the Python 3.11+ stdlib `tomllib`, and an
+#   `echo` of what was (and was not) checked. No cargo, no rustup, no
+#   untrusted code.
 
 on:
   pull_request_target:
@@ -58,11 +60,12 @@ jobs:
           persist-credentials: false
 
       - name: Validate compat/baseline.toml schema (BASE ref)
-        # `cargo test --test gate_smoke` in the main `ci.yml` workflow
-        # exhaustively covers the TOML parse-rejection paths. This step
-        # is a cheap sanity check that the BASE-ref baseline file
-        # parses as valid TOML and every enrolled crate row has the
-        # expected `n_max` non-negative integer. The check is in Python
+        # Mirrors `parse_baseline` in `src/compat/gate.rs`, which
+        # `cargo test --test gate_smoke` in `ci.yml` covers exhaustively:
+        # valid UTF-8 TOML; every top-level entry a table with a
+        # required `n_max` integer in 0..=4294967295 (the gate's u32) and
+        # an optional `expected_exit_code` integer that fits an i32. TOML
+        # booleans and floats are not integers. The check is in Python
         # (3.11+ stdlib `tomllib`) so we avoid the cargo build cost on
         # every PR that touches `compat/`.
         run: |
@@ -77,64 +80,63 @@ jobs:
           import sys
           import tomllib
 
-          with open("compat/baseline.toml", "rb") as f:
-              data = tomllib.load(f)
+          U32_MAX = 2**32 - 1
+          I32_MIN, I32_MAX = -(2**31), 2**31 - 1
 
-          if not isinstance(data, dict):
-              print("compat/baseline.toml top level must be a table", file=sys.stderr)
+
+          def fail(message):
+              print(f"::error::compat/baseline.toml: {message}")
               sys.exit(1)
+
+
+          def is_int(value):
+              return isinstance(value, int) and not isinstance(value, bool)
+
+
+          try:
+              with open("compat/baseline.toml", "rb") as f:
+                  data = tomllib.load(f)
+          except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+              fail(f"not valid TOML: {exc}")
 
           for crate, entry in data.items():
               if not isinstance(entry, dict):
-                  print(
-                      f"compat/baseline.toml entry for `{crate}` must be a table",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
+                  fail(f"entry for crate `{crate}` must be a table")
               if "n_max" not in entry:
-                  print(
-                      f"compat/baseline.toml entry for `{crate}` is missing required key `n_max`",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
+                  fail(f"entry for crate `{crate}` is missing required key `n_max`")
               n_max = entry["n_max"]
-              if not isinstance(n_max, int) or isinstance(n_max, bool) or n_max < 0:
-                  print(
-                      f"compat/baseline.toml `{crate}.n_max` must be a non-negative integer (got {n_max!r})",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
+              if not is_int(n_max) or n_max < 0:
+                  fail(f"`{crate}.n_max` must be a non-negative integer (got {n_max!r})")
+              if n_max > U32_MAX:
+                  fail(f"`{crate}.n_max = {n_max}` exceeds the u32 range")
+              if "expected_exit_code" in entry:
+                  code = entry["expected_exit_code"]
+                  if not is_int(code):
+                      fail(f"`{crate}.expected_exit_code` must be an integer (got {code!r})")
+                  if not I32_MIN <= code <= I32_MAX:
+                      fail(f"`{crate}.expected_exit_code = {code}` does not fit i32")
 
           print(f"compat/baseline.toml: schema valid, {len(data)} crate ceiling(s) enrolled")
           PY
 
-      - name: §5 dry-run gate verdict
+      - name: §5 dry run (no envelope evaluated)
         run: |
           set -euo pipefail
           echo "================================================================"
-          echo "lihaaf-compat-gate — §5 DRY-RUN"
+          echo "lihaaf-compat-gate — §5 DRY RUN"
           echo "================================================================"
           echo
-          echo "This workflow is wired up for the §5 pilot-gate flow."
-          echo "This workflow does not download a pilot's §3.3 envelope"
-          echo "yet, so the gate step below is a NO-OP. The enrollment"
-          echo "count in compat/baseline.toml follows."
+          echo "No gate verdict: this workflow evaluates no pilot's §3.3"
+          echo "envelope. It checked only that compat/baseline.toml (BASE"
+          echo "ref) holds what the gate's parser accepts; the count of"
+          echo "enrolled crates is in the previous step's output."
           echo
-          echo "Future pilot-fork PRs to this repository will:"
-          echo "  1. add their crate to compat/baseline.toml (with the"
-          echo "     initial N_<crate> ceiling derived from their first"
-          echo "     stable run);"
-          echo "  2. wire envelope production into their fork's CI so a"
-          echo "     compat-report.json artifact is uploaded on each PR;"
-          echo "  3. extend this workflow to download that artifact and"
-          echo "     invoke lihaaf::compat_check_gate against the BASE-ref"
-          echo "     compat/baseline.toml."
-          echo
-          if [ -s compat/baseline.toml ]; then
-            ROWS=$(grep -c '^\[' compat/baseline.toml || true)
-            echo "compat/baseline.toml: present, ${ROWS} crate ceiling(s) enrolled"
-          else
-            echo "compat/baseline.toml: present, empty"
-          fi
-          echo
-          echo "gate verdict: ALLOW (dry-run; no envelope to evaluate)"
+          echo "A pilot's envelope is scored by lihaaf::compat_check_gate"
+          echo "against the BASE-ref compat/baseline.toml (see"
+          echo "docs/compatibility-plan.md §5). Wiring that here takes:"
+          echo "  1. the pilot's row in compat/baseline.toml (its N_<crate>"
+          echo "     ceiling from its first stable run);"
+          echo "  2. envelope production in the pilot fork's CI, uploading"
+          echo "     compat-report.json (compat/templates/pilot-stage2.yml);"
+          echo "  3. a step here that downloads that artifact and runs the"
+          echo "     gate on it."

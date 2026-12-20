@@ -145,7 +145,7 @@ impl CompatArgs {
              must have been bypassed"
         );
         // Absolutize compat_root at the CLI entry boundary. Production usage
-        // passes `--compat-root .` (see `compat/templates/pilot-stage2.yml:209`),
+        // passes `--compat-root .` (see `compat/templates/pilot-stage2.yml`),
         // which is a relative path. Every downstream consumer joins additional
         // sub-paths against compat_root; if compat_root stays as `"."` those
         // joins produce relative paths like

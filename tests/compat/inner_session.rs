@@ -215,6 +215,46 @@ fn compat_with_nothing_to_compare_writes_an_unscoreable_envelope() {
     );
 }
 
+/// The outer process exits 0 exactly when it wrote the envelope: a run
+/// that cannot write it exits non-zero, so a consumer that checks the
+/// exit status never reads a report some earlier run left at the path.
+/// (Runs that wrote one exit 0 whatever they found; the other tests here
+/// cover that through `run_compat`.)
+#[cfg(unix)]
+#[test]
+fn compat_exits_nonzero_when_it_writes_no_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"compatnowrite\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", "\n");
+    // The report's parent is a regular file, so no report can be written.
+    write(root, "blocker", "not a directory\n");
+    let report = root.join("blocker/compat-report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["lihaaf", "--compat", "--compat-root"])
+        .arg(root)
+        .arg("--compat-report")
+        .arg(&report)
+        .args(["--compat-cargo-test-argv", r#"["true"]"#])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    // It failed writing the envelope, not before the run.
+    assert!(stderr.contains("blocker"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(root.join("blocker")).unwrap(),
+        "not a directory\n"
+    );
+}
+
 /// The installed rustup toolchain, other than the one `rustc` resolves
 /// to outside any toolchain file, that a `rust-toolchain.toml` can pin: its
 /// channel name and the release line its `rustc` reports. `None` when

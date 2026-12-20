@@ -628,6 +628,38 @@ mod tests {
         assert!(msg.contains("n_max"), "got: {msg}");
     }
 
+    /// The boundaries the gate workflow's schema check mirrors: `n_max`
+    /// is an integer in the u32 range, `expected_exit_code` one in the
+    /// i32 range, a boolean or float is neither, the input is UTF-8, and
+    /// other keys are ignored.
+    #[test]
+    fn parse_baseline_holds_the_value_ranges_the_workflow_mirrors() {
+        let parse = |toml: &[u8]| parse_baseline(toml, Path::new("baseline.toml"));
+        let accepted = parse(
+            b"[a]\nn_max = 4294967295\nexpected_exit_code = -2147483648\nnote = \"x\"\n\
+              [b]\nn_max = 0\nexpected_exit_code = 2147483647\n",
+        )
+        .expect("boundary values parse");
+        assert_eq!(accepted["a"].n_max, u32::MAX);
+        assert_eq!(accepted["a"].expected_exit_code, Some(i32::MIN));
+        assert_eq!(accepted["b"].expected_exit_code, Some(i32::MAX));
+        for rejected in [
+            &b"[a]\nn_max = 4294967296\n"[..],
+            b"[a]\nn_max = true\n",
+            b"[a]\nn_max = 1.0\n",
+            b"[a]\nn_max = 0\nexpected_exit_code = 2147483648\n",
+            b"[a]\nn_max = 0\nexpected_exit_code = -2147483649\n",
+            b"[a]\nn_max = 0\nexpected_exit_code = false\n",
+            b"[a]\nn_max = 1 # \xff\n",
+        ] {
+            assert!(
+                parse(rejected).is_err(),
+                "{}",
+                String::from_utf8_lossy(rejected)
+            );
+        }
+    }
+
     #[test]
     fn check_gate_unenrolled_crate_is_noop() {
         let baseline = BTreeMap::new();

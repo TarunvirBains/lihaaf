@@ -34,7 +34,12 @@ fork (matrix expressions are forbidden in `jobs.<job_id>.uses`).
    takes an actual GitHub organization, and `TarunvirBains` is a
    personal account.
 2. **Stage 2** — fork's CI produces a §3.3 envelope per run. This is
-   what `compat/templates/pilot-stage2.yml` enables.
+   what `compat/templates/pilot-stage2.yml` enables. The template reads
+   only an envelope its own run wrote (the run deletes any earlier
+   report first, and the envelope's `commit` must be the checked-out
+   fork commit), checks it the way the §5 gate does, and needs lihaaf
+   0.3.0 or later, the first release to record the per-fixture evidence
+   (`fixtures`) it checks.
 3. **Stage 3** — PR to this repo adds `[<crate-name>] n_max = <count>`
    to `compat/baseline.toml`. The ladder is complete when EVERY
    enrolled pilot fork has a merged stage-3 row.
@@ -187,7 +192,8 @@ under one orchestrator run.
 2. Each job (`refresh-cxx`, `refresh-serde-json`, `refresh-anyhow`,
    `refresh-thiserror`, `refresh-derive_more`, `refresh-axum-macros`)
    shows:
-   - the step summary table (fork SHA, mismatch_count, exit codes);
+   - the step summary table (fork SHA, mismatch_count, exit codes,
+     and whether the run can score);
    - the envelope artifact
      (`compat-envelope-<pilot-name>-<run-id>`), 30-day retention.
 3. To pull an envelope locally for review:
@@ -211,13 +217,23 @@ After a fork produces a clean envelope:
 
 1. **Review the envelope** at
    `/tmp/envelope-<pilot-name>/compat-report.json`.
-   - `results.errors` must be empty.
+   - `errors` must be empty.
+   - `fixtures` lists every recognized fixture with both sides'
+     results; none may be `incomplete`, and the counts,
+     `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` are
+     derived from it (the gate checks that they match).
    - `results.baseline.pass + .fail` should equal
      `results.lihaaf.pass + .fail` (or the delta accounted for by
      `excluded_fixtures` — see `compat/KNOWN_DIFFS.md`).
+   - `results.baseline.exit_code` and `results.lihaaf.exit_code` must
+     both be `0`, or equal and recorded as the row's
+     `expected_exit_code`.
    - `commit` should be the fork's HEAD SHA at the time of the run
      (passed to lihaaf via `--compat-commit`). This is the SHA
      reviewers reproduce against.
+
+   The run's step summary does these checks for you: it proposes a row
+   only when they hold.
 2. **Pick `n_max`** >= `results.mismatch_count`. Picking exactly
    `mismatch_count` is the strictest gate; picking a small headroom
    (e.g. `mismatch_count + 2`) is acceptable per §5 review.
@@ -226,6 +242,8 @@ After a fork produces a clean envelope:
    ```toml
    [<crate-name>]
    n_max = <chosen-count>
+   # only when both exit codes are the same non-zero value:
+   expected_exit_code = <exit-code>
    ```
 
    Use the upstream crate's `[package].name` exactly as it appears in
@@ -264,8 +282,12 @@ that the orchestrator does without them.
 
 Operators inspect each job's step summary in the orchestrator's
 Actions run. Each pilot's step summary includes a ready-to-paste
-TOML row for the stage-3 PR (suppressed when the parse step failed,
-so a missing envelope does not produce a misleading TOML row).
+TOML row for the stage-3 PR only when the envelope is from that run,
+shows a complete comparison, and has exit codes the gate accepts, so a
+missing, stale, or incomplete envelope never produces a TOML row. A run
+whose envelope is missing, stale, malformed, or incomplete fails its
+job; a complete one whose exit codes differ passes with a warning and
+no row.
 
 ### Auth
 
