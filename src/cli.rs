@@ -616,8 +616,8 @@ mod tests {
 
     #[test]
     fn filter_accumulates() {
-        let c = parse(&["--filter", "phase7", "--filter", "phase8"]);
-        assert_eq!(c.filter, vec!["phase7".to_string(), "phase8".to_string()]);
+        let c = parse(&["--filter", "derive", "--filter", "attr"]);
+        assert_eq!(c.filter, vec!["derive".to_string(), "attr".to_string()]);
     }
 
     #[test]

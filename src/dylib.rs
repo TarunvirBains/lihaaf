@@ -1,7 +1,7 @@
 //! Dylib build + copy (notable implementation notes: build, copy, and
 //! platform-safe paths).
 //!
-//! ## Implementer choices recorded here
+//! ## Choices recorded here
 //!
 //! - **Cargo invocation**: `cargo rustc -p <crate> --lib --release
 //!   --crate-type=dylib --target <host> --message-format=json` with

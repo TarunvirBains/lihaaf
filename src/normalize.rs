@@ -386,7 +386,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
             // match occurs inside the placeholder.
             s = replace_advancing(&s, needle, repl);
         }
-        // Class K-fix (composition step 4, non-compat only): collapse the
+        // Composition step 4, non-compat only: collapse the
         // registry index hash to $CARGO_HASH. Runs as part of the
         // $CARGO/registry substitution — only when that prefix was pushed,
         // i.e. non-compat. In compat mode the prefix is not pushed and
@@ -667,7 +667,7 @@ fn rewrite_cargo_short(s: &str, cargo_registry: &Path) -> String {
     out
 }
 
-/// Class K-fix (NON-COMPAT only): collapse the volatile registry index hash
+/// NON-COMPAT only: collapse the volatile registry index hash
 /// segment `<host>-<16hex>` to the stable placeholder token `$CARGO_HASH`,
 /// retaining the `$CARGO/registry/src/.../` shell. Operates on a line that has
 /// ALREADY had the `$CARGO/registry` literal prefix substituted (composition
@@ -1273,13 +1273,12 @@ $WORKSPACE/.cargo-cache/dropped
 
     #[test]
     fn long_type_note_two_sessions_normalize_to_same_bytes() {
-        // Reproduces the exact failure from the djogi validation rerun:
-        // two real lihaaf sessions produced two different paths for the
+        // Two real lihaaf sessions produced two different paths for the
         // same fixture's long-type spillover note (different target
         // root, different session dir suffix, different type hash).
         // After normalization both inputs must be byte-identical.
-        let session_a = "     = note: the full name for the type has been written to '/tmp/phase85-orchestration/lihaaf-djogi-validation/target/lihaaf-session-NqO1Du/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-13784649802967031202.txt'\n";
-        let session_b = "     = note: the full name for the type has been written to '/tmp/phase85-targets/djogi-lihaaf/lihaaf-session-b8ldWS/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-3815226114102655174.txt'\n";
+        let session_a = "     = note: the full name for the type has been written to '/tmp/first-checkout/consumer/target/lihaaf-session-NqO1Du/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-13784649802967031202.txt'\n";
+        let session_b = "     = note: the full name for the type has been written to '/tmp/second-target/consumer/lihaaf-session-b8ldWS/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-3815226114102655174.txt'\n";
         let c = ctx("/p", "/r");
         let dir = PathBuf::from("/p/tests/lihaaf/compile_fail");
         let out_a = normalize(session_a, &c, &dir);
@@ -1471,7 +1470,7 @@ error: aborting due to 1 previous error
     #[test]
     fn compat_d_flag_off_collapses_registry_hash() {
         // Non-compat mode: the literal-prefix substitution rewrites the
-        // registry path to $CARGO/registry, then the Class K-fix collapses
+        // registry path to $CARGO/registry, then the registry-hash collapse folds
         // the volatile `<host>-<16hex>` hash segment to $CARGO_HASH. The
         // :LINE:COL tail is stripped for foreign pointers.
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:3:1\n";
@@ -2216,7 +2215,7 @@ error: aborting due to 1 previous error
         assert_eq!(count_body_lines(&lines, 0), 1);
     }
 
-    // -- Class K-fix: non-compat registry hash collapse to $CARGO_HASH --
+    // -- Non-compat registry hash collapse to $CARGO_HASH --
 
     #[test]
     fn non_compat_collapses_index_crates_io_registry_hash() {
@@ -2284,7 +2283,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitution_matching_cargo_hash_fires_after_collapse() {
-        // K-fix (step 4) runs BEFORE extras (step 6).
+        // The registry-hash collapse (step 4) runs BEFORE extras (step 6).
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:5:1\n";
         let extras = vec![
             Substitution {

@@ -1242,7 +1242,7 @@ PR #68) with disjoint path-shape and banner-shape allowlists.
   reflects the full feature surface plus 6 regression
   tests plus 1 ordering-parity test). Coverage includes: predicate
   matrices (8 acceptance + 11+ rejection classes for `is_path_like`;
-  banner-shape acceptance + structural-banner non-CI + round-2 BLOCK
+  banner-shape acceptance + structural-banner non-CI
   regression guards for `is_banner_shape`); field-level wiring through
   both validators; composition + interaction with built-in placeholders,
   TypeId collapse, and compat short-CARGO; serde-bypass closure tests
@@ -1398,7 +1398,7 @@ by PR #37.
   failure mode survives. Low likelihood.
 - Issue #40 — serde_json `specification serde_json is ambiguous`
   remains. A separate failure mode (resolution-time, not
-  manifest-parse-time) not addressed by this PR.
+  manifest-parse-time) not addressed by this release.
 - Workspace-member case (lihaaf invoked from a sub-crate within a
   workspace, NOT from the workspace root) is explicitly rejected with
   a clean diagnostic. Ancestor-workspace inheritance flattening is
@@ -1486,7 +1486,7 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   rewritten — fixing the cxx pilot pattern `cxx = { path = "." }`),
   and `[replace."<source-id>"] path` (the older soft-deprecated
   replacement form; same absolutization semantics and same family of
-  failure as `[patch]` — R3 FIX class IV).
+  failure as `[patch]`).
   Auto-discovery for `[[bin]]` / `[[example]]` / `[[test]]` /
   `[[bench]]` is explicitly disabled (`autobins = false`, etc.) so a
   future cargo version that hardens the empty-discovery case does not
@@ -1520,7 +1520,7 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   checkout roots produced non-identical envelope bytes. Fix: strip the
   `compat_root` prefix via `Path::strip_prefix` before serialization,
   producing the canonical repo-relative form `target/lihaaf-overlay/Cargo.toml`
-  on every runner (R3 FIX class III).
+  on every runner.
 - **`errors[].detail` envelope field no longer leaks absolute paths**
   (`src/compat/report.rs` `normalize_error_detail_paths`): infrastructure
   errors — in particular `DylibBuildFailed` — embed the cargo invocation
@@ -1533,13 +1533,13 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   `normalize_error_detail_paths` step strips the `compat_root` prefix
   from every `errors[].detail` string at the envelope write boundary,
   mirroring the `commands.lihaaf` normalization pattern. Local terminal
-  output is unaffected — the `Display` impl is unchanged (R5 FIX class V).
+  output is unaffected — the `Display` impl is unchanged.
 - **`mismatch_examples[].fixture` envelope field no longer leaks an
   absolute fallback path** (`src/util.rs` `relative_to`): structured
   path relativization now returns an error when the input is outside
   the expected base, forcing compat callers to choose an explicit
   non-absolute diagnostic rendering (`outside-base/...`) instead of
-  silently serializing a runner-specific absolute path (R5 FIX class VI).
+  silently serializing a runner-specific absolute path.
 
 ### Known limitations
 - Windows path portability in `errors[].detail` and `mismatch_examples[].fixture` normalization is presently limited to the Linux and macOS paths.
@@ -1551,7 +1551,7 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   "sibling vs rewrite-then-restore vs `[patch]`" rationale subsection
   now reads as "staged-target vs sibling vs rewrite-then-restore vs
   `[patch]`", with the sibling row added as the v0.1.0-beta.4
-  approach this PR superseded.
+  approach this release superseded.
 - **`.gitignore`** no longer carries a dedicated `/Cargo.lihaaf.toml`
   entry — the staged overlay lives under `target/`, which the
   existing `/target` rule already covers.
@@ -1562,7 +1562,7 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   `LIHAAF_RUN_CARGO_BUILD_TESTS=1`) invokes `cargo rustc` against the
   staged overlay with a synthetic `<upstream>/Cargo.toml` +
   `<upstream>/src/lib.rs` and asserts exit 0 — codifies the manual
-  repro from the PR #34 adversarial review.
+  reproduction of that failure (PR #34).
 - `tests/compat/overlay_determinism.rs`:
   `staged_overlay_carries_absolute_lib_path` and
   `staged_overlay_absolutizes_path_dependencies` pin the
@@ -1570,19 +1570,19 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   (without the cargo-build env-var gate) bites a regression that
   drops or downgrades the rewrite.
 - `tests/compat/overlay_determinism.rs`:
-  `absolutizes_patch_path_entries` (FIX class C) pins that
+  `absolutizes_patch_path_entries` pins that
   `[patch.crates-io.X].path` entries are absolutized; regression for
   the cxx pilot `cxx = { path = "." }` / `cxx-build = { path =
   "gen/build" }` pattern.
 - `tests/compat/overlay_determinism.rs`:
-  `staged_overlay_absolutizes_workspace_key_classes` (FIX class B) pins
+  `staged_overlay_absolutizes_workspace_key_classes` pins
   `[package].workspace`, `[workspace].default-members`, and
   `[workspace.dependencies.X].path` absolutization.
 - `tests/compat/overlay_determinism.rs`:
-  `cargo_accepts_rich_overlay_for_dylib_build` (FIX class D, gated
+  `cargo_accepts_rich_overlay_for_dylib_build` (gated
   behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`) exercises path-dep +
   `[patch.crates-io]` path entry in a single `cargo rustc` run — the
-  richer production-failure shape the Round-2 panel surfaced that the
+  richer production-failure shape that the
   minimal existing test would not have caught.
 - `tests/compat/overlay_corpus/with_patch_section.{input,expected}.toml`
   updated to include a path-form patch entry (`demo-patched = { path =
@@ -1595,27 +1595,24 @@ manifest-path must be a path to a Cargo.toml file" on every CI run
   the `[package] build` injection rule (only when
   `<upstream>/build.rs` exists), the `autoX = false` disabling for
   non-lib targets, and the `[[bin]]` / `[[example]]` / `[[test]]` /
-  `[[bench]]` `path =` rewrite.  Round-3 adds unit tests for all three
-  FIX class B key classes (`absolutizes_package_workspace_pointer`,
+  `[[bench]]` `path =` rewrite; unit tests cover the three workspace key
+  classes (`absolutizes_package_workspace_pointer`,
   `absolutizes_workspace_default_members`,
-  `absolutizes_workspace_dependencies_path`) and two unit tests for
-  FIX class C (`absolutizes_patch_registry_path`,
-  `absolutize_leaves_absolute_patch_path_unchanged`). Round-4 (R3
-  panel): corrects the two failing class-B/C unit-test expectations to
-  match `Path::join` semantics (no normalization — `..` and `.` are
-  preserved), adds `absolutizes_replace_path` for FIX class IV
-  (`[replace]`), and adds
-  `render_inner_command_manifest_path_is_repo_relative` (FIX class III
-  — §3.3 envelope determinism).
+  `absolutizes_workspace_dependencies_path`), `[patch]` path entries
+  (`absolutizes_patch_registry_path`,
+  `absolutize_leaves_absolute_patch_path_unchanged`, which expect
+  `Path::join` semantics, so `..` and `.` are preserved), `[replace]`
+  (`absolutizes_replace_path`), and §3.3 envelope determinism
+  (`render_inner_command_manifest_path_is_repo_relative`).
 - `src/compat/cli.rs`: `from_cli_absolutizes_relative_compat_root`
-  (R3 FIX class II) exercises `CompatArgs::from_cli` end-to-end with
+  exercises `CompatArgs::from_cli` end-to-end with
   a relative `--compat-root` basename and asserts the resulting
   `compat_root` is absolute. Previously the test suite only checked
   absolutization implicitly via the overlay layer; this test bites a
   future regression that removes the `absolutize_required_path` call
   from `from_cli`.
 - `tests/compat/overlay_determinism.rs`:
-  `replace_paths_are_absolutized` (R3 FIX class IV) pins that
+  `replace_paths_are_absolutized` pins that
   `[replace."<source-id>"].path` entries are absolutized in the
   overlay.
 - `tests/compat/overlay_corpus/with_replace_section.{input,expected}.toml`

@@ -105,10 +105,7 @@ fn falls_back_to_rustc_release_when_rustup_absent() {
     // Use an absolute path that cannot exist so the spawn fails with
     // ENOENT (Unix) / file-not-found (Windows). This drives the spawn
     // error branch of the fallback without mutating `PATH`.
-    #[cfg(unix)]
-    let missing = "/lihaaf-phase9-rustup-does-not-exist";
-    #[cfg(windows)]
-    let missing = r"C:\lihaaf-phase9-rustup-does-not-exist.exe";
+    let missing = NO_RUSTUP;
 
     let compat_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let captured = compat_capture_with_program(missing, &compat_root)

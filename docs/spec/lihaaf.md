@@ -357,7 +357,7 @@ compile_fail_marker = "compile_fail"
 # Exceeded → TIMEOUT verdict (Section 10), no retry.
 fixture_timeout_secs = 90
 
-# DEFAULT: platform-derived (Section 5.4). Max RSS in MB any single
+# DEFAULT: 1024 (Section 5.4). Max RSS in MB any single
 # rustc worker may consume before being killed.
 per_fixture_memory_mb = 1024
 
@@ -1354,8 +1354,8 @@ non-negotiable: `--edition` matches the consumer's declared edition;
 performs full type-checking (not just syntax); `--error-format=json`
 is required so lihaaf receives structured diagnostics rather than
 plain text (see the "Where:" bullets below for the others). The
-implementer composes the invocation from these requirements — the
-block above is not a script to transcribe.
+invocation lihaaf builds follows these requirements; the listing above
+shows its shape, not its exact argument vector.
 
 Where:
 
@@ -1670,17 +1670,16 @@ Mechanism:
 - After spawn, lihaaf samples each worker's per-process resident set
   size at a short interval suited to catching runaway allocation before
   the OS OOMkiller fires. The interval must be short enough to be
-  meaningful relative to Section 5.2's cross-fixture-flake threshold;
-  the implementer chooses the specific value and the platform API used
-  to read per-process RSS on each target OS. Per-platform API selection
-  requires care — for example, an API that returns only cumulative
+  meaningful relative to Section 5.2's cross-fixture-flake threshold:
+  lihaaf samples every 100 ms, reading per-process RSS with each
+  platform's own API. Per-platform API selection requires care — for example, an API that returns only cumulative
   statistics for already-terminated children rather than live per-child
   RSS would silently fail to enforce the ceiling (see KR-5). The
-  implementer is responsible for validating that the chosen API returns
-  live per-process RSS on each target platform.
+  Linux reader is verified against live rustc children; the macOS and
+  Windows readers compile, but no test runs them (KR-5).
 - If RSS exceeds `per_fixture_memory_mb`, the worker is terminated via
-  the platform's graceful-then-forceful signal pair (the implementer
-  picks the mechanism per platform). At the moment the termination
+  the platform's graceful-then-forceful pair (on Unix, `SIGTERM`, then
+  `SIGKILL` after a 2-second grace; elsewhere, an immediate kill). At the moment the termination
   signal is sent, lihaaf records a per-worker `harness_initiated_kill =
   true` flag — this flag is the load-bearing piece of attribution data
   for the verdict classification below.
@@ -1717,11 +1716,9 @@ lihaaf's 100 ms sampling can fire surfaces as `WORKER_CRASHED` with no
 lihaaf-side ceiling event); cgroups-based memory limits on Linux
 would close it, and lihaaf does not implement them.
 
-Default `per_fixture_memory_mb` is a platform-derived sane default
-for typical proc-macro fixtures (see Section 3.2). The implementer
-chooses a formula that scales appropriately with available RAM and the
-active parallelism level — for orientation, a value in the range of
-several hundred MB to a few GB is typical. Adopters override the
+Default `per_fixture_memory_mb` is 1024 MB, enough for typical
+proc-macro fixtures (see Section 3.2); the parallelism cap of Section
+5.2 divides the machine's RAM by it. Adopters override the
 config key when their fixtures legitimately need more (generic-heavy
 fixtures whose monomorphization expands hugely).
 
@@ -1879,13 +1876,12 @@ and §6.3. The implementation must:
   rule is behavioral — it determines which placeholder appears in the
   output when prefix matchers overlap.
 - §6.2 and §6.3 are the contract for which substrings are rewritten
-  and which are not. The implementer chooses data structures,
-  iteration order, and matching strategy subject to these contracts.
+  and which are not. Data structures, iteration order, and matching
+  strategy are implementation details within these contracts.
 
 The TypeId rewrite must replace every occurrence of `#` followed by
 one or more ASCII digits on a given line with the literal `$TYPEID`.
-This is the required behavior; the implementer chooses the
-traversal.
+The traversal is an implementation detail.
 
 ### 6.5 Determinism contract
 
@@ -1951,14 +1947,14 @@ path substitutions (`$DIR`, `$WORKSPACE`, `$RUST`, `$CARGO/registry`)
 length-sorted longest-first — in NON-COMPAT mode the `$CARGO/registry`
 prefix substitution ALSO collapses the volatile registry index hash that
 follows it (the `<host>-<16hex>` segment, for the `index.crates.io` and
-`github.com` hosts) to the stable placeholder token `$CARGO_HASH`
-(Class K-fix). In compat mode step (4) does NOT push the `$CARGO/registry`
+`github.com` hosts) to the stable placeholder token `$CARGO_HASH`.
+In compat mode step (4) does NOT push the `$CARGO/registry`
 prefix at all (it is gated off), so the raw `<cargo_registry>/src/<host>-<hash>/`
 segment survives step (4) untouched and is collapsed instead by the
 short-CARGO post-pass in step (5); (5) compat-mode short-CARGO post-pass
 (when compat mode is on) — strips the whole raw
 `<cargo_registry>/src/<host>-<hash>/` segment to `$CARGO/<crate>-<ver>/...`,
-which is why `$CARGO_HASH` never appears in compat output (the K-fix's
+which is why `$CARGO_HASH` never appears in compat output (the
 retained-shell `$CARGO/registry/src/$CARGO_HASH/...` form is the NON-COMPAT
 shape); (6) `extra_substitutions` in declared
 order; (7) foreign-span source-body suppression (default-on; on a
@@ -2268,10 +2264,9 @@ The diff algorithm must satisfy these behavioral requirements:
 - **Worst-case runtime bounded** per the §7.2 complexity ceiling
   (10K soft / 100K hard line ceilings, specified below).
 
-The algorithm choice is the implementer's. A hand-rolled Myers diff
-(Eugene W. Myers, 1986) is likely to remain the right pick given the
-line-count range of typical proc-macro stderr, but the spec does not
-foreclose simpler approaches that meet the contracts above.
+lihaaf uses a hand-rolled Myers diff (Eugene W. Myers, 1986), which
+suits the line counts of typical proc-macro stderr; any algorithm that
+meets the contracts above would do.
 
 **Complexity ceiling.** Myers diff worst-case time is O(N·D) where N
 is the total line count and D is the edit distance. For typical
@@ -2427,8 +2422,9 @@ disk. See Section 7.3. Equivalent env: `LIHAAF_OVERWRITE=1`.
 Run only fixtures whose relative path (from crate root) contains the
 literal substring. Multiple `--filter` flags are OR'd. Substring
 match (not glob, not regex), case-sensitive. The match is against the
-full relative path, not just the file stem — `--filter phase7/`
-selects a phase directory, `--filter phase7_jsonb` selects a subset.
+full relative path, not just the file stem — `--filter derive/`
+selects a directory, `--filter derive_enum` the fixtures whose names
+contain it.
 A filter that matches none of the selected suites' fixtures is
 `CONFIG_INVALID` (exit 64): a run that tests nothing must not pass.
 
@@ -3324,14 +3320,13 @@ enforce the Section 5.4 ceiling on macOS — the sampler would report
 the wrong value for live workers and the ceiling check would never
 fire.
 
-**Mitigation requirement.** The implementer is expected to validate,
-before shipping a release, that the chosen per-platform API actually returns
-live per-process RSS for a running child on each target OS. Validation
-must be confirmed against at least one fixture corpus that exercises
-the ceiling on each target OS (i.e., a fixture that actually exceeds
-`per_fixture_memory_mb` must produce `MEMORY_EXHAUSTED`, not
-`WORKER_CRASHED`). A release does not ship until this per-platform
-sampling has been verified.
+**Mitigation and status.** Each platform's reader must return live
+per-process RSS for a running child, which a fixture corpus that
+exceeds `per_fixture_memory_mb` confirms (it must produce
+`MEMORY_EXHAUSTED`, not `WORKER_CRASHED`). lihaaf's CI runs such a
+corpus on Linux. The macOS and Windows readers compile, but no test
+runs them, so their ceiling is unverified (see the README's platform
+support).
 
 ---
 

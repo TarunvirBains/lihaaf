@@ -44,7 +44,7 @@
 //!    — see test bullet 9 below.
 //! 8. Richer cargo-build regression (`cargo_accepts_rich_overlay_for_dylib_build`)
 //!    exercising path-dep + `[patch.crates-io]` path entry + relative
-//!    `--compat-root` — the production failure shapes from the compat review.
+//!    `--compat-root` — the production failure shapes pilots hit.
 //! 9. Workspace identity and inheritance preservation:
 //! - `staged_overlay_overrides_upstream_workspace_inheritance`
 //!   pins the selective rewrite contract: the staged overlay
@@ -831,7 +831,7 @@ version = "0.1.0"
 /// `<upstream>/Cargo.toml` + `<upstream>/src/lib.rs`, materialize the
 /// overlay, then invoke `cargo rustc --manifest-path <staged>
 /// --crate-type=dylib --lib` and assert exit 0. Without the
-/// path-absolutization fix landed in this PR, cargo emits
+/// path absolutization, cargo emits
 /// `can't find library "demo", rename file to "src/lib.rs" or specify
 /// lib.path` and exits non-zero — every stage-2 pilot would then fail
 /// with `lihaaf_session_failed` in the §3.3 envelope.
@@ -1659,8 +1659,7 @@ foo = { workspace = true }
 
 /// **ancestor-workspace rejection invariant: ancestor-workspace implicit-member case is REJECTED.**
 ///
-/// The a compat review () surfaced a high-severity correctness
-/// gap: a manifest can be an IMPLICIT workspace member even without
+/// The correctness gap this guards: a manifest can be an IMPLICIT workspace member even without
 /// any `{ workspace = true }` inheritance references. Cargo's
 /// dependency resolution walks up the filesystem from the manifest
 /// and applies state from the first ancestor `Cargo.toml` carrying
@@ -1852,8 +1851,8 @@ shared = "1.0"
 /// and would NOT have caught `[patch.crates-io.X].path` because
 /// it has no `[patch]` block.
 ///
-/// This test exercises the three production failure shapes the compat review
-/// surfaced:
+/// This test exercises the three production failure shapes pilots
+/// hit:
 ///
 /// 1. A path-dep (`demo-impl = { path = "impl" }`) — catches any regression
 ///    to `[dependencies.X].path` absolutization.

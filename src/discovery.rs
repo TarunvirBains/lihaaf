@@ -691,20 +691,20 @@ mod tests {
         let tmp = tempdir().unwrap();
         let cf = tmp.path().join("tests/lihaaf/compile_fail");
         fs::create_dir_all(&cf).unwrap();
-        fs::write(cf.join("phase7_aaa.rs"), "").unwrap();
-        fs::write(cf.join("phase8_bbb.rs"), "").unwrap();
+        fs::write(cf.join("derive_aaa.rs"), "").unwrap();
+        fs::write(cf.join("attr_bbb.rs"), "").unwrap();
         fs::write(cf.join("unrelated.rs"), "").unwrap();
         let s = suite("default", vec!["tests/lihaaf/compile_fail"], "compile_fail");
         let all = collect(&s, tmp.path()).unwrap();
         assert_eq!(all.len(), 3, "collect applies no filter");
-        let fixtures = filter(all, &["phase7".to_string(), "phase8".to_string()]);
+        let fixtures = filter(all, &["derive".to_string(), "attr".to_string()]);
         assert_eq!(fixtures.len(), 2);
         assert!(
             filter(fixtures.clone(), &[]).len() == 2,
             "no filter keeps all"
         );
         assert!(
-            filter(fixtures, &["PHASE7".to_string()]).is_empty(),
+            filter(fixtures, &["DERIVE".to_string()]).is_empty(),
             "case-sensitive"
         );
     }

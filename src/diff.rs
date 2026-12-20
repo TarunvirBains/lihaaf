@@ -6,7 +6,7 @@
 //! output. For this workload (typically tens to low thousands of lines) the
 //! in-tree implementation is cheap and predictable.
 //!
-//! ## Implementer choice — Myers
+//! ## Why Myers
 //!
 //! Myers is a good fit here: it performs well for small-ish snapshots and stays
 //! easy enough to audit in this repo.

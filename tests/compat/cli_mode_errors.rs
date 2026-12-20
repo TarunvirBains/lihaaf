@@ -120,7 +120,7 @@ fn non_compat_run_rejects_compat_report() {
 
 #[test]
 fn non_compat_run_rejects_compat_filter() {
-    let out = run_binary(&["--compat-filter", "phase7"]);
+    let out = run_binary(&["--compat-filter", "compile_fail"]);
     assert_cli_mode_error(&out, &["--compat-filter", "--compat"]);
 }
 
@@ -159,7 +159,7 @@ fn compat_run_rejects_bare_filter() {
         "--compat-report",
         "/tmp/lihaaf-compat-report-test",
         "--filter",
-        "phase7",
+        "compile_fail",
     ]);
     // Validator naming: the diagnostic must name the replacement flag
     // (`--compat-filter`) so the adopter knows where to go.
@@ -434,7 +434,7 @@ fn non_compat_run_unchanged() {
     // stderr must NOT mention `--compat`.
     let out = run_binary(&[
         "--filter",
-        "phase7",
+        "compile_fail",
         "--manifest-path",
         "/tmp/lihaaf-non-existent-manifest.toml",
     ]);

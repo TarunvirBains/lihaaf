@@ -2915,7 +2915,7 @@ fn lexical_path_normalize_path(p: &Path) -> Vec<std::path::Component<'_>> {
 /// `PathBuf` from the filtered component vector, suitable for use as a
 /// `BTreeMap` / `BTreeSet` key or for `PathBuf == PathBuf` comparison.
 ///
-/// **Why this exists (workspace-member support post-review case 1).** The `--package`
+/// **Why this exists (workspace-member support).** The `--package`
 /// resolver and overlay path absolutization compare and deduplicate
 /// `[workspace.members]` / `[workspace.exclude]` / `[workspace.default-members]`
 /// path strings by raw `PathBuf` form. Without lexical normalization,
@@ -5582,7 +5582,7 @@ version = "0.1.0"
     /// **ancestor-workspace rejection invariant: IMPLICIT workspace-member case via ancestor
     /// `Cargo.toml` is REJECTED.**
     ///
-    /// The a compat review flagged a correctness gap: a manifest with
+    /// The gap it closes: a manifest with
     /// NO local `[workspace]` AND NO `{ workspace = true }`
     /// inheritance references could still be contained within an
     /// ancestor workspace that carries `[patch.crates-io]`,

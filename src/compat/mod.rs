@@ -4,7 +4,8 @@
 //! wires the supporting modules (`overlay`, `baseline`, `discovery`,
 //! `fixture_convert`, `cleanup`, `report`, `rustup`, `gate`) into a
 //! single end-to-end run: read upstream `Cargo.toml`, synthesize a
-//! staged overlay at `<compat_root>/target/lihaaf-overlay/Cargo.toml`
+//! staged overlay at `<member_root>/target/lihaaf-overlay/Cargo.toml` (the
+//! package's own `target/`; the compat root's without `--package`)
 //! with an in-memory `[package.metadata.lihaaf]` block, discover
 //! trybuild fixtures via syn AST walk (§3.2.1), build the conversion
 //! manifest (every recognized fixture run or excluded with a reason,
@@ -44,7 +45,7 @@ use crate::error::Error;
 /// 2. Resolve the upstream `Cargo.toml` path (`--compat-manifest`
 ///    overrides `--compat-root/Cargo.toml`).
 /// 3. Materialize the staged overlay at
-///    `<compat_root>/target/lihaaf-overlay/Cargo.toml` with a synthetic
+///    `<member_root>/target/lihaaf-overlay/Cargo.toml` with a synthetic
 ///    `[package.metadata.lihaaf]` table; the builder closure reads
 ///    `[package].name` from the parsed manifest in a single pass.
 ///    Track the overlay path with the cleanup classifier.
