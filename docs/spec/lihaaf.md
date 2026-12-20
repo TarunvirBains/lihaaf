@@ -910,8 +910,12 @@ side, and Cargo 1.100's build-dir layout gives each unit its own
 `<profile>/build/<package>/<hash>/out/` directory — while the messages
 describe every unit under any layout. A reported library file that is
 not a regular file (for example a symbolic link), or that lies outside
-the suite's target and build directories, is not recorded; the session
-prints a warning naming it.
+the suite's target and build directories, is not recorded, nor is a unit
+whose files lie on both sides; the session prints a warning naming it. A
+line of the stream lihaaf cannot read — not JSON, or a
+`compiler-artifact` / `build-script-executed` message that does not have
+its expected shape — stops the session rather than being skipped, since
+it could be a unit or search path fixtures need.
 
 When `suite.build_targets` is empty, lihaaf uses the default
 `cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib
@@ -1280,7 +1284,7 @@ rustc
     -Lnative=<sysroot_lib_dir>
     --extern=<crate1>=<managed_dylib_path>
     -Ldependency=<fixture_dependency_dir>
-    [-L<build_script_search_path>]
+    [-Lnative=<build_script_search_path>]
     --extern=<crate2>=<rlib_or_dylib_path>
     [--cfg=feature="<feat1>"]
     [--cfg=feature="<feat2>"]
@@ -1337,16 +1341,24 @@ Where:
   dependency graph is. On `build_targets = ["tests"]`, the staged suite
   workspace build also compiles the collector package into the same
   graph, so explicit `dev_deps` have libraries before fixture dispatch.
-- Each `<build_script_search_path>` is a `cargo:rustc-link-search`
-  value (`[KIND=]PATH`, verbatim) that the build script of a crate the
-  dylib links reported in its `build-script-executed` message: Cargo
-  passes these to every crate that links such a crate, and a fixture
-  links the dylib and its `--extern` crates, whose native libraries (a
-  `-sys` crate's `dylib=` library, say) the linker must find. Paths
-  from build scripts of host-side packages (proc-macro and build-script
-  dependencies) are not passed. They are deduplicated and ordered by
-  package, each build script's own order kept, so the command line is
-  deterministic.
+- Each `<build_script_search_path>` comes from a
+  `cargo:rustc-link-search` value (`[KIND=]PATH`) that the build script of
+  a crate the dylib links reported in its `build-script-executed`
+  message: Cargo passes these to every crate that links such a crate, and
+  a fixture links the dylib and its `--extern` crates, whose native
+  libraries (a `-sys` crate's `dylib=` library, say) the linker must find.
+  The fixture dependency directory stays the only place rustc searches
+  for Rust crates, so a path reaches fixtures native-only: `native=` and
+  `framework=` as reported, `all=` or an unqualified path (which rustc
+  would also search for crates) as `native=` — plus `framework=` on an
+  Apple host. A Rust-only kind (`dependency=`, `crate=`), a relative path
+  (relative to a directory lihaaf cannot know), and a path from a build
+  script whose output directory lies outside the build (lihaaf cannot
+  tell which side it is on) are not passed, and the session prints a
+  `lihaaf: warning:` line for each. Paths from build scripts of host-side
+  packages (proc-macro and build-script dependencies) are not passed.
+  They are deduplicated and ordered by package, each build script's own
+  order kept, so the command line is deterministic.
 - Each `--extern` after the first resolves one entry of
   `extern_crates[1..] ++ dev_deps` (duplicates and the dylib crate
   skipped) against the recorded graph, deterministically and never by
@@ -1449,7 +1461,11 @@ Where:
   adds them for its own rustc runs: the linker reads the managed dylib's
   dependencies on those native libraries, and rustc loads proc macros
   that need them — then the sysroot's library directory for the host
-  triple `rustc -vV` reported.
+  triple `rustc -vV` reported, then the entries the session started
+  with. It is joined once, when the suite resolves, and always set; a
+  directory that cannot be part of a search path (one holding `:` on
+  Unix) is `CONFIG_INVALID` rather than dropped, or replaced by the
+  inherited value.
 - **rustc's output is read completely, once.** lihaaf reads everything
   rustc writes to stderr before it decides anything, and every step —
   the verdict, the normalized text, the comparison, and `--bless` — uses

@@ -1078,6 +1078,13 @@ fn build_suite<'a>(
             .map_or_else(|| PathBuf::from("Cargo.lock"), |dir| dir.join("Cargo.lock")),
     };
     let lock = crate::lockfile::BuildLock::read(lockfile);
+    let host_lib_dir = toolchain
+        .sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(&toolchain.host)
+        .join("lib");
+    let inherited_loader_path = std::env::var_os("LD_LIBRARY_PATH");
     let resolved =
         build_out
             .dependencies
@@ -1087,6 +1094,8 @@ fn build_suite<'a>(
                 declarations: declarations.as_ref(),
                 lock: Some(&lock),
                 host_triple: &toolchain.host,
+                host_lib_dir: &host_lib_dir,
+                inherited_loader_path: inherited_loader_path.as_deref(),
                 lihaaf_dir: context.lihaaf_dir,
                 dir_name: &dylib::fixture_dependency_dir_name(&suite.name),
                 primary: dylib::PrimaryDylib {

@@ -83,10 +83,6 @@ pub struct WorkerContext {
     /// The dylib's library name in rustc's spelling: the name its
     /// `--extern` carries and fixtures write.
     pub dylib_extern_name: String,
-    /// The host triple `rustc -vV` reported at session start. Fixtures
-    /// compile for it, and its sysroot library directory holds the
-    /// `libstd` the prefer-dynamic dylib loads.
-    pub host_triple: String,
     /// The `--cfg` value for each of the suite's features of the dylib
     /// package, `feature="<name>"` (see [`crate::config::Feature`]). A
     /// feature of one of its dependencies configures that dependency and
@@ -218,7 +214,6 @@ impl WorkerContext {
             provided_crates,
             graph_crates,
             dylib_extern_name: dylib_extern_name.to_string(),
-            host_triple: toolchain.host.clone(),
             feature_cfgs: suite
                 .features
                 .iter()
@@ -1373,9 +1368,11 @@ fn captured(
 ///   including those a proc macro needs when rustc loads it), the native
 ///   library directories build scripts produced inside the build (which
 ///   the managed dylib or a proc macro may depend on), and the sysroot's
-///   `rustlib/<host>/lib` (for `libstd-<hash>.so`).
-///   Pre-existing `LD_LIBRARY_PATH` entries are preserved at the back so
-///   the parent process's env is not lost.
+///   `rustlib/<host>/lib` (for `libstd-<hash>.so`), then the entries the
+///   session started with. The suite's resolution joins it once, failing
+///   loudly when a directory cannot be part of a search path
+///   ([`FixtureDependencies::loader_path`]); it is always set, so an
+///   inherited value never stands in for it.
 ///
 /// * **`CARGO_MANIFEST_DIR`** — proc macros that call
 ///   [`proc_macro_crate::crate_name`] read this at expansion time to
@@ -1396,38 +1393,11 @@ fn captured(
 ///
 /// [`proc_macro_crate::crate_name`]: https://docs.rs/proc-macro-crate/latest/proc_macro_crate/fn.crate_name.html
 fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
-    // LD_LIBRARY_PATH so the dylib's `-C prefer-dynamic` link can find
-    // libstd.so. The sysroot lib dir contains
-    // `rustlib/<host>/lib/libstd-<hash>.so`, for the host triple rustc
-    // itself reported.
-    let host_lib = ctx
-        .sysroot_lib_dir
-        .join("rustlib")
-        .join(&ctx.host_triple)
-        .join("lib");
-    let mut ld_paths = std::env::var_os("LD_LIBRARY_PATH")
-        .map(|s| std::env::split_paths(&s).collect::<Vec<_>>())
-        .unwrap_or_default();
-    ld_paths.insert(0, host_lib);
-    // The fixture dependency directory holds the managed dylib and every
-    // Rust dylib it or a proc macro loads.
-    let dependency_dir = ctx
-        .dependencies
-        .dependency_dir
-        .clone()
-        .or_else(|| ctx.managed_dylib.parent().map(Path::to_path_buf));
-    // Native libraries build scripts produced inside the build: the
-    // linker reads the managed dylib's dependencies on them, and rustc
-    // loads proc macros that need them. After the dependency directory.
-    for (index, dir) in ctx.dependencies.native_library_dirs.iter().enumerate() {
-        ld_paths.insert(index, dir.clone());
-    }
-    if let Some(dir) = dependency_dir {
-        ld_paths.insert(0, dir);
-    }
-    if let Ok(joined) = std::env::join_paths(ld_paths) {
-        cmd.env("LD_LIBRARY_PATH", joined);
-    }
+    // The loader path the suite's resolution joined (and checked) once:
+    // the fixture dependency directory, the build's native library
+    // directories, the host's standard library, then the session's own
+    // entries. Always set, so nothing inherited replaces it.
+    cmd.env("LD_LIBRARY_PATH", &ctx.dependencies.loader_path);
 
     // CARGO_MANIFEST_DIR — see function-level rustdoc.
     cmd.env("CARGO_MANIFEST_DIR", &ctx.crate_root);
@@ -2335,7 +2305,6 @@ mod tests {
             provided_crates: BTreeSet::from(["consumer".to_string()]),
             graph_crates: BTreeSet::from(["consumer".to_string()]),
             dylib_extern_name: "consumer".into(),
-            host_triple: "x86_64-unknown-linux-gnu".into(),
             feature_cfgs: vec![],
             allow_lints: vec![],
             edition: "2021".into(),
@@ -2705,7 +2674,6 @@ mod tests {
         let mut ctx = unit_test_ctx();
         ctx.rustc = toolchain.rustc.clone();
         ctx.sysroot_lib_dir = toolchain.sysroot.join("lib");
-        ctx.host_triple = toolchain.host.clone();
         ctx.work_root = Arc::new(ManagedDir::open_root(&work_root).unwrap());
         ctx.allow_lints = vec![format!("@{}", args_file.display())];
         let job = Job {
@@ -3946,7 +3914,7 @@ mod tests {
             }],
             library_crates: vec!["leaf".into()],
             native_search_paths: vec!["native=/t/build/x/out".into()],
-            native_library_dirs: vec![PathBuf::from("/t/build/x/out")],
+            loader_path: Default::default(),
         };
         let mut cmd = Command::new("rustc");
         apply_dependency_args(&mut cmd, &deps);
@@ -3973,10 +3941,9 @@ mod tests {
     /// reported — not the triple lihaaf itself was compiled for: a
     /// toolchain for another host must still find its own `libstd`.
     #[test]
-    fn loader_path_holds_the_dependency_dir_ahead_of_the_reported_hosts_sysroot() {
+    fn the_resolved_loader_path_is_what_rustc_gets() {
         let mut ctx = unit_test_ctx();
-        ctx.host_triple = "riscv64gc-unknown-linux-gnu".into();
-        ctx.dependencies.dependency_dir = Some(PathBuf::from("/t/lihaaf/deps"));
+        ctx.dependencies.loader_path = std::ffi::OsString::from("/t/lihaaf/deps:/r/lib");
         let mut cmd = Command::new("rustc");
         apply_rustc_env(&mut cmd, &ctx);
         let value = cmd
@@ -3984,14 +3951,7 @@ mod tests {
             .find_map(|(k, v)| (k == "LD_LIBRARY_PATH").then_some(v))
             .flatten()
             .expect("LD_LIBRARY_PATH is set");
-        let entries: Vec<PathBuf> = std::env::split_paths(value).collect();
-        assert_eq!(
-            entries[..2],
-            [
-                PathBuf::from("/t/lihaaf/deps"),
-                PathBuf::from("/r/lib/rustlib/riscv64gc-unknown-linux-gnu/lib"),
-            ]
-        );
+        assert_eq!(value, "/t/lihaaf/deps:/r/lib");
     }
 
     /// The supplied names are what each resolved `--extern` carries and

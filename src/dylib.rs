@@ -213,6 +213,9 @@ pub struct DependencyArtifacts {
     /// Native library search paths build scripts reported
     /// (`cargo:rustc-link-search`), in Cargo's message order.
     native_paths: Vec<NativeSearchPath>,
+    /// Search paths build scripts reported that fixtures do not receive,
+    /// each with why — for the session's warnings.
+    rejected_search_paths: Vec<String>,
     /// Packages whose library Cargo built only as crate types a fixture
     /// cannot link (`cdylib`, `staticlib`), with those crate types — so a
     /// resolution error can say why an entry naming one found no library.
@@ -237,14 +240,16 @@ struct PrimaryUnit {
 }
 
 /// One `linked_paths` entry of a `build-script-executed` message: a
-/// native library search path a build script asked for.
+/// native library search path a build script asked for, as lihaaf passes
+/// it on.
 #[derive(Debug, Clone)]
 struct NativeSearchPath {
     /// The package whose build script reported it (ordering only).
     package_id: String,
-    /// `[KIND=]PATH`, exactly as Cargo reported it and passes it to
-    /// rustc as `-L`.
-    spec: String,
+    /// The `-L` values fixtures receive for it: `native=<dir>`, or
+    /// `framework=<dir>`, and for an `all=` or unqualified path on an
+    /// Apple host both (see [`SearchKind`]).
+    args: Vec<String>,
     /// The side of the build script's package: target-side paths serve
     /// the crates the dylib links, host-side ones the proc macros and
     /// build scripts.
@@ -254,13 +259,34 @@ struct NativeSearchPath {
     loader_dir: Option<PathBuf>,
 }
 
-/// The directory of a `[KIND=]PATH` search-path spec.
-fn search_path_dir(spec: &str) -> &Path {
-    let path = ["dependency=", "crate=", "native=", "framework=", "all="]
-        .iter()
-        .find_map(|kind| spec.strip_prefix(kind))
-        .unwrap_or(spec);
-    Path::new(path)
+/// The kind of a `cargo:rustc-link-search=[KIND=]PATH` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchKind {
+    /// `native=`: native libraries only.
+    Native,
+    /// `framework=`: macOS frameworks only.
+    Framework,
+    /// `all=`, or no kind: every kind rustc searches — Rust crates too.
+    All,
+    /// `dependency=` or `crate=`: Rust crates only.
+    Crate,
+}
+
+/// Split a `[KIND=]PATH` search-path spec into its kind and directory.
+/// An unknown `kind=` prefix is part of the path, as rustc reads it.
+fn split_search_spec(spec: &str) -> (SearchKind, &str) {
+    for (prefix, kind) in [
+        ("native=", SearchKind::Native),
+        ("framework=", SearchKind::Framework),
+        ("all=", SearchKind::All),
+        ("dependency=", SearchKind::Crate),
+        ("crate=", SearchKind::Crate),
+    ] {
+        if let Some(path) = spec.strip_prefix(prefix) {
+            return (kind, path);
+        }
+    }
+    (SearchKind::All, spec)
 }
 
 /// One linkable library unit (rlib, Rust dylib, or proc macro).
@@ -429,6 +455,13 @@ pub struct FixtureDependencyRequest<'a> {
     /// The host triple, for messages about platform-specific
     /// dependencies.
     pub host_triple: &'a str,
+    /// The sysroot's library directory for the host
+    /// (`<sysroot>/lib/rustlib/<host>/lib`), where the standard library's
+    /// shared library lives: part of every fixture's loader path.
+    pub host_lib_dir: &'a Path,
+    /// The loader search path (`LD_LIBRARY_PATH`) the session started
+    /// with, kept after lihaaf's own directories.
+    pub inherited_loader_path: Option<&'a std::ffi::OsStr>,
     /// The target directory's `lihaaf/` directory, in which the suite's
     /// fixture dependency directory is recreated.
     pub lihaaf_dir: &'a ManagedDir,
@@ -551,12 +584,54 @@ pub struct FixtureDependencies {
     /// rustc can load from the build, which tells a duplicate of one of
     /// them apart from a fixture's own diagnostic.
     pub library_crates: Vec<String>,
-    /// The native search directories (both sides) that lie inside the
-    /// suite's target and build directories. They join the dynamic
-    /// loader's search path of a fixture's rustc, as Cargo adds them for
-    /// its own rustc runs: rustc loads proc macros, and the linker reads
-    /// the managed dylib's shared-library dependencies.
-    pub native_library_dirs: Vec<PathBuf>,
+    /// The dynamic loader's search path for every fixture's rustc
+    /// (`LD_LIBRARY_PATH`), joined once when the suite resolves: the
+    /// fixture dependency directory; the native search directories build
+    /// scripts reported (both sides) that lie inside the suite's target and
+    /// build directories, as Cargo adds them for its own rustc runs — rustc
+    /// loads proc macros, and the linker reads the managed dylib's
+    /// shared-library dependencies; the sysroot's library directory for the
+    /// host; then the entries the session started with. Empty only for
+    /// contexts built without a suite build.
+    pub loader_path: std::ffi::OsString,
+}
+
+/// The joined dynamic-loader search path of [`FixtureDependencies::loader_path`].
+///
+/// # Errors
+///
+/// `CONFIG_INVALID` when a directory cannot be part of a search path (it
+/// holds the path separator): dropping it, or keeping the inherited value,
+/// would load other libraries than the fixture needs, or none.
+fn loader_path(
+    dependency_dir: &Path,
+    native_library_dirs: &[PathBuf],
+    host_lib_dir: &Path,
+    inherited: Option<&std::ffi::OsStr>,
+) -> Result<std::ffi::OsString, Error> {
+    let mut dirs: Vec<PathBuf> = vec![dependency_dir.to_path_buf()];
+    dirs.extend(native_library_dirs.iter().cloned());
+    dirs.push(host_lib_dir.to_path_buf());
+    dirs.extend(
+        inherited
+            .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
+    std::env::join_paths(&dirs).map_err(|error| {
+        let offending = dirs
+            .iter()
+            .find(|dir| std::env::join_paths([dir]).is_err())
+            .map_or_else(String::new, |dir| format!(" ({})", dir.display()));
+        crate::error::ConfigDiagnostic::new(
+            format!("a directory of the fixtures' library search path cannot be part of a search path{offending}: {error}."),
+            "rustc loads proc macros, and the linker reads the dylib's library dependencies, \
+             through that search path (LD_LIBRARY_PATH); leaving the directory out would load \
+             other libraries than the fixtures need, or none.",
+            "move the target directory, or the toolchain, to a path without the path separator \
+             (`:` on Unix).",
+        )
+        .into_error()
+    })
 }
 
 /// [`FixtureDependencies`] plus the non-fatal notes resolution produced.
@@ -655,6 +730,18 @@ impl DependencyArtifacts {
                     continue;
                 }
             };
+            // Every file of one unit lies on one side; a unit whose files
+            // disagree cannot be placed on either.
+            if side.is_some_and(|known| known != file_side) {
+                self.rejected.push(RejectedArtifact {
+                    crate_name: crate_name.clone(),
+                    path: file.clone(),
+                    reason: "the unit's other files are on the other side of the build (target \
+                             or host), so lihaaf cannot tell which side it is"
+                        .to_string(),
+                });
+                return;
+            }
             side = Some(file_side);
             match kind {
                 LibraryFile::Rlib => rlib = Some(path),
@@ -784,6 +871,11 @@ impl DependencyArtifacts {
                     r.reason
                 )
             })
+            .chain(
+                self.rejected_search_paths
+                    .iter()
+                    .map(|why| format!("suite \"{}\": {why}", suite.name)),
+            )
             .collect();
 
         let requests = suite
@@ -854,19 +946,38 @@ impl DependencyArtifacts {
         }
 
         let (dir, managed_dylib, linked) = self.materialize(request, &mut warnings)?;
+        // Every library an entry resolves to has its `--extern` file in the
+        // fixture dependency directory (usable libraries are placed whole);
+        // Cargo's own directories are never a fixture's search path, so
+        // their file is never passed instead.
         let externs = externs
             .into_iter()
-            .map(|(name, index, selection)| ResolvedExtern {
-                name,
-                crate_name: self.libraries[index].crate_name.clone(),
-                path: linked[index]
-                    .clone()
-                    .unwrap_or_else(|| self.libraries[index].path.clone()),
-                selection,
+            .map(|(name, index, selection)| {
+                let path = linked[index].clone().ok_or_else(|| {
+                    Error::io(
+                        std::io::Error::other(
+                            "the library was not placed in the fixture dependency directory",
+                        ),
+                        format!("passing `{name}` to fixtures"),
+                        Some(self.libraries[index].path.clone()),
+                    )
+                })?;
+                Ok(ResolvedExtern {
+                    name,
+                    crate_name: self.libraries[index].crate_name.clone(),
+                    path,
+                    selection,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
 
         let (native_search_paths, native_library_dirs) = self.native_search();
+        let loader_path = loader_path(
+            &dir,
+            &native_library_dirs,
+            request.host_lib_dir,
+            request.inherited_loader_path,
+        )?;
         let mut library_crates: Vec<String> = self
             .libraries
             .iter()
@@ -883,7 +994,7 @@ impl DependencyArtifacts {
                 externs,
                 library_crates,
                 native_search_paths,
-                native_library_dirs,
+                loader_path,
             },
             warnings,
         })
@@ -891,7 +1002,7 @@ impl DependencyArtifacts {
 
     /// The `-L` values and loader directories of
     /// [`FixtureDependencies::native_search_paths`] /
-    /// [`FixtureDependencies::native_library_dirs`]: deterministic (sorted
+    /// the loader directories of [`FixtureDependencies::loader_path`]: deterministic (sorted
     /// by package, each build script's own order kept) and free of
     /// duplicates, so the command line stays short.
     fn native_search(&self) -> (Vec<String>, Vec<PathBuf>) {
@@ -901,8 +1012,12 @@ impl DependencyArtifacts {
         let mut search_paths: Vec<String> = Vec::new();
         let mut library_dirs: Vec<PathBuf> = Vec::new();
         for path in ordered {
-            if path.side == Side::Target && !search_paths.contains(&path.spec) {
-                search_paths.push(path.spec.clone());
+            if path.side == Side::Target {
+                for arg in &path.args {
+                    if !search_paths.contains(arg) {
+                        search_paths.push(arg.clone());
+                    }
+                }
             }
             if let Some(dir) = &path.loader_dir
                 && !library_dirs.contains(dir)
@@ -914,24 +1029,72 @@ impl DependencyArtifacts {
     }
 
     /// Record one `build-script-executed` message's search paths, on the
-    /// side its output directory lies on. A message whose output
-    /// directory is outside the layout counts as target-side: an extra
-    /// `-L` costs nothing, a missing one fails the link.
-    fn record_build_script(&mut self, script: BuildScriptExecuted, roots: &LayoutRoots) {
+    /// side its output directory lies on.
+    ///
+    /// Fixtures find Rust crates in one place, the fixture dependency
+    /// directory, so a reported path reaches them as a native-only search
+    /// path or not at all: `native=` and `framework=` as written, `all=` or
+    /// an unqualified path as `native=` (plus `framework=` on an Apple
+    /// host), never as a path rustc would search for crates. A Rust-only
+    /// kind (`dependency=`, `crate=`), a relative path (relative to a
+    /// directory lihaaf cannot know), and a script whose output directory
+    /// lies outside the build (lihaaf cannot tell its side) are not passed;
+    /// the session warns about each.
+    fn record_build_script(
+        &mut self,
+        script: BuildScriptExecuted,
+        roots: &LayoutRoots,
+        triple: &str,
+    ) {
+        let package_id = script.package_id.unwrap_or_default();
         let side = script
             .out_dir
             .as_deref()
             .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
-            .and_then(|dir| roots.side_of(&dir))
-            .unwrap_or(Side::Target);
-        let package_id = script.package_id.unwrap_or_default();
+            .and_then(|dir| roots.side_of(&dir));
+        let apple = triple.contains("-apple-");
         for spec in script.linked_paths {
-            let dir = search_path_dir(&spec);
-            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            let (kind, dir) = split_search_spec(&spec);
+            let path = Path::new(dir);
+            let reject = |why: &str| {
+                format!(
+                    "{package_id}: the build script's search path `{spec}` is not passed to \
+                     fixtures: {why}"
+                )
+            };
+            if kind == SearchKind::Crate {
+                self.rejected_search_paths.push(reject(
+                    "it is a Rust crate search path, and fixtures find Rust crates only in \
+                     lihaaf's fixture dependency directory",
+                ));
+                continue;
+            }
+            if !path.is_absolute() {
+                self.rejected_search_paths.push(reject(
+                    "it is relative, and lihaaf cannot tell which directory it is relative to",
+                ));
+                continue;
+            }
+            let Some(side) = side else {
+                self.rejected_search_paths.push(reject(
+                    "the build script's output directory is outside the build, so lihaaf cannot \
+                     tell whether the dylib or a proc macro links the package",
+                ));
+                continue;
+            };
+            let args = match kind {
+                SearchKind::Native => vec![format!("native={dir}")],
+                SearchKind::Framework => vec![format!("framework={dir}")],
+                SearchKind::All if apple => {
+                    vec![format!("native={dir}"), format!("framework={dir}")]
+                }
+                SearchKind::All | SearchKind::Crate => vec![format!("native={dir}")],
+            };
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let loader_dir = roots.side_of(&canonical).is_some().then_some(canonical);
             self.native_paths.push(NativeSearchPath {
                 package_id: package_id.clone(),
-                spec,
+                args,
                 side,
                 loader_dir,
             });
@@ -2960,22 +3123,30 @@ pub fn parse_build_output(
     let roots = layout.roots();
     let mut primaries: Vec<(PathBuf, CompilerArtifact)> = Vec::new();
     let mut dependencies = DependencyArtifacts::default();
+    // Cargo's message stream is the record of every unit and search path;
+    // a line lihaaf cannot read could be one of them, so it is an error,
+    // never skipped.
+    let unreadable = |line: &str, error: serde_json::Error| Error::JsonParse {
+        context: format!("Cargo's build messages from `{invocation}`"),
+        message: format!("{error} in the line {line:?}"),
+    };
     for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<MessageReason>(line) else {
+        if line.trim().is_empty() {
             continue;
-        };
+        }
+        let message =
+            serde_json::from_str::<MessageReason>(line).map_err(|e| unreadable(line, e))?;
         if message.reason == "build-script-executed" {
-            if let Ok(script) = serde_json::from_str::<BuildScriptExecuted>(line) {
-                dependencies.record_build_script(script, &roots);
-            }
+            let script = serde_json::from_str::<BuildScriptExecuted>(line)
+                .map_err(|e| unreadable(line, e))?;
+            dependencies.record_build_script(script, &roots, layout.triple());
             continue;
         }
         if message.reason != "compiler-artifact" {
             continue;
         }
-        let Ok(artifact) = serde_json::from_str::<CompilerArtifact>(line) else {
-            continue;
-        };
+        let artifact =
+            serde_json::from_str::<CompilerArtifact>(line).map_err(|e| unreadable(line, e))?;
         if artifact_is_package(&artifact, crate_name)
             && artifact_is_dylib(&artifact.target)
             && let Some(path) = artifact
@@ -3139,6 +3310,8 @@ mod tests {
                 declarations: None,
                 lock: None,
                 host_triple: TRIPLE,
+                host_lib_dir: Path::new("/r/lib/rustlib/x86_64-unknown-linux-gnu/lib"),
+                inherited_loader_path: None,
                 lihaaf_dir: &lihaaf_dir,
                 dir_name: dir.file_name().unwrap().to_str().unwrap(),
                 primary: PrimaryDylib {
@@ -3924,6 +4097,8 @@ mod tests {
                 declarations: Some(&declarations),
                 lock: None,
                 host_triple: TRIPLE,
+                host_lib_dir: Path::new("/r/lib/rustlib/x86_64-unknown-linux-gnu/lib"),
+                inherited_loader_path: None,
                 lihaaf_dir: &request_dirs(&tmp.path().join("fixture-deps"), managed_name()).0,
                 dir_name: "fixture-deps",
                 primary: PrimaryDylib {
@@ -4210,33 +4385,21 @@ mod tests {
         std::fs::create_dir_all(&target_out).unwrap();
         std::fs::create_dir_all(&host_out).unwrap();
         let dylib = target_dir.join(format!("{TRIPLE}/release/libconsumer.so"));
-        let script = |package_id: &str, out_dir: &Path, paths: &[String]| {
-            json!({
-                "reason": "build-script-executed",
-                "package_id": package_id,
-                "linked_libs": ["dylib=native"],
-                "linked_paths": paths,
-                "cfgs": [],
-                "env": [],
-                "out_dir": out_dir,
-            })
-            .to_string()
-        };
         let target_native = format!("native={}", target_out.display());
         let stdout = [
-            script(
+            script_line(
                 "registry+https://example.org#z-sys@1.0.0",
-                &target_out,
+                Some(&target_out),
                 &[target_native.clone(), "/usr/lib/z".to_string()],
             ),
-            script(
+            script_line(
                 "registry+https://example.org#a-sys@1.0.0",
-                &target_out,
+                Some(&target_out),
                 &["framework=/opt/a".to_string(), target_native.clone()],
             ),
-            script(
+            script_line(
                 "registry+https://example.org#m-sys@1.0.0",
-                &host_out,
+                Some(&host_out),
                 &[format!("native={}", host_out.display())],
             ),
             dylib_line(
@@ -4249,12 +4412,14 @@ mod tests {
         .join("\n");
         let built = parse_build_output(&stdout, "consumer", String::new(), &layout).unwrap();
         let (search_paths, library_dirs) = built.dependencies.native_search();
+        // An unqualified path searches for crates too; fixtures receive it
+        // as a native-only search path.
         assert_eq!(
             search_paths,
             [
                 "framework=/opt/a".to_string(),
                 target_native.clone(),
-                "/usr/lib/z".to_string(),
+                "native=/usr/lib/z".to_string(),
             ]
         );
         assert_eq!(
@@ -4264,6 +4429,215 @@ mod tests {
                 host_out.canonicalize().unwrap(),
             ]
         );
+        assert!(built.dependencies.rejected_search_paths.is_empty());
+    }
+
+    /// A `build-script-executed` line with the given output directory and
+    /// `linked_paths`.
+    fn script_line(package_id: &str, out_dir: Option<&Path>, paths: &[String]) -> String {
+        json!({
+            "reason": "build-script-executed",
+            "package_id": package_id,
+            "linked_libs": ["dylib=native"],
+            "linked_paths": paths,
+            "cfgs": [],
+            "env": [],
+            "out_dir": out_dir,
+        })
+        .to_string()
+    }
+
+    /// Fixtures find Rust crates only in the fixture dependency directory:
+    /// a build script's Rust-crate search path (`dependency=`, `crate=`) is
+    /// never passed, `all=` becomes native-only, and a relative path or a
+    /// script lihaaf cannot place on a side is not passed either — each
+    /// with a warning naming it.
+    #[test]
+    fn build_script_search_paths_never_add_a_crate_search_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("lihaaf-build");
+        let layout = BuildLayout::new(&target_dir, TRIPLE);
+        let target_out = target_dir.join(format!("build/{TRIPLE}/release/build/z-sys/1/out"));
+        std::fs::create_dir_all(&target_out).unwrap();
+        let dylib = target_dir.join(format!("{TRIPLE}/release/libconsumer.so"));
+        let outside = tmp.path().join("elsewhere/out");
+        let stdout = [
+            script_line(
+                "registry+https://example.org#z-sys@1.0.0",
+                Some(&target_out),
+                &[
+                    "dependency=/stale/deps".to_string(),
+                    "crate=/stale/crates".to_string(),
+                    "all=/opt/all".to_string(),
+                    "native=relative/lib".to_string(),
+                ],
+            ),
+            script_line(
+                "registry+https://example.org#o-sys@1.0.0",
+                Some(&outside),
+                &["native=/opt/o".to_string()],
+            ),
+            script_line(
+                "registry+https://example.org#n-sys@1.0.0",
+                None,
+                &["native=/opt/n".to_string()],
+            ),
+            dylib_line(
+                "path+file:///p/consumer#0.1.0",
+                "consumer",
+                &["dylib"],
+                dylib.to_str().unwrap(),
+            ),
+        ]
+        .join("\n");
+        let built = parse_build_output(&stdout, "consumer", String::new(), &layout).unwrap();
+        let (search_paths, _) = built.dependencies.native_search();
+        assert_eq!(search_paths, ["native=/opt/all".to_string()]);
+        let rejected = &built.dependencies.rejected_search_paths;
+        assert_eq!(rejected.len(), 5, "{rejected:#?}");
+        for (spec, why) in [
+            ("`dependency=/stale/deps`", "a Rust crate search path"),
+            ("`crate=/stale/crates`", "a Rust crate search path"),
+            ("`native=relative/lib`", "it is relative"),
+            ("`native=/opt/o`", "outside the build"),
+            ("`native=/opt/n`", "outside the build"),
+        ] {
+            assert!(
+                rejected
+                    .iter()
+                    .any(|line| line.contains(spec) && line.contains(why)),
+                "{spec}: {rejected:#?}"
+            );
+        }
+        // On an Apple host an `all=` path keeps framework search too.
+        let apple = BuildLayout::new(&target_dir, "aarch64-apple-darwin");
+        let apple_out = target_dir.join("build/aarch64-apple-darwin/release/build/z/1/out");
+        std::fs::create_dir_all(&apple_out).unwrap();
+        let mut deps = DependencyArtifacts::default();
+        deps.record_build_script(
+            serde_json::from_str(&script_line(
+                "registry+https://example.org#z-sys@1.0.0",
+                Some(&apple_out),
+                &["/opt/all".to_string()],
+            ))
+            .unwrap(),
+            &apple.roots(),
+            apple.triple(),
+        );
+        assert_eq!(
+            deps.native_search().0,
+            [
+                "native=/opt/all".to_string(),
+                "framework=/opt/all".to_string()
+            ]
+        );
+    }
+
+    /// Cargo's messages are the record of every unit and search path: a
+    /// line lihaaf cannot read is an error, never skipped.
+    #[test]
+    fn a_cargo_message_lihaaf_cannot_read_is_an_error() {
+        let layout = BuildLayout::new(Path::new("/t/lihaaf-build"), TRIPLE);
+        for line in [
+            "not json at all",
+            r#"{"reason":"build-script-executed","linked_paths":"native=/x"}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"x"}}"#,
+        ] {
+            match parse_build_output(line, "consumer", "cargo rustc".into(), &layout) {
+                Err(Error::JsonParse { context, message }) => {
+                    assert!(context.contains("cargo rustc"), "{context}");
+                    assert!(message.contains("in the line"), "{message}");
+                }
+                other => panic!("{line}: expected JsonParse, got {other:?}"),
+            }
+        }
+        // Messages lihaaf does not read, and blank lines, are fine.
+        let skipped = "\n{\"reason\":\"build-finished\",\"success\":true}\n";
+        assert!(matches!(
+            parse_build_output(skipped, "consumer", String::new(), &layout),
+            Err(Error::Session(Outcome::DylibNotFound { .. }))
+        ));
+    }
+
+    /// One unit's files lie on one side; a unit reported on both is not
+    /// placed on either.
+    #[test]
+    fn a_unit_whose_files_lie_on_both_sides_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = BuildLayout::new(&tmp.path().join("lihaaf-build"), TRIPLE);
+        let rlib = touch(
+            layout
+                .build_dir()
+                .join(TRIPLE)
+                .join("release/deps/libtwo-1.rlib"),
+        );
+        let dylib = touch(
+            layout
+                .build_dir()
+                .join("release/deps")
+                .join(format!("libtwo-1.{}", dylib_extensions()[0])),
+        );
+        let mut deps = DependencyArtifacts::default();
+        deps.record_unit(
+            serde_json::from_str(&artifact_line(
+                "path+file:///w/two#0.1.0",
+                "two",
+                &["rlib", "dylib"],
+                &[rlib, dylib],
+            ))
+            .unwrap(),
+            &layout.roots(),
+        );
+        assert!(deps.libraries.is_empty());
+        assert!(
+            deps.rejected
+                .iter()
+                .any(|r| r.reason.contains("other side of the build")),
+            "{:?}",
+            deps.rejected
+        );
+    }
+
+    /// The loader path is the dependency directory, the build's native
+    /// directories, the host's standard library, then the session's own
+    /// entries — and a directory that cannot be part of a search path is
+    /// CONFIG_INVALID, not dropped in favor of the inherited value.
+    #[test]
+    fn the_loader_path_is_ordered_and_joined_or_rejected() {
+        let joined = loader_path(
+            Path::new("/t/lihaaf/deps"),
+            &[PathBuf::from("/t/build/z/out")],
+            Path::new("/r/lib/rustlib/x/lib"),
+            Some(std::ffi::OsStr::new("/home/u/lib:/opt/lib")),
+        )
+        .unwrap();
+        assert_eq!(
+            std::env::split_paths(&joined).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/t/lihaaf/deps"),
+                PathBuf::from("/t/build/z/out"),
+                PathBuf::from("/r/lib/rustlib/x/lib"),
+                PathBuf::from("/home/u/lib"),
+                PathBuf::from("/opt/lib"),
+            ]
+        );
+        #[cfg(unix)]
+        {
+            let message = config_invalid_message(
+                loader_path(
+                    Path::new("/t/odd:dir/lihaaf/deps"),
+                    &[],
+                    Path::new("/r/lib/rustlib/x/lib"),
+                    None,
+                )
+                .unwrap_err(),
+            );
+            assert!(message.contains("(/t/odd:dir/lihaaf/deps)"), "{message}");
+            assert!(
+                message.contains("\nFix: move the target directory"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -4511,6 +4885,8 @@ mod tests {
                 declarations: None,
                 lock: None,
                 host_triple: TRIPLE,
+                host_lib_dir: Path::new("/r/lib/rustlib/x86_64-unknown-linux-gnu/lib"),
+                inherited_loader_path: None,
                 lihaaf_dir: &lihaaf_dir,
                 dir_name: "deps",
                 primary: PrimaryDylib {
@@ -5058,6 +5434,8 @@ mod tests {
             declarations: Some(declarations),
             lock,
             host_triple: TRIPLE,
+            host_lib_dir: Path::new("/r/lib/rustlib/x86_64-unknown-linux-gnu/lib"),
+            inherited_loader_path: None,
             lihaaf_dir: &lihaaf_dir,
             dir_name: dir.file_name().unwrap().to_str().unwrap(),
             primary: PrimaryDylib {

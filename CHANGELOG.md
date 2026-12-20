@@ -259,6 +259,20 @@ existing setup.
   lockfile lists two of them for the dylib. When the lockfile cannot be
   read, or lists no matching dependency, such an entry is
   `CONFIG_INVALID` rather than a guess.
+- **Build-script search paths never add a crate search path.** A
+  `cargo:rustc-link-search` value from a build script reached fixtures
+  verbatim, so `dependency=`, `crate=`, `all=`, or an unqualified path made
+  rustc search another directory for Rust crates beside lihaaf's fixture
+  dependency directory — where a stale or different build of a crate could
+  be found. Fixtures now receive such paths native-only (`all=` and
+  unqualified paths as `native=`, plus `framework=` on Apple hosts); a
+  Rust-only kind, a relative path, and a path from a build script lihaaf
+  cannot place on the target or host side are not passed, each with a
+  `lihaaf: warning:` line. A line of Cargo's message stream lihaaf cannot
+  read now stops the session instead of being skipped. The loader search
+  path (`LD_LIBRARY_PATH`) is joined once when the suite resolves; a
+  directory that cannot be part of it is `CONFIG_INVALID`, where it used to
+  leave fixtures with the caller's value.
 - **The dylib crate's name in fixtures is reserved.** An entry naming the
   dylib crate used to be skipped whatever it said. It still passes nothing
   (fixtures always receive the managed dylib), but `"consumer@2"` for a

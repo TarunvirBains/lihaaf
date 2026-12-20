@@ -1334,6 +1334,10 @@ fn main() {
     assert!(status.success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=dylib=nativeprobe");
+    // Search paths a fixture must not receive as crate search paths: a
+    // Rust-only kind, and `all=`, which fixtures get as native-only.
+    println!("cargo:rustc-link-search=dependency={}", out.join("stale").display());
+    println!("cargo:rustc-link-search=all={}", out.join("all").display());
 }
 "#,
     );
@@ -1354,10 +1358,41 @@ fn main() {
         "fn main() { let _: i32 = probe_sys::answer(); }",
     );
 
-    let output = run_lihaaf(root, &["-j", "1"], &[]);
+    let output = run_lihaaf(root, &["-j", "1", "--verbose"], &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+    // Every fixture gets exactly one crate search path, lihaaf's; the
+    // build script's paths arrive native-only, and its Rust-only path is
+    // named in a warning instead.
+    for words in invocations(&stderr) {
+        let searches: Vec<&String> = words.iter().filter(|w| w.starts_with("-L")).collect();
+        assert_eq!(
+            searches
+                .iter()
+                .filter(|w| w.starts_with("-Ldependency="))
+                .count(),
+            1,
+            "{words:?}"
+        );
+        assert!(
+            searches.iter().all(|w| w.starts_with("-Ldependency=")
+                || w.starts_with("-Lnative=")
+                || w.starts_with("-Lframework=")),
+            "{words:?}"
+        );
+        assert!(
+            searches
+                .iter()
+                .any(|w| w.starts_with("-Lnative=") && w.ends_with("/all")),
+            "{words:?}"
+        );
+        assert!(!words.iter().any(|w| w.contains("/stale")), "{words:?}");
+    }
+    assert!(
+        stderr.contains("search path `dependency=") && stderr.contains("a Rust crate search path"),
+        "{stderr}"
+    );
 }
 
 /// A staged suite's `$WORKSPACE` is the root of the workspace Cargo puts
