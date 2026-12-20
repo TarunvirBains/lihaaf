@@ -2390,9 +2390,10 @@ fn host_triple() -> String {
 }
 
 /// `(name, path)` of every `--extern` flag in the rustc invocations a
-/// `--verbose` run printed, in order.
+/// `--verbose` run printed, in order. lihaaf passes each flag with its
+/// value as one argument, `--extern=<name>=<path>`.
 fn externs(stderr: &str) -> Vec<(String, PathBuf)> {
-    const FLAG: &str = "\"--extern\" \"";
+    const FLAG: &str = "\"--extern=";
     let mut found = Vec::new();
     for line in stderr.lines().filter(|line| line.contains("\"rustc\"")) {
         let mut rest = line;

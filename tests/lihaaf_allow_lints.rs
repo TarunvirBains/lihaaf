@@ -165,3 +165,45 @@ For more information about this error, try `rustc --explain E0308`.
          suppressed — check that apply_allow_lints is wired in spawn_and_monitor"
     );
 }
+
+/// An `allow_lints` entry starting with `@` would make rustc read further
+/// compiler arguments from that file; the session refuses the
+/// configuration before it builds anything. Needs no Cargo build, so it
+/// runs without `LIHAAF_RUN_CARGO_BUILD_TESTS`.
+#[test]
+fn an_allow_lints_entry_naming_an_argument_file_is_config_invalid() {
+    let tmp = tempfile::tempdir().expect("creating tempdir");
+    let crate_root = tmp.path();
+    std::fs::write(
+        crate_root.join("Cargo.toml"),
+        r#"[package]
+name = "allow_lints_argfile_adopter"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.lihaaf]
+dylib_crate = "allow_lints_argfile_adopter"
+extern_crates = ["allow_lints_argfile_adopter"]
+fixture_dirs = ["tests/lihaaf/compile_pass"]
+allow_lints = ["@flags.txt"]
+"#,
+    )
+    .expect("writing adopter Cargo.toml");
+    let cli = lihaaf::cli::parse_from(vec![
+        "cargo-lihaaf".to_string(),
+        "--manifest-path".to_string(),
+        crate_root.join("Cargo.toml").to_string_lossy().into_owned(),
+    ])
+    .expect("parse_from must succeed for valid argv");
+    let error = lihaaf::run(cli).expect_err("the configuration is invalid");
+    assert_eq!(error.exit_code(), lihaaf::ExitCode::ConfigInvalid);
+    let message = error.to_string();
+    assert!(
+        message.contains("allow_lints entry \"@flags.txt\" starts with `@`"),
+        "{message}"
+    );
+    assert!(
+        !crate_root.join("target").exists(),
+        "nothing may be built or written for an invalid configuration"
+    );
+}

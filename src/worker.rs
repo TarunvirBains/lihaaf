@@ -1555,101 +1555,102 @@ fn apply_rustc_env(cmd: &mut Command, ctx: &WorkerContext) {
     cmd.env("CARGO_MANIFEST_DIR", &ctx.crate_root);
 }
 
-/// Append one `--cfg` flag per entry of `feature_cfgs` (each already
+/// One rustc argument made of a flag and its value: `-A` and `dead_code`
+/// give `-Adead_code`, `--extern=` and `a=/p/liba.rlib` give
+/// `--extern=a=/p/liba.rlib`.
+///
+/// rustc reads an argument that starts with `@` as a file of further
+/// arguments, and does so before it parses flags — also when the argument
+/// is the value that follows a flag, as in `-A @args`. Attaching every
+/// value to its flag means no argument lihaaf passes starts with `@`, so a
+/// value (a lint name from the configuration, a search path a build script
+/// reported, a feature cfg) can only ever be that value, never more
+/// compiler flags. Built as an `OsString`, so a non-UTF-8 path reaches
+/// rustc unchanged.
+fn attached(flag: &str, value: impl AsRef<std::ffi::OsStr>) -> OsString {
+    let mut arg = OsString::from(flag);
+    arg.push(value);
+    arg
+}
+
+/// The `--extern` value `<name>=<path>`.
+fn extern_value(name: &str, path: &Path) -> OsString {
+    let mut value = OsString::from(name);
+    value.push("=");
+    value.push(path);
+    value
+}
+
+/// Append one `--cfg=<cfg>` per entry of `feature_cfgs` (each already
 /// `feature="<name>"`, see [`WorkerContext::feature_cfgs`]).
 fn apply_feature_cfgs(cmd: &mut Command, feature_cfgs: &[String]) {
     for cfg in feature_cfgs {
-        cmd.arg("--cfg").arg(cfg);
+        cmd.arg(attached("--cfg=", cfg));
     }
 }
 
-/// Append `-A <lint>` flag pairs for every entry in `lints`.
-///
-/// Each lint is forwarded verbatim as a single argv token via
-/// `Command::arg` — no shell expansion occurs. The function is
-/// a no-op when `lints` is empty.
-///
-/// Placement in `spawn_and_monitor`: called after `apply_feature_cfgs`
-/// and before `cmd.arg(&fx.path)`, so `-A` flags come after `--cfg`
-/// entries and before the source file — matching the existing pattern
-/// of "build up all flags, then the source file last."
+/// Append one `-A<lint>` per entry of `lints` (see [`attached`]): a lint
+/// name, even one that starts with `@`, stays a lint name — rustc warns
+/// about an unknown one.
 fn apply_allow_lints(cmd: &mut Command, lints: &[String]) {
     for lint in lints {
-        cmd.arg("-A").arg(lint);
+        cmd.arg(attached("-A", lint));
     }
 }
 
 /// Append the suite build's dependency graph to a fixture's rustc
 /// command: the fixture dependency directory as the only
-/// `-L dependency=<dir>` search path, the native search paths the build
-/// scripts of the crates the dylib links reported, then one
-/// `--extern <name>=<path>` per resolved `extern_crates[1..]` /
+/// `-Ldependency=<dir>` search path, the native search paths the build
+/// scripts of the crates the dylib links reported (`-L<spec>`), then one
+/// `--extern=<name>=<path>` per resolved `extern_crates[1..]` /
 /// `dev_deps` entry.
-///
-/// Arguments are built as `OsString`s so non-UTF-8 paths reach rustc
-/// unchanged.
 fn apply_dependency_args(cmd: &mut Command, deps: &FixtureDependencies) {
     if let Some(dir) = &deps.dependency_dir {
-        let mut arg = OsString::from("dependency=");
-        arg.push(dir);
-        cmd.arg("-L").arg(arg);
+        cmd.arg(attached("-Ldependency=", dir));
     }
     // Native libraries the linked crates' build scripts asked for, as
     // Cargo passes them to a crate that links those crates.
     for spec in &deps.native_search_paths {
-        cmd.arg("-L").arg(spec);
+        cmd.arg(attached("-L", spec));
     }
     for resolved in &deps.externs {
-        let mut arg = OsString::from(&resolved.name);
-        arg.push("=");
-        arg.push(&resolved.path);
-        cmd.arg("--extern").arg(arg);
+        cmd.arg(attached(
+            "--extern=",
+            extern_value(&resolved.name, &resolved.path),
+        ));
     }
 }
 
 /// The rustc invocation for `fx`, compiling into `attempt_dir` (see
-/// [`run_one`]). Every path reaches rustc as the operating system spells
-/// it: arguments that embed a path are built as `OsString`s, never through
-/// a lossy display.
+/// [`run_one`]). Every flag and its value are one argument (see
+/// [`attached`]), and every path reaches rustc as the operating system
+/// spells it, never through a lossy display.
 fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Command {
-    let mut native = OsString::from("native=");
-    native.push(&ctx.sysroot_lib_dir);
     let mut cmd = Command::new(&ctx.rustc);
-    cmd.arg("--edition")
-        .arg(&ctx.edition)
+    cmd.arg(attached("--edition=", &ctx.edition))
         .arg("--crate-type=bin")
         .arg("--error-format=json")
-        .arg("-C")
-        .arg("prefer-dynamic")
-        .arg("-o")
-        .arg(attempt_dir.join(FIXTURE_OUTPUT))
-        .arg("-L")
-        .arg(native)
-        // dylib comes through as the canonical extern.
-        .arg("--extern")
-        .arg({
-            let mut arg = OsString::from(&ctx.dylib_extern_name);
-            arg.push("=");
-            arg.push(&ctx.managed_dylib);
-            arg
-        });
+        .arg("-Cprefer-dynamic")
+        .arg(attached("-o", attempt_dir.join(FIXTURE_OUTPUT)))
+        .arg(attached("-Lnative=", &ctx.sysroot_lib_dir))
+        // The dylib comes through as the canonical extern.
+        .arg(attached(
+            "--extern=",
+            extern_value(&ctx.dylib_extern_name, &ctx.managed_dylib),
+        ));
 
     apply_dependency_args(&mut cmd, &ctx.dependencies);
-
-    // Features as `--cfg feature="<f>"`. Extracted helper so the
-    // multi-suite regression guard (the `suite_demo` fixture and
-    // `tests/lihaaf_fixture_shape.rs`) drives the same code path as
-    // production — removing the loop, dropping the `--cfg` arg shape,
-    // or stripping the quoted-feature-name format trips the
-    // `apply_feature_cfgs_*` unit tests without needing to spawn rustc.
     apply_feature_cfgs(&mut cmd, &ctx.feature_cfgs);
-    // lint suppressions as `-A <lint>` pairs. Placement: after feature
-    // cfgs and before the source file, matching the "all flags then
-    // source file last" ordering. Trips the `apply_allow_lints_*` unit
-    // tests when absent — ensuring this call is not accidentally dropped.
     apply_allow_lints(&mut cmd, &ctx.allow_lints);
 
-    cmd.arg(&fx.path);
+    // The source last. Discovery gives an absolute path; a relative one is
+    // spelled `./<path>`, so the only argument without a flag cannot start
+    // with `@` either.
+    if fx.path.is_absolute() {
+        cmd.arg(&fx.path);
+    } else {
+        cmd.arg(Path::new(".").join(&fx.path));
+    }
 
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::null());
@@ -2615,11 +2616,9 @@ plain text line
         fx.stem = "..".into();
         let attempt = Path::new("/t/session/0-default/0000-__/attempt-1");
         let cmd = fixture_command(&fx, &ctx, attempt);
-        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
-        let output = args
-            .iter()
-            .position(|arg| *arg == "-o")
-            .map(|index| args[index + 1])
+        let output = cmd
+            .get_args()
+            .find_map(|arg| arg.to_str()?.strip_prefix("-o"))
             .unwrap();
         assert_eq!(Path::new(output), attempt.join(FIXTURE_OUTPUT));
     }
@@ -2636,10 +2635,10 @@ plain text line
         let cmd = fixture_command(&fixture_at("t/x.rs"), &ctx, Path::new("/t/a"));
         let native: Vec<Vec<u8>> = cmd
             .get_args()
-            .filter(|arg| arg.as_bytes().starts_with(b"native="))
+            .filter(|arg| arg.as_bytes().starts_with(b"-Lnative="))
             .map(|arg| arg.to_os_string().into_vec())
             .collect();
-        assert_eq!(native, [b"native=/r\xff/lib".to_vec()]);
+        assert_eq!(native, [b"-Lnative=/r\xff/lib".to_vec()]);
     }
 
     /// A run creates its work directory inside the suite's work root and
@@ -2838,12 +2837,7 @@ plain text line
             .collect();
         assert_eq!(
             args,
-            vec![
-                "--cfg",
-                "feature=\"suite_demo\"",
-                "--cfg",
-                "feature=\"spatial\""
-            ]
+            vec!["--cfg=feature=\"suite_demo\"", "--cfg=feature=\"spatial\""]
         );
     }
 
@@ -2867,8 +2861,8 @@ plain text line
             .collect();
         assert_eq!(
             args,
-            vec!["-A", "unexpected_cfgs", "-A", "dead_code"],
-            "each lint must produce exactly one `-A <lint>` pair on the argv"
+            vec!["-Aunexpected_cfgs", "-Adead_code"],
+            "each lint must produce exactly one `-A<lint>` argument"
         );
     }
 
@@ -2883,6 +2877,86 @@ plain text line
         );
     }
 
+    /// No argument of a fixture's rustc starts with `@` — which rustc
+    /// would expand into the arguments a file holds — whatever the values
+    /// are: a lint entry that bypassed configuration checks, a search path
+    /// a build script reported, a cfg, an extern name.
+    #[test]
+    fn no_fixture_argument_can_name_an_argument_file() {
+        let mut ctx = unit_test_ctx();
+        ctx.allow_lints = vec!["@/tmp/args".into(), "dead_code".into()];
+        ctx.feature_cfgs = vec!["feature=\"x\"".into()];
+        ctx.dylib_extern_name = "@consumer".into();
+        ctx.dependencies = FixtureDependencies {
+            dependency_dir: Some(PathBuf::from("@deps")),
+            externs: vec![crate::dylib::ResolvedExtern {
+                name: "@leaf".into(),
+                crate_name: "leaf".into(),
+                path: PathBuf::from("@libleaf.rlib"),
+                selection: None,
+            }],
+            native_search_paths: vec!["@native".into()],
+            ..FixtureDependencies::default()
+        };
+        ctx.edition = "@edition".into();
+        let mut fx = fixture_at("t/x.rs");
+        fx.path = PathBuf::from("@relative/x.rs");
+        let cmd = fixture_command(&fx, &ctx, Path::new("@attempt"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().all(|arg| !arg.starts_with('@')),
+            "an argument rustc would read as a file of arguments: {args:?}"
+        );
+        assert!(args.contains(&"-A@/tmp/args".to_string()), "{args:?}");
+        assert!(args.contains(&"-L@native".to_string()), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("./@relative/x.rs"));
+    }
+
+    /// End to end through the real rustc: a lint entry naming an argument
+    /// file used to make rustc read compiler flags from it (here a `--cfg`
+    /// that trips the fixture's `compile_error!`); now it is a lint name,
+    /// which rustc warns it does not know, and the fixture compiles.
+    #[test]
+    fn a_lint_entry_cannot_pass_more_compiler_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args_file = tmp.path().join("args");
+        std::fs::write(&args_file, "dead_code\n--cfg\nlihaaf_injected\n").unwrap();
+        let fixture_dir = tmp.path().join("compile_pass");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+        let path = fixture_dir.join("plain.rs");
+        std::fs::write(
+            &path,
+            "#[cfg(lihaaf_injected)]\ncompile_error!(\"rustc read the argument file\");\nfn main() {}\n",
+        )
+        .unwrap();
+        let work_root = tmp.path().join("session");
+        std::fs::create_dir_all(&work_root).unwrap();
+        let toolchain = crate::toolchain::capture().unwrap();
+        let mut ctx = unit_test_ctx();
+        ctx.rustc = toolchain.rustc.clone();
+        ctx.sysroot_lib_dir = toolchain.sysroot.join("lib");
+        ctx.host_triple = toolchain.host.clone();
+        ctx.work_root = Arc::new(ManagedDir::open_root(&work_root).unwrap());
+        ctx.allow_lints = vec![format!("@{}", args_file.display())];
+        let job = Job {
+            position: 0,
+            fixture: Fixture {
+                path,
+                relative_path: "compile_pass/plain.rs".into(),
+                stem: "plain".into(),
+                kind: FixtureKind::CompilePass,
+                dir_identity: None,
+            },
+        };
+        let RunCompletion::Finished(result) = run_one(&job, &ctx).completion else {
+            panic!("expected a verdict");
+        };
+        assert!(matches!(result.verdict, Verdict::Ok), "{result:?}");
+    }
+
     #[test]
     fn apply_allow_lints_handles_namespaced_lint() {
         let mut cmd = Command::new("rustc");
@@ -2893,8 +2967,8 @@ plain text line
             .collect();
         assert_eq!(
             args,
-            vec!["-A", "clippy::needless_collect"],
-            "namespaced lint must be forwarded verbatim as a single argv token"
+            vec!["-Aclippy::needless_collect"],
+            "namespaced lint must be forwarded verbatim in one argument"
         );
     }
 
@@ -3647,12 +3721,9 @@ plain text line
         assert_eq!(
             args,
             [
-                "-L",
-                "dependency=/t/lihaaf/deps",
-                "-L",
-                "native=/t/build/x/out",
-                "--extern",
-                "leaf=/t/lihaaf/deps/libleaf-1.rlib",
+                "-Ldependency=/t/lihaaf/deps",
+                "-Lnative=/t/build/x/out",
+                "--extern=leaf=/t/lihaaf/deps/libleaf-1.rlib",
             ]
         );
 

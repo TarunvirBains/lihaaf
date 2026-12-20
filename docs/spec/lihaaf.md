@@ -358,12 +358,12 @@ fixture_timeout_secs = 90
 # rustc worker may consume before being killed.
 per_fixture_memory_mb = 1024
 
-# DEFAULT: []. rustc lints to forward as `-A <lint>` on every per-
-# fixture invocation. Each entry becomes one `-A` argv flag.
-# Validation rejects empty strings, leading-dash entries (caller
-# should not supply `-A` prefix), and entries containing whitespace,
-# quotes, or backslashes. Unknown lint names are NOT pre-validated —
-# rustc surfaces `warning: unknown lint: X` on the per-fixture stderr.
+# DEFAULT: []. rustc lints to forward as `-A<lint>` on every per-
+# fixture invocation. Each entry becomes one `-A<lint>` argument.
+# Each entry must be a lint name: ASCII letters, digits, `_`, and `-`,
+# with `::` between a tool and its lint (`clippy::needless_collect`).
+# Unknown lint names are NOT pre-validated — rustc surfaces
+# `warning: unknown lint: X` on the per-fixture stderr.
 allow_lints = ["unexpected_cfgs", "dead_code"]
 
 # DEFAULT: []. Adopter-defined literal-substring substitutions applied
@@ -516,6 +516,11 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   `-A` prefix; lihaaf supplies it).
 - An entry in `allow_lints` contains whitespace, double quotes, single
   quotes, or backslashes (would break argv tokenization).
+- An entry in that list starts with `@`: rustc reads an argument that
+  starts with `@` as a file of further compiler arguments.
+- An entry in that list is otherwise not a lint name: each entry is
+  ASCII letters, digits, `_`, and `-`, with `::` between a tool and its
+  lint (`clippy::needless_collect`).
 - An entry in `extra_substitutions` has a `from` value that is not
   path-shaped (must contain `/`, `\`, or be a bare `$X` placeholder
   token where `X` is an ASCII uppercase letter — see §6.6 for the
@@ -1237,22 +1242,30 @@ a behavioral requirement:
 
 ```
 rustc
-    --edition <edition>
-    --crate-type bin
+    --edition=<edition>
+    --crate-type=bin
     --error-format=json
-    -C prefer-dynamic
-    -o <attempt_dir>/fixture
-    -L native=<sysroot_lib_dir>
-    --extern <crate1>=<managed_dylib_path>
-    -L dependency=<fixture_dependency_dir>
-    [-L <build_script_search_path>]
-    --extern <crate2>=<rlib_or_dylib_path>
-    [--cfg feature="<feat1>"]
-    [--cfg feature="<feat2>"]
-    [-A <lint1>]
-    [-A <lint2>]
+    -Cprefer-dynamic
+    -o<attempt_dir>/fixture
+    -Lnative=<sysroot_lib_dir>
+    --extern=<crate1>=<managed_dylib_path>
+    -Ldependency=<fixture_dependency_dir>
+    [-L<build_script_search_path>]
+    --extern=<crate2>=<rlib_or_dylib_path>
+    [--cfg=feature="<feat1>"]
+    [--cfg=feature="<feat2>"]
+    [-A<lint1>]
+    [-A<lint2>]
     <fixture.rs>
 ```
+
+Every flag and its value form one argument, and the fixture's path is
+absolute. rustc reads an argument that starts with `@` as a file of
+further compiler arguments — also when it is the value following a flag,
+as in `-A @flags` — so no argument lihaaf passes may start with `@`:
+whatever a value holds (a lint name, a search path a build script
+reported, a feature cfg), it reaches rustc as that value, never as more
+flags.
 
 Each flag carries a specific behavioral requirement that makes it
 non-negotiable: `--edition` matches the consumer's declared edition;
@@ -1426,9 +1439,13 @@ Where:
 - **`--bless` writes the classified run.** The snapshot written for a
   `SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` fixture is the normalized output
   of the run that produced the verdict; rustc is not run a second time.
-- `-A <lint>`: one flag pair per entry in the suite's `allow_lints`;
-  omitted when the list is empty; forwarded verbatim to rustc with no
-  shell expansion (lihaaf uses `Command::arg`, not a shell string).
+- `-A<lint>`: one argument per lint the suite configures for `-A`
+  (Section 3.2); omitted when the list is empty; forwarded verbatim to
+  rustc with no shell expansion (lihaaf uses `Command::arg`, not a shell
+  string).
+- `--cfg=feature="<name>"`: one argument per entry of the suite's
+  `features` that names a feature of the dylib package (Section 3.2); a
+  dependency's feature gives fixtures no cfg.
 - `--error-format=json` is non-negotiable. It gives lihaaf structured
   diagnostics with stable spans, allowing normalization without text
   parsing. The plain-text rendering (which is what the snapshot stores)

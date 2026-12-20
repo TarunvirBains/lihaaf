@@ -1337,52 +1337,65 @@ fn validate_build_targets_for_suites_for_serde(suites: &[Suite]) -> Result<(), S
     Ok(())
 }
 
-/// Validate every entry in `allow_lints` against the structural rules:
-/// no empty strings, no NUL bytes, no leading `-` (caller must not supply
-/// the `-A` prefix), and no whitespace / quote / backslash characters (would
-/// break argv tokenization or smuggle extra flags past rustc).
+/// Validate every entry in `allow_lints` as a lint name: one or more
+/// segments of ASCII letters, digits, `_`, and `-`, joined by `::` (a
+/// tool's lint, `clippy::needless_collect`). That rules out an empty
+/// entry, a NUL byte, a leading `-` (lihaaf supplies the `-A` itself), an
+/// `@` (rustc reads an argument that starts with it as a file of further
+/// arguments), and whitespace, quotes, or anything else that is not part
+/// of a lint name.
 ///
 /// Unknown lint names are NOT pre-validated; rustc surfaces
 /// `warning: unknown lint: X` itself.
 fn validate_allow_lints(suite_label: &str, lints: &[String]) -> Result<(), Error> {
+    let fix = "Fix: write the lint's name as `#[allow(...)]` takes it, such as \"dead_code\" or \
+               \"clippy::needless_collect\", or remove the entry.";
     for lint in lints {
-        if lint.is_empty() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints contains an empty string.\n\
-                     Why this matters: an empty string is not a valid lint name and would produce an unrecognized flag on the rustc argv."
-                ),
-            }));
-        }
-        if lint.contains('\0') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints entry contains a NUL byte.\n\
-                     Why this matters: an interior NUL byte cannot appear in a POSIX argv token; \
-                     spawn would reject the argv and the failure would surface as WORKER_CRASHED \
-                     instead of an actionable CONFIG_INVALID."
-                ),
-            }));
-        }
-        if lint.starts_with('-') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints entry \"{lint}\" starts with `-`.\n\
-                     Why this matters: lihaaf supplies the `-A` prefix itself; including it in the entry would produce `-A -A <lint>` on the rustc argv."
-                ),
-            }));
-        }
-        if lint
+        let shown = lint.escape_debug();
+        let problem = if lint.is_empty() {
+            "contains an empty string.\nWhy this matters: an empty string is not a lint name."
+                .to_string()
+        } else if lint.contains('\0') {
+            "entry contains a NUL byte.\nWhy this matters: an interior NUL byte cannot appear in \
+             a process argument; spawning rustc would fail for every fixture."
+                .to_string()
+        } else if lint.starts_with('-') {
+            format!(
+                "entry \"{shown}\" starts with `-`.\nWhy this matters: lihaaf supplies the `-A` \
+                 itself; the entry is the lint's name alone."
+            )
+        } else if lint.starts_with('@') {
+            format!(
+                "entry \"{shown}\" starts with `@`.\nWhy this matters: rustc reads an argument \
+                 that starts with `@` as a file of further compiler arguments, so the entry \
+                 would not name a lint."
+            )
+        } else if lint
             .chars()
             .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
         {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints entry \"{lint}\" contains whitespace, quotes, or a backslash.\n\
-                     Why this matters: each entry must be a single argv token; whitespace or shell-meta characters would either break argv tokenization or smuggle extra flags past rustc's argument parser."
-                ),
-            }));
-        }
+            format!(
+                "entry \"{shown}\" contains whitespace, quotes, or a backslash.\nWhy this \
+                 matters: an entry is one lint name, never several or a fragment of shell \
+                 syntax."
+            )
+        } else if !lint.split("::").all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) {
+            format!(
+                "entry \"{shown}\" is not a lint name: a lint name is ASCII letters, digits, `_`, \
+                 and `-`, with `::` between a tool and its lint.\nWhy this matters: rustc would \
+                 only warn that it does not know the name, and the lint would stay on."
+            )
+        } else {
+            continue;
+        };
+        return Err(Error::Session(Outcome::ConfigInvalid {
+            message: format!("{suite_label}.allow_lints {problem}\n{fix}"),
+        }));
     }
     Ok(())
 }
@@ -2907,6 +2920,58 @@ mod tests {
                 "error for entry `{bad_label}` did not mention `whitespace`: {msg}"
             );
         }
+    }
+
+    /// rustc reads an argument starting with `@` as a file of further
+    /// arguments; such an entry would pass flags instead of naming a lint.
+    #[test]
+    fn allow_lints_rejects_an_argument_file() {
+        assert_parse_rejects_with(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            allow_lints = ["@/tmp/flags"]
+        "#,
+            &[
+                "default.allow_lints entry \"@/tmp/flags\" starts with `@`",
+                "file of further compiler arguments",
+                "Fix: ",
+            ],
+        );
+    }
+
+    /// Anything but a lint name is refused; unknown but well-formed names
+    /// (rustc warns about those itself), tool lints, and hyphenated group
+    /// names are kept.
+    #[test]
+    fn allow_lints_entries_must_be_lint_names() {
+        for bad in [
+            "dead_code=1",
+            "a,b",
+            "clippy:pedantic",
+            "clippy::",
+            "::x",
+            "x/y",
+            "d.c",
+        ] {
+            let err = validate_allow_lints("default", &[bad.to_string()]).unwrap_err();
+            let msg = unwrap_invalid(err);
+            assert!(msg.contains("is not a lint name"), "{bad:?}: {msg}");
+            assert!(msg.contains("Fix: "), "{bad:?}: {msg}");
+        }
+        let good: Vec<String> = [
+            "dead_code",
+            "not_a_lint_rustc_knows",
+            "clippy::needless_collect",
+            "rustdoc::broken_intra_doc_links",
+            "rust-2018-idioms",
+            "UPPER",
+        ]
+        .iter()
+        .map(|lint| lint.to_string())
+        .collect();
+        validate_allow_lints("default", &good).unwrap();
     }
 
     // ---- NUL-byte / argv-safety tests ----

@@ -85,7 +85,8 @@ dev_deps = ["serde", "serde_json"]
 # those crates must be built before the per-fixture rustc loop.
 build_targets = ["tests"]
 edition = "2021"
-# Suppress rustc lints on each per-fixture invocation (forwarded as `-A <lint>`).
+# Suppress rustc lints on each per-fixture invocation (forwarded as `-A<lint>`;
+# each entry is a lint name, such as "dead_code" or "clippy::needless_collect").
 # Common entries: unused_imports and dead_code, which fire under
 # lihaaf's bare-rustc invocation when fixtures share scaffolding with the
 # main crate. Other entries (e.g. unexpected_cfgs) become active when

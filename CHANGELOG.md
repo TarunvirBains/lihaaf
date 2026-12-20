@@ -336,6 +336,13 @@ existing setup.
   callers, `Suite::features` is now a `Vec<lihaaf::config::Feature>`, a
   string type validated on every construction path (`as_str()`, `FromStr`,
   and deserialization from a string).
+- **Lint entries must be lint names.** Each entry of a suite's list of
+  lints to pass as `-A` is now ASCII letters, digits, `_`, and `-`, with
+  `::` between a tool and its lint (`clippy::needless_collect`). Anything
+  else is `CONFIG_INVALID` naming the entry: one starting with `@`, which
+  rustc read as a file of further compiler arguments, or one such as
+  `dead_code=1` or `a,b`, which named no lint. Unknown but well-formed names
+  are still accepted; rustc warns about them.
 
 ### Fixed
 
@@ -345,6 +352,13 @@ existing setup.
   `consumer/serde/derive` and `consumer/b` became `consumer/consumer/b`,
   which Cargo rejects (`DYLIB_BUILD_FAILED`). The dylib's own features are
   now qualified once, and a dependency's feature passes as written.
+- **No configured or reported value reaches a fixture's rustc as more
+  flags.** rustc reads an argument that starts with `@` as a file of
+  compiler arguments, also when it is the value that follows a flag: a
+  lint entry `"@flags"` became `-A @flags` and made rustc read flags from
+  that file, and a search path a build script reported could do the same. Every flag and its value are now one argument (`-Adead_code`,
+  `-L<path>`, `--cfg=feature="x"`, `--extern=<name>=<path>`), which is also
+  the form `--verbose` prints.
 - **A panic while handling one fixture no longer loses verdicts.** lihaaf
   reports a panic in its own handling of a fixture as that fixture's
   `WORKER_CRASHED` verdict (`lihaaf worker panicked: <message>`) and keeps
