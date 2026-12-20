@@ -537,6 +537,14 @@ existing setup.
   `fixture_unsupported` errors instead of being run, and a `.pass()` /
   `.compile_fail()` call on a `TestCases` function parameter is reported
   as `discovery_unrecognized`.
+- **Compat discovery reports the paths it cannot read.** A glob passed
+  silently over an entry whose name is not UTF-8 and over a path whose
+  inspection failed, and a literal whose path could not be inspected read
+  as naming no file, so a fixture could drop out of the comparison
+  without a word. Discovery now records a `discovery_unrecognized` entry
+  for a path it cannot inspect (an error other than its absence, such as
+  a link loop) and for a glob that would match a name that is not UTF-8
+  (which glob expansion, and so trybuild, passes over).
 - **Compat reports compare fixture by fixture.** The §3.3 envelope has a
   new `fixtures` list (added under `schema_version` 1): one entry per
   recognized fixture with trybuild's result, lihaaf's verdict, and the

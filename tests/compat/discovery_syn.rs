@@ -2430,3 +2430,73 @@ fn a_member_fixture_is_named_relative_to_the_repository_root() {
     assert_eq!(out.fixtures[0].trybuild_paths, ["tests/ui/a.rs"]);
     assert_eq!(out.fixtures[0].unsupported, None);
 }
+
+/// A glob matches names as the `glob` crate does, which passes over a
+/// name that is not UTF-8 — so neither glob expansion nor trybuild runs
+/// it. One the pattern would match is reported (the registration is
+/// unrecognized) instead of left out of the comparison silently; one it
+/// would not match is no concern. A path discovery cannot inspect — here
+/// a link loop, on a glob's way and under a literal — is reported too,
+/// where it read as nothing there.
+#[cfg(unix)]
+#[test]
+fn glob_entries_discovery_cannot_read_are_reported() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = crate_with(
+        &[
+            ("tests/ui/a.rs", "fn main() {}\n"),
+            ("tests/other/d.rs", "fn main() {}\n"),
+            ("tests/deep/ok/x.rs", "fn main() {}\n"),
+            ("tests/sub/s.rs", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.compile_fail(\"tests/ui/*.rs\");\n\
+         t.compile_fail(\"tests/other/*.rs\");\n\
+         t.compile_fail(\"tests/*/s.rs\");\n\
+         t.pass(\"tests/deep/*/x.rs\");\n\
+         t.pass(\"tests/deep/loop/x.rs\");",
+    );
+    let root = tmp.path();
+    for (dir, name) in [
+        ("tests/ui", &b"b\xff.rs"[..]),
+        ("tests/other", b"e\xff.txt"),
+    ] {
+        std::fs::write(
+            root.join(dir).join(std::ffi::OsStr::from_bytes(name)),
+            "fn main() {}\n",
+        )
+        .unwrap();
+    }
+    // A link to itself: inspecting anything through it fails, and not as
+    // "not found".
+    std::os::unix::fs::symlink("loop", root.join("tests/deep/loop")).unwrap();
+
+    let out = discover(root, &[]).expect("discover succeeds");
+    let details: Vec<&str> = out.unrecognized.iter().map(|u| u.detail.as_str()).collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.starts_with("glob `tests/ui/*.rs`") && d.contains("not UTF-8")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.starts_with("glob `tests/deep/*/x.rs`") && d.contains("cannot inspect")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("`tests/deep/loop/x.rs` names") && d.contains("cannot inspect")),
+        "{details:?}"
+    );
+    assert_eq!(details.len(), 3, "{details:?}");
+    // `tests/*/s.rs` passes `tests/trybuild.rs` (a file, so nothing is
+    // below it) on its way to `tests/sub/s.rs`.
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/other/d.rs", "tests/sub/s.rs"]
+    );
+}

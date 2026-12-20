@@ -1795,8 +1795,12 @@ fn on_disk(package_root: &Path, shown: &Path) -> PathBuf {
 ///
 /// # Errors
 ///
-/// A description of a glob compat cannot expand (`**`, or a pattern the
-/// `glob` crate rejects), for a `discovery_unrecognized` entry.
+/// A description, for a `discovery_unrecognized` entry, of a glob compat
+/// cannot expand (`**`, a pattern the `glob` crate rejects, a path it
+/// cannot inspect), or of a literal whose path compat cannot inspect (an
+/// error that does not say nothing is there: what is there, if anything,
+/// is unknown, so neither its presence nor its absence is taken for
+/// granted).
 fn registered_paths(package_root: &Path, literal: &str) -> Result<Vec<RegisteredPath>, String> {
     if literal.contains('*') {
         return Ok(expand_glob(package_root, literal)?
@@ -1812,7 +1816,12 @@ fn registered_paths(package_root: &Path, literal: &str) -> Result<Vec<Registered
     let path = on_disk(package_root, &shown);
     // Anything there — even a link to nothing — is what trybuild would
     // try to compile; whether compat can run it is decided later.
-    if std::fs::symlink_metadata(&path).is_err() {
+    if !entry_exists(&path).map_err(|e| {
+        format!(
+            "compat cannot inspect `{}`, which `{literal}` names: {e}",
+            path.display()
+        )
+    })? {
         return Ok(Vec::new());
     }
     Ok(vec![RegisteredPath {
@@ -1820,6 +1829,44 @@ fn registered_paths(package_root: &Path, literal: &str) -> Result<Vec<Registered
         shown,
         from_glob: false,
     }])
+}
+
+/// Whether an inspection error says nothing is there: not found, or a
+/// path through something that is not a directory (`a.rs/x.rs`).
+fn nothing_there(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether anything — a file, a directory, a link even to nothing — is
+/// at `path`.
+///
+/// # Errors
+///
+/// The error of inspecting `path` when it does not say nothing is there
+/// (see [`nothing_there`]): whether something is there is then unknown.
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if nothing_there(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `path` is a directory, following a link at it.
+///
+/// # Errors
+///
+/// The error of inspecting it when it does not say nothing is there
+/// (nothing there, or a link to nothing, is no directory).
+fn is_directory(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(e) if nothing_there(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Expand the glob `pattern` from `package_root` as the `glob` crate
@@ -1832,7 +1879,12 @@ fn registered_paths(package_root: &Path, literal: &str) -> Result<Vec<Registered
 /// A description, for a `discovery_unrecognized` entry, of a pattern the
 /// `glob` crate rejects, one with `**` (recursive directories, which
 /// compat does not expand), one ending in a separator (it matches only
-/// directories), or a directory that cannot be read.
+/// directories), a directory that cannot be read, a path that cannot be
+/// inspected (an error that does not say nothing is there), or an entry the pattern
+/// would match whose name is not UTF-8. `glob` passes over the last two
+/// without a word — as if nothing were there, and so does trybuild — so
+/// compat reports them rather than leave a fixture out of the comparison
+/// silently.
 fn expand_glob(package_root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
     GlobPattern::parse(pattern)
         .map_err(|msg| format!("glob `{pattern}` is not a pattern trybuild can expand: {msg}"))?;
@@ -1881,7 +1933,8 @@ fn expand_glob(package_root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Strin
     }
 
     let mut found: Vec<PathBuf> = Vec::new();
-    walk_glob(package_root, &segments, 0, &scope, &mut found)?;
+    walk_glob(package_root, &segments, 0, &scope, &mut found)
+        .map_err(|problem| format!("glob `{pattern}`: {problem}"))?;
     found.sort();
     found.dedup();
     Ok(found)
@@ -1901,7 +1954,8 @@ fn walk_glob(
     };
     let last = index + 1 == segments.len();
     let here = on_disk(package_root, path);
-    let is_dir = std::fs::metadata(&here).is_ok_and(|metadata| metadata.is_dir());
+    let is_dir = is_directory(&here)
+        .map_err(|e| format!("compat cannot inspect `{}`: {e}", here.display()))?;
     let current = path == Path::new(".");
     let next = |found: &mut Vec<PathBuf>, next_path: PathBuf| -> Result<(), String> {
         if last {
@@ -1925,7 +1979,8 @@ fn walk_glob(
         let exists = if special {
             is_dir
         } else {
-            std::fs::metadata(&target).is_ok() || std::fs::symlink_metadata(&target).is_ok()
+            entry_exists(&target)
+                .map_err(|e| format!("compat cannot inspect `{}`: {e}", target.display()))?
         };
         if exists {
             next(found, next_path)?;
@@ -1935,18 +1990,26 @@ fn walk_glob(
     if !is_dir {
         return Ok(());
     }
-    let entries = std::fs::read_dir(&here)
-        .map_err(|e| format!("glob walk error in `{}`: {e}", here.display()))?;
+    let entries =
+        std::fs::read_dir(&here).map_err(|e| format!("walk error in `{}`: {e}", here.display()))?;
     let mut names: Vec<OsString> = Vec::new();
     for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("glob walk entry error in `{}`: {e}", here.display()))?;
+        let entry = entry.map_err(|e| format!("walk entry error in `{}`: {e}", here.display()))?;
         names.push(entry.file_name());
     }
     names.sort();
     for name in names {
-        // A name that is not UTF-8 is never matched, as in `glob`.
+        // `glob` never matches a name that is not UTF-8 (nor, so, does
+        // trybuild run it); one the pattern would match is reported, not
+        // left out silently.
         let Some(text) = name.to_str() else {
+            if segment.matches(&name.to_string_lossy()) {
+                return Err(format!(
+                    "it would match `{}`, whose name is not UTF-8, which glob expansion (and so \
+                     trybuild) passes over; rename the entry",
+                    here.join(&name).display()
+                ));
+            }
             continue;
         };
         if segment.matches(text) {
