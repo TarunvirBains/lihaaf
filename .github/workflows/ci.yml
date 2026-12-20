@@ -188,6 +188,7 @@ jobs:
           --test compat_inner_session
           --test fixture_selection
           --test lihaaf_allow_lints
+          --test managed_directories
           --test overlay_determinism
           --test rust_src_normalization
           --test session_interruption
