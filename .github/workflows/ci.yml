@@ -150,16 +150,31 @@ jobs:
 
   release-toolchains:
     # The Cargo-backed suite on every toolchain this release supports,
-    # from the `rust-version` in Cargo.toml (1.95) to 1.100. Toolchains
-    # differ in ways the stable job cannot see: Cargo's build-directory
-    # layout, the lints rustc reports on the crates lihaaf writes, and the
-    # wording of the Cargo messages lihaaf reads.
+    # from the `rust-version` in Cargo.toml (1.88) to 1.100, with the
+    # committed Cargo.lock (`--locked`), which must hold no dependency
+    # newer than that floor. Toolchains differ in ways the stable job
+    # cannot see: Cargo's build-directory layout, the lints rustc reports on
+    # the crates lihaaf writes, the paths it records for workspace sources,
+    # and the wording of the Cargo and rustc messages lihaaf reads.
     name: Release toolchain (Rust ${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["1.95.0", "1.96.0", "1.97.0", "1.98.0", "1.99.0", "1.100.0"]
+        toolchain:
+          - "1.88.0"
+          - "1.89.0"
+          - "1.90.0"
+          - "1.91.0"
+          - "1.92.0"
+          - "1.93.0"
+          - "1.94.0"
+          - "1.95.0"
+          - "1.96.0"
+          - "1.97.0"
+          - "1.98.0"
+          - "1.99.0"
+          - "1.100.0"
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -186,13 +201,13 @@ jobs:
       - name: Check all targets
         env:
           TOOLCHAIN: ${{ matrix.toolchain }}
-        run: cargo "+$TOOLCHAIN" check --all-targets
+        run: cargo "+$TOOLCHAIN" check --all-targets --locked
 
       - name: Test, with the Cargo-backed tests
         env:
           TOOLCHAIN: ${{ matrix.toolchain }}
           LIHAAF_RUN_CARGO_BUILD_TESTS: "1"
-        run: cargo "+$TOOLCHAIN" test
+        run: cargo "+$TOOLCHAIN" test --locked
 
   docs:
     name: cargo doc

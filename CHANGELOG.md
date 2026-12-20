@@ -1191,6 +1191,17 @@ existing setup.
 
 ### Changed
 
+- **lihaaf builds with Rust 1.88.** The minimum supported Rust version
+  (`rust-version`) is 1.88 (it was 1.95), and CI runs the Cargo-backed test
+  suite, with the committed `Cargo.lock`, on every release from 1.88 through
+  1.100. rustc 1.92 and earlier word the note on a type error where two
+  builds of one crate meet differently ("two different versions of crate
+  `x` are being used; ..."), and rustc 1.88 and 1.89 end the trait error's
+  note with a newline; lihaaf recognizes both as that environment failure
+  (`CRATE_LOAD_FAILED`), never as a diagnostic to compare or bless. On rustc
+  1.92 and earlier a diagnostic that points into a workspace member's
+  source names it by its absolute path, so a snapshot records the
+  normalized path without the quoted source that rustc 1.95 shows.
 - **Compat mode is experimental.** `cargo lihaaf --compat`, its report
   schema, and its gate and pilot tooling are outside lihaaf's stability
   guarantees until compat mode is declared stable, so any release may change

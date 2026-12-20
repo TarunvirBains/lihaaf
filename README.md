@@ -564,8 +564,10 @@ felt easiest to keep stable and debuggable in day-to-day use:
 
 ## Platform support
 
-lihaaf is developed and tested on Linux (x86_64): its CI, its test suite,
-and the adopter runs above all use it. The macOS and Windows code paths
+lihaaf builds with Rust 1.88 or later (its `rust-version`), and CI runs its
+Cargo-backed test suite, with the committed `Cargo.lock`, on every Rust
+release from 1.88 through 1.100. It is developed and tested on Linux
+(x86_64): its CI, its test suite, and the adopter runs above all use it. The macOS and Windows code paths
 (RSS sampling, the session lock, dynamic-library names and search paths)
 compile, but no test exercises them, so treat those platforms as
 unverified.

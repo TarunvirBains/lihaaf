@@ -6,9 +6,11 @@
 
 Status: the design specification of the current release line, shipped
 as a single-binary `cargo lihaaf` subcommand on crates.io; the changelog
-records what changed in each release. lihaaf is developed and tested on
-Linux (x86_64); its macOS and Windows code paths are not exercised by
-its tests.
+records what changed in each release. lihaaf builds with Rust 1.88 or
+later (its `rust-version`), and its Cargo-backed tests run on every Rust
+release from 1.88 through 1.100. It is developed and tested on Linux
+(x86_64); its macOS and Windows code paths are not exercised by its
+tests.
 
 This document stands alone. It does not require any prior conversation or
 internal note to be understood, and it is the authoritative design source

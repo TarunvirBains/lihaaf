@@ -54,7 +54,7 @@ version being published.
 - [ ] All issues in the release's milestone closed (verify current status
       on GitHub before publishing)
 - [ ] CI fully green on the release branch (no failing lanes), including
-      every release-toolchain lane (Rust 1.95 through 1.100) and the
+      every release-toolchain lane (Rust 1.88 through 1.100) and the
       integration corpus's exact exit status
 - [ ] `Cargo.toml` `version` bumped from `X.Y.Z-beta.N` to `X.Y.Z`
 - [ ] `CHANGELOG.md` `[Unreleased]` section converted to

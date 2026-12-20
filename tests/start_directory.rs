@@ -124,11 +124,24 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
         );
         blessed.push(fs::read_to_string(&snapshot).unwrap());
     }
-    assert!(
-        blessed[0].contains("pub fn takes_byte(_byte: u8) {}"),
-        "the snapshot quotes the dylib crate's source: {}",
-        blessed[0]
-    );
+    // rustc names the definition by the path the dylib crate was compiled
+    // with. rustc 1.95 records it relative to the workspace root, and the
+    // snapshot quotes the source only because rustc runs there; rustc 1.92
+    // and earlier record the absolute path, which lihaaf normalizes (and
+    // whose quoted body it collapses), the same from any directory.
+    if blessed[0].contains("--> consumer/src/lib.rs") {
+        assert!(
+            blessed[0].contains("pub fn takes_byte(_byte: u8) {}"),
+            "the snapshot quotes the dylib crate's source: {}",
+            blessed[0]
+        );
+    } else {
+        assert!(
+            blessed[0].contains("--> $WORKSPACE/src/lib.rs"),
+            "the snapshot names the dylib crate's source: {}",
+            blessed[0]
+        );
+    }
     assert_eq!(blessed[1], blessed[0], "blessed from the member directory");
     assert_eq!(
         blessed[2], blessed[0],

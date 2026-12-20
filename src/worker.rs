@@ -1757,7 +1757,7 @@ fn after_block_comment(text: &str) -> Option<&str> {
 
 /// Whether rustc takes the file stem `stem` as a crate name: it does not
 /// start with `-`, and every character is a letter or digit (of any
-/// script), `_`, or `-` (which rustc reads as `_`). rustc 1.95 through 1.100
+/// script), `_`, or `-` (which rustc reads as `_`). rustc 1.88 through 1.100
 /// accept exactly these (`1abc`, `self`, and `ünïcode` included).
 fn is_crate_name(stem: &str) -> bool {
     !stem.is_empty()

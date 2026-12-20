@@ -545,7 +545,7 @@ fn other_installed_toolchain(outside: &Path) -> Option<(String, String)> {
                 .split('.')
                 .map(|part| part.parse::<u64>().ok())
                 .collect::<Option<Vec<u64>>>()?;
-            (parts.as_slice() >= [1, 95].as_slice()).then_some((parts, version))
+            (parts.as_slice() >= [1, 88].as_slice()).then_some((parts, version))
         })
         .collect();
     versions.sort();
