@@ -457,6 +457,11 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
         eprintln!("lihaaf: warning: {warning}");
     }
     let rustflags = cargo_probe::SuiteRustflags::new(&probe.rustflags);
+    // The target every suite builds for, as `[target.<platform>]`
+    // declarations are matched against it: its configuration under the
+    // flags the builds pass. A query that fails matters only to an entry
+    // naming a `cfg(...)` declaration, which then says why.
+    let target = crate::platform::TargetPlatform::query(&toolchain, &rustflags);
 
     let context = SessionContext {
         config: &config,
@@ -465,6 +470,7 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
         manifest_path: &manifest_path,
         toolchain: &toolchain,
         rustflags: &rustflags,
+        target: &target,
         workspace: &workspace,
         declarations: &base_declarations,
         target_root: &target_root,
@@ -1079,6 +1085,8 @@ struct SessionContext<'a> {
     manifest_path: &'a Path,
     toolchain: &'a Toolchain,
     rustflags: &'a cargo_probe::SuiteRustflags,
+    /// The target the suites build for (see [`crate::platform`]).
+    target: &'a crate::platform::TargetPlatform,
     /// The configuration package's workspace as Cargo reports it.
     workspace: &'a declarations::WorkspaceLayout,
     /// The declarations of the dylib package and the configuration
@@ -1282,7 +1290,7 @@ fn build_suite<'a>(
                 suite,
                 declarations: Some(&declarations),
                 lock: Some(&lock),
-                host_triple: &toolchain.host,
+                target: context.target,
                 host_lib_dir: &host_lib_dir,
                 inherited_loader_path: inherited_loader_path.as_deref(),
                 lihaaf_dir: context.lihaaf_dir,

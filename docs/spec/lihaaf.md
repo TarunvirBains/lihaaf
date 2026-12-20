@@ -1476,37 +1476,59 @@ Where:
      staged suite they are read from the staged workspace, whose path
      dependencies point at what Cargo built. A staged suite's `dev_deps`
      entry looks at the collected entries first, every other entry at
-     the dylib's. The candidates are the declaration's own build: for a
-     path dependency, the package built from its directory; for a
-     registry or git dependency, the package the suite build's
-     `Cargo.lock` lists as that dependency of the package declaring it
-     (the staged dylib package or the dev-dependency collector, for a
-     staged suite), at a version its requirement accepts under Cargo's
-     rules (`*` accepts pre-releases too). The lockfile is Cargo's record
-     of the resolution — written by the build lihaaf just ran, readable
-     offline — so a `[patch]` or `[replace]` that builds the dependency
-     from another source gives fixtures the patched package, and a build
-     of the crate from the declared source that something else depends
-     on is never taken for it. A declared dependency is therefore never
-     confused with another version of the same crate elsewhere in the
-     graph, or with another package of the same name and version, and
-     needs no version. When lihaaf cannot tell which package a registry
-     or git declaration resolved to — no lockfile, or one that lists no
-     matching dependency — the entry is `CONFIG_INVALID` rather than
-     resolved by a guess. Fixtures receive it under the
+     the dylib's. A declaration is first checked to be one the build
+     compiles: an optional dependency must be turned on by the features
+     Cargo reports it enabled for the dylib package's build (`dep:<key>`,
+     `<key>`, `<key>/<feature>`, or a requested `<key>/<feature>`; a weak
+     `<key>?/<feature>` turns nothing on), and a
+     `[target.<platform>.*]` declaration's platform must match the target
+     — the host triple, for a triple name, or for `cfg(...)` the target
+     configuration `rustc --print cfg --target <host>` prints with the
+     suite builds' compiler flags, as Cargo matches it. A declaration the
+     build does not compile is an error naming why, whatever libraries of
+     its package the graph holds for other reasons. The candidates are
+     then the declaration's own build: for a path dependency, the package
+     built from its directory; for a registry or git dependency, the
+     package the suite build's `Cargo.lock` lists as that dependency of
+     the package declaring it (the staged dylib package or the
+     dev-dependency collector, for a staged suite). The lockfile lists a
+     package's dependencies merged over all of its declarations — every
+     table and platform, optional ones too — so the declaration's own is
+     told apart from what the package's other declarations of the same
+     package resolved to: each declaration resolved to exactly one listed
+     dependency of that package, a path declaration to a path package and
+     any other to one its requirement accepts under Cargo's rules (`*`
+     accepts pre-releases too; a `[patch]` can redirect it to any
+     source), and each listed one came from a declaration. A listed
+     dependency is the declaration's when some such assignment of every
+     declaration gives it to it — the only one, unless two declarations
+     whose requirements accept the same listed versions leave several
+     possible. The lockfile is Cargo's record of the resolution —
+     written by the build lihaaf just ran, readable offline — so a
+     `[patch]` or `[replace]` that builds the dependency from another
+     source gives fixtures the patched package, and a build of the crate
+     that something else depends on, or another declaration of the
+     package resolved to, is never taken for it. A declared dependency is
+     therefore never confused with another version of the same crate
+     elsewhere in the graph, or with another package of the same name and
+     version, and needs no version. When lihaaf cannot tell whether the
+     build compiles a declaration — a platform it cannot read, a target
+     configuration rustc did not print — or which package it resolved to
+     — no lockfile, one whose dependencies no assignment accounts for, or
+     two path packages of one name and version in the graph — the entry
+     is `CONFIG_INVALID` rather than resolved by a guess. Fixtures receive it under the
      name Cargo passes it to the declaring crate: a renamed dependency
      (`alias = { package = "realpkg" }`) becomes
      `--extern alias=<librealpkg>` whether the entry says `alias` or
      `realpkg`; any other under its library name. An `@<version>` must
      agree with the declaration's build — one that does not is
      `CONFIG_INVALID` naming the declaration (and the declaration that
-     has that version, when there is one); only a declaration with two
-     resolved packages its requirement accepts needs one. A declaration
-     whose package Cargo did not build is an error naming why — an
-     optional dependency the build leaves off (judged from the features
-     Cargo reports it enabled for the dylib package's build), or a
-     dependency declared for another platform — rather than a match on
-     some other library of that name, and so is the key of a renamed dependency
+     has that version, when there is one); only a declaration for which
+     the lockfile leaves several packages possible needs one, and it
+     chooses among those packages alone. A declaration the build compiles
+     without a library a fixture can link (a `cdylib` / `staticlib` only)
+     is an error naming that, rather than a match on some other library
+     of that name, and so is the key of a renamed dependency
      the suite build does not compile (a `[dev-dependencies]` or
      `[build-dependencies]` entry, or a dependency of a configuration
      package other than the dylib's): a library called like that key

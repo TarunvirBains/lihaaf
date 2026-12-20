@@ -299,6 +299,32 @@ existing setup.
   features Cargo reports it enabled for the dylib package. When the
   lockfile cannot be read, or lists no matching dependency, such an entry
   is `CONFIG_INVALID` rather than a guess.
+- **A declaration is matched only through its own edge.** A declaration
+  of `leaf` was matched against every dependency named `leaf` that the
+  declaring package's lockfile entry lists, and a path declaration against
+  its directory alone, before lihaaf checked whether the build compiles
+  it: a declaration the build leaves off — an optional `published = {
+  package = "leaf", version = "1", optional = true }` beside a path
+  `local = { package = "leaf", path = "../leaf" }`, a declaration for
+  another platform, an optional path dependency another crate builds —
+  received the library another declaration or dependency brought in, and
+  an `@<version>` chose among builds other declarations resolved to. Now
+  a declaration the build does not compile is `CONFIG_INVALID` naming why:
+  an optional one is judged by the features Cargo reports it enabled for
+  the dylib package, and a `[target.<platform>.*]` one by its platform,
+  matched as Cargo matches it — the host triple, or for `cfg(...)` the
+  target configuration `rustc --print cfg` prints with the suite builds'
+  compiler flags (one short rustc run per session). A registry or git
+  declaration's package is the lockfile dependency no other declaration
+  of the package in that manifest can have resolved to, so a requirement
+  that accepts several listed builds needs no version when the other
+  declarations account for the rest; a version is needed, and chooses
+  among those builds alone, only when the lockfile leaves several
+  possible. A graph with two path packages of one name and version, a
+  lockfile whose dependencies no assignment of the declarations accounts
+  for, and a platform lihaaf cannot read are `CONFIG_INVALID` rather than
+  a guess, and two records of one library file that disagree about its
+  package are two libraries.
 - **`cargo metadata` output is read strictly.** A dependency field
   lihaaf decides with that the output lacks, a package without its
   version, and a dependency kind lihaaf does not know used to become a

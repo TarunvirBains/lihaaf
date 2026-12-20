@@ -542,6 +542,11 @@ impl SuiteRustflags {
         }
     }
 
+    /// The flags, one by one (the encoding's `\x1f`-separated values).
+    pub(crate) fn flags(&self) -> impl Iterator<Item = &str> {
+        self.encoded.split('\x1f').filter(|flag| !flag.is_empty())
+    }
+
     /// Set the flags on `cmd` (a suite build). A rendering of `cmd` (see
     /// [`crate::command_line::render`]) shows them as
     /// `CARGO_ENCODED_RUSTFLAGS=$'...'`, with the `\x1f` separators escaped.

@@ -171,6 +171,106 @@ fixture_dirs = ["staged"]
     );
 }
 
+/// A declaration the build does not compile never receives a library
+/// another dependency builds: `mid` builds `leaf` and `winonly`, while
+/// `consumer` declares `leaf` as the optional `local`, left off, and
+/// `winonly` only for Windows. Each entry used to receive `mid`'s build —
+/// a fixture importing `local::LEAF` compiled — and now each is
+/// `CONFIG_INVALID` saying why the build leaves it out. The Unix-only
+/// declaration of `unixonly`, which this host builds, is passed: its
+/// fixture compiles against its own export.
+#[cfg(unix)]
+#[test]
+fn declarations_the_build_does_not_compile_never_receive_another_edges_build() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |entry: &str| {
+        format!(
+            r#"[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+mid = {{ path = "mid" }}
+local = {{ package = "leaf", path = "leaf", optional = true }}
+
+[target.'cfg(windows)'.dependencies]
+winonly = {{ path = "winonly" }}
+
+[target.'cfg(unix)'.dependencies]
+unixonly = {{ path = "unixonly" }}
+
+[workspace]
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer", "{entry}"]
+fixture_dirs = ["fixtures"]
+"#
+        )
+    };
+    write(root, "src/lib.rs", "pub use mid::uses;\n");
+    for (dir, name, export) in [
+        ("leaf", "leaf", "pub const LEAF: u8 = 1;"),
+        ("winonly", "winonly", "pub const WINONLY: u8 = 2;"),
+        ("unixonly", "unixonly", "pub const UNIXONLY: u8 = 3;"),
+    ] {
+        write(
+            root,
+            &format!("{dir}/Cargo.toml"),
+            &format!("[package]\nname = '{name}'\nversion = '0.0.0'\nedition = '2021'\n"),
+        );
+        write(root, &format!("{dir}/src/lib.rs"), export);
+    }
+    write(
+        root,
+        "mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.0.0'\nedition = '2021'\n\n\
+         [dependencies]\nleaf = { path = '../leaf' }\nwinonly = { path = '../winonly' }\n",
+    );
+    write(
+        root,
+        "mid/src/lib.rs",
+        "pub fn uses() -> u8 { leaf::LEAF + winonly::WINONLY }\n",
+    );
+
+    for (entry, fixture, cause) in [
+        (
+            "local",
+            "fn main() { let _ = local::LEAF; }",
+            "`local` is an optional dependency of `consumer`",
+        ),
+        (
+            "winonly",
+            "fn main() { let _ = winonly::WINONLY; }",
+            "`winonly` is declared in [target.'cfg(windows)'.dependencies] of `consumer`, and \
+             Cargo did not build it for this host",
+        ),
+    ] {
+        write(root, "Cargo.toml", &manifest(entry));
+        write(root, "fixtures/uses_it.rs", fixture);
+        let output = run_lihaaf(root, &[], &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(64), "{entry}: {stderr}");
+        assert!(stderr.contains(cause), "{entry}: {stderr}");
+    }
+
+    write(root, "Cargo.toml", &manifest("unixonly"));
+    write(
+        root,
+        "fixtures/uses_it.rs",
+        "fn main() { assert_eq!(unixonly::UNIXONLY, 3); }",
+    );
+    let output = run_lihaaf(root, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+}
+
 /// A staged suite builds with the feature resolver and the release
 /// profile of the workspace it stages, which here is `consumer` itself:
 /// on its own (no `[workspace]` table, so its `[profile.release]` and its

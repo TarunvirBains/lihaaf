@@ -77,6 +77,7 @@
 //! | `freshness` | Per-dispatch freshness re-check (mtime / SHA-256 / rustc). (pub(crate)) |
 //! | `lock` | Session-wide advisory file lock on `target/lihaaf/.session.lock`. (pub(crate)) |
 //! | `lockfile` | The package each dependency resolved to, from the `Cargo.lock` a suite build wrote. (pub(crate)) |
+//! | `platform` | Whether a `[target.<platform>]` dependency declaration applies to the target a suite builds for. (pub(crate)) |
 //! | `managed_fs` | Writes, reads, and removals in the directories lihaaf manages, without following links beneath an explicitly chosen root. (pub(crate)) |
 //! | `discovery` | Walk `fixture_dirs`, classify pass/fail, sort. (pub(crate)) |
 //! | `worker` | Per-fixture `rustc` spawn, RSS sampling, OOM, timeout. (pub(crate)) |
@@ -114,6 +115,7 @@ pub(crate) mod lockfile;
 pub(crate) mod managed_fs;
 pub(crate) mod manifest;
 pub(crate) mod normalize;
+pub(crate) mod platform;
 pub(crate) mod rustc_output;
 pub(crate) mod scheduler;
 pub(crate) mod session;

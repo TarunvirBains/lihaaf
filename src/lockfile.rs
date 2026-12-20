@@ -36,9 +36,13 @@ pub(crate) struct LockedPackage {
 
 impl LockedPackage {
     /// Whether a unit Cargo reported with this package id source (see
-    /// `crate::dylib::parse_package_id`) is this package's: the same source
-    /// — compared without a git revision, which package ids leave out —
-    /// or, for a path package, any `path+` source.
+    /// `crate::dylib::parse_package_id`) is this package's source: the
+    /// same source, compared without the git revision the lockfile
+    /// appends (`#<commit>`), which package ids leave out — within one
+    /// build, a git source's URL and reference name one revision — or,
+    /// for a path package, a `path+` source. The lockfile writes no path
+    /// for a path package, so which directory is the caller's to check;
+    /// Cargo writes one path package of a name and version per lockfile.
     pub(crate) fn has_source(&self, unit_source: &str) -> bool {
         match &self.source {
             None => unit_source.starts_with("path+"),
@@ -48,6 +52,23 @@ impl LockedPackage {
             }
         }
     }
+
+    /// Whether this is a path package (the lockfile writes it no source).
+    pub(crate) fn is_path(&self) -> bool {
+        self.source.is_none()
+    }
+}
+
+/// One dependency of a package as its lockfile entry lists it, and the
+/// package it resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockedDependency {
+    /// The package the entry lists: what a declaration resolved to, a
+    /// `[patch]` already applied.
+    pub(crate) listed: LockedPackage,
+    /// The package that is built for it: the listed one, or the package
+    /// a `[replace]` table substitutes for it.
+    pub(crate) resolved: LockedPackage,
 }
 
 /// A suite build's lockfile: where it is and what it holds, or why it
@@ -108,8 +129,9 @@ impl BuildLock {
         &self.path
     }
 
-    /// The packages the path package `name@version` depends on, each
-    /// resolved to one lockfile package (following a `replace`).
+    /// The dependencies of the path package `name@version` as its entry
+    /// lists them, each with the package it resolves to (following a
+    /// `replace`).
     ///
     /// # Errors
     ///
@@ -120,7 +142,7 @@ impl BuildLock {
         &self,
         name: &str,
         version: &str,
-    ) -> Result<Vec<LockedPackage>, String> {
+    ) -> Result<Vec<LockedDependency>, String> {
         let packages = self
             .packages
             .as_ref()
@@ -147,18 +169,23 @@ impl BuildLock {
         owner
             .dependencies
             .iter()
-            .map(|dependency| self.resolve(packages, dependency, 0))
+            .map(|dependency| {
+                let listed = self.find(packages, dependency)?;
+                let resolved = self.resolve(packages, dependency, 0)?;
+                Ok(LockedDependency {
+                    listed: locked(listed),
+                    resolved,
+                })
+            })
             .collect()
     }
 
-    /// The one package `dependency` (a lockfile dependency string) names,
-    /// following `replace` (at most a few steps: a cycle is malformed).
-    fn resolve(
+    /// The one package `dependency` (a lockfile dependency string) names.
+    fn find<'p>(
         &self,
-        packages: &[RawPackage],
+        packages: &'p [RawPackage],
         dependency: &str,
-        depth: usize,
-    ) -> Result<LockedPackage, String> {
+    ) -> Result<&'p RawPackage, String> {
         let malformed = || {
             format!(
                 "{} has a dependency `{dependency}` that names no single package",
@@ -180,18 +207,38 @@ impl BuildLock {
         if matching.len() > 1 && version.is_some() && source.is_none() {
             matching.retain(|p| p.source.is_none());
         }
-        let [package] = matching.as_slice() else {
-            return Err(malformed());
-        };
+        match matching.as_slice() {
+            [package] => Ok(package),
+            _ => Err(malformed()),
+        }
+    }
+
+    /// The one package `dependency` (a lockfile dependency string) is built
+    /// as, following `replace` (at most a few steps: a cycle is malformed).
+    fn resolve(
+        &self,
+        packages: &[RawPackage],
+        dependency: &str,
+        depth: usize,
+    ) -> Result<LockedPackage, String> {
+        let package = self.find(packages, dependency)?;
         match &package.replace {
             Some(replacement) if depth < 4 => self.resolve(packages, replacement, depth + 1),
-            Some(_) => Err(malformed()),
-            None => Ok(LockedPackage {
-                name: package.name.clone(),
-                version: package.version.clone(),
-                source: package.source.clone(),
-            }),
+            Some(_) => Err(format!(
+                "{} has a dependency `{dependency}` whose replacements do not end",
+                self.path.display()
+            )),
+            None => Ok(locked(package)),
         }
+    }
+}
+
+/// `package` as a [`LockedPackage`].
+fn locked(package: &RawPackage) -> LockedPackage {
+    LockedPackage {
+        name: package.name.clone(),
+        version: package.version.clone(),
+        source: package.source.clone(),
     }
 }
 
@@ -277,13 +324,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         }
     }
 
+    /// The packages `dependencies` resolve to.
+    fn resolved(dependencies: Vec<LockedDependency>) -> Vec<LockedPackage> {
+        dependencies.into_iter().map(|d| d.resolved).collect()
+    }
+
     /// The shape Cargo writes for a patched dependency beside an unpatched
     /// version of the same crate: the dylib's `leaf` is the patch (a path
     /// package), `mid`'s the registry version.
     #[test]
     fn dependencies_resolve_by_name_then_version_and_source() {
         let lock = BuildLock::from_text(Path::new("/w/Cargo.lock"), LOCK);
-        let deps = lock.dependencies_of("consumer", "0.1.0").unwrap();
+        let deps = resolved(lock.dependencies_of("consumer", "0.1.0").unwrap());
         assert_eq!(
             deps,
             [
@@ -296,7 +348,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             ]
         );
         assert_eq!(
-            lock.dependencies_of("mid", "0.1.0").unwrap(),
+            resolved(lock.dependencies_of("mid", "0.1.0").unwrap()),
             [locked("leaf", "0.9.0", Some(CRATES_IO))]
         );
         let err = lock.dependencies_of("consumer", "9.9.9").unwrap_err();
@@ -318,7 +370,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         );
         let lock = BuildLock::from_text(Path::new("/w/Cargo.lock"), &text);
         assert_eq!(
-            lock.dependencies_of("consumer", "0.1.0").unwrap(),
+            resolved(lock.dependencies_of("consumer", "0.1.0").unwrap()),
             [
                 locked("leaf", "1.0.0", None),
                 locked("leaf", "1.0.0", Some(CRATES_IO))
@@ -364,7 +416,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
              source = \"git+https://example.com/leaf#0123456789abcdef\"\n"
         );
         let lock = BuildLock::from_text(Path::new("/w/Cargo.lock"), &text);
-        let deps = lock.dependencies_of("consumer", "0.1.0").unwrap();
+        let listed = lock.dependencies_of("consumer", "0.1.0").unwrap();
+        assert_eq!(
+            listed[0].listed,
+            locked("leaf", "0.1.0", Some(CRATES_IO)),
+            "the entry lists the package the declaration resolved to"
+        );
+        let deps = resolved(listed);
         assert_eq!(
             deps,
             [locked(
@@ -373,6 +431,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 Some("git+https://example.com/leaf#0123456789abcdef")
             )]
         );
+        assert!(!deps[0].is_path() && locked("leaf", "1.0.0", None).is_path());
         // A unit's source carries no git revision.
         assert!(deps[0].has_source("git+https://example.com/leaf"));
         assert!(!deps[0].has_source(CRATES_IO));

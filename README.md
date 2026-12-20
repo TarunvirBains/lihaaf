@@ -115,6 +115,14 @@ depending on it would. A package `widget-tools` with
 `[lib] name = "widget_core"` is configured as `dylib_crate = "widget-tools"`
 and imported as `use widget_core::...`.
 
+An `extern_crates` / `dev_deps` entry naming one of the crate's
+declared dependencies receives exactly the build Cargo gave that
+declaration, read from the suite build's `Cargo.lock`, or none: a
+declaration the build does not compile — an optional dependency its
+features leave off, one declared for another platform than the host — is
+`CONFIG_INVALID` naming why, even when another dependency brings a
+library of the same name into the build.
+
 Layout:
 
 ```
