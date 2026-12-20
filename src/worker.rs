@@ -779,6 +779,9 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
             "the fixture changed after lihaaf discovered it: {problem}"
         ));
     }
+    // Decided once, so the invocation and the reading of its output agree.
+    let crate_name = fixture_crate_name(&fx.path);
+    let crate_name = crate_name.as_deref();
     let work_dir = match ctx.work_root.create_dir_new(&work_name) {
         Ok(dir) => dir,
         Err(e) => {
@@ -819,7 +822,7 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
         }
     };
 
-    let (final_kind, attempt) = match spawn_and_monitor(fx, ctx, &first) {
+    let (final_kind, attempt) = match spawn_and_monitor(fx, ctx, &first, crate_name) {
         MonitorKind::HarnessKilledMemory => {
             // First OOM. The retry runs once, serially, in an attempt
             // directory of its own — nothing the killed attempt left
@@ -834,14 +837,17 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
                 };
             }
             match attempt_dir(2) {
-                Ok(retry_dir) => (spawn_and_monitor(fx, ctx, &retry_dir), retry_dir),
+                Ok(retry_dir) => (
+                    spawn_and_monitor(fx, ctx, &retry_dir, crate_name),
+                    retry_dir,
+                ),
                 Err(cause) => (MonitorKind::ExternalKill { cause }, first),
             }
         }
         kind => (kind, first),
     };
     let wall_ms = started.elapsed().as_millis() as u64;
-    let classified = classify_monitor(fx, ctx, &attempt, final_kind);
+    let classified = classify_monitor(fx, ctx, &attempt, final_kind, crate_name);
     drop(attempt);
     drop(work_dir);
 
@@ -899,15 +905,19 @@ fn with_cleanup(
 /// snapshot comparison — where a snapshot that recorded the same broken
 /// output would say `OK` — or the bless path. `HarnessKilledMemory` here
 /// is the retry's second OOM (the first is handled by [`run_one`]).
-/// `attempt` is the directory the run wrote into.
+/// `attempt` is the directory the run wrote into, and `crate_name` the
+/// `--crate-name` the run passed ([`fixture_crate_name`]).
 fn classify_monitor(
     fx: &Fixture,
     ctx: &WorkerContext,
     attempt: &ManagedDir,
     kind: MonitorKind,
+    crate_name: Option<&str>,
 ) -> Classified {
     match kind {
-        MonitorKind::Exited { exit, stderr } => classify_exit(fx, ctx, attempt, exit, &stderr),
+        MonitorKind::Exited { exit, stderr } => {
+            classify_exit(fx, ctx, attempt, exit, &stderr, crate_name)
+        }
         MonitorKind::HarnessKilledMemory => {
             Classified::Verdict(Classification::plain(Verdict::MemoryExhausted))
         }
@@ -924,18 +934,22 @@ fn classify_monitor(
 /// - output that is not a readable diagnostic stream is
 ///   `MALFORMED_DIAGNOSTIC`;
 /// - an environment failure stops dispatch ([`Classified::CrateLoadFailed`]);
-/// - a run rustc did not complete (an internal compiler error, a fixture
-///   it could not read, a successful exit with errors) is `WORKER_CRASHED`;
+/// - a run rustc did not complete (an internal compiler error, a crate
+///   name it refused, a fixture it could not read, a successful exit with
+///   errors) is `WORKER_CRASHED`;
 /// - a successful run counts only with the fixture binary it must have
 ///   written ([`verify_output`]);
 /// - a failed run's normalized output is the compile_pass fixture's
-///   failure, or what a compile_fail fixture's snapshot is compared with.
+///   failure, or what a compile_fail fixture's snapshot is compared with —
+///   unless normalization left no text, which no snapshot can record
+///   (`WORKER_CRASHED`).
 fn classify_exit(
     fx: &Fixture,
     ctx: &WorkerContext,
     attempt: &ManagedDir,
     exit: CompilerExit,
     stderr: &[u8],
+    crate_name: Option<&str>,
 ) -> Classified {
     let output = match rustc_output::parse(stderr) {
         Ok(output) => output,
@@ -955,6 +969,17 @@ fn classify_exit(
         externs: &externs,
         source: &source,
         output_dir: attempt.path(),
+        crate_name: match crate_name {
+            Some(name) => rustc_output::CrateName::Passed(name),
+            None => fx
+                .path
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .map_or(
+                    rustc_output::CrateName::Unnamed,
+                    rustc_output::CrateName::FromFileStem,
+                ),
+        },
     };
     match rustc_output::assess(&output, exit, &supplied) {
         Assessment::Environment {
@@ -981,6 +1006,18 @@ fn classify_exit(
             let mut classification = match fx.kind {
                 FixtureKind::CompilePass => {
                     Classification::plain(Verdict::ExpectedPassButFailed { stderr: normalized })
+                }
+                // rustc reported errors about the source, but nothing of
+                // them is left to compare: an empty snapshot would match
+                // every such failure, and blessing would record one.
+                FixtureKind::CompileFail if normalized.trim().is_empty() => {
+                    Classification::plain(Verdict::WorkerCrashed {
+                        cause: "rustc reported errors about the fixture, but normalization — the \
+                                built-in rules with the suite's `strip_lines`, \
+                                `strip_line_prefixes`, and `extra_substitutions` — left no text, \
+                                so there is nothing to compare with the snapshot or bless"
+                            .to_string(),
+                    })
                 }
                 FixtureKind::CompileFail => compare_with_snapshot(fx, normalized),
             };
@@ -1529,15 +1566,79 @@ fn source_argument(path: &Path) -> PathBuf {
     }
 }
 
+/// The `--crate-name` a fixture's rustc needs, or `None` when rustc's own
+/// choice works.
+///
+/// Without one, rustc names the fixture's crate after its file's stem, a
+/// `-` read as `_` — unless the source sets `#![crate_name]` — and refuses
+/// the whole invocation, before it compiles a line, when the stem is no
+/// crate name (`a.b.rs`, `with space.rs`, `-x.rs`): its error would describe
+/// the file name, not the fixture. A stem that is a crate name keeps
+/// rustc's choice, so such a fixture's diagnostics do not change, and so
+/// does a source that mentions `crate_name` anywhere: its attribute may
+/// name the crate, and a `--crate-name` that differs from it is an error
+/// too (when the mention was no attribute, rustc refuses the stem, and the
+/// run is `WORKER_CRASHED`, never compared). Every other stem gets a name
+/// of its own: the stem with each character other than a letter or digit
+/// (of any script) or `_` replaced by `_` (`a_b`, `with_space`, `_x`) —
+/// the same on every run, so diagnostics that name the crate are too. A
+/// stem that is not Unicode, or a source lihaaf cannot read, is left to
+/// rustc, which reports it.
+fn fixture_crate_name(source: &Path) -> Option<String> {
+    let stem = source.file_stem()?.to_str()?;
+    if is_crate_name(stem) {
+        return None;
+    }
+    let text = std::fs::read(source).ok()?;
+    if text
+        .windows(b"crate_name".len())
+        .any(|w| w == b"crate_name")
+    {
+        return None;
+    }
+    Some(
+        stem.chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether rustc takes the file stem `stem` as a crate name: it does not
+/// start with `-`, and every character is a letter or digit (of any
+/// script), `_`, or `-` (which rustc reads as `_`). rustc 1.95 through 1.100
+/// accept exactly these (`1abc`, `self`, and `ünïcode` included).
+fn is_crate_name(stem: &str) -> bool {
+    !stem.is_empty()
+        && !stem.starts_with('-')
+        && stem
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
 /// The rustc invocation for `fx`, compiling into `attempt_dir` (see
-/// [`run_one`]). Every flag and its value are one argument (see
+/// [`run_one`]) and naming the crate `crate_name` when one is given (see
+/// [`fixture_crate_name`]). Every flag and its value are one argument (see
 /// [`attached`]), and every path reaches rustc as the operating system
 /// spells it, never through a lossy display.
-fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Command {
+fn fixture_command(
+    fx: &Fixture,
+    ctx: &WorkerContext,
+    attempt_dir: &Path,
+    crate_name: Option<&str>,
+) -> Command {
     let mut cmd = crate::toolchain::rustc_command_in(&ctx.rustc, &ctx.cwd);
     cmd.arg(attached("--edition=", &ctx.edition))
-        .arg("--crate-type=bin")
-        .arg("--error-format=json")
+        .arg("--crate-type=bin");
+    if let Some(name) = crate_name {
+        cmd.arg(attached("--crate-name=", name));
+    }
+    cmd.arg("--error-format=json")
         .arg("-Cprefer-dynamic")
         .arg(attached("-o", attempt_dir.join(FIXTURE_OUTPUT)))
         .arg(attached("-Lnative=", &ctx.sysroot_lib_dir))
@@ -1560,8 +1661,13 @@ fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Com
     cmd
 }
 
-fn spawn_and_monitor(fx: &Fixture, ctx: &WorkerContext, attempt: &ManagedDir) -> MonitorKind {
-    let mut cmd = fixture_command(fx, ctx, attempt.path());
+fn spawn_and_monitor(
+    fx: &Fixture,
+    ctx: &WorkerContext,
+    attempt: &ManagedDir,
+    crate_name: Option<&str>,
+) -> MonitorKind {
+    let mut cmd = fixture_command(fx, ctx, attempt.path(), crate_name);
     if ctx.verbose {
         // The command that runs, in shell form: pasting it reruns the
         // fixture's rustc (while the session's directories exist).
@@ -2477,12 +2583,209 @@ mod tests {
         let mut fx = fixture_at("t/...rs");
         fx.stem = "..".into();
         let attempt = Path::new("/t/session/0-default/0000-__/attempt-1");
-        let cmd = fixture_command(&fx, &ctx, attempt);
+        let cmd = fixture_command(&fx, &ctx, attempt, None);
         let output = cmd
             .get_args()
             .find_map(|arg| arg.to_str()?.strip_prefix("-o"))
             .unwrap();
         assert_eq!(Path::new(output), attempt.join(FIXTURE_OUTPUT));
+    }
+
+    /// rustc names a fixture's crate after its file stem and refuses a
+    /// stem that is no crate name before it compiles a line, so lihaaf
+    /// names those crates itself, the same way every run — and only those:
+    /// a stem rustc takes, or a source that mentions `crate_name` (whose
+    /// attribute may name the crate), keeps rustc's choice.
+    #[test]
+    fn only_stems_rustc_refuses_get_a_crate_name_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        for (name, expected) in [
+            ("a.b.rs", Some("a_b")),
+            ("...rs", Some("__")),
+            ("..rs", Some("_")),
+            ("with space.rs", Some("with_space")),
+            ("-x.rs", Some("_x")),
+            ("a+b.rs", Some("a_b")),
+            ("r#x.rs", Some("r_x")),
+            ("ünï.côde.rs", Some("ünï_côde")),
+            ("ünïcode.rs", None),
+            ("a-b.rs", None),
+            ("1abc.rs", None),
+            ("_.rs", None),
+            ("self.rs", None),
+        ] {
+            assert_eq!(
+                fixture_crate_name(&file(name, "fn main() {}\n")).as_deref(),
+                expected,
+                "{name}"
+            );
+        }
+        // An attribute names the crate; any mention is taken for one.
+        for (name, body) in [
+            ("attr.dot.rs", "#![crate_name = \"ab\"]\nfn main() {}\n"),
+            ("comment.dot.rs", "// crate_name\nfn main() {}\n"),
+        ] {
+            assert_eq!(fixture_crate_name(&file(name, body)), None, "{name}");
+        }
+        // A source lihaaf cannot read is rustc's to report.
+        assert_eq!(fixture_crate_name(&tmp.path().join("gone.dot.rs")), None);
+
+        // The name reaches the invocation as one argument; without one,
+        // the invocation is as it always was.
+        let ctx = unit_test_ctx();
+        let crate_names = |cmd: &Command| -> Vec<String> {
+            cmd.get_args()
+                .filter_map(|arg| {
+                    arg.to_str()?
+                        .strip_prefix("--crate-name")
+                        .map(str::to_string)
+                })
+                .collect()
+        };
+        let named = fixture_command(
+            &fixture_at("t/a.b.rs"),
+            &ctx,
+            Path::new("/t/a"),
+            Some("a_b"),
+        );
+        assert_eq!(crate_names(&named), ["=a_b"]);
+        let unnamed = fixture_command(&fixture_at("t/x.rs"), &ctx, Path::new("/t/a"), None);
+        assert!(crate_names(&unnamed).is_empty());
+    }
+
+    /// Through the real compiler, fixtures whose file stems are no crate
+    /// name compile as themselves: a passing body passes, and a failing
+    /// one's snapshot records its own error, never rustc's refusal of the
+    /// file name — whose text a snapshot used to record. A fixture whose
+    /// `#![crate_name]` names its crate compiles under that name; one
+    /// whose source only mentions `crate_name` meets rustc's refusal,
+    /// which is `WORKER_CRASHED` and blesses nothing.
+    #[cfg(unix)]
+    #[test]
+    fn fixtures_named_unlike_crates_compile_as_themselves() {
+        let toolchain = crate::toolchain::capture().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut ctx = unit_test_ctx();
+        ctx.rustc = toolchain.rustc.clone();
+        ctx.sysroot_lib_dir = toolchain.sysroot.join("lib");
+        ctx.crate_root = tmp.path().to_path_buf();
+        ctx.work_root = Arc::new(ManagedDir::open_root(&session).unwrap());
+        ctx.bless = true;
+        let fixture = |dir: &str, name: &str, body: &str, kind: FixtureKind| {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let dir_identity = ManagedDir::open_root(&dir).unwrap().identity();
+            Fixture {
+                snapshot: SnapshotHome::beside(&path, dir_identity),
+                path,
+                relative_path: format!("tests/{name}"),
+                stem: name.trim_end_matches(".rs").to_string(),
+                kind,
+                dir_identity,
+            }
+        };
+        let verdict = |completion: RunCompletion| match completion {
+            RunCompletion::Finished(result) => result.verdict,
+            other => panic!("expected a verdict, got {other:?}"),
+        };
+        let passing = "#![allow(unused)]\nfn main() {}\n";
+        for (position, name) in ["a.b.rs", "with space.rs", "...rs", "-x.rs"]
+            .into_iter()
+            .enumerate()
+        {
+            let fx = fixture("compile_pass", name, passing, FixtureKind::CompilePass);
+            let verdict = verdict(run_fixture(&fx, &ctx, position));
+            assert!(matches!(verdict, Verdict::Ok), "{name}: {verdict:?}");
+        }
+        let failing = "fn main() {\n    let _: u8 = \"text\";\n}\n";
+        for (position, name) in ["x.y.rs", "spaced fail.rs"].into_iter().enumerate() {
+            let fx = fixture("compile_fail", name, failing, FixtureKind::CompileFail);
+            let verdict = verdict(run_fixture(&fx, &ctx, 10 + position));
+            assert!(
+                matches!(verdict, Verdict::Blessed { .. }),
+                "{name}: {verdict:?}"
+            );
+            let snapshot = std::fs::read_to_string(fx.snapshot_path()).unwrap();
+            assert!(snapshot.contains("mismatched types"), "{name}: {snapshot}");
+            assert!(!snapshot.contains("crate name"), "{name}: {snapshot}");
+        }
+        let attributed = fixture(
+            "compile_pass",
+            "attr.dot.rs",
+            "#![crate_name = \"attributed\"]\nfn main() {}\n",
+            FixtureKind::CompilePass,
+        );
+        let verdict_of_attributed = verdict(run_fixture(&attributed, &ctx, 20));
+        assert!(
+            matches!(verdict_of_attributed, Verdict::Ok),
+            "{verdict_of_attributed:?}"
+        );
+        let mentioned = fixture(
+            "compile_fail",
+            "comment.dot.rs",
+            "// No crate_name attribute here.\nfn main() {}\n",
+            FixtureKind::CompileFail,
+        );
+        match verdict(run_fixture(&mentioned, &ctx, 21)) {
+            Verdict::WorkerCrashed { cause } => assert!(
+                cause.starts_with(
+                    "rustc refused the crate name it takes from the fixture's file name \
+                     `comment.dot`"
+                ),
+                "{cause}"
+            ),
+            other => panic!("expected WorkerCrashed, got {other:?}"),
+        }
+        assert!(!mentioned.snapshot_path().exists());
+    }
+
+    /// A compile_fail run whose errors normalization removes entirely has
+    /// nothing a snapshot could record: an empty snapshot would match
+    /// every such failure. It is `WORKER_CRASHED`, compared with nothing
+    /// and never blessed — whether a snapshot exists or not.
+    #[test]
+    fn a_failure_that_normalizes_to_nothing_is_never_compared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = unit_test_ctx();
+        ctx.norm_ctx.strip_line_prefixes = vec!["error".to_string()];
+        let lines = [source_error(Some("E0308"), "mismatched types"), summary()];
+        for (case, recorded) in [None, Some(""), Some("\n")].into_iter().enumerate() {
+            let dir = tmp.path().join(format!("case-{case}"));
+            let fx = written_fixture(&dir, "stripped", FixtureKind::CompileFail);
+            if let Some(bytes) = recorded {
+                std::fs::write(fx.snapshot_path(), bytes).unwrap();
+            }
+            match classify_monitor(&fx, &ctx, &attempt_in(&dir), failed_run(&lines), None) {
+                Classified::Verdict(Classification {
+                    verdict: Verdict::WorkerCrashed { cause },
+                    blessable: None,
+                    ..
+                }) => assert!(cause.contains("left no text"), "{cause}"),
+                other => panic!("{recorded:?}: expected WorkerCrashed, got {other:?}"),
+            }
+        }
+        // The same run with its lines kept is compared as usual.
+        ctx.norm_ctx.strip_line_prefixes.clear();
+        let fx = written_fixture(&tmp.path().join("kept"), "kept", FixtureKind::CompileFail);
+        assert!(matches!(
+            verdict_of(classify_monitor(
+                &fx,
+                &ctx,
+                &attempt_in(&tmp.path().join("kept")),
+                failed_run(&lines),
+                None
+            )),
+            Verdict::SnapshotMissing { .. }
+        ));
     }
 
     /// A path reaches rustc byte for byte: the native search argument for
@@ -2494,7 +2797,7 @@ mod tests {
 
         let mut ctx = unit_test_ctx();
         ctx.sysroot_lib_dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/r\xff/lib"));
-        let cmd = fixture_command(&fixture_at("t/x.rs"), &ctx, Path::new("/t/a"));
+        let cmd = fixture_command(&fixture_at("t/x.rs"), &ctx, Path::new("/t/a"), None);
         let native: Vec<Vec<u8>> = cmd
             .get_args()
             .filter(|arg| arg.as_bytes().starts_with(b"-Lnative="))
@@ -2713,7 +3016,7 @@ mod tests {
         ctx.edition = "@edition".into();
         let mut fx = fixture_at("t/x.rs");
         fx.path = PathBuf::from("@relative/x.rs");
-        let cmd = fixture_command(&fx, &ctx, Path::new("@attempt"));
+        let cmd = fixture_command(&fx, &ctx, Path::new("@attempt"), None);
         let args: Vec<String> = cmd
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2993,7 +3296,7 @@ mod tests {
                 exit: CompilerExit::Failure,
                 stderr,
             };
-            match classify_monitor(&fx, &ctx, &attempt, kind) {
+            match classify_monitor(&fx, &ctx, &attempt, kind, None) {
                 Classified::Verdict(Classification {
                     verdict:
                         Verdict::MalformedDiagnostic {
@@ -3041,7 +3344,7 @@ mod tests {
             matches!(verdict, Verdict::Ok),
             "precondition: the poisoned snapshot matches, got {verdict:?}"
         );
-        match classify_monitor(&fx, &ctx, &attempt_in(tmp.path()), failed_run(&lines)) {
+        match classify_monitor(&fx, &ctx, &attempt_in(tmp.path()), failed_run(&lines), None) {
             Classified::CrateLoadFailed(failure) => {
                 assert_eq!(failure.cause, CrateLoadCause::MissingCrate);
                 assert!(failure.diagnostics.contains("E0463"), "{failure:?}")
@@ -3078,6 +3381,7 @@ mod tests {
                 &ctx,
                 &attempt_in(tmp.path()),
                 failed_run(&[error.clone(), summary()]),
+                None,
             )) {
                 Verdict::SnapshotMissing { actual } => {
                     assert!(actual.starts_with("error"), "{actual}")
@@ -3120,12 +3424,19 @@ mod tests {
                 &pass,
                 &ctx,
                 &built_dir,
-                succeeded(std::slice::from_ref(&warning))
+                succeeded(std::slice::from_ref(&warning)),
+                None,
             )),
             Verdict::Ok
         ));
         assert!(matches!(
-            verdict_of(classify_monitor(&fail, &ctx, &built_dir, succeeded(&[]))),
+            verdict_of(classify_monitor(
+                &fail,
+                &ctx,
+                &built_dir,
+                succeeded(&[]),
+                None
+            )),
             Verdict::ExpectedFailButPassed
         ));
         match verdict_of(classify_monitor(
@@ -3136,6 +3447,7 @@ mod tests {
                 Some("E0463"),
                 "can't find crate for `consumer`",
             )]),
+            None,
         )) {
             Verdict::WorkerCrashed { cause } => {
                 assert!(
@@ -3144,6 +3456,23 @@ mod tests {
                 )
             }
             other => panic!("expected WorkerCrashed, got {other:?}"),
+        }
+        // A closing summary with a successful exit and a binary: rustc said
+        // it aborted. This compile_pass fixture used to be OK.
+        for fx in [&pass, &fail] {
+            match verdict_of(classify_monitor(
+                fx,
+                &ctx,
+                &built_dir,
+                succeeded(&[warning.clone(), summary()]),
+                None,
+            )) {
+                Verdict::WorkerCrashed { cause } => assert!(
+                    cause.contains("exited successfully but reported 1 error (aborting due to"),
+                    "{cause}"
+                ),
+                other => panic!("expected WorkerCrashed, got {other:?}"),
+            }
         }
 
         let empty = with_binary(b"");
@@ -3168,6 +3497,7 @@ mod tests {
                     &ctx,
                     &attempt,
                     succeeded(std::slice::from_ref(&warning)),
+                    None,
                 )) {
                     Verdict::WorkerCrashed { cause } => assert!(cause.contains(says), "{cause}"),
                     other => panic!("expected WorkerCrashed ({says}), got {other:?}"),
@@ -3302,6 +3632,11 @@ mod tests {
             "\"rendered\":\"error[E0308]: mismatched types\\n\"",
             "\"rendered\":null",
         );
+        let blank_rendered = error.replace(
+            "\"rendered\":\"error[E0308]: mismatched types\\n\"",
+            "\"rendered\":\" \\n\"",
+        );
+        assert_ne!(blank_rendered, error);
         let linker = diagnostic_line(
             "error",
             None,
@@ -3339,6 +3674,18 @@ mod tests {
                 Box::new(|c: &RunCompletion| matches!(c, RunCompletion::Finished(FixtureResult {
                     verdict: Verdict::MalformedDiagnostic { source: MalformedSource::RustcJson, .. }, ..
                 }))),
+            ),
+            (
+                "an error whose rendered text is blank",
+                "cat \"$CARGO_MANIFEST_DIR/blank.json\" \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(|c: &RunCompletion| matches!(c, RunCompletion::Finished(FixtureResult {
+                    verdict: Verdict::MalformedDiagnostic { source: MalformedSource::RustcJson, .. }, ..
+                }))),
+            ),
+            (
+                "a closing summary with a successful exit and a binary",
+                "cat \"$CARGO_MANIFEST_DIR/summary.json\" >&2; printf binary > \"$out\"; exit 0".into(),
+                Box::new(move |c: &RunCompletion| crashed(c, "exited successfully but reported 1 error")),
             ),
             (
                 "an internal compiler error beside an ordinary error",
@@ -3403,6 +3750,7 @@ mod tests {
                     "no_rendered.json",
                     std::slice::from_ref(&no_rendered),
                 );
+                payload(&root, "blank.json", std::slice::from_ref(&blank_rendered));
                 payload(&root, "summary.json", &[summary()]);
                 payload(&root, "linker.json", std::slice::from_ref(&linker));
                 payload(&root, "output.json", std::slice::from_ref(&output));

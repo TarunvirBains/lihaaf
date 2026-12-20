@@ -1325,6 +1325,7 @@ a behavioral requirement:
 rustc
     --edition=<edition>
     --crate-type=bin
+    [--crate-name=<name>]
     --error-format=json
     -Cprefer-dynamic
     -o<attempt_dir>/fixture
@@ -1359,6 +1360,22 @@ shows its shape, not its exact argument vector.
 
 Where:
 
+- `--crate-name=<name>` is passed only for a fixture whose file stem is
+  no crate name. Without it, rustc names the fixture's crate after the
+  stem (a `-` read as `_`) unless the source sets `#![crate_name]`, and
+  refuses a stem that is no crate name — one with a character other than
+  a letter or digit (of any script), `_`, or `-`, or that starts with
+  `-` (`a.b.rs`, `with space.rs`, `-x.rs`) — before it compiles a line,
+  so its error would describe the file name rather than the fixture.
+  `<name>` is the stem with every character other than a letter, a
+  digit, or `_` replaced by `_` (`a_b`, `with_space`, `_x`), the same on
+  every run. A stem rustc takes keeps rustc's choice, so such a fixture's
+  diagnostics are unchanged, and so does a source that mentions
+  `crate_name` anywhere: its `#![crate_name]` attribute may name the
+  crate, which a differing `--crate-name` would contradict. When that
+  mention is no attribute, rustc refuses the stem, and the run is
+  `WORKER_CRASHED`, never compared (see "Runs rustc did not finish"
+  below).
 - `<managed_dylib_path>` is the lihaaf-managed copy from Section 4.3,
   NOT the cargo-managed original. All fixture workers use the same
   stable copy; cargo can freely touch its own artifact without
@@ -1522,21 +1539,31 @@ Where:
   that one reading. A read that fails, or a pipe that a process rustc
   started still holds open a few seconds after rustc exited, leaves no
   complete account of the run: the verdict is `WORKER_CRASHED`. Each line
-  that starts with `{` must be one of rustc's JSON diagnostics with its
-  message, level, and rendered text; any other such line, or bytes that
-  are not UTF-8, make the verdict `MALFORMED_DIAGNOSTIC` with the byte
-  offset (rather than dropping a line a snapshot would then lack). Other
-  lines — a proc macro's own output — are kept as text.
+  that starts with `{` must be one complete JSON diagnostic of rustc's: a
+  level and rendered text that are not blank (a diagnostic whose rendered
+  text is blank would add nothing to what a snapshot is compared with), a
+  code, when it has one, that is not blank, and for an error a message or
+  a span (only `compile_error!("")` has an empty message, and it points
+  at the macro call). Any other such line, or bytes that are not UTF-8,
+  make the verdict `MALFORMED_DIAGNOSTIC` with the byte offset (rather
+  than dropping a line a snapshot would then lack). Other lines — a proc
+  macro's own output — are kept as text.
 - **Runs rustc did not finish are `WORKER_CRASHED`.** An internal
   compiler error (whatever the exit status, also beside ordinary
-  errors), an exit status other than 0 or 1, rustc reporting that it
-  cannot read the fixture (a fixture removed during the run — lihaaf
-  also checks that each fixture is still there right before its rustc
-  starts), and a successful exit that rustc contradicts (it also
-  reported errors) are never compared or blessed. A successful exit
-  counts only with the fixture binary it must have written: a regular,
-  non-empty `<attempt_dir>/fixture` in the attempt directory lihaaf
-  created empty for that run.
+  errors), an exit status other than 0 or 1, rustc refusing the crate
+  name of the invocation (an error with neither a code nor a span about a
+  crate name, or a `--crate-name` lihaaf passed that contradicts the
+  fixture's `#![crate_name]`), rustc reporting that it cannot read the
+  fixture (a fixture removed during the run — lihaaf also checks that
+  each fixture is still there right before its rustc starts), and a
+  successful exit that rustc contradicts (it also reported an error, its
+  closing "aborting due to" summary alone included) are never compared or
+  blessed. A successful exit counts only with the fixture binary it must
+  have written: a regular, non-empty `<attempt_dir>/fixture` in the
+  attempt directory lihaaf created empty for that run. A compile_fail
+  run whose errors normalization removes entirely (the suite's
+  `strip_lines` / `strip_line_prefixes` took every line) is
+  `WORKER_CRASHED` too: an empty snapshot would match every such failure.
 - **Environment failures are not fixture diagnostics.** lihaaf supplies
   every crate a fixture can see. When a failed rustc run shows that
   this environment is unusable, the fixture's output describes the

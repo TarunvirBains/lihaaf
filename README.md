@@ -59,6 +59,13 @@ successfully when linked against the consumer crate's dylib. lihaaf reports
 `OK` for each one that does and `EXPECTED_PASS_BUT_FAILED` for any that does
 not.
 
+A fixture's file name need not be a crate name. rustc names each fixture's
+crate after its file stem (a `-` read as `_`) and refuses a stem that is no
+crate name, such as `a.b` or `with space`; for such a fixture lihaaf passes a
+crate name of its own, the stem with every character other than a letter, a
+digit, or `_` replaced by `_` (`a_b`), unless the fixture's source mentions
+`crate_name`, where a `#![crate_name]` attribute names the crate.
+
 ## Proc macro test harness
 
 lihaaf is purpose-built for proc-macro crates. The consumer crate is compiled
@@ -402,11 +409,15 @@ printed after it. Rust callers get the same list in `Report::unfinished`.
 
 Nothing else that is not an account of the fixture's source is compared or
 blessed either. A run rustc did not finish is `WORKER_CRASHED`: an internal
-compiler error (also beside ordinary errors), rustc unable to read the fixture,
-a successful exit that also reports errors or that wrote no fixture binary, or
-output lihaaf could not read to the end (a process rustc started kept its
-stderr open). rustc output that is not UTF-8, or a line of it that starts like
-a JSON diagnostic but is not one, is `MALFORMED_DIAGNOSTIC`.
+compiler error (also beside ordinary errors), rustc unable to read the fixture
+or refusing the crate name of its invocation, a successful exit that also
+reports an error (its closing `aborting due to` summary alone included) or that
+wrote no fixture binary, output lihaaf could not read to the end (a process
+rustc started kept its stderr open), or a compile_fail run whose errors
+normalization removes entirely, which an empty snapshot would match. rustc
+output that is not UTF-8, or a line of it that starts like a JSON diagnostic
+but is not a complete one (one whose rendered text is blank, say), is
+`MALFORMED_DIAGNOSTIC`.
 
 ## What lihaaf is not
 

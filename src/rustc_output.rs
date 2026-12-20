@@ -10,10 +10,13 @@
 //!
 //! The rules are fail-closed: output lihaaf cannot account for never
 //! becomes a fixture's diagnostic. A line that starts like a JSON
-//! diagnostic but is not one is malformed rather than dropped; a run that
-//! reports an internal compiler error, or errors about the compiler's own
-//! invocation (the linker, an output it cannot write, the fixture file it
-//! cannot read), never reaches snapshot comparison.
+//! diagnostic but is not a complete one — blank rendered text included —
+//! is malformed rather than dropped; a successful exit with any error, its
+//! closing summary included, is incomplete; and a run that reports an
+//! internal compiler error, or errors about the compiler's own invocation
+//! (the linker, an output it cannot write, the fixture file it cannot read,
+//! the crate name it takes from that file's name), never reaches snapshot
+//! comparison.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -117,6 +120,34 @@ impl Diagnostic {
     fn is_invocation_error(&self) -> bool {
         self.is_error() && self.code.is_none() && !self.has_spans
     }
+
+    /// Whether the diagnostic carries what rustc gives every diagnostic it
+    /// reports: a level, rendered text beyond whitespace (what a snapshot
+    /// records), and, when it has one, a code that says something. An
+    /// error must also say what it is about, in its message or by pointing
+    /// at source; only `compile_error!("")` has an empty message, and it
+    /// points at the macro call.
+    fn is_complete(&self) -> bool {
+        let says = |text: &str| !text.trim().is_empty();
+        says(&self.level)
+            && says(&self.rendered)
+            && self.code.as_deref().is_none_or(says)
+            && (!self.level.starts_with("error") || self.has_spans || says(&self.message))
+    }
+}
+
+/// The name a fixture's rustc invocation gives its crate, which rustc can
+/// refuse before it compiles anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrateName<'a> {
+    /// rustc's own choice: the source file's stem, with `-` read as `_`,
+    /// unless the fixture sets `#![crate_name]`. Holds the stem as rustc
+    /// reads it (`a.b` for `a.b.rs`).
+    FromFileStem(&'a str),
+    /// The `--crate-name` lihaaf passed.
+    Passed(&'a str),
+    /// Neither: a file stem that is not Unicode, which rustc does not use.
+    Unnamed,
 }
 
 /// One line of rustc's stderr.
@@ -182,17 +213,21 @@ struct RawNote {
 /// Parse rustc's whole stderr.
 ///
 /// Every line that starts with `{` must be one complete rustc diagnostic —
-/// its `$message_type` is `diagnostic` and it carries its message, level,
-/// and rendered text; every other line is kept as text, as rustc's
-/// rendering would show it.
+/// its `$message_type` is `diagnostic`, and it carries a level, rendered
+/// text beyond whitespace, a code (when it has one) that is not blank, and
+/// for an error a message or a span (see [`Diagnostic::is_complete`]);
+/// every other line is kept as text, as rustc's rendering would show it.
 ///
 /// # Errors
 ///
 /// [`Malformed`] for bytes that are not UTF-8, or for the first line that
-/// starts with `{` but is not a diagnostic. Such a line used to be dropped,
-/// so a snapshot could be compared (or blessed) without the diagnostic it
-/// stood for; a proc macro that prints a line starting with `{` to stderr
-/// now makes its fixture `MALFORMED_DIAGNOSTIC` instead of losing a line.
+/// starts with `{` but is not a complete diagnostic. Such a line used to be
+/// dropped, so a snapshot could be compared (or blessed) without the
+/// diagnostic it stood for; a proc macro that prints a line starting with
+/// `{` to stderr now makes its fixture `MALFORMED_DIAGNOSTIC` instead of
+/// losing a line. A diagnostic whose rendered text is blank would add
+/// nothing to the text a snapshot is compared with, so it is malformed too,
+/// rather than an error that leaves no trace.
 pub(crate) fn parse(stderr: &[u8]) -> Result<RustcOutput, Malformed> {
     let total_bytes = stderr.len();
     let text = std::str::from_utf8(stderr).map_err(|error| Malformed {
@@ -227,13 +262,14 @@ fn without_line_ending(chunk: &str) -> &str {
     }
 }
 
-/// One JSON line as a rustc diagnostic, or `None` when it is not one.
+/// One JSON line as a complete rustc diagnostic, or `None` when it is not
+/// one.
 fn parse_diagnostic(line: &str) -> Option<Diagnostic> {
     let raw: RawDiagnostic = serde_json::from_str(line).ok()?;
     if raw.message_type.as_deref() != Some("diagnostic") {
         return None;
     }
-    Some(Diagnostic {
+    let diagnostic = Diagnostic {
         level: raw.level?,
         message: raw.message?,
         code: raw.code.map(|code| code.code),
@@ -248,7 +284,8 @@ fn parse_diagnostic(line: &str) -> Option<Diagnostic> {
             })
             .collect(),
         rendered: raw.rendered?,
-    })
+    };
+    diagnostic.is_complete().then_some(diagnostic)
 }
 
 impl RustcOutput {
@@ -311,6 +348,8 @@ pub(crate) struct Supplied<'a> {
     pub(crate) source: &'a Path,
     /// The directory rustc writes the fixture's output into.
     pub(crate) output_dir: &'a Path,
+    /// The name the invocation gives the fixture's crate.
+    pub(crate) crate_name: CrateName<'a>,
 }
 
 /// What a finished rustc run means.
@@ -333,8 +372,9 @@ pub(crate) enum Assessment {
         diagnostics: String,
     },
     /// rustc did not finish this fixture: it reported an internal compiler
-    /// error, could not read the fixture's source, or contradicted itself
-    /// (a successful exit with errors). `cause` says which.
+    /// error, refused the crate name of lihaaf's invocation, could not read
+    /// the fixture's source, or contradicted itself (a successful exit with
+    /// errors). `cause` says which.
     Incomplete {
         /// What rustc reported, for the `WORKER_CRASHED` verdict.
         cause: String,
@@ -349,15 +389,20 @@ pub(crate) enum Assessment {
 ///    the exit status: rustc's other output is no complete account of the
 ///    fixture.
 /// 2. A successful exit is [`Assessment::Compiled`] unless rustc also
-///    reported errors, which contradicts it ([`Assessment::Incomplete`]).
+///    reported an error — its closing summary included, which rustc prints
+///    only when it aborts — which contradicts it
+///    ([`Assessment::Incomplete`]).
 /// 3. A failed exit is an [`Assessment::Environment`] failure when any
 ///    error shows the environment lihaaf built is unusable (see
 ///    [`environment_cause`]);
-/// 4. [`Assessment::Incomplete`] when rustc could not read the fixture's
+/// 4. [`Assessment::Incomplete`] when rustc refused the crate name of the
+///    invocation (see [`rejects_the_crate_name`]): its error describes the
+///    fixture's file name, not its source;
+/// 5. [`Assessment::Incomplete`] when rustc could not read the fixture's
 ///    source (a fixture removed or made unreadable during the run);
-/// 5. [`Assessment::Environment`] with [`CrateLoadCause::NoDiagnostic`]
+/// 6. [`Assessment::Environment`] with [`CrateLoadCause::NoDiagnostic`]
 ///    when it reported no error besides its closing summary;
-/// 6. otherwise the fixture's own failure, [`Assessment::Compiled`].
+/// 7. otherwise the fixture's own failure, [`Assessment::Compiled`].
 pub(crate) fn assess(
     output: &RustcOutput,
     exit: CompilerExit,
@@ -371,20 +416,26 @@ pub(crate) fn assess(
             cause: format!("rustc reported an internal compiler error: {}", ice.message),
         };
     }
-    let errors: Vec<&Diagnostic> = output.errors().collect();
     if exit == CompilerExit::Success {
-        return match errors.first() {
+        // Every error counts here, the closing summary too: rustc says it
+        // is aborting only when it fails.
+        let reported: Vec<&Diagnostic> = output
+            .diagnostics()
+            .filter(|diagnostic| diagnostic.is_error())
+            .collect();
+        return match reported.first() {
             None => Assessment::Compiled { failed: false },
             Some(first) => Assessment::Incomplete {
                 cause: format!(
                     "rustc exited successfully but reported {} error{} ({})",
-                    errors.len(),
-                    if errors.len() == 1 { "" } else { "s" },
+                    reported.len(),
+                    if reported.len() == 1 { "" } else { "s" },
                     first.message
                 ),
             },
         };
     }
+    let errors: Vec<&Diagnostic> = output.errors().collect();
     let mut first_cause = None;
     let mut rendered = String::new();
     for error in &errors {
@@ -401,6 +452,34 @@ pub(crate) fn assess(
         return Assessment::Environment {
             cause,
             diagnostics: rendered,
+        };
+    }
+    if let Some(refused) = errors
+        .iter()
+        .find(|error| rejects_the_crate_name(error, supplied.crate_name))
+    {
+        let advice = "lihaaf leaves the name to rustc when the file stem is a crate name \
+                      (letters and digits of any script, `_`, `-`) or the source mentions \
+                      `crate_name`, as a `#![crate_name]` attribute would; rename the file, or \
+                      give the fixture a `#![crate_name]` attribute";
+        return Assessment::Incomplete {
+            cause: match supplied.crate_name {
+                CrateName::Passed(name) => format!(
+                    "rustc refused the crate name `{name}` lihaaf passed for the fixture ({}); \
+                     lihaaf passes one only for a fixture whose file stem is no crate name and \
+                     whose source does not mention `crate_name`",
+                    refused.message
+                ),
+                CrateName::FromFileStem(stem) => format!(
+                    "rustc refused the crate name it takes from the fixture's file name `{stem}` \
+                     ({}); {advice}",
+                    refused.message
+                ),
+                CrateName::Unnamed => format!(
+                    "rustc refused the crate name of the fixture's invocation ({}); {advice}",
+                    refused.message
+                ),
+            },
         };
     }
     if let Some(unreadable) = errors
@@ -431,6 +510,39 @@ pub(crate) fn assess(
 /// span and stays the fixture's diagnostic.
 fn names_the_source(error: &Diagnostic, source: &Path) -> bool {
     error.is_invocation_error() && error.message.contains(&format!("`{}`", source.display()))
+}
+
+/// Whether `error` is rustc refusing the name the invocation gave the
+/// fixture's crate, rather than anything in its source:
+///
+/// - an invocation error (no code, no span) about a crate name: without
+///   `--crate-name`, rustc names the crate after the file's stem and
+///   refuses a stem that is no crate name (`invalid character '.' in crate
+///   name: `a.b``, `crate names cannot start with a `-``). No source line
+///   can be behind such an error, so it never is the fixture's, whatever
+///   name it quotes;
+/// - with the `--crate-name` lihaaf passed, rustc's refusal of a fixture
+///   whose `#![crate_name]` names another crate (`` `--crate-name` and
+///   `#[crate_name]` are required to match ``, quoting the passed name),
+///   which points at the attribute.
+///
+/// A fixture's own `#![crate_name = "a.b"]` gets the first error with a
+/// span on the attribute, so it stays the fixture's diagnostic.
+fn rejects_the_crate_name(error: &Diagnostic, crate_name: CrateName<'_>) -> bool {
+    if error.is_invocation_error() && error.message.contains("crate name") {
+        return true;
+    }
+    match crate_name {
+        CrateName::Passed(name) => {
+            error.is_error()
+                && error.code.is_none()
+                && error
+                    .message
+                    .starts_with("`--crate-name` and `#[crate_name]` are required to match")
+                && error.message.contains(&format!("`{name}`"))
+        }
+        CrateName::FromFileStem(_) | CrateName::Unnamed => false,
+    }
 }
 
 /// The environment failure an error shows, if any.
@@ -655,14 +767,25 @@ pub(crate) mod tests {
                 externs: &self.externs,
                 source: Path::new("/p/tests/compile_fail/x.rs"),
                 output_dir: Path::new("/t/lihaaf-session-1/0-default/0000-x/attempt-1"),
+                crate_name: CrateName::FromFileStem("x"),
             }
         }
     }
 
     fn assess_lines(lines: &[String], exit: CompilerExit) -> Assessment {
+        assess_named(lines, exit, CrateName::FromFileStem("x"))
+    }
+
+    /// [`assess_lines`] for an invocation that named the crate
+    /// `crate_name`.
+    fn assess_named(lines: &[String], exit: CompilerExit, crate_name: CrateName<'_>) -> Assessment {
         let supply = Supply::new();
         let stderr = lines.join("\n");
-        assess(&parse(stderr.as_bytes()).unwrap(), exit, &supply.supplied())
+        let supplied = Supplied {
+            crate_name,
+            ..supply.supplied()
+        };
+        assess(&parse(stderr.as_bytes()).unwrap(), exit, &supplied)
     }
 
     fn failed(lines: &[String]) -> Assessment {
@@ -748,6 +871,30 @@ pub(crate) mod tests {
             "\"$message_type\":\"diagnostic\"",
             "\"$message_type\":\"artifact\"",
         );
+        // Fields that are present but say nothing: an error whose rendered
+        // text is empty or whitespace would add no line to the text a
+        // snapshot is compared with, so a snapshot of the closing summary
+        // alone could be compared or blessed for it.
+        let rendered = "\"rendered\":\"error[E0308]: mismatched types\\n\"";
+        let blank_rendered = good.replace(rendered, "\"rendered\":\"\"");
+        let whitespace_rendered = good.replace(rendered, "\"rendered\":\"  \\n\\t\\n\"");
+        let blank_level = good.replace("\"level\":\"error\"", "\"level\":\" \"");
+        let blank_code = good.replace("\"code\":\"E0308\"", "\"code\":\"\"");
+        let silent_error = diagnostic_line("error", None, " ", false, &[]);
+        let blank_warning = diagnostic_line("warning", Some("unused_imports"), "unused", true, &[])
+            .replace(
+                "\"rendered\":\"warning: unused\\n\"",
+                "\"rendered\":\"\\n\"",
+            );
+        for (shape, probe) in [
+            (&blank_rendered, "\"rendered\":\"\""),
+            (&whitespace_rendered, "\"rendered\":\"  \\n"),
+            (&blank_level, "\"level\":\" \""),
+            (&blank_code, "\"code\":\"\""),
+            (&blank_warning, "\"rendered\":\"\\n\""),
+        ] {
+            assert!(shape.contains(probe), "{shape}");
+        }
         for bad in [
             "{not json".to_string(),
             "{\"rendered\":\"error: lost\\n\"}".to_string(),
@@ -755,6 +902,12 @@ pub(crate) mod tests {
             without_level,
             cargo_wrapped,
             other_type,
+            blank_rendered,
+            whitespace_rendered,
+            blank_level,
+            blank_code,
+            silent_error,
+            blank_warning,
         ] {
             let stderr = format!("{good}\n{bad}\n{}", summary());
             let malformed = parse(stderr.as_bytes()).unwrap_err();
@@ -762,6 +915,35 @@ pub(crate) mod tests {
             assert_eq!(malformed.byte_offset, good.len() + 1, "{bad}");
             assert_eq!(malformed.total_bytes, stderr.len(), "{bad}");
         }
+    }
+
+    /// What real diagnostics look like stays readable: `compile_error!("")`
+    /// has an empty message but points at the macro call and renders a
+    /// line, a warning needs no message of its own, and a spanless error
+    /// with a message — `#[panic_handler]` missing — says what it is.
+    #[test]
+    fn complete_diagnostics_with_sparse_fields_are_read() {
+        let empty_compile_error = diagnostic_line("error", None, "", true, &[]);
+        assert!(
+            empty_compile_error.contains("\"message\":\"\"")
+                && empty_compile_error.contains("\"rendered\":\"error: \\n\""),
+            "{empty_compile_error}"
+        );
+        let quiet_warning = diagnostic_line("warning", None, "", false, &[]);
+        let spanless = diagnostic_line(
+            "error",
+            None,
+            "`#[panic_handler]` function required, but not found",
+            false,
+            &[],
+        );
+        let stderr = [empty_compile_error, quiet_warning, spanless, summary()].join("\n");
+        let output = parse(stderr.as_bytes()).unwrap();
+        assert_eq!(output.diagnostics().count(), 4);
+        assert_eq!(
+            assess(&output, CompilerExit::Failure, &Supply::new().supplied()),
+            Assessment::Compiled { failed: true }
+        );
     }
 
     #[test]
@@ -774,7 +956,7 @@ pub(crate) mod tests {
             &[],
         );
         assert_eq!(
-            assess_lines(&[warning], CompilerExit::Success),
+            assess_lines(std::slice::from_ref(&warning), CompilerExit::Success),
             Assessment::Compiled { failed: false }
         );
         assert_eq!(
@@ -795,6 +977,143 @@ pub(crate) mod tests {
                 "{cause}"
             ),
             other => panic!("expected Incomplete, got {other:?}"),
+        }
+        // rustc's closing summary says it aborted: with a successful exit,
+        // alone or after a warning, it contradicts the exit too. It used to
+        // be set aside before this check, so the run passed.
+        for lines in [vec![summary()], vec![warning.clone(), summary()]] {
+            match assess_lines(&lines, CompilerExit::Success) {
+                Assessment::Incomplete { cause } => assert_eq!(
+                    cause,
+                    "rustc exited successfully but reported 1 error (aborting due to 1 previous \
+                     error)"
+                ),
+                other => panic!("{lines:?}: expected Incomplete, got {other:?}"),
+            }
+        }
+    }
+
+    /// rustc refuses a file stem that is no crate name before it compiles a
+    /// line of the fixture — in the wording of rustc 1.95 through 1.100 —
+    /// and that error describes the file name, so it is never the
+    /// fixture's diagnostic; nor is rustc refusing a `--crate-name` lihaaf
+    /// passed. The same words from the fixture's own `#![crate_name]`
+    /// point at the attribute and stay the fixture's, as does an error
+    /// that merely names the crate.
+    #[test]
+    fn a_refused_crate_name_of_the_invocation_is_incomplete() {
+        let invocation = |message: &str| diagnostic_line("error", None, message, false, &[]);
+        for (stem, message) in [
+            ("a.b", "invalid character '.' in crate name: `a.b`"),
+            (
+                "with space",
+                "invalid character ' ' in crate name: `with space`",
+            ),
+            ("..", "invalid character '.' in crate name: `..`"),
+            ("a`b", "invalid character '`' in crate name: `a`b`"),
+            (
+                "-x",
+                "crate names cannot start with a `-`, but `-x` has a leading hyphen",
+            ),
+            ("", "crate name must not be empty"),
+        ] {
+            match assess_named(
+                &[invocation(message), summary()],
+                CompilerExit::Failure,
+                CrateName::FromFileStem(stem),
+            ) {
+                Assessment::Incomplete { cause } => {
+                    assert!(
+                        cause.starts_with(&format!(
+                            "rustc refused the crate name it takes from the fixture's file name \
+                             `{stem}` ("
+                        )),
+                        "{cause}"
+                    );
+                    assert!(cause.contains(message), "{cause}");
+                    assert!(cause.contains("#![crate_name]"), "{cause}");
+                }
+                other => panic!("{stem}: expected Incomplete, got {other:?}"),
+            }
+            // No source line can be behind such an error, whatever name it
+            // quotes and whatever the invocation passed.
+            for crate_name in [
+                CrateName::FromFileStem("other"),
+                CrateName::Passed("other"),
+                CrateName::Unnamed,
+            ] {
+                assert!(
+                    matches!(
+                        assess_named(
+                            &[invocation(message), summary()],
+                            CompilerExit::Failure,
+                            crate_name,
+                        ),
+                        Assessment::Incomplete { .. }
+                    ),
+                    "{stem}: {crate_name:?}"
+                );
+            }
+        }
+        let mismatch = diagnostic_line(
+            "error",
+            None,
+            "`--crate-name` and `#[crate_name]` are required to match, but `a_b` != `ab`",
+            true,
+            &[],
+        );
+        match assess_named(
+            &[mismatch.clone(), summary()],
+            CompilerExit::Failure,
+            CrateName::Passed("a_b"),
+        ) {
+            Assessment::Incomplete { cause } => assert!(
+                cause.starts_with("rustc refused the crate name `a_b` lihaaf passed"),
+                "{cause}"
+            ),
+            other => panic!("expected Incomplete, got {other:?}"),
+        }
+        for (lines, crate_name) in [
+            // Without a `--crate-name` from lihaaf, the mismatch is not its
+            // doing.
+            (vec![mismatch, summary()], CrateName::FromFileStem("a.b")),
+            // The fixture's own attribute names an invalid crate: rustc
+            // points at the attribute.
+            (
+                vec![
+                    source_error(None, "invalid character '.' in crate name: `a.b`"),
+                    summary(),
+                ],
+                CrateName::FromFileStem("a.b"),
+            ),
+            (
+                vec![
+                    source_error(Some("E0601"), "`main` function not found in crate `a_b`"),
+                    summary(),
+                ],
+                CrateName::Passed("a_b"),
+            ),
+            // A mismatch quoting another name than the one passed.
+            (
+                vec![
+                    diagnostic_line(
+                        "error",
+                        None,
+                        "`--crate-name` and `#[crate_name]` are required to match, but `x` != \
+                         `ab`",
+                        true,
+                        &[],
+                    ),
+                    summary(),
+                ],
+                CrateName::Passed("a_b"),
+            ),
+        ] {
+            assert_eq!(
+                assess_named(&lines, CompilerExit::Failure, crate_name),
+                Assessment::Compiled { failed: true },
+                "{lines:?}"
+            );
         }
     }
 

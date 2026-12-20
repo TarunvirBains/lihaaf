@@ -1165,7 +1165,9 @@ mod tests {
     }
 
     /// Names that are unusual but unambiguous stay fixtures, reported as
-    /// written.
+    /// written. rustc takes some of these stems for no crate name; the
+    /// worker names those fixtures' crates itself, so they compile as
+    /// themselves.
     #[test]
     fn unusual_but_unambiguous_fixture_names_are_kept() {
         let tmp = tempdir().unwrap();

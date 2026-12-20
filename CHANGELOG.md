@@ -591,21 +591,43 @@ existing setup.
   are still accepted; rustc warns about them.
 - **Runs rustc did not finish are `WORKER_CRASHED`, never compared.** A run
   that reported an internal compiler error beside ordinary errors with exit
-  status 1, that exited 0 while reporting errors, or that exited 0 without
-  writing the fixture binary used to be compared with its snapshot (and
-  blessed) or passed as `OK`; it is now `WORKER_CRASHED` (exit 5) naming the
-  cause. So is a run whose stderr lihaaf could not read to the end — a read
-  error, or a process rustc started holding the pipe open after rustc
-  exited — and a fixture removed after discovery: lihaaf checks each fixture
-  right before its rustc starts, and rustc's report that it cannot read the
-  fixture is no longer taken for a diagnostic. A compile_pass fixture is `OK`
-  only with a regular, non-empty binary in the attempt directory lihaaf
-  created empty for that run.
+  status 1, that exited 0 while reporting errors — its closing `aborting due
+  to` summary alone included — or that exited 0 without writing the fixture
+  binary used to be compared with its snapshot (and blessed) or passed as
+  `OK`; it is now `WORKER_CRASHED` (exit 5) naming the cause. So is a run
+  whose stderr lihaaf could not read to the end — a read error, or a
+  process rustc started holding the pipe open after rustc exited — and a
+  fixture removed after discovery: lihaaf checks each fixture right before
+  its rustc starts, and rustc's report that it cannot read the fixture is
+  no longer taken for a diagnostic. A compile_pass fixture is `OK` only
+  with a regular, non-empty binary in the attempt directory lihaaf created
+  empty for that run. A compile_fail run whose errors normalization removes
+  entirely (the suite's `strip_lines` / `strip_line_prefixes` took every
+  line) is `WORKER_CRASHED` too: compared with an empty snapshot it
+  matched every such failure, and `--bless` recorded an empty one.
+- **A fixture's file name need not be a crate name.** rustc names a
+  fixture's crate after its file stem and refuses a stem that is no crate
+  name — `a.b.rs`, `with space.rs`, `-x.rs` — before it compiles a line;
+  that refusal was compared with the fixture's snapshot, or blessed into
+  it, and failed every such compile_pass fixture. lihaaf now passes such a
+  fixture `--crate-name`, its stem with every character other than a
+  letter, a digit, or `_` replaced by `_` (`a_b`), unless its source
+  mentions `crate_name`, where a `#![crate_name]` attribute names the
+  crate. rustc refusing the crate name of an invocation (an error with
+  neither a code nor a span about a crate name) is `WORKER_CRASHED`, never
+  compared. Fixtures whose stems are crate names are invoked as before, so
+  their snapshots do not change; compat mode compiles trybuild fixtures
+  the same way. Upgrade note: a snapshot of such a fixture recorded
+  rustc's refusal of its file name; re-bless it (diagnostics that name the
+  crate, `main` function not found in crate `a_b` say, show the new
+  name).
 - **rustc output lines that are not complete diagnostics are
   `MALFORMED_DIAGNOSTIC`.** A line of rustc's output starting with `{` that
   was not one of its JSON diagnostics (invalid JSON, another JSON value, a
-  diagnostic without its rendered text) used to be dropped, so a snapshot
-  could be compared or blessed without it; it now makes the verdict
+  diagnostic without its rendered text, or with a rendered text, level, or
+  code that is blank, or an error with neither a message nor a span) used
+  to be dropped or to add nothing, so a snapshot could be compared or
+  blessed without it; it now makes the verdict
   `MALFORMED_DIAGNOSTIC` (exit 7) at that line's byte offset
   (`MalformedSource::RustcJson`). A proc macro that prints such a line to
   stderr while it expands a fixture has to stop doing so.

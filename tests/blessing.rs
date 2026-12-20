@@ -1,8 +1,10 @@
 //! `--bless` and `LIHAAF_OVERWRITE=1` record only rustc output that is an
-//! account of a fixture's source. Output lihaaf cannot use — malformed,
-//! from a compiler that did not finish, past the size ceiling, or showing
-//! a broken environment — is never written over an existing snapshot nor
-//! into a missing one, by either mechanism.
+//! account of a fixture's source. Output lihaaf cannot use — malformed or
+//! blank, from a compiler that did not finish or that contradicts itself,
+//! past the size ceiling, showing a broken environment, or rustc refusing
+//! the crate name it takes from the fixture's file name — is never written
+//! over an existing snapshot nor into a missing one, by either mechanism.
+//! Fixtures whose file names are no crate names compile as themselves.
 //!
 //! A `rustc` wrapper placed first on `PATH` runs the real compiler for
 //! Cargo's builds and scripts each fixture's run by the fixture's name.
@@ -27,11 +29,16 @@ fn write(root: &Path, name: &str, contents: &str) {
 
 /// One rustc JSON diagnostic line.
 fn diagnostic(level: &str, message: &str, spans: bool) -> String {
+    rendered_as(level, message, spans, &format!("{level}: {message}\\n"))
+}
+
+/// [`diagnostic`] with the rendered text (JSON-escaped) given.
+fn rendered_as(level: &str, message: &str, spans: bool, rendered: &str) -> String {
     let span = if spans { "[{}]" } else { "[]" };
     format!(
         "{{\"$message_type\":\"diagnostic\",\"message\":\"{message}\",\"code\":null,\
          \"level\":\"{level}\",\"spans\":{span},\"children\":[],\
-         \"rendered\":\"{level}: {message}\\n\"}}\n"
+         \"rendered\":\"{rendered}\"}}\n"
     )
 }
 
@@ -100,17 +107,32 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
         "fake-bin/summary.json",
         &diagnostic("error", "aborting due to 1 previous error", false),
     );
+    // An error whose rendered text is blank: it would add nothing to what
+    // a snapshot is compared with.
+    write(
+        root,
+        "fake-bin/blank.json",
+        &format!(
+            "{}{}",
+            rendered_as("error", "the fixture's own error", true, "  \\n"),
+            diagnostic("error", "aborting due to 1 previous error", false)
+        ),
+    );
     write(
         root,
         "fake-bin/rustc",
         "#!/bin/sh\n\
+             out=\n\
              for arg in \"$@\"; do\n\
                case \"$arg\" in\n\
+                 -o*) out=\"${arg#-o}\" ;;\n\
                  */fixtures/compile_fail/genuine_*) cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_fail/malformed_*) echo '{not json' >&2; cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_fail/ice_*) cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" \"$LIHAAF_TEST_DIR/fake-bin/ice.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_fail/huge_*) yes 'a line of output' | head -n 100001 >&2; cat \"$LIHAAF_TEST_DIR/fake-bin/genuine.json\" >&2; exit 1 ;;\n\
+                 */fixtures/compile_fail/blank_*) cat \"$LIHAAF_TEST_DIR/fake-bin/blank.json\" >&2; exit 1 ;;\n\
                  */fixtures/compile_fail/summary_*) cat \"$LIHAAF_TEST_DIR/fake-bin/summary.json\" >&2; exit 1 ;;\n\
+                 */fixtures/compile_pass/summary_success.rs) cat \"$LIHAAF_TEST_DIR/fake-bin/summary.json\" >&2; printf binary > \"$out\"; exit 0 ;;\n\
                  */fixtures/compile_pass/no_binary.rs) exit 0 ;;\n\
                esac\n\
              done\n\
@@ -141,21 +163,46 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
     const STALE: &str = "error: recorded earlier\n";
     let unusable = [
         ("malformed", "MALFORMED_DIAGNOSTIC"),
+        ("blank", "MALFORMED_DIAGNOSTIC"),
         ("ice", "WORKER_CRASHED"),
         ("huge", "SNAPSHOT_DIFF_TOO_LARGE"),
+        // The real compiler, whose crate name for `mentions.name_*.rs`
+        // lihaaf leaves to the fixture's attribute — which it lacks.
+        ("mentions.name", "WORKER_CRASHED"),
     ];
+    // Fixtures the real compiler runs (the wrapper passes them through),
+    // under file names that are no crate names.
+    const TYPE_ERROR: &str = "fn main() {\n    let _: u8 = consumer::Marker;\n}\n";
+    const PASSING: &str = "fn main() {\n    let _ = consumer::Marker;\n}\n";
     for mechanism in ["--bless", "LIHAAF_OVERWRITE=1"] {
         // Fresh fixtures and snapshots for this mechanism.
         let fixtures = root.join("fixtures");
         if fixtures.exists() {
             fs::remove_dir_all(&fixtures).unwrap();
         }
-        for kind in ["genuine", "malformed", "ice", "huge", "summary"] {
+        for kind in [
+            "genuine",
+            "malformed",
+            "blank",
+            "ice",
+            "huge",
+            "summary",
+            "real.dotted",
+            "mentions.name",
+        ] {
+            let body = match kind {
+                "real.dotted" => TYPE_ERROR,
+                "mentions.name" => {
+                    "// crate_name is mentioned, but no attribute sets it.\n\
+                                    fn main() {}\n"
+                }
+                _ => "fn main() {}\n",
+            };
             for state in ["existing", "missing"] {
                 write(
                     root,
                     &format!("fixtures/compile_fail/{kind}_{state}.rs"),
-                    "fn main() {}\n",
+                    body,
                 );
             }
             write(
@@ -165,6 +212,19 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
             );
         }
         write(root, "fixtures/compile_pass/no_binary.rs", "fn main() {}\n");
+        write(
+            root,
+            "fixtures/compile_pass/summary_success.rs",
+            "fn main() {}\n",
+        );
+        for name in ["real.dotted", "spaced name", "-leading"] {
+            write(root, &format!("fixtures/compile_pass/{name}.rs"), PASSING);
+        }
+        write(
+            root,
+            "fixtures/compile_pass/attributed.name.rs",
+            &format!("#![crate_name = \"attributed\"]\n{PASSING}"),
+        );
 
         let run = |filters: &[&str]| {
             let mut argv = vec![
@@ -193,8 +253,21 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
             }
         }
 
-        let report = run(&["genuine_", "malformed_", "ice_", "huge_", "no_binary"])
-            .unwrap_or_else(|error| panic!("{mechanism}: {error}"));
+        let report = run(&[
+            "genuine_",
+            "malformed_",
+            "blank_",
+            "ice_",
+            "huge_",
+            "no_binary",
+            "summary_success",
+            "real.dotted",
+            "mentions.name",
+            "spaced name",
+            "leading",
+            "attributed.name",
+        ])
+        .unwrap_or_else(|error| panic!("{mechanism}: {error}"));
         // Genuine diagnostics are blessed, from an existing snapshot and a
         // missing one alike.
         for state in ["existing", "missing"] {
@@ -206,7 +279,24 @@ fixture_dirs = ["fixtures/compile_fail", "fixtures/compile_pass"]
                 Some("error: the fixture's own error\nerror: aborting due to 1 previous error\n"),
                 "{mechanism} genuine_{state}"
             );
+            // A file name that is no crate name: the real compiler's error
+            // about the fixture's body is blessed, not its refusal of the
+            // name.
+            let (verdict, snapshot) =
+                outcome(&report, root, &format!("compile_fail/real.dotted_{state}"));
+            assert_eq!(verdict, "BLESSED", "{mechanism} real.dotted_{state}");
+            let snapshot = snapshot.unwrap_or_default();
+            assert!(
+                snapshot.contains("mismatched types") && !snapshot.contains("crate name"),
+                "{mechanism} real.dotted_{state}: {snapshot}"
+            );
         }
+        for name in ["real.dotted", "spaced name", "-leading", "attributed.name"] {
+            let (verdict, _) = outcome(&report, root, &format!("compile_pass/{name}"));
+            assert_eq!(verdict, "OK", "{mechanism} {name}");
+        }
+        let (verdict, _) = outcome(&report, root, "compile_pass/summary_success");
+        assert_eq!(verdict, "WORKER_CRASHED", "{mechanism} summary_success");
         for (kind, expected) in unusable {
             let (verdict, snapshot) =
                 outcome(&report, root, &format!("compile_fail/{kind}_existing"));

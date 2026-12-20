@@ -457,11 +457,18 @@ fn compat_inner_session_runs_in_the_compat_root() {
 /// baseline argv among them); the envelope it wrote. The process exits 0
 /// whenever it wrote the envelope, whatever the comparison found.
 fn run_compat(root: &Path, extra: &[&str]) -> serde_json::Value {
+    run_compat_with(root, extra, &[])
+}
+
+/// [`run_compat`] with the variables `env` set for the run.
+fn run_compat_with(root: &Path, extra: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     let report = root.join("target/compat-report.json");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
         .current_dir(root)
         .env("CARGO_NET_OFFLINE", "true")
         .env_remove("CARGO_TARGET_DIR")
+        .env_remove("LIHAAF_OVERWRITE")
+        .envs(env.iter().copied())
         .args(["lihaaf", "--compat", "--compat-root"])
         .arg(root)
         .arg("--compat-report")
@@ -472,6 +479,79 @@ fn run_compat(root: &Path, extra: &[&str]) -> serde_json::Value {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     read_envelope(&report)
+}
+
+/// trybuild builds each fixture as a binary of its own, so a fixture's
+/// file name need not be a crate name. lihaaf names such a fixture's crate
+/// itself, so the comparison sees the fixture's own result — and, under
+/// `--bless` and `LIHAAF_OVERWRITE=1` alike, the staged snapshot records
+/// the fixture's own error — never rustc's refusal of the file name, which
+/// the passing fixture used to fail on and the staged snapshot used to
+/// record.
+#[test]
+fn compat_fixtures_named_unlike_crates_compile_as_themselves() {
+    if !enabled() {
+        return;
+    }
+    for (flags, env) in [
+        (&["--bless"][..], &[][..]),
+        (&[][..], &[("LIHAAF_OVERWRITE", "1")][..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"compatnames\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        );
+        write(root, "src/lib.rs", "pub struct Marker;\n");
+        write(
+            root,
+            "tests/trybuild.rs",
+            "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+             t.pass(\"tests/pass/*.rs\");\n    t.compile_fail(\"tests/ui/*.rs\");\n}\n",
+        );
+        write(
+            root,
+            "tests/pass/dotted.pass.rs",
+            "fn main() { let _ = compatnames::Marker; }\n",
+        );
+        write(
+            root,
+            "tests/ui/dotted.fail.rs",
+            "fn main() { let _: u8 = compatnames::Marker; }\n",
+        );
+        write(root, ".gitignore", "target/\n");
+        commit_all(root);
+
+        let baseline = scripted_baseline(&[
+            "test tests/pass/dotted.pass.rs [should pass] ... ok",
+            "test tests/ui/dotted.fail.rs [should fail to compile] ... wip",
+        ]);
+        let mut args = flags.to_vec();
+        args.extend(["--compat-cargo-test-argv", baseline.as_str()]);
+        let envelope = run_compat_with(root, &args, env);
+        assert_eq!(
+            outcomes(&envelope),
+            owned(&[
+                ("tests/pass/dotted.pass.rs", "pass", "OK", "match"),
+                ("tests/ui/dotted.fail.rs", "fail", "BLESSED", "match"),
+            ]),
+            "{flags:?} {env:?}: {envelope}"
+        );
+        let staged = root.join(
+            "target/lihaaf-overlay/target/lihaaf-compat-converted/tests/ui/dotted.fail.stderr",
+        );
+        let blessed = fs::read_to_string(&staged).unwrap();
+        assert!(
+            blessed.contains("E0308") && !blessed.contains("crate name"),
+            "{flags:?} {env:?}: {blessed}"
+        );
+        assert!(
+            !root.join("tests/ui/dotted.fail.stderr").exists(),
+            "blessing never writes the checkout"
+        );
+    }
 }
 
 /// trybuild's results for [`two_checks`]: `tests/a/check.rs` passes, and
