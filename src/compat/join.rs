@@ -495,6 +495,7 @@ mod tests {
             fail: None,
             unknown_count: 0,
             exit_code: 0,
+            termination: None,
             dur_ms: 0,
             sidecar_path: "/sidecar.json".into(),
             argv: vec!["cargo".into(), "test".into()],

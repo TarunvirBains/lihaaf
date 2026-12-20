@@ -961,6 +961,12 @@ existing setup.
   recorded from either stream (libtest's names for its own tests — Rust
   paths and doc tests, with ` - should panic` or a doc test's mode — are
   not).
+- **A baseline terminated by a signal cannot score.** A baseline `cargo test`
+  killed by a signal was recorded with exit code `-1` and nothing else, so
+  one killed after trybuild printed a failing fixture looked like a
+  finished run whose failure matched lihaaf's. The envelope now records an
+  `errors[]` entry of type `baseline_terminated` naming the signal (or, on
+  Windows, the abnormal status), and such a report cannot score.
 - **Compat's baseline never rewrites the checkout's snapshots.** The baseline
   `cargo test` inherited lihaaf's environment, so a run started with
   `TRYBUILD=overwrite` (or `TRYBUILD=wip`) set had trybuild rewrite the

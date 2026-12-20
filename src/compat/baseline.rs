@@ -162,9 +162,17 @@ pub struct BaselineResult {
     pub unrecognized_results: Vec<String>,
     /// Exit code from the child process. On a signal-terminated child
     /// (no real exit code; `ExitStatus::code()` returns [`None`]) this
-    /// is `-1` — the §3.3 envelope renders the signal in `errors[]`
-    /// rather than overloading the exit code field.
+    /// is `-1`, and [`Self::termination`] says how it ended — the §3.3
+    /// envelope renders that in `errors[]` rather than overloading the
+    /// exit code field.
     pub exit_code: i32,
+    /// How the child ended when it did not exit with a status of its own
+    /// — terminated by a signal, or (on Windows) ended with an abnormal,
+    /// negative status — or `None` for an ordinary exit. Such a baseline
+    /// may have stopped before trybuild printed every result, so the
+    /// compat driver reports it as an `errors[]` entry of type
+    /// `baseline_terminated` and the comparison cannot score.
+    pub termination: Option<String>,
     /// Wall-clock for the baseline run, milliseconds. EXCLUDED from
     /// determinism checks per §3.3 (timing is not byte-stable across
     /// machines).
@@ -627,6 +635,8 @@ pub fn parse_baseline_output(
 /// between them is the post-capture parse + sidecar shape.
 struct SpawnCapture {
     exit_code: i32,
+    /// See [`BaselineResult::termination`].
+    termination: Option<String>,
     dur_ms: u64,
     /// The child's stdout, as written: the parser reads these bytes.
     stdout: Vec<u8>,
@@ -716,10 +726,40 @@ fn spawn_and_capture(argv: &[String], cwd: &Path) -> Result<SpawnCapture, Error>
 
     Ok(SpawnCapture {
         exit_code,
+        termination: abnormal_termination(&output.status),
         dur_ms,
         stdout: output.stdout,
         stderr: output.stderr,
     })
+}
+
+/// How a child that ended with `status` ended, when it did not exit with
+/// a status of its own (see [`BaselineResult::termination`]).
+fn abnormal_termination(status: &std::process::ExitStatus) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return Some(format!(
+                "it was terminated by signal {signal}{}",
+                if status.core_dumped() {
+                    " (core dumped)"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+    match status.code() {
+        None => Some("it ended without an exit status".to_string()),
+        // A Windows process that crashes or is ended by another one
+        // reports an NTSTATUS such as 0xC0000005, negative as an `i32`.
+        Some(code) if code < 0 => Some(format!(
+            "it ended with the abnormal status {:#010x}",
+            u32::from_ne_bytes(code.to_ne_bytes())
+        )),
+        Some(_) => None,
+    }
 }
 
 /// Run the baseline `cargo test` invocation.
@@ -766,6 +806,7 @@ pub fn run_baseline(
         fail: None,
         unknown_count: 0,
         exit_code,
+        termination: capture.termination,
         dur_ms,
         sidecar_path: sidecar_path.to_path_buf(),
         argv: argv.to_vec(),
@@ -818,6 +859,7 @@ pub fn run_baseline_with_recognized_fixtures(
         fail: parsed.fail,
         unknown_count: parsed.unknown_count,
         exit_code,
+        termination: capture.termination,
         dur_ms,
         sidecar_path: sidecar_path.to_path_buf(),
         argv: argv.to_vec(),

@@ -322,6 +322,9 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         &compat_root,
     );
     envelope_errors.extend(joined.errors);
+    if let Some(error) = baseline_termination_error(&baseline_result) {
+        envelope_errors.push(error);
+    }
     for fixture in &discovery_output.fixtures {
         // An unsupported fixture the adopter's filter selected leaves the
         // comparison incomplete; one outside the selection is only excluded.
@@ -850,6 +853,29 @@ fn inner_exit_code(result: &Result<crate::session::Report, Error>) -> i32 {
         Err(error) => error.exit_code(),
     };
     i32::from(code as u8)
+}
+
+/// The `errors[]` entry for a baseline that did not exit with a status of
+/// its own (see [`baseline::BaselineResult::termination`]), or `None`.
+///
+/// Such a baseline may have stopped before trybuild printed every result
+/// — killed after it printed a failing fixture, say — so what it printed
+/// is no comparison: its exit code (`-1` for a signal) is no failure
+/// status either side's results explain.
+fn baseline_termination_error(
+    baseline: &baseline::BaselineResult,
+) -> Option<report::EnvelopeError> {
+    let how = baseline.termination.as_deref()?;
+    Some(report::EnvelopeError {
+        error_type: "baseline_terminated".into(),
+        fixture: None,
+        file: String::new(),
+        line: 0,
+        detail: format!(
+            "the baseline did not finish ({how}), so trybuild may not have printed every result \
+             and the comparison cannot score"
+        ),
+    })
 }
 
 /// Assemble the “diagnostic side-channel” entries for the §3.3 envelope's

@@ -495,3 +495,37 @@ fn sidecar_v2_records_results_trybuild_printed_to_stderr() {
     assert_eq!(entries[0]["fixture"], "tests/recognized.rs");
     assert_eq!(entries[0]["baseline_verdict"], "pass");
 }
+
+/// A baseline killed by a signal has no exit status of its own: its exit
+/// code is the `-1` sentinel and the result says how it ended, so the
+/// compat driver can report it (`baseline_terminated`) rather than let a
+/// failing fixture it printed first stand for a finished run. An ordinary
+/// failing exit is no termination.
+#[cfg(unix)]
+#[test]
+fn a_baseline_killed_by_a_signal_says_how_it_ended() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sidecar = tmp.path().join("baseline_capture.json");
+    let recognized = [fid("tests/ui/a.rs", CompatFixtureKind::CompileFail)];
+    let killed = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'test tests/ui/a.rs ... mismatch\\n' >&2; kill -9 $$".to_string(),
+    ];
+    let result =
+        run_with_recognized(&killed, tmp.path(), &sidecar, &recognized).expect("`sh` must spawn");
+    assert_eq!(result.exit_code, -1);
+    let termination = result.termination.expect("a signal is a termination");
+    assert!(termination.contains("signal 9"), "{termination}");
+    assert_eq!(
+        result.fixtures,
+        [("tests/ui/a.rs".to_string(), Evidence::Fail)],
+        "what it printed is still read"
+    );
+
+    let failed = vec!["sh".to_string(), "-c".to_string(), "exit 101".to_string()];
+    let result =
+        run_with_recognized(&failed, tmp.path(), &sidecar, &recognized).expect("`sh` must spawn");
+    assert_eq!(result.exit_code, 101);
+    assert_eq!(result.termination, None);
+}

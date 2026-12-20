@@ -295,7 +295,8 @@ pub struct EnvelopeError {
     /// discovery did not recognize), `"lihaaf_fixture_unfinished"` /
     /// `"lihaaf_fixture_missing"` (a run fixture without a lihaaf
     /// verdict), `"lihaaf_result_unexpected"`, `"lihaaf_list_mode"`,
-    /// `"lihaaf_session_failed"`, `"toolchain_capture_failed"`,
+    /// `"lihaaf_session_failed"`, `"baseline_terminated"` (the baseline
+    /// was terminated by a signal or ended abnormally), `"toolchain_capture_failed"`,
     /// `"cleanup_kept"`, and `"cleanup_failed"`. New values may be added;
     /// consumers skip unknowns. Any entry makes the run unscoreable (the
     /// §5 gate requires `errors == []`). Tiebreak sort key after

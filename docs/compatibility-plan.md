@@ -317,6 +317,7 @@ Write one deterministic JSON envelope:
 - `lihaaf_result_unexpected`: the session reported a fixture compat did not give it, or one fixture twice.
 - `lihaaf_list_mode`: `--list` lists the fixtures and compiles none, so nothing was compared.
 - `lihaaf_session_failed`: the session did not run (for example, compat recognized no fixture to run), or stopped.
+- `baseline_terminated`: the baseline did not exit with a status of its own — it was terminated by a signal (`results.baseline.exit_code` is then `-1`) or, on Windows, ended with an abnormal (negative) status — so trybuild may not have printed every result.
 - `toolchain_capture_failed`, `cleanup_kept`, `cleanup_failed`.
 
 `cargo lihaaf --compat` exits 0 whenever it writes the envelope, whatever the comparison found; the envelope is the result. A consumer must therefore read the envelope it just wrote (delete any earlier one first) and judge it by its fields, as the §5 gate does.

@@ -239,6 +239,65 @@ fn checkout_bytes(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf,
     out
 }
 
+/// A checkout at `root` with one trybuild fixture, `tests/ui/a.rs`
+/// (compile_fail), and its snapshot.
+fn one_fixture_checkout(root: &std::path::Path) {
+    let write = |name: &str, contents: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"compatkeep\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write("src/lib.rs", "pub struct Marker;\n");
+    write(
+        "tests/trybuild.rs",
+        "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+         t.compile_fail(\"tests/ui/a.rs\");\n}\n",
+    );
+    write(
+        "tests/ui/a.rs",
+        "fn main() { let _: u8 = compatkeep::Marker; }\n",
+    );
+    write("tests/ui/a.stderr", "the snapshot as committed\n");
+}
+
+/// Run `cargo lihaaf --compat` on the checkout at `root` with the
+/// baseline `script` (run by `sh -c`) and the variables `env`, selecting
+/// no fixture — so no inner session builds and only the baseline runs
+/// against the checkout — and return the envelope it wrote.
+#[cfg(unix)]
+fn compat_baseline_only(
+    root: &std::path::Path,
+    script: &str,
+    env: &[(&str, &str)],
+) -> serde_json::Value {
+    let baseline = serde_json::to_string(&["sh", "-c", script]).unwrap();
+    let report = root.join("target/compat-report.json");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .envs(env.iter().copied())
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("LIHAAF_OVERWRITE")
+        .args(["lihaaf", "--compat", "--compat-root"])
+        .arg(root)
+        .arg("--compat-report")
+        .arg(&report)
+        .args(["--compat-filter", "selects-no-fixture"])
+        .args(["--compat-cargo-test-argv", &baseline])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&std::fs::read(&report).expect("the envelope was written")).unwrap()
+}
+
 /// A compat run started with `TRYBUILD=overwrite` (or `wip`) in its
 /// environment leaves the checkout's snapshots alone: the baseline runs
 /// without `TRYBUILD`, so trybuild compares against the snapshots instead
@@ -251,68 +310,51 @@ fn a_compat_baseline_never_rewrites_the_checkouts_snapshots() {
     for mode in ["overwrite", "wip"] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let write = |name: &str, contents: &str| {
-            let path = root.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, contents).unwrap();
-        };
-        write(
-            "Cargo.toml",
-            "[package]\nname = \"compatkeep\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
-        );
-        write("src/lib.rs", "pub struct Marker;\n");
-        write(
-            "tests/trybuild.rs",
-            "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
-             t.compile_fail(\"tests/ui/a.rs\");\n}\n",
-        );
-        write(
-            "tests/ui/a.rs",
-            "fn main() { let _: u8 = compatkeep::Marker; }\n",
-        );
-        write("tests/ui/a.stderr", "the snapshot as committed\n");
+        one_fixture_checkout(root);
         let before = checkout_bytes(root);
-
         // trybuild under `TRYBUILD=overwrite` / `wip`, in miniature.
-        let baseline = serde_json::to_string(&[
-            "sh",
-            "-c",
+        compat_baseline_only(
+            root,
             "if [ -n \"${TRYBUILD+set}\" ]; then \
                  printf 'rewritten by the baseline\\n' > tests/ui/a.stderr; \
                  mkdir -p wip && printf 'new\\n' > wip/a.stderr; \
              fi; \
              printf 'test tests/ui/a.rs ... ok\\n' >&2",
-        ])
-        .unwrap();
-        let report = root.join("target/compat-report.json");
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
-            .current_dir(root)
-            .env("TRYBUILD", mode)
-            .env("CARGO_NET_OFFLINE", "true")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("LIHAAF_OVERWRITE")
-            .args(["lihaaf", "--compat", "--compat-root"])
-            .arg(root)
-            .arg("--compat-report")
-            .arg(&report)
-            // Nothing selected, so no inner session builds: only the
-            // baseline runs against the checkout.
-            .args(["--compat-filter", "selects-no-fixture"])
-            .args(["--compat-cargo-test-argv", &baseline])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            &[("TRYBUILD", mode)],
         );
-        assert!(report.is_file(), "the envelope was written");
         assert_eq!(
             checkout_bytes(root),
             before,
             "TRYBUILD={mode}: the comparison changed the checkout"
         );
     }
+}
+
+/// A baseline terminated by a signal after it printed a failing fixture
+/// is an `errors[]` entry of type `baseline_terminated`, naming the
+/// signal: its `-1` exit code and partial output are no finished
+/// comparison, and the envelope used to record neither.
+#[cfg(unix)]
+#[test]
+fn a_baseline_terminated_by_a_signal_is_an_envelope_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    one_fixture_checkout(root);
+    let envelope = compat_baseline_only(
+        root,
+        "printf 'test tests/ui/a.rs ... mismatch\\n' >&2; kill -9 $$",
+        &[],
+    );
+    assert_eq!(envelope["results"]["baseline"]["exit_code"], -1);
+    let terminated: Vec<&serde_json::Value> = envelope["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["error_type"] == "baseline_terminated")
+        .collect();
+    assert_eq!(terminated.len(), 1, "{envelope}");
+    let detail = terminated[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("signal 9"), "{detail}");
 }
 
 /// The `cwd` argument is honored. Spawning `pwd` with `cwd = tmp` must
