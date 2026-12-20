@@ -351,7 +351,12 @@ existing setup.
   workspace and inherits a `[package]` field, `[lints]`, or a dependency
   is now `CONFIG_INVALID` (make it a member, give it its own values, or
   use the ordinary build); and an edition whose resolver lihaaf does not
-  know, with no resolver named, is `CONFIG_INVALID`.
+  know, with no resolver named, is `CONFIG_INVALID`. In compat mode, a
+  `--package` overlay of a virtual workspace that names no resolver now
+  builds with resolver `1`, as the workspace does (it took the member's
+  edition's), and the member's own `[profile.*]`, `[replace]`, and
+  `[package] resolver`, which Cargo ignores outside the root, no longer
+  take effect in the overlay.
 - **Every selector a message offers resolves to the build it names.** The
   version advice cut each version to the shortest prefix no other offered
   version shared, after leaving out builds that share a version, so with

@@ -2054,6 +2054,14 @@ fn expand_workspace_member_entry(
 /// into the staged overlay's matching top-level / `[workspace.*]`
 /// tables.
 ///
+/// The overlay is a root, the member was not, so the overlay keeps the
+/// settings only a root applies as the workspace root has them: the
+/// resolver is written out (`1` when the virtual root names none, its
+/// default, where the overlay's own default would be the member's
+/// edition's), and the member's `[profile.*]`, `[replace]`, and `[package]
+/// resolver` — which Cargo ignores outside the root — are dropped, the
+/// root's own `[profile.*]` and `[replace]` carried in their place.
+///
 /// `[patch.<registry>]` carry-down is NOT handled by this function —
 /// it is the concern of the Option H 4-rule policy implemented in
 /// [`apply_self_patch_policy`], which receives the workspace-root
@@ -2275,6 +2283,15 @@ fn apply_workspace_member_inheritance(
         }
     }
 
+    // The resolver the workspace builds with. `--package` takes a virtual
+    // root, whose default is resolver 1 when it names none; the overlay is
+    // a package with a `[workspace]` of its own, whose default would be
+    // the member's edition's instead (2 for 2021), so the resolver is
+    // written out.
+    carried_workspace
+        .entry("resolver".to_string())
+        .or_insert_with(|| toml::Value::String("1".to_string()));
+
     // Merge carried_workspace into `top["workspace"]`. Member-level
     // workspace tables (rare nested-workspace case) take precedence
     // over workspace-root values; the override_workspace_inheritance
@@ -2297,6 +2314,16 @@ fn apply_workspace_member_inheritance(
  workspace-root inheritance"
                 .to_string(),
         });
+    }
+
+    // Settings only a workspace root's manifest applies: Cargo ignores a
+    // member's `[profile.*]`, `[replace]`, and `[package] resolver`, but
+    // the overlay is a root, where they would take effect. The root's own
+    // `[replace]` and `[profile.*]` are carried below in their place.
+    top.remove("replace");
+    top.remove("profile");
+    if let Some(toml::Value::Table(package)) = top.get_mut("package") {
+        package.remove("resolver");
     }
 
     // Carry `[replace]` from the workspace root (absolutize `.path`
@@ -7519,7 +7546,63 @@ demo = { path = "." }
         }
     }
 
-    // ── apply_workspace_member_inheritance carries deps ─
+    // ── apply_workspace_member_inheritance carries the root's settings ─
+
+    /// The overlay builds with the root's resolver: a virtual root that
+    /// names none builds with resolver 1, which the overlay — a package
+    /// with a `[workspace]` of its own, whose default would be the member's
+    /// edition's — writes out. A member's `[profile.*]`, `[replace]`, and
+    /// `[package] resolver`, which Cargo ignores outside the root, do not
+    /// take effect in the overlay; the root's own profile and replacement
+    /// do.
+    #[test]
+    fn apply_workspace_member_inheritance_keeps_the_roots_resolver_and_root_only_settings() {
+        let member = || -> toml::map::Map<String, toml::Value> {
+            toml::from_str(
+                "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 resolver = \"2\"\n\n[profile.release]\nopt-level = 1\n\n\
+                 [replace]\n\"leaf:1.0.0\" = { path = \"vendored/leaf\" }\n",
+            )
+            .unwrap()
+        };
+        let carry = |root: &str| {
+            let mut top = member();
+            let ctx = WorkspaceMemberContext {
+                workspace_root_manifest: PathBuf::from("/ws/Cargo.toml"),
+                workspace_root_value: toml::from_str(root).unwrap(),
+            };
+            apply_workspace_member_inheritance(&mut top, &ctx, Path::new("/ws/m/Cargo.toml"))
+                .expect("carry-down must succeed");
+            top
+        };
+
+        let top = carry("[workspace]\nmembers = [\"m\"]\n");
+        assert_eq!(top["workspace"]["resolver"].as_str(), Some("1"));
+        assert!(!top.contains_key("profile"), "{top:#?}");
+        assert!(!top.contains_key("replace"), "{top:#?}");
+        assert!(!top["package"].as_table().unwrap().contains_key("resolver"));
+
+        let top = carry(
+            "[workspace]\nmembers = [\"m\"]\nresolver = \"2\"\n\n[profile.release]\nlto = true\n\n\
+             [replace]\n\"other:2.0.0\" = { path = \"vendored/other\" }\n",
+        );
+        assert_eq!(top["workspace"]["resolver"].as_str(), Some("2"));
+        let release = top["profile"]["release"].as_table().unwrap();
+        assert_eq!(
+            release.get("lto").and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            !release.contains_key("opt-level"),
+            "the member's profile is gone"
+        );
+        let replace = top["replace"].as_table().unwrap();
+        assert_eq!(replace.keys().collect::<Vec<_>>(), ["other:2.0.0"]);
+        assert_eq!(
+            replace["other:2.0.0"]["path"].as_str(),
+            Some("/ws/vendored/other")
+        );
+    }
 
     /// `[workspace.dependencies]` from workspace root flows into
     /// overlay's `[workspace.dependencies]`.
