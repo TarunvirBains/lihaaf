@@ -39,6 +39,7 @@ use serde::Deserialize;
 
 use crate::dylib::{self, BuildLayout};
 use crate::error::{Error, Outcome};
+use crate::managed_fs::ManagedDir;
 use crate::toolchain::{self, RustcIdentity, Toolchain};
 
 /// The probe package's name.
@@ -164,8 +165,11 @@ struct Attempt {
     stderr: String,
 }
 
-/// Build the probe package in `probe_dir`, from `cwd`, and read what its
-/// build script reported.
+/// Build the probe package in `<lihaaf_dir>/cargo-probe/`, from `cwd`, and
+/// read what its build script reported. `lihaaf_dir` is the target
+/// directory's `lihaaf/` directory; the probe directory, its files, and
+/// its `target/` directory are opened through it without following a
+/// symbolic link, so a link planted there cannot redirect the writes.
 ///
 /// The probe is built for the host target with lihaaf's build directory
 /// layout, so Cargo resolves the flags exactly as for a suite build. A
@@ -184,21 +188,49 @@ struct Attempt {
 /// [`Error::Io`] when the probe cannot be written.
 pub(crate) fn probe(
     toolchain: &Toolchain,
-    probe_dir: &Path,
+    lihaaf_dir: &ManagedDir,
     cwd: &Path,
 ) -> Result<CargoProbe, Error> {
+    let probe_name = OsStr::new("cargo-probe");
+    let probe = lihaaf_dir.ensure_dir(probe_name).map_err(|e| {
+        Error::io(
+            e,
+            "opening the probe directory",
+            Some(lihaaf_dir.path().join(probe_name)),
+        )
+    })?;
     for (name, contents) in [
         ("Cargo.toml", PROBE_MANIFEST),
         ("build.rs", PROBE_BUILD_SCRIPT),
         ("lib.rs", PROBE_LIB),
     ] {
-        let path = probe_dir.join(name);
+        let name = OsStr::new(name);
+        let io = |e| {
+            Error::io(
+                e,
+                "writing the probe package",
+                Some(probe.path().join(name)),
+            )
+        };
         // Rewriting unchanged files would make Cargo rebuild the probe on
         // every session.
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(contents) {
-            crate::util::write_file_atomic(&path, contents.as_bytes())?;
+        if probe.read_file(name).map_err(io)?.as_deref() != Some(contents.as_bytes()) {
+            probe
+                .write_file_atomic(name, contents.as_bytes())
+                .map_err(io)?;
         }
     }
+    // Cargo's target directory for the probe must be a real directory
+    // too; Cargo creates its contents.
+    let target_name = OsStr::new("target");
+    probe.ensure_dir(target_name).map_err(|e| {
+        Error::io(
+            e,
+            "opening the probe's target directory",
+            Some(probe.path().join(target_name)),
+        )
+    })?;
+    let probe_dir = probe.path();
     // Deliberately not `toolchain.cargo_command()`: without lihaaf's
     // `RUSTC`, Cargo resolves its compiler as a plain `cargo` command would.
     let own = run_probe(
@@ -562,7 +594,9 @@ mod tests {
     fn the_probe_reports_the_flags_cargo_resolves() {
         let toolchain = crate::toolchain::capture().expect("rustc and cargo are on PATH");
         let tmp = tempfile::tempdir().unwrap();
-        let probe_dir = tmp.path().join("probe");
+        let lihaaf_dir = tmp.path().join("lihaaf");
+        std::fs::create_dir_all(&lihaaf_dir).unwrap();
+        let lihaaf_dir = ManagedDir::open_root(&lihaaf_dir).unwrap();
         let host = &toolchain.host;
         let cases = [
             ("", ""),
@@ -599,7 +633,7 @@ mod tests {
             let cwd = tmp.path().join(format!("cwd-{index}"));
             std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
             std::fs::write(cwd.join(".cargo/config.toml"), config).unwrap();
-            let report = probe(&toolchain, &probe_dir, &cwd).unwrap();
+            let report = probe(&toolchain, &lihaaf_dir, &cwd).unwrap();
             assert_eq!(report.rustflags, *expected, "{config}");
             assert!(
                 matches!(report.compiler, CargoCompiler::Named(_)),

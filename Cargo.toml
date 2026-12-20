@@ -119,12 +119,6 @@ sha2 = "0.11"
 # chose for it with Cargo's own rules instead of a hand-rolled copy.
 semver = "1"
 
-# Per-session temp directory. Stable, dep-tree light, handles
-# cross-platform temp roots correctly. The alternative is hand-rolling
-# `std::env::temp_dir() + random suffix + cleanup` and silently getting
-# it wrong on macOS where the system can rotate temp roots.
-tempfile = "3"
-
 # Static AST analysis for compat-mode fixture-invocation discovery
 # (Spec §3.2.1). A string-scan over `tests/*.rs` would
 # produce non-deterministic matches across crate styles; `syn`'s typed
@@ -159,6 +153,12 @@ syn = { version = "2", features = ["full", "visit", "parsing"] }
 # `clap_derive`; declaring it explicitly here only toggles the feature.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 
+# Scratch directories for tests. The session's own temporary directory is
+# created inside the target directory through `src/managed_fs.rs`, so the
+# library itself does not use it.
+[dev-dependencies]
+tempfile = "3"
+
 # Unix syscalls — `kill(2)` for spec §5.4 worker termination and
 # `sysconf(_SC_PAGESIZE)` for spec §5.4 RSS conversion. The `libc`
 # crate is the canonical curated source for POSIX FFI signatures and
@@ -173,8 +173,8 @@ libc = "0.2"
 # placement, and removal names its target relative to an open directory, so
 # a symbolic link planted or swapped in beneath the target directory cannot
 # redirect it (see `src/managed_fs.rs`). `rustix` is the safe binding for
-# those calls, and it is already in the dependency graph through `tempfile`
-# with the same `fs` feature, so declaring it directly adds no package.
+# those calls; `tempfile` (a test dependency) uses the same crate and
+# feature.
 rustix = { version = "1.1", features = ["fs"] }
 
 # Windows FFI — `LockFileEx` / `UnlockFileEx` for the session lock.

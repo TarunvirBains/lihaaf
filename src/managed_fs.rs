@@ -239,10 +239,77 @@ impl ManagedDir {
         }
     }
 
+    /// A second handle to the same opened directory (not reopened by
+    /// path, so it stays anchored to the same directory).
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of duplicating the handle.
+    pub(crate) fn try_clone(&self) -> io::Result<ManagedDir> {
+        Ok(ManagedDir {
+            path: self.path.clone(),
+            #[cfg(unix)]
+            fd: self.fd.try_clone()?,
+            identity: self.identity,
+        })
+    }
+
     /// The directory's path, as the caller spelled it (for messages and
     /// subprocess arguments).
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Open the directory `name` in this directory, creating it when it
+    /// does not exist. An existing entry must be a real directory: a
+    /// symbolic link or a file at `name` is refused, never followed or
+    /// replaced.
+    ///
+    /// # Errors
+    ///
+    /// An error naming the entry when it is not a directory; the I/O
+    /// error of the creation or open otherwise.
+    pub(crate) fn ensure_dir(&self, name: &OsStr) -> io::Result<ManagedDir> {
+        match self.create_dir_new(name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let path = self.path.join(name);
+                #[cfg(unix)]
+                {
+                    let fd = unix::open_dir(&self.fd, name, &path)?;
+                    Ok(ManagedDir {
+                        path,
+                        identity: Some(unix::identity(&fd)?),
+                        fd,
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    match portable::entry_kind(&path)? {
+                        Some(EntryKind::Directory) => Ok(ManagedDir {
+                            path,
+                            identity: None,
+                        }),
+                        _ => Err(not_a_directory(&path)),
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Open the lock file `name` in this directory for writing, creating
+    /// it when it does not exist and never truncating it. A symbolic link
+    /// at `name` is refused, not followed, as is anything but a regular
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// An error naming the entry when it is not a regular file; the I/O
+    /// error of the open otherwise.
+    #[cfg(unix)]
+    pub(crate) fn open_lock_file(&self, name: &OsStr) -> io::Result<File> {
+        check_name(name)?;
+        unix::open_lock_file(&self.fd, name, &self.path.join(name))
     }
 
     /// Create the directory `name` in this directory and open it. The
@@ -588,9 +655,28 @@ mod unix {
         }
     }
 
+    pub(super) fn open_lock_file(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<File> {
+        let fd = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        )
+        .map_err(|errno| match errno {
+            Errno::LOOP | Errno::MLINK => super::not_a_regular_file(path),
+            other => other.into(),
+        })?;
+        let file = File::from(fd);
+        if file.metadata()?.is_file() {
+            Ok(file)
+        } else {
+            Err(super::not_a_regular_file(path))
+        }
+    }
+
     /// Open the directory `name` in `dir` without following a link;
     /// `path` names it in the error for anything other than a directory.
-    fn open_dir(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
+    pub(super) fn open_dir(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
         rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(|errno| match errno {
             // `ELOOP` for a symbolic link (`EMLINK` on FreeBSD), `ENOTDIR`
             // for any other non-directory.

@@ -2527,18 +2527,17 @@ fn package_name_and_version(package_id: &str) -> Option<(&str, &str)> {
     parse_package_id(package_id).map(|id| (id.name, id.version))
 }
 
-/// A suite's fixture dependency directory:
-/// `<workspace_target>/lihaaf/deps` for the default suite,
+/// The name of a suite's fixture dependency directory in
+/// `<workspace_target>/lihaaf/`: `deps` for the default suite,
 /// `deps-<suite>` for named suites (mirroring the manifest naming). It
 /// lives beside the manifest rather than in the per-session temp
 /// directory so a `--verbose` rustc command line stays re-runnable after
 /// the session ends; the next session recreates it.
-pub fn fixture_dependency_dir(workspace_target: &Path, suite_name: &str) -> PathBuf {
-    let lihaaf_dir = workspace_target.join("lihaaf");
+pub fn fixture_dependency_dir_name(suite_name: &str) -> String {
     if suite_name == crate::config::DEFAULT_SUITE_NAME {
-        lihaaf_dir.join("deps")
+        "deps".to_string()
     } else {
-        lihaaf_dir.join(format!("deps-{suite_name}"))
+        format!("deps-{suite_name}")
     }
 }
 
@@ -2984,7 +2983,7 @@ pub fn mtime_unix_secs(path: &Path) -> Result<i64, Error> {
     Ok(dur.as_secs() as i64)
 }
 
-/// Per-suite cargo target directory under `<workspace_target>/`.
+/// The name of a suite's Cargo target directory in `<workspace_target>/`.
 ///
 /// The default suite uses `<workspace_target>/lihaaf-build` (kept stable
 /// so adopters who never add a named suite see no cache-key change).
@@ -2995,11 +2994,11 @@ pub fn mtime_unix_secs(path: &Path) -> Result<i64, Error> {
 /// [`crate::config::parse`] to contain only ASCII alphanumerics, hyphens,
 /// and underscores, so the substitution is filename-safe on every
 /// supported platform.
-pub fn build_dir_for_suite(workspace_target: &Path, suite_name: &str) -> PathBuf {
+pub fn build_dir_name(suite_name: &str) -> String {
     if suite_name == crate::config::DEFAULT_SUITE_NAME {
-        workspace_target.join("lihaaf-build")
+        "lihaaf-build".to_string()
     } else {
-        workspace_target.join(format!("lihaaf-build-{suite_name}"))
+        format!("lihaaf-build-{suite_name}")
     }
 }
 
@@ -4307,30 +4306,31 @@ mod tests {
 
     #[test]
     fn managed_dylib_lives_in_the_dependency_directory_under_cargos_name() {
-        let dir = fixture_dependency_dir(Path::new("/p/target"), "spatial");
-        assert_eq!(dir, PathBuf::from("/p/target/lihaaf/deps-spatial"));
+        assert_eq!(fixture_dependency_dir_name("spatial"), "deps-spatial");
+        let dir = Path::new("/p/target/lihaaf/deps-spatial");
         assert_eq!(
-            managed_dylib_path(&dir, Path::new("/p/b/x86_64/release/libconsumer.so")),
+            managed_dylib_path(dir, Path::new("/p/b/x86_64/release/libconsumer.so")),
             PathBuf::from("/p/target/lihaaf/deps-spatial/libconsumer.so")
         );
         assert_eq!(
-            fixture_dependency_dir(Path::new("/p/target"), crate::config::DEFAULT_SUITE_NAME),
-            PathBuf::from("/p/target/lihaaf/deps")
+            fixture_dependency_dir_name(crate::config::DEFAULT_SUITE_NAME),
+            "deps"
         );
     }
 
     #[test]
     fn build_dir_for_default_suite_uses_default_name() {
-        let p = build_dir_for_suite(Path::new("/p/target"), crate::config::DEFAULT_SUITE_NAME);
         // Single-suite adopters hash against the unsuffixed cargo target
         // dir for cache-key stability.
-        assert_eq!(p, PathBuf::from("/p/target/lihaaf-build"));
+        assert_eq!(
+            build_dir_name(crate::config::DEFAULT_SUITE_NAME),
+            "lihaaf-build"
+        );
     }
 
     #[test]
     fn build_dir_for_named_suite_includes_name() {
-        let p = build_dir_for_suite(Path::new("/p/target"), "spatial");
-        assert_eq!(p, PathBuf::from("/p/target/lihaaf-build-spatial"));
+        assert_eq!(build_dir_name("spatial"), "lihaaf-build-spatial");
     }
 
     #[test]

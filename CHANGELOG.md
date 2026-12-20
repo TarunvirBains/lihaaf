@@ -283,6 +283,11 @@ existing setup.
   such a path lossily or read the backslash as a separator, so two fixtures
   could share a name, and a directory named `..\..` produced a work directory
   outside the session's tree. Rename the directory or file.
+- **lihaaf's own directories must not be symbolic links.** A symbolic link (or
+  a file) at `target/lihaaf`, `target/lihaaf/cargo-probe`,
+  `target/lihaaf-build[-<suite>]`, or `target/lihaaf/.session.lock` now stops
+  the session with exit code 64 naming the entry; remove it and run again. A
+  target directory that is itself a link is unaffected.
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.
@@ -378,6 +383,16 @@ existing setup.
   `LD_LIBRARY_PATH` entry for the toolchain's `libstd` uses the host triple
   `rustc -vV` reports instead of one guessed from the platform lihaaf was
   compiled for.
+- **Nothing is written or deleted through a link in the target directory.**
+  The session lock, `--no-cache`, the probe package, and the build followed a
+  symbolic link planted at `target/lihaaf`, `target/lihaaf/.session.lock`,
+  `target/lihaaf/cargo-probe`, or `target/lihaaf-build`: the lock created a
+  file wherever the link pointed, and `--no-cache` deleted the directory named
+  `deps` behind a linked `target/lihaaf`. lihaaf now opens the target directory
+  once and reaches its own directories inside it by name without following
+  links (through directory handles on Unix), refuses a link at any of those
+  names, and removes trees entry by entry without leaving them. The session
+  temp dir is created and removed the same way.
 - **Snapshots are read and blessed only as regular files in the fixture's own
   directory.** The comparison followed a symbolic link at the snapshot's path,
   and waited forever on a FIFO; `--bless` wrote through such a link, into a

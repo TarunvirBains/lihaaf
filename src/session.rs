@@ -249,12 +249,19 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     let workspace = declarations::workspace_layout(&manifest_path, &toolchain)?;
     let workspace_target = workspace.target_directory.clone();
 
+    // The target directory is the root of everything lihaaf manages: it
+    // is opened once (symbolic links on the way to it are the adopter's
+    // choice), and lihaaf's directories inside it — `lihaaf/`,
+    // `lihaaf-build[-<suite>]/`, the session temp dir — are reached through
+    // that handle without following a link (see `managed_fs`).
+    let (target_root, lihaaf_dir) = open_managed_roots(&workspace_target)?;
+
     // Held for the remainder of `run` to serialize concurrent
     // `cargo lihaaf` sessions that share a `CARGO_TARGET_DIR`. Acquire
     // after read-only `--list`, but before `--no-cache` can remove
     // generated session state. The binding is intentionally kept only
     // for its `Drop`.
-    let _session_lock = lock::SessionLock::acquire(&workspace_target)?;
+    let _session_lock = lock::SessionLock::acquire(&lihaaf_dir)?;
 
     // `--no-cache`: force a fresh dylib build by removing
     // every per-suite manifest, lihaaf-build target dir, and fixture
@@ -263,12 +270,21 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // the user asked for a clean slate, they get a clean slate.
     if cli.no_cache {
         for suite in &config.suites {
-            let manifest_dest = manifest::manifest_path_for_suite(&workspace_target, &suite.name);
-            util::remove_path_race_free(&manifest_dest, "prior session cache manifest")?;
-            let build_dir = dylib::build_dir_for_suite(&workspace_target, &suite.name);
-            util::remove_path_race_free(&build_dir, "prior session cache build dir")?;
-            let dependency_dir = dylib::fixture_dependency_dir(&workspace_target, &suite.name);
-            util::remove_path_race_free(&dependency_dir, "prior fixture dependency directory")?;
+            remove_managed(
+                &lihaaf_dir,
+                &manifest::manifest_file_name(&suite.name),
+                "prior session cache manifest",
+            )?;
+            remove_managed(
+                &target_root,
+                &dylib::build_dir_name(&suite.name),
+                "prior session cache build dir",
+            )?;
+            remove_managed(
+                &lihaaf_dir,
+                &dylib::fixture_dependency_dir_name(&suite.name),
+                "prior fixture dependency directory",
+            )?;
         }
         if !cli.quiet {
             let n = config.suites.len();
@@ -296,11 +312,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // passes exactly those flags plus `-C prefer-dynamic`.
     let cwd =
         std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
-    let probe = cargo_probe::probe(
-        &toolchain,
-        &workspace_target.join("lihaaf").join("cargo-probe"),
-        &cwd,
-    )?;
+    let probe = cargo_probe::probe(&toolchain, &lihaaf_dir, &cwd)?;
     if let Some(warning) = probe.compiler.warning(&toolchain) {
         eprintln!("lihaaf: warning: {warning}");
     }
@@ -311,10 +323,11 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         cli: &cli,
         crate_root: &crate_root,
         manifest_path: &manifest_path,
-        workspace_target: &workspace_target,
         toolchain: &toolchain,
         rustflags: &rustflags,
         workspace: &workspace,
+        target_root: &target_root,
+        lihaaf_dir: &lihaaf_dir,
         multi_suite,
     };
 
@@ -334,7 +347,7 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // each holding its fixtures' work directories; cleanup-residue /
     // --keep-output behavior applies to the whole session-temp parent.
     // Every suite's directory exists before the first fixture runs.
-    let session_temp = SessionTemp::create(&workspace_target)?;
+    let session_temp = SessionTemp::create(&target_root)?;
     let work_roots = built
         .iter()
         .map(|suite| {
@@ -421,6 +434,74 @@ fn keep_session_temp_if_needed(mut session_temp: SessionTemp, cli: &Cli, cleanup
     }
 }
 
+/// Create the target directory `workspace_target` when it does not exist,
+/// open it as the root of lihaaf's managed directories, and open (or
+/// create) its `lihaaf/` directory through that handle.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the target directory cannot be created or opened, or
+/// when `lihaaf` inside it is not a real directory — a symbolic link there
+/// is refused rather than followed, so it cannot carry the session lock,
+/// the manifests, or a recursive removal somewhere else.
+fn open_managed_roots(
+    workspace_target: &Path,
+) -> Result<(crate::managed_fs::ManagedDir, crate::managed_fs::ManagedDir), Error> {
+    std::fs::create_dir_all(workspace_target).map_err(|e| {
+        Error::io(
+            e,
+            "creating the target directory",
+            Some(workspace_target.to_path_buf()),
+        )
+    })?;
+    let target_root = crate::managed_fs::ManagedDir::open_root(workspace_target).map_err(|e| {
+        Error::io(
+            e,
+            "opening the target directory",
+            Some(workspace_target.to_path_buf()),
+        )
+    })?;
+    let lihaaf = std::ffi::OsStr::new("lihaaf");
+    let lihaaf_dir = target_root.ensure_dir(lihaaf).map_err(|e| {
+        Error::io(
+            e,
+            "opening lihaaf's directory in the target directory",
+            Some(workspace_target.join(lihaaf)),
+        )
+    })?;
+    Ok((target_root, lihaaf_dir))
+}
+
+/// Remove the entry `name` of `dir`, one of lihaaf's managed directories,
+/// without following a link (see [`crate::managed_fs::ManagedDir::remove`]).
+fn remove_managed(
+    dir: &crate::managed_fs::ManagedDir,
+    name: &str,
+    what: &str,
+) -> Result<(), Error> {
+    dir.remove(std::ffi::OsStr::new(name))
+        .map_err(|e| Error::io(e, format!("removing {what}"), Some(dir.path().join(name))))
+}
+
+/// Open (or create) the Cargo target directory of `suite` in the target
+/// directory, refusing a symbolic link at its name.
+fn suite_build_dir(
+    context: &SessionContext<'_>,
+    suite: &Suite,
+) -> Result<crate::managed_fs::ManagedDir, Error> {
+    let name = dylib::build_dir_name(&suite.name);
+    context
+        .target_root
+        .ensure_dir(std::ffi::OsStr::new(&name))
+        .map_err(|e| {
+            Error::io(
+                e,
+                "opening a suite's build directory",
+                Some(context.target_root.path().join(&name)),
+            )
+        })
+}
+
 /// The session's temporary directory, `<target>/lihaaf-session-<random>`.
 ///
 /// It is created exclusively under a new random name in the target
@@ -442,30 +523,18 @@ struct SessionTemp {
 }
 
 impl SessionTemp {
-    /// Create the session directory in `workspace_target`, creating that
-    /// directory first if needed.
-    fn create(workspace_target: &Path) -> Result<Self, Error> {
-        std::fs::create_dir_all(workspace_target).map_err(|e| {
-            Error::io(
-                e,
-                "creating session temp parent dir",
-                Some(workspace_target.to_path_buf()),
-            )
-        })?;
-        let parent = crate::managed_fs::ManagedDir::open_root(workspace_target).map_err(|e| {
-            Error::io(
-                e,
-                "opening the target directory",
-                Some(workspace_target.to_path_buf()),
-            )
-        })?;
-        let (name, dir) = parent.create_unique_dir("lihaaf-session-").map_err(|e| {
+    /// Create the session directory in `target_root`, the opened target
+    /// directory.
+    fn create(target_root: &crate::managed_fs::ManagedDir) -> Result<Self, Error> {
+        let io = |e| {
             Error::io(
                 e,
                 "creating session temp dir",
-                Some(workspace_target.to_path_buf()),
+                Some(target_root.path().to_path_buf()),
             )
-        })?;
+        };
+        let parent = target_root.try_clone().map_err(io)?;
+        let (name, dir) = parent.create_unique_dir("lihaaf-session-").map_err(io)?;
         Ok(Self {
             parent,
             name,
@@ -576,7 +645,8 @@ mod session_temp_parent_tests {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("fixture-crate").join("target");
 
-        let session_temp = SessionTemp::create(&target).unwrap();
+        let (target_root, _) = super::open_managed_roots(&target).unwrap();
+        let session_temp = SessionTemp::create(&target_root).unwrap();
 
         assert!(target.is_dir());
         assert!(session_temp.path().starts_with(&target));
@@ -587,7 +657,8 @@ mod session_temp_parent_tests {
     #[test]
     fn suite_roots_live_in_the_session_directory_until_it_drops() {
         let tmp = tempfile::tempdir().unwrap();
-        let session_temp = SessionTemp::create(tmp.path()).unwrap();
+        let (target_root, _) = super::open_managed_roots(tmp.path()).unwrap();
+        let session_temp = SessionTemp::create(&target_root).unwrap();
         let root = session_temp.suite_root(1, "spatial").unwrap();
         assert_eq!(root.path(), session_temp.path().join("1-spatial"));
         let session_path = session_temp.path().to_path_buf();
@@ -602,7 +673,7 @@ mod session_temp_parent_tests {
         drop(session_temp);
         assert!(!session_path.exists());
 
-        let mut kept = SessionTemp::create(tmp.path()).unwrap();
+        let mut kept = SessionTemp::create(&target_root).unwrap();
         kept.keep = true;
         let kept_path = kept.path().to_path_buf();
         drop(kept);
@@ -617,7 +688,8 @@ mod session_temp_parent_tests {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("sentinel"), b"precious").unwrap();
-        let session_temp = SessionTemp::create(tmp.path()).unwrap();
+        let (target_root, _) = super::open_managed_roots(tmp.path()).unwrap();
+        let session_temp = SessionTemp::create(&target_root).unwrap();
         std::os::unix::fs::symlink(outside.path(), session_temp.path().join("link")).unwrap();
         drop(session_temp);
         assert_eq!(
@@ -633,11 +705,14 @@ struct SessionContext<'a> {
     cli: &'a Cli,
     crate_root: &'a Path,
     manifest_path: &'a Path,
-    workspace_target: &'a Path,
     toolchain: &'a Toolchain,
     rustflags: &'a cargo_probe::SuiteRustflags,
     /// The configuration package's workspace as Cargo reports it.
     workspace: &'a declarations::WorkspaceLayout,
+    /// The target directory, opened once (see [`open_managed_roots`]).
+    target_root: &'a crate::managed_fs::ManagedDir,
+    /// Its `lihaaf/` directory.
+    lihaaf_dir: &'a crate::managed_fs::ManagedDir,
     multi_suite: bool,
 }
 
@@ -687,13 +762,13 @@ fn prepare_suite<'a>(
     let staged = if suite.build_targets.is_empty() {
         None
     } else {
-        let target_dir = dylib::build_dir_for_suite(context.workspace_target, &suite.name);
+        let build_dir = suite_build_dir(context, suite)?;
         Some(suite_workspace::prepare(
             &suite_workspace::BuildParams {
                 dylib_crate: &context.config.dylib_crate,
                 suite,
                 metadata_manifest_path: context.manifest_path,
-                target_dir: &target_dir,
+                target_dir: build_dir.path(),
                 toolchain: context.toolchain,
                 rustflags: context.rustflags,
             },
@@ -724,7 +799,6 @@ fn build_suite<'a>(
         config,
         cli,
         manifest_path,
-        workspace_target,
         toolchain,
         ..
     } = *context;
@@ -734,7 +808,8 @@ fn build_suite<'a>(
     // `target/lihaaf-build/` for cache-key stability; named suites get
     // `target/lihaaf-build-<suite>/` so different feature sets do not
     // thrash each other's incremental cache.
-    let lihaaf_build_dir = dylib::build_dir_for_suite(workspace_target, &suite.name);
+    let build_dir = suite_build_dir(context, suite)?;
+    let lihaaf_build_dir = build_dir.path().to_path_buf();
 
     // Stage 4a — dylib build with this suite's features.
     let build_started = std::time::Instant::now();
@@ -775,7 +850,10 @@ fn build_suite<'a>(
     // reported, and recreate the suite's fixture dependency directory.
     // Warnings print even under `--quiet`: each one describes a
     // dependency choice the adopter cannot otherwise see.
-    let dependency_dir = dylib::fixture_dependency_dir(workspace_target, &suite.name);
+    let dependency_dir = context
+        .lihaaf_dir
+        .path()
+        .join(dylib::fixture_dependency_dir_name(&suite.name));
     let managed_path = dylib::managed_dylib_path(&dependency_dir, &build_out.cargo_dylib_path);
     // Dependency declarations are only needed to resolve entries beyond
     // the dylib crate itself. A staged suite's are read from the staged
@@ -846,8 +924,10 @@ fn build_suite<'a>(
         edition: suite.edition.clone(),
         metadata_snapshot,
     };
-    let manifest_dest = manifest::manifest_path_for_suite(workspace_target, &suite.name);
-    manifest_obj.write(&manifest_dest)?;
+    manifest_obj.write_in(
+        context.lihaaf_dir,
+        &manifest::manifest_file_name(&suite.name),
+    )?;
 
     // Capture the four freshness invariants from per-suite startup state.
     // Re-checked per-fixture inside the worker pool dispatch loop. The

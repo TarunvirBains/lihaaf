@@ -162,6 +162,10 @@ You can use the `--filter` flag to select a subset of fixtures to run by path su
   cargo lihaaf --filter parse --list
   ```
 
+## Directories lihaaf manages
+
+lihaaf writes only in its own directories: `target/lihaaf/`, `target/lihaaf-build[-<suite>]/`, the session's `target/lihaaf-session-<random>/`, the `.stderr` snapshots beside your fixtures, and in compat mode the staged overlay. A `target` directory that is itself a symbolic link (to another disk, say) works as before. But lihaaf never follows a link at the name of one of its own directories: a symbolic link at `target/lihaaf` or `target/lihaaf-build`, for example, stops the run with exit code 64 naming the entry, before anything is written or deleted through it. Remove the entry and run again.
+
 ## Symlink execution and safety (`--use-symlink`)
 
 By default, `lihaaf` copies the prebuilt dynamic library (dylib) of the consumer crate into the suite's fixture dependency directory (`target/lihaaf/deps`, or `target/lihaaf/deps-<suite>` for a named suite) before running the per-fixture test loop, next to hard links of every other library fixtures may load. This isolates test execution from concurrent modifications in your target directory.

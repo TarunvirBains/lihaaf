@@ -1094,6 +1094,41 @@ lihaaf does not cache:
 The single thing lihaaf caches across runs is the dylib (cargo's
 caching, not lihaaf's).
 
+### 4.8 Directories lihaaf manages
+
+lihaaf creates, writes, and removes entries only in directories it owns:
+`target/lihaaf/` (the session lock, the manifests, `cargo-probe/`, and the
+fixture dependency directories), `target/lihaaf-build[-<suite>]/`, the
+session temp dir `target/lihaaf-session-<random>/`, the snapshots beside
+each fixture (Section 7.3), and in compat mode its staged overlay. The
+target directory is the root: lihaaf opens it once — a symbolic link on
+the way to it, such as a `target` that points to another disk, is the
+adopter's choice and is followed — and reaches every directory it manages
+inside it by name from that open directory, without following a symbolic
+link:
+
+- A symbolic link, or any other non-directory, at the name of a
+  directory lihaaf manages (`target/lihaaf`, `target/lihaaf/cargo-probe`,
+  `target/lihaaf-build`, ...) stops the session with an I/O error (exit
+  64) naming it, before anything is written or removed through it. Remove
+  the entry and run again. `--no-cache` removes such a link as a link,
+  never its target.
+- The session lock file is created without following a link at its name
+  and is never truncated; a link there is refused.
+- Removal of a managed directory deletes its entries one by one, relative
+  to the directory itself, and removes a symbolic link inside it as a
+  link: nothing outside the directory is deleted.
+- Files are written through exclusively created temporary files
+  (Section 7.4).
+
+On Unix these operations act on directory handles, so a link swapped in
+after lihaaf opened a directory cannot redirect them either; elsewhere the
+same checks run on paths, so such a swap between a check and the
+operation is not detected. Cargo and rustc open the paths lihaaf passes
+them (`--target-dir`, `-o`) themselves: lihaaf checks those directories
+before it starts the program, and trusts the compilers and build scripts
+it runs (it does not sandbox them).
+
 ---
 
 ## 5. Worker dispatch
