@@ -38,6 +38,18 @@
 //!   serialization mutex is needed. The pin uses `stable` so the test
 //!   does not depend on `rustup` having `nightly` installed.
 //!
+//! - **`captures_name_the_compiler_the_compat_root_selects`** pins a
+//!   second installed toolchain in a compat root's `rust-toolchain.toml`
+//!   and runs both captures from another directory, in a child process
+//!   (this test binary again, through `capture_probe`) without the
+//!   `RUSTUP_TOOLCHAIN` that `cargo test`'s rustup proxy sets — that
+//!   variable chooses the toolchain whatever the compat root says, so in
+//!   this process both captures would report it. Both must name the
+//!   pinned compiler: the recorded toolchain, and the fallback release
+//!   line, which used to identify the compiler in the directory
+//!   `cargo lihaaf` started in. Skips without rustup or a second
+//!   toolchain.
+//!
 //! ## Why no PATH mutation
 //!
 //! Mutating `PATH` (or any environment variable) inside a test is
@@ -156,4 +168,135 @@ fn respects_compat_root_param() {
     );
     // `temp` is dropped here — TempDir's Drop cleans the directory.
     drop(temp);
+}
+
+/// A path that names no program, so the capture takes its fallback.
+#[cfg(unix)]
+const NO_RUSTUP: &str = "/lihaaf-rustup-does-not-exist";
+#[cfg(windows)]
+const NO_RUSTUP: &str = r"C:\lihaaf-rustup-does-not-exist.exe";
+
+/// The capture named by `LIHAAF_CAPTURE_PROBE` (`rustup` or `fallback`),
+/// run for the compat root `LIHAAF_CAPTURE_ROOT` and printed; a no-op
+/// unless both are set. The tests below run this test binary again with
+/// them set and without the toolchain variables `cargo test`'s rustup
+/// proxy put in this process's environment (`RUSTUP_TOOLCHAIN` would
+/// choose the toolchain whatever the compat root says).
+#[test]
+fn capture_probe() {
+    let (Some(kind), Some(root)) = (
+        std::env::var_os("LIHAAF_CAPTURE_PROBE"),
+        std::env::var_os("LIHAAF_CAPTURE_ROOT"),
+    ) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let captured = match kind.to_str() {
+        Some("rustup") => compat_capture_active_toolchain(&root),
+        Some("fallback") => compat_capture_with_program(NO_RUSTUP, &root),
+        other => panic!("unknown LIHAAF_CAPTURE_PROBE {other:?}"),
+    }
+    .expect("capture");
+    println!("LIHAAF_CAPTURED={captured}");
+}
+
+/// Run [`capture_probe`] for `kind` and `root` in a child started in
+/// `cwd`, with no toolchain chosen by the environment.
+fn capture_in_child(kind: &str, root: &std::path::Path, cwd: &std::path::Path) -> String {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .current_dir(cwd)
+        .args([
+            "capture_probe",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("LIHAAF_CAPTURE_PROBE", kind)
+        .env("LIHAAF_CAPTURE_ROOT", root);
+    for variable in ["RUSTUP_TOOLCHAIN", "RUSTUP_TOOLCHAIN_SOURCE", "RUSTC"] {
+        command.env_remove(variable);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+        .lines()
+        // libtest prints `test capture_probe ... ` before the probe's own
+        // output, on the same line.
+        .find_map(|line| line.split_once("LIHAAF_CAPTURED=").map(|(_, value)| value))
+        .unwrap_or_else(|| panic!("the probe printed no capture: {stdout}"))
+        .to_string()
+}
+
+/// An installed versioned toolchain whose compiler is not the one a
+/// directory without a toolchain file (`neutral`) resolves to, with its
+/// release line; `None` without rustup or such a toolchain.
+fn other_toolchain(neutral: &std::path::Path) -> Option<(String, String)> {
+    let version_line = |command: &mut Command| -> Option<String> {
+        let output = command
+            .current_dir(neutral)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let default = version_line(Command::new("rustc").arg("--version"))?;
+    let listed = Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| name.starts_with(|c: char| c.is_ascii_digit()))
+        .filter_map(|name| name.split('-').next())
+        .find_map(|version| {
+            let line =
+                version_line(Command::new("rustup").args(["run", version, "rustc", "--version"]))?;
+            (line != default).then(|| (version.to_string(), line))
+        })
+}
+
+/// Both captures name the compiler the compat root's
+/// `rust-toolchain.toml` selects, whatever directory the capture starts
+/// in: the inner session runs every compiler in the compat root, so that
+/// is the toolchain it uses. The fallback (no rustup program) used to
+/// identify the compiler in the directory `cargo lihaaf` started in.
+#[test]
+fn captures_name_the_compiler_the_compat_root_selects() {
+    if !rustup_available() {
+        eprintln!("rustup not available; skipping");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let neutral = temp.path().join("elsewhere");
+    let root = temp.path().join("crate");
+    std::fs::create_dir_all(&neutral).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let Some((version, release_line)) = other_toolchain(&neutral) else {
+        eprintln!("no second installed toolchain; skipping");
+        return;
+    };
+    std::fs::write(
+        root.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{version}\"\n"),
+    )
+    .unwrap();
+
+    let fallback = capture_in_child("fallback", &root, &neutral);
+    assert_eq!(fallback, release_line, "pinned {version}");
+    let recorded = capture_in_child("rustup", &root, &neutral);
+    assert!(
+        recorded.starts_with(&format!("{version}-")),
+        "pinned {version}, recorded {recorded:?}"
+    );
 }
