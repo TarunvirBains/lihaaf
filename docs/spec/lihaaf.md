@@ -546,7 +546,11 @@ Unknown lint names are NOT pre-validated — rustc surfaces
 `warning: unknown lint: X` on the per-fixture stderr.
 
 Validation messages name the offending key, the allowed shape, and a
-one-line "Why this matters" hint.
+one-line "Why this matters" hint. A `Config` or `Suite` built by
+deserialization goes through the same checks: every rule above that
+concerns one suite, a valid `dylib_crate`, the default suite first, each
+suite's `extern_crates` starting with the dylib crate, and distinct suite
+names.
 
 ### 3.5 The `#[cfg(test)]` access pattern
 

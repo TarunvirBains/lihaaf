@@ -122,16 +122,32 @@ impl<'de> Deserialize<'de> for Config {
         D: serde::Deserializer<'de>,
     {
         let raw = SerdeConfig::deserialize(deserializer)?;
+        validate_dylib_crate_for_serde(&raw.dylib_crate).map_err(serde::de::Error::custom)?;
+        if raw.suites.first().is_none_or(|first| !first.is_default()) {
+            return Err(serde::de::Error::custom(
+                "a configuration's first suite is the default suite (named \"default\"), built \
+                 from the top-level [package.metadata.lihaaf] table.\nWhy this matters: every \
+                 session runs it, and named suites inherit from it.\nFix: list the default suite \
+                 first.",
+            ));
+        }
+        for suite in &raw.suites {
+            if suite.extern_crates[0] != raw.dylib_crate {
+                return Err(serde::de::Error::custom(format!(
+                    "suite \"{}\".extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\n\
+                     Why this matters: the dylib's `--extern` flag is the link the fixture takes \
+                     back to the consumer crate.\nFix: start the list with \"{}\".",
+                    suite.name, suite.extern_crates[0], raw.dylib_crate, raw.dylib_crate
+                )));
+            }
+        }
+        validate_unique_suite_names(&raw.suites).map_err(|error| match error {
+            Error::Session(Outcome::ConfigInvalid { message }) => serde::de::Error::custom(message),
+            other => serde::de::Error::custom(other.to_string()),
+        })?;
         validate_build_targets_for_suites_for_serde(&raw.suites)
             .map_err(serde::de::Error::custom)?;
         validate_suite_destinations_for_serde(&raw.suites).map_err(serde::de::Error::custom)?;
-        for suite in &raw.suites {
-            validate_compile_fail_marker_for_serde(
-                &format!("suite \"{}\".compile_fail_marker", suite.name),
-                &suite.compile_fail_marker,
-            )
-            .map_err(serde::de::Error::custom)?;
-        }
         Ok(Config {
             dylib_crate: raw.dylib_crate,
             raw_metadata: raw.raw_metadata,
@@ -151,6 +167,7 @@ impl<'de> Deserialize<'de> for Config {
 /// Part of a [`Config`]; `#[non_exhaustive]` so keys can be added in a
 /// compatible release.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "SuiteFields")]
 #[non_exhaustive]
 pub struct Suite {
     /// Suite name. The default suite is named [`DEFAULT_SUITE_NAME`].
@@ -294,6 +311,101 @@ pub struct Suite {
     /// suite.
     #[serde(skip)]
     pub(crate) inherited: InheritedKeys,
+}
+
+/// The fields of a [`Suite`] as deserialization reads them, before the
+/// checks [`parse`] applies to every suite (see `TryFrom<SuiteFields>`).
+#[derive(Deserialize)]
+struct SuiteFields {
+    name: String,
+    extern_crates: Vec<String>,
+    fixture_dirs: Vec<PathBuf>,
+    features: Vec<Feature>,
+    edition: String,
+    dev_deps: Vec<String>,
+    #[serde(default)]
+    build_targets: BuildTargets,
+    compile_fail_marker: String,
+    fixture_timeout_secs: u32,
+    per_fixture_memory_mb: u32,
+    allow_lints: Vec<String>,
+    extra_substitutions: Vec<Substitution>,
+    strip_lines: Vec<StripPattern>,
+    strip_line_prefixes: Vec<StripPattern>,
+    #[serde(default)]
+    keep_foreign_span_bodies: bool,
+}
+
+impl TryFrom<SuiteFields> for Suite {
+    type Error = String;
+
+    /// Run the checks [`parse`] applies to one suite: its name, a
+    /// non-empty `extern_crates` and the shape of every entry, the
+    /// edition, positive timeout and memory ceiling, lint names, and the
+    /// compile_fail marker. (`features`, the substitutions, the strip
+    /// patterns, and `build_targets` validate themselves as they
+    /// deserialize.) A deserialized suite is held to the same rules as a
+    /// parsed one, so nothing built from it can reach rustc unchecked.
+    ///
+    /// # Errors
+    ///
+    /// The message [`parse`] gives for the first rule the suite breaks.
+    fn try_from(fields: SuiteFields) -> Result<Self, Self::Error> {
+        let message = |error: Error| match error {
+            Error::Session(Outcome::ConfigInvalid { message }) => message,
+            other => other.to_string(),
+        };
+        let name = fields.name;
+        if name != DEFAULT_SUITE_NAME {
+            validate_named_suite_name(0, &name).map_err(message)?;
+        }
+        if fields.extern_crates.is_empty() {
+            return Err(format!(
+                "suite \"{name}\".extern_crates is empty.\nWhy this matters: every fixture needs \
+                 at least one --extern flag (the dylib_crate).\nFix: start the list with the \
+                 dylib crate."
+            ));
+        }
+        validate_crate_entries(&name, &fields.extern_crates, &fields.dev_deps).map_err(message)?;
+        validate_edition(&name, &fields.edition).map_err(message)?;
+        if fields.fixture_timeout_secs == 0 {
+            return Err(format!(
+                "suite \"{name}\".fixture_timeout_secs must be a positive integer.\nWhy this \
+                 matters: a zero timeout would kill every fixture immediately.\nFix: set it to \
+                 the seconds a fixture may take, or leave it out for the default."
+            ));
+        }
+        if fields.per_fixture_memory_mb == 0 {
+            return Err(format!(
+                "suite \"{name}\".per_fixture_memory_mb must be a positive integer.\nWhy this \
+                 matters: a zero ceiling would kill every fixture instantly.\nFix: set it to the \
+                 megabytes a fixture's rustc may use, or leave it out for the default."
+            ));
+        }
+        validate_allow_lints(&name, &fields.allow_lints).map_err(message)?;
+        validate_compile_fail_marker_for_serde(
+            &format!("suite \"{name}\".compile_fail_marker"),
+            &fields.compile_fail_marker,
+        )?;
+        Ok(Self {
+            name,
+            extern_crates: fields.extern_crates,
+            fixture_dirs: fields.fixture_dirs,
+            features: fields.features,
+            edition: fields.edition,
+            dev_deps: fields.dev_deps,
+            build_targets: fields.build_targets,
+            compile_fail_marker: fields.compile_fail_marker,
+            fixture_timeout_secs: fields.fixture_timeout_secs,
+            per_fixture_memory_mb: fields.per_fixture_memory_mb,
+            allow_lints: fields.allow_lints,
+            extra_substitutions: fields.extra_substitutions,
+            strip_lines: fields.strip_lines,
+            strip_line_prefixes: fields.strip_line_prefixes,
+            keep_foreign_span_bodies: fields.keep_foreign_span_bodies,
+            inherited: InheritedKeys::default(),
+        })
+    }
 }
 
 /// Keys of a suite the TOML did not set (see [`Suite`]).
@@ -3177,6 +3289,132 @@ mod tests {
             serde_json::to_value(&parsed).unwrap()["features"],
             serde_json::json!(["serde/derive"])
         );
+    }
+
+    /// A deserialized suite is held to the rules a parsed one is: lint
+    /// names, a positive memory ceiling and timeout, the edition, the
+    /// entries' shape, and a non-empty `extern_crates`.
+    #[test]
+    fn a_deserialized_suite_runs_the_parse_checks() {
+        let suite = |patch: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "name": "default",
+                "extern_crates": ["consumer"],
+                "fixture_dirs": [],
+                "features": [],
+                "edition": "2021",
+                "dev_deps": [],
+                "compile_fail_marker": "compile_fail",
+                "fixture_timeout_secs": 90,
+                "per_fixture_memory_mb": 1024,
+                "allow_lints": [],
+                "extra_substitutions": [],
+                "strip_lines": [],
+                "strip_line_prefixes": []
+            });
+            for (key, field) in patch.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            serde_json::from_value::<Suite>(value).map_err(|e| e.to_string())
+        };
+        suite(serde_json::json!({})).unwrap();
+        for (patch, expected) in [
+            (
+                serde_json::json!({"allow_lints": ["@flags"]}),
+                "starts with `@`",
+            ),
+            (
+                serde_json::json!({"allow_lints": ["dead_code=1"]}),
+                "is not a lint name",
+            ),
+            (
+                serde_json::json!({"per_fixture_memory_mb": 0}),
+                "per_fixture_memory_mb must be",
+            ),
+            (
+                serde_json::json!({"fixture_timeout_secs": 0}),
+                "fixture_timeout_secs must be",
+            ),
+            (
+                serde_json::json!({"edition": "2019"}),
+                "is not in the allowed set",
+            ),
+            (
+                serde_json::json!({"dev_deps": ["no pe"]}),
+                "is not a crate name",
+            ),
+            (
+                serde_json::json!({"extern_crates": []}),
+                "extern_crates is empty",
+            ),
+            (
+                serde_json::json!({"name": "bad name"}),
+                "must contain only ASCII",
+            ),
+            (
+                serde_json::json!({"compile_fail_marker": ""}),
+                "must not be empty",
+            ),
+        ] {
+            let error = suite(patch.clone()).unwrap_err();
+            assert!(error.contains(expected), "{patch}: {error}");
+        }
+    }
+
+    /// A deserialized configuration needs a valid `dylib_crate`, the
+    /// default suite first, every suite's `extern_crates` starting with the
+    /// dylib crate, and distinct suite names.
+    #[test]
+    fn a_deserialized_config_runs_the_parse_checks() {
+        let suite = |name: &str, first: &str| {
+            serde_json::json!({
+                "name": name, "extern_crates": [first], "fixture_dirs": [],
+                "features": [], "edition": "2021", "dev_deps": [],
+                "compile_fail_marker": "compile_fail", "fixture_timeout_secs": 90,
+                "per_fixture_memory_mb": 1024, "allow_lints": [],
+                "extra_substitutions": [], "strip_lines": [], "strip_line_prefixes": []
+            })
+        };
+        let config = |dylib: &str, suites: Vec<serde_json::Value>| {
+            serde_json::from_value::<Config>(serde_json::json!({
+                "dylib_crate": dylib, "suites": suites
+            }))
+            .map_err(|e| e.to_string())
+        };
+        config("consumer", vec![suite("default", "consumer")]).unwrap();
+        for (result, expected) in [
+            (config("", vec![]), "is not a package name"),
+            (
+                config("consumer", vec![]),
+                "first suite is the default suite",
+            ),
+            (
+                config("consumer@1", vec![suite("default", "consumer@1")]),
+                "carries a version",
+            ),
+            (
+                config("consumer", vec![suite("spatial", "consumer")]),
+                "first suite is the default suite",
+            ),
+            (
+                config("consumer", vec![suite("default", "other")]),
+                "must equal dylib_crate",
+            ),
+            (
+                config(
+                    "consumer",
+                    vec![
+                        suite("default", "consumer"),
+                        suite("spatial", "consumer"),
+                        suite("spatial", "consumer"),
+                    ],
+                ),
+                "duplicate suite name",
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
     }
 
     #[test]

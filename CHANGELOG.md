@@ -410,6 +410,13 @@ existing setup.
   spellings; the on-disk check above replaces that comparison. The marker
   and letter-case rules also apply when a `Config` is deserialized, which now
   fails with the same message.
+- **Deserializing a `Config` or `Suite` checks what parsing checks.** A
+  `Suite` read through serde skipped the lint-name, memory-ceiling,
+  timeout, edition, entry-shape, name, and marker rules, and a `Config`
+  accepted `{"dylib_crate": "", "suites": []}`. Both now fail with the
+  messages `config::parse` gives: a `Config` needs a valid `dylib_crate`,
+  the default suite first, every suite's `extern_crates` starting with the
+  dylib crate, and distinct suite names.
 - **A staged suite's paths must be UTF-8.** A `build_targets = ["tests"]`
   suite whose project, dylib library, or path dependencies live at a path that
   is not valid UTF-8 is now `CONFIG_INVALID` (exit 64): Cargo manifests hold
