@@ -340,6 +340,25 @@ impl ManagedDir {
         }
     }
 
+    /// The size of the regular file `name`, read without following a
+    /// link; `None` when nothing exists at `name`.
+    ///
+    /// # Errors
+    ///
+    /// An error naming the entry when it is not a regular file (a symbolic
+    /// link, a directory, a FIFO); the I/O error of the lookup otherwise.
+    pub(crate) fn file_size(&self, name: &OsStr) -> io::Result<Option<u64>> {
+        check_name(name)?;
+        #[cfg(unix)]
+        {
+            unix::file_size(&self.fd, name, &self.path.join(name))
+        }
+        #[cfg(not(unix))]
+        {
+            portable::file_size(&self.path.join(name))
+        }
+    }
+
     /// The bytes of the regular file `name`; `None` when it does not
     /// exist. A symbolic link at `name` is not followed, and a FIFO or
     /// device is refused without waiting for a writer.
@@ -921,6 +940,20 @@ mod unix {
         }))
     }
 
+    pub(super) fn file_size(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<Option<u64>> {
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile {
+            // A regular file's size is never negative.
+            Ok(Some(u64::try_from(stat.st_size).unwrap_or(0)))
+        } else {
+            Err(super::not_a_regular_file(path))
+        }
+    }
+
     /// Open the entry `name` of `dir` for reading only when it is a
     /// regular file. `NONBLOCK` makes opening a FIFO return at once
     /// instead of waiting for a writer; it does not change reads of a
@@ -1234,6 +1267,15 @@ mod portable {
         }))
     }
 
+    pub(super) fn file_size(path: &Path) -> io::Result<Option<u64>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(Some(metadata.len())),
+            Ok(_) => Err(super::not_a_regular_file(path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
         match entry_kind(path)? {
             None => Ok(None),
@@ -1492,6 +1534,30 @@ mod tests {
         assert_eq!(dir.read_file(OsStr::new("absent")).unwrap(), None);
         for refused in ["link", "dir"] {
             dir.read_file(OsStr::new(refused)).unwrap_err();
+        }
+    }
+
+    /// Sizes come from the entry itself: a regular file's size, nothing
+    /// for a missing name, and an error for a link (even to a file) or a
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn file_sizes_are_read_without_following_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("file"), b"12345").unwrap();
+        std::fs::write(tmp.path().join("empty"), b"").unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("file"), tmp.path().join("link")).unwrap();
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        assert_eq!(dir.file_size(OsStr::new("file")).unwrap(), Some(5));
+        assert_eq!(dir.file_size(OsStr::new("empty")).unwrap(), Some(0));
+        assert_eq!(dir.file_size(OsStr::new("absent")).unwrap(), None);
+        for refused in ["link", "dir"] {
+            let error = dir.file_size(OsStr::new(refused)).unwrap_err();
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{refused}: {error}"
+            );
         }
     }
 

@@ -318,18 +318,43 @@ pub fn changed_since_discovery(fixtures: &[Fixture]) -> Vec<String> {
         };
         let problem = match &dirs[index].1 {
             Err(error) => Some(format!("its directory changed: {error}")),
-            Ok(dir) => match dir.entry_kind(name) {
-                Ok(Some(EntryKind::File)) => None,
-                Ok(None) => Some("it no longer exists".to_string()),
-                Ok(Some(_)) => Some("it is no longer a regular file".to_string()),
-                Err(error) => Some(format!("it cannot be inspected ({error})")),
-            },
+            Ok(dir) => entry_problem(dir, name),
         };
         if let Some(problem) = problem {
             problems.push(format!("{}: {problem}", fixture.relative_path));
         }
     }
     problems
+}
+
+/// Check one fixture right before its rustc runs: it must still be a
+/// regular file in the directory discovery read, which must still be that
+/// directory (see [`changed_since_discovery`]).
+///
+/// # Errors
+///
+/// What changed, when the fixture or its directory did.
+pub fn still_discovered(fixture: &Fixture) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (fixture.path.parent(), fixture.path.file_name()) else {
+        return Err("its path names no file in a directory".to_string());
+    };
+    let dir = ManagedDir::open_expected(parent, fixture.dir_identity)
+        .map_err(|error| format!("its directory changed: {error}"))?;
+    match entry_problem(&dir, name) {
+        None => Ok(()),
+        Some(problem) => Err(problem),
+    }
+}
+
+/// What is wrong with the fixture entry `name` of `dir`, if anything: it
+/// must be a regular file.
+fn entry_problem(dir: &ManagedDir, name: &std::ffi::OsStr) -> Option<String> {
+    match dir.entry_kind(name) {
+        Ok(Some(EntryKind::File)) => None,
+        Ok(None) => Some("it no longer exists".to_string()),
+        Ok(Some(_)) => Some("it is no longer a regular file".to_string()),
+        Err(error) => Some(format!("it cannot be inspected ({error})")),
+    }
 }
 
 /// Keep the fixtures whose relative path contains any of `filters`

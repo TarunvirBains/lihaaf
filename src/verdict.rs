@@ -61,14 +61,20 @@ pub enum Verdict {
     /// Worker exceeded `per_fixture_memory_mb` on both initial and serial
     /// retry.
     MemoryExhausted,
-    /// Worker exited via signal or non-rustc exit code without
-    /// lihaaf-initiated kill — or lihaaf's own handling of the fixture
+    /// The fixture's rustc run gave no verdict lihaaf can stand behind:
+    /// the worker exited via signal or non-rustc exit code without a
+    /// lihaaf-initiated kill; rustc did not finish the fixture (an
+    /// internal compiler error, a fixture it could not read, a successful
+    /// exit with errors or without the fixture binary); lihaaf could not
+    /// read rustc's whole output; or lihaaf's own handling of the fixture
     /// panicked, which this verdict reports instead of aborting the
-    /// session or losing the fixture's result.
+    /// session or losing the fixture's result. Nothing is compared or
+    /// blessed.
     #[non_exhaustive]
     WorkerCrashed {
-        /// Human-readable description: `signal: SIGSEGV (11)`,
-        /// `exit code: 101`, or `lihaaf worker panicked: <message>`.
+        /// Human-readable description: `signal: 11`, `exit code: 101`,
+        /// `rustc reported an internal compiler error: ...`,
+        /// `lihaaf worker panicked: <message>`, and the like.
         cause: String,
     },
     /// compile_fail fixture, normalized stderr or snapshot exceeds the
@@ -84,25 +90,35 @@ pub enum Verdict {
         /// First 100 lines of expected (or fewer if shorter).
         expected_head: String,
     },
-    /// Non-UTF-8 bytes detected in rustc `--error-format=json` output's
-    /// `rendered` field, or in the snapshot file.
+    /// rustc's `--error-format=json` output, or the snapshot file, could
+    /// not be read as diagnostics: bytes that are not UTF-8, or (in rustc's
+    /// output) a line that starts like a JSON diagnostic but is not a
+    /// complete one. Nothing is compared or blessed.
     #[non_exhaustive]
     MalformedDiagnostic {
-        /// Byte offset where validation failed.
+        /// Byte offset where validation failed: the first byte that is not
+        /// UTF-8, or the start of the line that is not a diagnostic.
         byte_offset: usize,
         /// What was being validated.
         source: MalformedSource,
+        /// The length, in bytes, of what was being validated.
+        total_bytes: usize,
     },
 }
 
 /// Where the malformed diagnostic was detected. `#[non_exhaustive]`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MalformedSource {
-    /// Rustc's JSON output `rendered` field.
+    /// rustc's output holds bytes that are not UTF-8.
     RustcRendered,
-    /// The on-disk `.stderr` snapshot.
+    /// The on-disk `.stderr` snapshot holds bytes that are not UTF-8.
     Snapshot,
+    /// A line of rustc's output starts with `{` but is not one complete
+    /// rustc diagnostic: not valid JSON, a JSON value other than a rustc
+    /// diagnostic, or a diagnostic without its message, level, or
+    /// rendered text. Its text would have been lost from the snapshot.
+    RustcJson,
 }
 
 impl Verdict {

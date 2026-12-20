@@ -343,6 +343,39 @@ existing setup.
   rustc read as a file of further compiler arguments, or one such as
   `dead_code=1` or `a,b`, which named no lint. Unknown but well-formed names
   are still accepted; rustc warns about them.
+- **Runs rustc did not finish are `WORKER_CRASHED`, never compared.** A run
+  that reported an internal compiler error beside ordinary errors with exit
+  status 1, that exited 0 while reporting errors, or that exited 0 without
+  writing the fixture binary used to be compared with its snapshot (and
+  blessed) or passed as `OK`; it is now `WORKER_CRASHED` (exit 5) naming the
+  cause. So is a run whose stderr lihaaf could not read to the end — a read
+  error, or a process rustc started holding the pipe open after rustc
+  exited — and a fixture removed after discovery: lihaaf checks each fixture
+  right before its rustc starts, and rustc's report that it cannot read the
+  fixture is no longer taken for a diagnostic. A compile_pass fixture is `OK`
+  only with a regular, non-empty binary in the attempt directory lihaaf
+  created empty for that run.
+- **rustc output lines that are not complete diagnostics are
+  `MALFORMED_DIAGNOSTIC`.** A line of rustc's output starting with `{` that
+  was not one of its JSON diagnostics (invalid JSON, another JSON value, a
+  diagnostic without its rendered text) used to be dropped, so a snapshot
+  could be compared or blessed without it; it now makes the verdict
+  `MALFORMED_DIAGNOSTIC` (exit 7) at that line's byte offset
+  (`MalformedSource::RustcJson`). A proc macro that prints such a line to
+  stderr while it expands a fixture has to stop doing so.
+  `Verdict::MalformedDiagnostic` now carries `total_bytes`, the length of the
+  output or snapshot that was validated.
+- **More environment failures stop the session with `CRATE_LOAD_FAILED`.**
+  rustc reporting that its linker failed or is missing (also for a
+  compile_pass fixture, which used to end as `EXPECTED_PASS_BUT_FAILED` while
+  the session went on), that it cannot write the fixture's output, or that it
+  cannot link one copy of a crate (`cannot satisfy dependencies so `std` only
+  shows up once`) is now an environment failure (exit 68) with its own
+  `CrateLoadCause` — `LinkerFailed`, `OutputUnwritable`, or `LinkageConflict`
+  — and advice; so is a failed run whose only error is rustc's closing
+  `aborting due to` summary (`NoDiagnostic`). For compile_fail fixtures such
+  output used to reach the snapshot comparison, where `--bless` could record
+  it.
 
 ### Fixed
 
@@ -359,6 +392,18 @@ existing setup.
   that file, and a search path a build script reported could do the same. Every flag and its value are now one argument (`-Adead_code`,
   `-L<path>`, `--cfg=feature="x"`, `--extern=<name>=<path>`), which is also
   the form `--verbose` prints.
+- **A fixture's own diagnostics are not mistaken for environment failures.**
+  A codeless `compile_error!("extern location for <crate> does not exist: ...")`,
+  or a `#[diagnostic::on_unimplemented]` note reading "there are multiple
+  different versions of crate `std` in the dependency graph", used to end the
+  session with `CRATE_LOAD_FAILED`. The extern-location error now counts only
+  for exactly a crate and path lihaaf passed, and the duplicate-crate note
+  only as rustc writes it: directly on the error, pointing at the two builds.
+- **Compilers are always reaped, and lihaaf never waits forever for their
+  output.** A timed-out or out-of-memory rustc is killed and reaped, as is one
+  left running by any other early end of its monitoring (a failed wait, a
+  panic in lihaaf); and lihaaf no longer waits without limit for a stderr pipe
+  that a process rustc started still holds.
 - **A panic while handling one fixture no longer loses verdicts.** lihaaf
   reports a panic in its own handling of a fixture as that fixture's
   `WORKER_CRASHED` verdict (`lihaaf worker panicked: <message>`) and keeps

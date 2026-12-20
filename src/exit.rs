@@ -39,11 +39,14 @@ pub enum ExitCode {
     Timeout = 3,
     /// One or more `MEMORY_EXHAUSTED`.
     MemoryExhausted = 4,
-    /// One or more `WORKER_CRASHED`.
+    /// One or more `WORKER_CRASHED`: a compiler that crashed or did not
+    /// finish its fixture, output lihaaf could not read completely, or a
+    /// panic in lihaaf's handling of a fixture.
     WorkerCrashed = 5,
     /// One or more `SNAPSHOT_DIFF_TOO_LARGE`.
     SnapshotDiffTooLarge = 6,
-    /// One or more `MALFORMED_DIAGNOSTIC`.
+    /// One or more `MALFORMED_DIAGNOSTIC`: rustc's output or a snapshot
+    /// that could not be read as diagnostics.
     MalformedDiagnostic = 7,
     /// One or more `CLEANUP_FAILED` diagnostics.
     CleanupResidue = 8,
@@ -65,10 +68,11 @@ pub enum ExitCode {
     /// it could not load a crate lihaaf supplies (the dylib crate, a crate
     /// an `extern_crates` / `dev_deps` entry resolved to, one of their
     /// dependencies, or a sysroot crate), it saw two different builds of
-    /// one crate, or it failed without reporting any diagnostic. Detected
-    /// while fixtures run: dispatch stops, and that fixture's output is
-    /// neither compared nor blessed (earlier fixtures keep their
-    /// verdicts).
+    /// one crate, it could not link the fixture, write its output, or link
+    /// one copy of a crate, or it failed without reporting any diagnostic
+    /// (see [`crate::CrateLoadCause`]). Detected while fixtures run:
+    /// dispatch stops, and that fixture's output is neither compared nor
+    /// blessed (earlier fixtures keep their verdicts).
     CrateLoadFailed = 68,
 }
 

@@ -1404,6 +1404,27 @@ Where:
   dependencies on those native libraries, and rustc loads proc macros
   that need them — then the sysroot's library directory for the host
   triple `rustc -vV` reported.
+- **rustc's output is read completely, once.** lihaaf reads everything
+  rustc writes to stderr before it decides anything, and every step —
+  the verdict, the normalized text, the comparison, and `--bless` — uses
+  that one reading. A read that fails, or a pipe that a process rustc
+  started still holds open a few seconds after rustc exited, leaves no
+  complete account of the run: the verdict is `WORKER_CRASHED`. Each line
+  that starts with `{` must be one of rustc's JSON diagnostics with its
+  message, level, and rendered text; any other such line, or bytes that
+  are not UTF-8, make the verdict `MALFORMED_DIAGNOSTIC` with the byte
+  offset (rather than dropping a line a snapshot would then lack). Other
+  lines — a proc macro's own output — are kept as text.
+- **Runs rustc did not finish are `WORKER_CRASHED`.** An internal
+  compiler error (whatever the exit status, also beside ordinary
+  errors), an exit status other than 0 or 1, rustc reporting that it
+  cannot read the fixture (a fixture removed during the run — lihaaf
+  also checks that each fixture is still there right before its rustc
+  starts), and a successful exit that rustc contradicts (it also
+  reported errors) are never compared or blessed. A successful exit
+  counts only with the fixture binary it must have written: a regular,
+  non-empty `<attempt_dir>/fixture` in the attempt directory lihaaf
+  created empty for that run.
 - **Environment failures are not fixture diagnostics.** lihaaf supplies
   every crate a fixture can see. When a failed rustc run shows that
   this environment is unusable, the fixture's output describes the
@@ -1419,23 +1440,39 @@ Where:
     of a supplied crate; reached through a `use` import, the same
     missing dependency is reported against the supplied crate itself);
     any other crate-locator error (E0460, E0461, E0462, E0464, E0514,
-    E0519, E0523, E0786); or a missing `--extern` file;
-  - an error carries rustc's note that two different builds of one
-    crate met — a child message starting "there are multiple different
-    versions of crate `x`" — for an `x` lihaaf supplies (an entry, a
-    library in the fixture dependency directory, the dylib, or a
-    standard-library crate), whatever its error code. The phrase inside
-    another message, or naming a crate lihaaf does not supply, stays the
-    fixture's own diagnostic. When an entry's
+    E0519, E0523, E0786); or rustc's `extern location for <crate> does
+    not exist: <path>` (or `is not a file`) for exactly a crate and path
+    lihaaf passed — the same words in a fixture's `compile_error!` name
+    no such pair;
+  - an error carries, directly, rustc's note that two different builds
+    of one crate met — exactly "there are multiple different versions
+    of crate `x` in the dependency graph", pointing at the two builds —
+    for an `x` lihaaf supplies (an entry, a library in the fixture
+    dependency directory, the dylib, or a standard-library crate),
+    whatever its error code. The phrase inside another message, in a
+    note that points at nothing (a fixture's own
+    `#[diagnostic::on_unimplemented]` note), or naming a crate lihaaf
+    does not supply, stays the fixture's own diagnostic. When an entry's
     `@<version>` chose the build of `x` fixtures received among several,
     the advice names that entry, the version it chose, and the other
     versions to choose instead; otherwise it suggests a fresh build;
+  - an error about rustc's own invocation — one with neither a code nor
+    a span — that depends on the toolchain, the filesystem, or the
+    libraries lihaaf assembled: the linker failing, missing, or not
+    starting (also for a compile_pass fixture); an output rustc cannot
+    write into the fixture's work directory; or a crate available only
+    in a form rustc cannot link with the others (`cannot satisfy
+    dependencies so `std` only shows up once`, `crate `x` required to be
+    available in rlib format`);
   - rustc exits with an error status without reporting any error-level
-    diagnostic: it failed before compiling the fixture.
+    diagnostic besides its closing "aborting due to" summary: it failed
+    before compiling the fixture.
 
   An E0463 for a crate lihaaf does not supply stays an ordinary
   diagnostic: that is what a fixture's own `extern crate missing;`
-  produces.
+  produces. So do a codeless `compile_error!` (it points at the fixture)
+  and an error without a span that fixture code provokes on purpose
+  (`#![no_std]` without a `#[panic_handler]`).
 - **`--bless` writes the classified run.** The snapshot written for a
   `SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` fixture is the normalized output
   of the run that produced the verdict; rustc is not run a second time.
@@ -2131,11 +2168,12 @@ side and a hard ceiling of 100,000 lines:
 **Non-UTF-8 / binary-content handling.** Rustc's `--error-format=json`
 emits well-formed UTF-8 strings for the `rendered` field; the
 upstream invariant is that diagnostic text is UTF-8 with the BOM
-stripped. Lihaaf treats any byte sequence in the `rendered` field
-that fails UTF-8 validation as a fixture-side anomaly: the verdict is
+stripped. Lihaaf treats any byte sequence in rustc's output that fails
+UTF-8 validation, and any line that starts like a JSON diagnostic but
+is not a complete one (Section 5.3), as an anomaly: the verdict is
 `MALFORMED_DIAGNOSTIC` (Section 10), the diff step is skipped, and
-the raw byte count + first invalid byte offset are included in the
-diagnostic. The same policy applies to the snapshot file — if it
+the raw byte count + the offset of the first invalid byte (or of the
+line) are included in the diagnostic. The same policy applies to the snapshot file — if it
 fails to parse as UTF-8 (e.g., a stray control byte was committed),
 lihaaf rejects the comparison rather than silently doing a byte-wise
 diff that would produce nonsense output. Mixed line endings
@@ -2546,9 +2584,9 @@ authoritative result for that fixture in the run.
 | `BLESSED` | `--bless` was set and the snapshot was overwritten. (Treated as OK for exit-code purposes.) |
 | `TIMEOUT` | Worker exceeded `fixture_timeout_secs`. |
 | `MEMORY_EXHAUSTED` | Worker exceeded `per_fixture_memory_mb` on both initial and serial retry. |
-| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill, or lihaaf's own handling of the fixture panicked. The verdict line names the signal/code or the panic message. A panic never aborts the session or loses a verdict: the other fixtures run, the panicking worker gives back its parallelism permit, and every fixture a worker dispatched ends with exactly one verdict (or the environment failure that stopped the session). |
+| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill, rustc did not finish the fixture (an internal compiler error with any exit status, a fixture it could not read, a successful exit with errors or without the fixture binary), lihaaf could not read rustc's whole output, or lihaaf's own handling of the fixture panicked (Section 5.3). The verdict line names the signal/code, the cause, or the panic message. A panic never aborts the session or loses a verdict: the other fixtures run, the panicking worker gives back its parallelism permit, and every fixture a worker dispatched ends with exactly one verdict (or the environment failure that stopped the session). |
 | `SNAPSHOT_DIFF_TOO_LARGE` | compile_fail fixture, normalized stderr or snapshot exceeds the 100,000-line hard ceiling (Section 7.2). Diff is skipped; the verdict line includes both line counts and the first 100 lines of each side. |
-| `MALFORMED_DIAGNOSTIC` | Non-UTF-8 bytes detected in the rustc `--error-format=json` output's `rendered` field, or in the snapshot file. Diff is skipped; the verdict line names the byte offset where validation failed (Section 7.2). |
+| `MALFORMED_DIAGNOSTIC` | Non-UTF-8 bytes in rustc's `--error-format=json` output or in the snapshot file, or a line of rustc's output that starts like a JSON diagnostic but is not a complete one. Diff is skipped; the verdict carries the byte offset where validation failed and the byte count (Section 7.2). |
 | `CLEANUP_FAILED` | The fixture's pass/fail outcome is captured normally, but the per-fixture work directory could not be removed (filesystem error, permission denied, foreign process holding a file open). Appended to the fixture's verdict slot rather than replacing it; surfaces at session end as the `CLEANUP_RESIDUE` session outcome. |
 
 ### 10.2 Session-level outcomes
@@ -2572,7 +2610,7 @@ outcome's exit code applies either way.
 | `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or a `cargo metadata --no-deps` run failed: the one before the first build that finds the package's workspace and target directory (Section 4.1), or the one that reads the suite's dependency declarations (Section 5.3). lihaaf prints which of the two kinds failed, the cargo invocation, and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |
-| `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
+| `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, could not link the fixture or write its output, could not link one copy of a crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence, and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
 | `MANIFEST_CORRUPT` | `target/lihaaf/manifest.json` is unreadable or schema-invalid. lihaaf treats this as a stale-cache event and rebuilds the dylib without further error. |
 | `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. |
 

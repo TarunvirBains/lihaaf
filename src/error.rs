@@ -282,8 +282,9 @@ pub enum Outcome {
     /// rustc could not load a crate lihaaf supplies to every fixture (the
     /// dylib crate, an `extern_crates` / `dev_deps` entry, one of their
     /// dependencies, or a standard-library crate), saw two different builds
-    /// of one crate, or failed before reporting any compiler diagnostic.
-    /// [`CrateLoadCause`] says which.
+    /// of one crate, could not link the fixture, write its output, or link
+    /// one copy of a crate, or failed before reporting any compiler
+    /// diagnostic. [`CrateLoadCause`] says which.
     ///
     /// lihaaf supplies every crate a fixture can see, so the fixture's
     /// output — and every later fixture's — would describe that breakage
@@ -345,9 +346,25 @@ pub enum CrateLoadCause {
         selection: Option<Box<VersionSelection>>,
     },
     /// rustc exited with an error status without reporting any error
-    /// diagnostic: it failed before it could compile the fixture, for
-    /// example because an argument lihaaf passed was unusable.
+    /// diagnostic other than its closing "aborting due to" summary: it
+    /// failed before it could compile the fixture, for example because an
+    /// argument lihaaf passed was unusable.
     NoDiagnostic,
+    /// rustc compiled the fixture but could not link it: the linker it
+    /// runs failed, is missing, or could not be started.
+    LinkerFailed,
+    /// rustc could not write the fixture's output into the work directory
+    /// lihaaf gave it (a full disk, missing permissions).
+    OutputUnwritable,
+    /// A crate the fixture links is available only in a form rustc cannot
+    /// combine with the others — its "cannot satisfy dependencies so `std`
+    /// only shows up once" — typically a library that carries its own copy
+    /// of the standard library.
+    #[non_exhaustive]
+    LinkageConflict {
+        /// The crate rustc named.
+        crate_name: String,
+    },
 }
 
 /// The build an `extern_crates` / `dev_deps` entry's `@<version>` chose
@@ -404,6 +421,13 @@ impl CrateLoadCause {
                  dependency graph"
             ),
             Self::NoDiagnostic => "rustc failed without reporting a compiler diagnostic".into(),
+            Self::LinkerFailed => "rustc compiled the fixture but could not link it".into(),
+            Self::OutputUnwritable => {
+                "rustc could not write the fixture's output into lihaaf's work directory".into()
+            }
+            Self::LinkageConflict { crate_name } => {
+                format!("rustc could not link one copy of crate `{crate_name}` into the fixture")
+            }
         }
     }
 
@@ -465,6 +489,23 @@ impl CrateLoadCause {
             Self::NoDiagnostic => "rustc could not start compiling the fixture. The invocation \
                  and rustc's output above show which argument or file it rejected."
                 .into(),
+            Self::LinkerFailed => "the linker rustc runs (`cc` unless a configuration names \
+                 another) failed or is missing, and its output is quoted above. A native library \
+                 that a crate the dylib links needs at link time may be missing from the search \
+                 path, or the linker is not installed. If the fixture's own code calls a function \
+                 nothing defines, fix the fixture."
+                .into(),
+            Self::OutputUnwritable => "rustc writes each fixture's binary under the target \
+                 directory's `lihaaf-session-*` directory. Make sure the target directory's \
+                 filesystem has free space and is writable, then run again."
+                .into(),
+            Self::LinkageConflict { crate_name } => format!(
+                "a library lihaaf supplies carries its own copy of `{crate_name}`, or exists only \
+                 in a form the fixture cannot link with the others. The dylib must link the \
+                 standard library dynamically: lihaaf adds `-C prefer-dynamic` to the compiler \
+                 flags Cargo resolves for its build, so check that none of your flags overrides \
+                 it, then re-run with `--no-cache`."
+            ),
         }
     }
 }
@@ -797,6 +838,23 @@ mod tests {
                 CrateLoadCause::NoDiagnostic,
                 "without reporting a compiler diagnostic",
                 "could not start compiling the fixture",
+            ),
+            (
+                CrateLoadCause::LinkerFailed,
+                "compiled the fixture but could not link it",
+                "the linker rustc runs",
+            ),
+            (
+                CrateLoadCause::OutputUnwritable,
+                "could not write the fixture's output",
+                "free space and is writable",
+            ),
+            (
+                CrateLoadCause::LinkageConflict {
+                    crate_name: "std".into(),
+                },
+                "could not link one copy of crate `std`",
+                "-C prefer-dynamic",
             ),
         ];
         for (cause, headline, advice) in cases {

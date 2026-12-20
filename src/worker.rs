@@ -37,8 +37,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-
 use crate::config::Suite;
 use crate::discovery::{Fixture, FixtureKind};
 use crate::dylib::FixtureDependencies;
@@ -46,6 +44,7 @@ use crate::error::CrateLoadCause;
 use crate::freshness::{self, FreshnessFailure, FreshnessSnapshot};
 use crate::managed_fs::ManagedDir;
 use crate::normalize::{self, NormalizationContext};
+use crate::rustc_output::{self, Assessment, CompilerExit, RustcOutput};
 use crate::snapshot;
 use crate::toolchain::Toolchain;
 use crate::verdict::{CleanupFailure, FixtureResult, FixtureWarning, MalformedSource, Verdict};
@@ -69,7 +68,7 @@ pub struct WorkerContext {
     /// spellings are not included: a package name or version selector is
     /// not a name a fixture can import. rustc failing to load one of
     /// these is an environment failure, never a fixture diagnostic — see
-    /// [`environment_failure`].
+    /// [`crate::rustc_output::assess`].
     pub provided_crates: BTreeSet<String>,
     /// Every crate name a fixture's rustc can load: [`Self::provided_crates`],
     /// every library in the fixture dependency directory (the entries'
@@ -117,6 +116,9 @@ pub struct WorkerContext {
     /// the same one Cargo built the dylib with (see
     /// [`crate::toolchain`]).
     pub rustc: std::ffi::OsString,
+    /// How long to wait for the end of rustc's stderr once it exited
+    /// (see [`MonitorKind::CaptureFailed`]).
+    pub stderr_grace: Duration,
     /// Snapshot of the four freshness invariants captured at session
     /// startup. Re-checked before every per-fixture dispatch via
     /// [`crate::freshness::check`]; on drift, [`dispatch_pool`] /
@@ -179,7 +181,11 @@ impl WorkerContext {
             .iter()
             .cloned()
             .chain(dependencies.library_crates.iter().cloned())
-            .chain(SYSROOT_CRATES.iter().map(|name| name.to_string()))
+            .chain(
+                rustc_output::SYSROOT_CRATES
+                    .iter()
+                    .map(|name| name.to_string()),
+            )
             .collect();
         let norm_ctx = norm_ctx
             .with_extra_substitutions(suite.extra_substitutions.clone())
@@ -222,8 +228,22 @@ impl WorkerContext {
             norm_ctx,
             sysroot_lib_dir: toolchain.sysroot.join("lib"),
             rustc: toolchain.rustc.clone(),
+            stderr_grace: STDERR_GRACE,
             freshness_snapshot,
         }
+    }
+
+    /// Every `--extern` a fixture's rustc receives, as `(name, path)`: the
+    /// dylib under its library name, then each resolved entry.
+    fn passed_externs(&self) -> Vec<(String, PathBuf)> {
+        std::iter::once((self.dylib_extern_name.clone(), self.managed_dylib.clone()))
+            .chain(
+                self.dependencies
+                    .externs
+                    .iter()
+                    .map(|resolved| (resolved.name.clone(), resolved.path.clone())),
+            )
+            .collect()
     }
 }
 
@@ -806,6 +826,7 @@ struct RunOneOutcome {
 }
 
 /// What one fixture run produced.
+#[derive(Debug)]
 enum RunCompletion {
     /// A verdict — the normal case.
     Finished(FixtureResult),
@@ -897,6 +918,11 @@ fn work_dir_name(position: usize, fx: &Fixture) -> OsString {
 /// after an OOM kill) as [`FIXTURE_OUTPUT`]. Nothing is reused from an
 /// earlier run, and cleanup removes the work directory without following
 /// any link inside it.
+///
+/// Before rustc runs, the fixture must still be the regular file
+/// discovery found in its directory: one removed since then never reaches
+/// rustc, whose report about a missing input could otherwise pass for the
+/// fixture's diagnostic.
 fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
     let fx = &job.fixture;
     let started = Instant::now();
@@ -909,6 +935,12 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
         )),
         harness_oom_observed,
     };
+    if let Err(problem) = crate::discovery::still_discovered(fx) {
+        return crash(
+            format!("the fixture changed after lihaaf discovered it: {problem}"),
+            false,
+        );
+    }
     let work_dir = match ctx.work_root.create_dir_new(&work_name) {
         Ok(dir) => dir,
         Err(e) => {
@@ -923,23 +955,19 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
     };
     let attempt_dir = |attempt: u8| {
         let name = OsString::from(format!("attempt-{attempt}"));
-        work_dir
-            .create_dir_new(&name)
-            .map(|dir| dir.path().to_path_buf())
-            .map_err(|e| {
-                format!(
-                    "could not create the attempt directory {}: {e}",
-                    work_dir.path().join(&name).display()
-                )
-            })
+        work_dir.create_dir_new(&name).map_err(|e| {
+            format!(
+                "could not create the attempt directory {}: {e}",
+                work_dir.path().join(&name).display()
+            )
+        })
     };
     let first = match attempt_dir(1) {
-        Ok(path) => path,
+        Ok(dir) => dir,
         Err(cause) => return crash(cause, false),
     };
 
-    let outcome = spawn_and_monitor(fx, ctx, &first, false);
-    let (final_kind, harness_oom_observed) = match outcome.kind {
+    let (final_kind, attempt, harness_oom_observed) = match spawn_and_monitor(fx, ctx, &first) {
         MonitorKind::HarnessKilledMemory => {
             // First OOM. The OOM observation is reported
             // regardless of how the retry ends, so the dispatch loop
@@ -951,17 +979,19 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
             // attempt directory of its own: nothing the killed attempt left
             // behind reaches the retry.
             match attempt_dir(2) {
-                Ok(retry) => (spawn_and_monitor(fx, ctx, &retry, true).kind, true),
-                Err(cause) => (MonitorKind::ExternalKill { cause }, true),
+                Ok(retry) => (spawn_and_monitor(fx, ctx, &retry), retry, true),
+                Err(cause) => (MonitorKind::ExternalKill { cause }, first, true),
             }
         }
-        kind => (kind, false),
+        kind => (kind, first, false),
     };
     let work_path = work_dir.path().to_path_buf();
-    drop(work_dir);
     let wall_ms = started.elapsed().as_millis() as u64;
+    let classified = classify_monitor(fx, ctx, &attempt, final_kind);
+    drop(attempt);
+    drop(work_dir);
 
-    let (verdict, warning) = match classify_monitor(fx, ctx, final_kind) {
+    let (verdict, warning) = match classified {
         Classified::Verdict(classification) => bless_if_requested(fx, ctx, classification),
         Classified::CrateLoadFailed(failure) => {
             // No verdict, no bless, no per-fixture cleanup record: the
@@ -1006,32 +1036,129 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
 
 /// Map a finished rustc spawn to a [`Classified`] result.
 ///
-/// The environment check runs before [`classify_exit`] — and therefore
-/// before any snapshot comparison — so an environment failure can never
-/// be reported as `OK` because a snapshot happens to contain the same
-/// broken output, nor reach the bless path. `HarnessKilledMemory` here is
-/// the retry's second OOM (the first is handled by [`run_one`]).
-fn classify_monitor(fx: &Fixture, ctx: &WorkerContext, kind: MonitorKind) -> Classified {
+/// rustc's output is parsed once ([`rustc_output::parse`]) and assessed
+/// ([`rustc_output::assess`]) before anything else reads it, so neither an
+/// environment failure nor malformed or incomplete output can reach the
+/// snapshot comparison — where a snapshot that recorded the same broken
+/// output would say `OK` — or the bless path. `HarnessKilledMemory` here
+/// is the retry's second OOM (the first is handled by [`run_one`]).
+/// `attempt` is the directory the run wrote into.
+fn classify_monitor(
+    fx: &Fixture,
+    ctx: &WorkerContext,
+    attempt: &ManagedDir,
+    kind: MonitorKind,
+) -> Classified {
     match kind {
-        MonitorKind::Exited { ok, stderr } => {
-            if !ok
-                && let Ok(text) = std::str::from_utf8(&stderr)
-                && let Some(mut failure) =
-                    environment_failure(text, &ctx.provided_crates, &ctx.graph_crates)
-            {
-                attach_selection(&mut failure.cause, &ctx.dependencies.externs);
-                return Classified::CrateLoadFailed(failure);
-            }
-            Classified::Verdict(classify_exit(fx, ctx, ok, &stderr))
-        }
+        MonitorKind::Exited { exit, stderr } => classify_exit(fx, ctx, attempt, exit, &stderr),
         MonitorKind::HarnessKilledMemory => {
             Classified::Verdict(Classification::plain(Verdict::MemoryExhausted))
         }
         MonitorKind::Timeout => Classified::Verdict(Classification::plain(Verdict::Timeout)),
-        MonitorKind::ExternalKill { cause } => {
+        MonitorKind::CaptureFailed { cause } | MonitorKind::ExternalKill { cause } => {
             Classified::Verdict(Classification::plain(Verdict::WorkerCrashed { cause }))
         }
     }
+}
+
+/// Classify a run rustc finished on its own (status 0 or 1) from its
+/// parsed output (see [`classify_monitor`]):
+///
+/// - output that is not a readable diagnostic stream is
+///   `MALFORMED_DIAGNOSTIC`;
+/// - an environment failure stops dispatch ([`Classified::CrateLoadFailed`]);
+/// - a run rustc did not complete (an internal compiler error, a fixture
+///   it could not read, a successful exit with errors) is `WORKER_CRASHED`;
+/// - a successful run counts only with the fixture binary it must have
+///   written ([`verify_output`]);
+/// - a failed run's normalized output is the compile_pass fixture's
+///   failure, or what a compile_fail fixture's snapshot is compared with.
+fn classify_exit(
+    fx: &Fixture,
+    ctx: &WorkerContext,
+    attempt: &ManagedDir,
+    exit: CompilerExit,
+    stderr: &[u8],
+) -> Classified {
+    let output = match rustc_output::parse(stderr) {
+        Ok(output) => output,
+        Err(malformed) => {
+            return Classified::Verdict(Classification::plain(Verdict::MalformedDiagnostic {
+                byte_offset: malformed.byte_offset,
+                source: malformed.source,
+                total_bytes: malformed.total_bytes,
+            }));
+        }
+    };
+    let externs = ctx.passed_externs();
+    let source = source_argument(&fx.path);
+    let supplied = rustc_output::Supplied {
+        provided: &ctx.provided_crates,
+        graph: &ctx.graph_crates,
+        externs: &externs,
+        source: &source,
+        output_dir: attempt.path(),
+    };
+    match rustc_output::assess(&output, exit, &supplied) {
+        Assessment::Environment {
+            mut cause,
+            diagnostics,
+        } => {
+            attach_selection(&mut cause, &ctx.dependencies.externs);
+            Classified::CrateLoadFailed(EnvironmentFailure { cause, diagnostics })
+        }
+        Assessment::Incomplete { cause } => {
+            Classified::Verdict(Classification::plain(Verdict::WorkerCrashed { cause }))
+        }
+        Assessment::Compiled { failed: false } => {
+            Classified::Verdict(Classification::plain(match verify_output(attempt) {
+                Err(cause) => Verdict::WorkerCrashed { cause },
+                Ok(()) => match fx.kind {
+                    FixtureKind::CompilePass => Verdict::Ok,
+                    FixtureKind::CompileFail => Verdict::ExpectedFailButPassed,
+                },
+            }))
+        }
+        Assessment::Compiled { failed: true } => {
+            let normalized = normalize_output(&output, fx, ctx);
+            Classified::Verdict(match fx.kind {
+                FixtureKind::CompilePass => {
+                    Classification::plain(Verdict::ExpectedPassButFailed { stderr: normalized })
+                }
+                FixtureKind::CompileFail => compare_with_snapshot(fx, normalized),
+            })
+        }
+    }
+}
+
+/// Check that a successful rustc run wrote the fixture's binary: a
+/// regular, non-empty [`FIXTURE_OUTPUT`] in the attempt directory, which
+/// lihaaf created empty right before the run, so the file is that run's.
+/// A compiler that exits 0 without it — or with a symbolic link or another
+/// kind of file in its place — did not compile the fixture.
+fn verify_output(attempt: &ManagedDir) -> Result<(), String> {
+    let path = attempt.path().join(FIXTURE_OUTPUT);
+    match attempt.file_size(std::ffi::OsStr::new(FIXTURE_OUTPUT)) {
+        Ok(Some(len)) if len > 0 => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "rustc exited successfully but wrote an empty fixture binary ({})",
+            path.display()
+        )),
+        Ok(None) => Err(format!(
+            "rustc exited successfully but wrote no fixture binary ({} does not exist)",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "rustc exited successfully but did not write the fixture binary: {e}"
+        )),
+    }
+}
+
+/// The normalized text of rustc's output: what a compile_fail fixture's
+/// snapshot holds.
+fn normalize_output(output: &RustcOutput, fx: &Fixture, ctx: &WorkerContext) -> String {
+    let fixture_dir = fx.path.parent().unwrap_or(Path::new("."));
+    normalize::normalize(&output.rendered(), &ctx.norm_ctx, fixture_dir)
 }
 
 /// Bless path: with `--bless`, a `SnapshotDiff` or `SnapshotMissing`
@@ -1073,175 +1200,6 @@ fn bless_if_requested(
     }
 }
 
-/// rustc crate-locator errors other than E0463, with the cause each one
-/// indicates. Each describes a search environment rustc cannot load from
-/// — a stale, foreign, duplicated, or corrupt library — and fixture code
-/// cannot provoke one: lihaaf adds no search path that a fixture's own
-/// `extern crate` could reach (the `-L dependency=` paths are only
-/// searched for dependencies of loaded crates).
-const CRATE_LOADER_ERROR_CODES: &[(&str, CrateLoadCause)] = &[
-    // found a possibly newer version of a dependency's dependency
-    ("E0460", CrateLoadCause::CompilerMismatch),
-    // found a crate compiled for a different target
-    ("E0461", CrateLoadCause::TargetMismatch),
-    // found a staticlib where an rlib or dylib was required
-    ("E0462", CrateLoadCause::InvalidLibrary),
-    // multiple candidates for one crate
-    ("E0464", CrateLoadCause::InvalidLibrary),
-    // found a crate compiled by an incompatible rustc
-    ("E0514", CrateLoadCause::CompilerMismatch),
-    // the fixture crate is indistinguishable from a dependency
-    ("E0519", CrateLoadCause::InvalidLibrary),
-    // two crates share a name and `-C metadata`
-    ("E0523", CrateLoadCause::InvalidLibrary),
-    // found invalid metadata files for a crate
-    ("E0786", CrateLoadCause::InvalidLibrary),
-];
-
-/// Crates every fixture loads from the toolchain's sysroot. An E0463 for
-/// one of them means the toolchain installation is incomplete.
-const SYSROOT_CRATES: &[&str] = &["alloc", "core", "proc_macro", "std", "test"];
-
-/// How rustc's note starts when two builds of one crate meet in a type or
-/// trait error ("there are multiple different versions of crate `x` in the
-/// dependency graph", in every supported release). The crate name follows
-/// it.
-const DUPLICATE_CRATE_PHRASE: &str = "there are multiple different versions of crate `";
-
-/// The parts of one rustc `--error-format=json` diagnostic the
-/// environment check reads.
-#[derive(Debug, Deserialize)]
-struct RustcDiagnostic {
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    code: Option<RustcDiagnosticCode>,
-    #[serde(default)]
-    level: String,
-    #[serde(default)]
-    rendered: Option<String>,
-    #[serde(default)]
-    children: Vec<RustcDiagnostic>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RustcDiagnosticCode {
-    code: String,
-}
-
-/// Decide whether a failed rustc run (`json_stderr` is its whole stderr)
-/// shows an unusable fixture environment rather than ordinary fixture
-/// diagnostics. Returns the cause of the first offending diagnostic and
-/// the rendered text of every offending diagnostic, or `None`.
-///
-/// `provided` holds the crate names (rustc spelling) lihaaf passes to
-/// every fixture: the dylib crate plus the `extern_crates` and
-/// `dev_deps` externs. lihaaf supplies every crate a fixture can see, so
-/// these are environment failures:
-///
-/// - E0463 ("can't find crate") naming a provided or standard-library
-///   crate, or naming two crates. rustc reports a missing dependency of a
-///   supplied crate either in the two-name form ("can't find crate for
-///   `x` which `y` depends on") or — when the supplied crate is reached
-///   through a `use` import — as E0463 naming the supplied crate itself
-///   (both forms observed on rustc 1.96 and 1.100);
-/// - any of [`CRATE_LOADER_ERROR_CODES`];
-/// - rustc's code-less `extern location for <crate> ...` error, meaning an
-///   `--extern` path lihaaf passed is missing or not a file;
-/// - any error whose notes say that two different builds of one crate met
-///   ([`DUPLICATE_CRATE_PHRASE`]): the fixture received one build while a
-///   crate it uses was compiled against another, whatever the error code
-///   (E0308 and E0277 both carry the note);
-/// - no error-level diagnostic at all: rustc exited with an error status
-///   before compiling anything (for example when it could not read an
-///   argument), so its plain-text stderr describes the invocation, not
-///   the fixture.
-///
-/// An E0463 naming only a crate lihaaf does not supply stays an ordinary
-/// diagnostic: it is what a fixture's own `extern crate missing;`
-/// produces, and a compile_fail fixture may assert exactly that.
-fn environment_failure(
-    json_stderr: &str,
-    provided: &BTreeSet<String>,
-    graph: &BTreeSet<String>,
-) -> Option<EnvironmentFailure> {
-    let mut first_cause = None;
-    let mut rendered = String::new();
-    let mut saw_error = false;
-    for line in json_stderr.lines() {
-        if !line.starts_with('{') {
-            continue;
-        }
-        let Ok(diagnostic) = serde_json::from_str::<RustcDiagnostic>(line) else {
-            continue;
-        };
-        // `error`, and `error: internal compiler error`.
-        if !diagnostic.level.starts_with("error") {
-            continue;
-        }
-        saw_error = true;
-        let Some(cause) = diagnostic_environment_cause(&diagnostic, provided, graph) else {
-            continue;
-        };
-        first_cause.get_or_insert(cause);
-        match &diagnostic.rendered {
-            Some(text) => rendered.push_str(text),
-            None => rendered.push_str(&diagnostic.message),
-        }
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-    }
-    if let Some(cause) = first_cause {
-        return Some(EnvironmentFailure {
-            cause,
-            diagnostics: rendered,
-        });
-    }
-    (!saw_error).then(|| EnvironmentFailure {
-        cause: CrateLoadCause::NoDiagnostic,
-        diagnostics: json_stderr.to_string(),
-    })
-}
-
-/// The per-diagnostic rule behind [`environment_failure`].
-fn diagnostic_environment_cause(
-    diagnostic: &RustcDiagnostic,
-    provided: &BTreeSet<String>,
-    graph: &BTreeSet<String>,
-) -> Option<CrateLoadCause> {
-    match diagnostic.code.as_ref().map(|code| code.code.as_str()) {
-        Some("E0463") => {
-            let named: Vec<&str> = backticked(&diagnostic.message).collect();
-            if named.iter().any(|name| SYSROOT_CRATES.contains(name)) {
-                return Some(CrateLoadCause::MissingStandardLibrary);
-            }
-            if named.len() > 1 || named.iter().any(|name| provided.contains(*name)) {
-                return Some(CrateLoadCause::MissingCrate);
-            }
-        }
-        Some(code) => {
-            if let Some((_, cause)) = CRATE_LOADER_ERROR_CODES
-                .iter()
-                .find(|(listed, _)| *listed == code)
-            {
-                return Some(cause.clone());
-            }
-        }
-        None => {
-            if diagnostic.message.starts_with("extern location for ") {
-                return Some(CrateLoadCause::MissingCrate);
-            }
-        }
-    }
-    duplicate_crate_note(&diagnostic.children, graph).map(|crate_name| {
-        CrateLoadCause::DuplicateCrate {
-            crate_name,
-            selection: None,
-        }
-    })
-}
-
 /// When `cause` is a duplicate crate that an entry's `@<version>`
 /// supplied — an extern passing that crate carries the selection — attach
 /// the selection, so the advice can name the entry and the other builds
@@ -1261,228 +1219,239 @@ fn attach_selection(cause: &mut CrateLoadCause, externs: &[crate::dylib::Resolve
     }
 }
 
-/// The crate named by the first note among `children` (searched
-/// depth-first) that is rustc's duplicate-crate note — its message starts
-/// with [`DUPLICATE_CRATE_PHRASE`] — and names a crate of `graph`, the
-/// crates lihaaf supplies. A diagnostic that merely contains the phrase (a
-/// fixture's own `compile_error!`, say) or names a crate lihaaf does not
-/// supply stays the fixture's own.
-fn duplicate_crate_note(children: &[RustcDiagnostic], graph: &BTreeSet<String>) -> Option<String> {
-    children.iter().find_map(|child| {
-        child
-            .message
-            .strip_prefix(DUPLICATE_CRATE_PHRASE)
-            .and_then(|rest| rest.split_once('`'))
-            .map(|(name, _)| name)
-            .filter(|name| graph.contains(*name))
-            .map(str::to_string)
-            .or_else(|| duplicate_crate_note(&child.children, graph))
-    })
-}
-
-/// The backtick-quoted spans of a rustc message, in order.
-fn backticked(message: &str) -> impl Iterator<Item = &str> {
-    message.split('`').skip(1).step_by(2)
-}
-
-/// Classify a worker's exit into a verdict plus an optional warning and,
-/// for a compile_fail fixture whose snapshot differs or is missing, the
-/// normalized output `--bless` would record.
+/// Compare a compile_fail fixture's normalized output (rustc failed with
+/// errors about its source) with its snapshot: a verdict plus an optional
+/// warning and, for a snapshot that differs or is missing, the normalized
+/// output `--bless` would record.
 ///
 /// The warning (currently only `LARGE_SNAPSHOT`) rides alongside the
-/// verdict — it does not change the exit-code aggregation. See
-/// the diff complexity ceiling (spec §7.2) for the soft / hard thresholds.
-///
-/// UTF-8 validation is performed here, exactly once, on the raw
-/// rustc-emitted bytes. The specification ("Non-UTF-8 / binary-content
-/// handling"): any byte sequence that fails UTF-8 validation surfaces
-/// as `MALFORMED_DIAGNOSTIC` with the precise byte offset of the first
-/// invalid byte (returned by [`std::str::Utf8Error::valid_up_to`]).
-/// `from_utf8_lossy` is deliberately NOT used as a fallback — the
-/// malformed signal IS the verdict, and nothing malformed is blessable.
-fn classify_exit(
-    fx: &Fixture,
-    ctx: &WorkerContext,
-    ok: bool,
-    stderr_bytes: &[u8],
-) -> Classification {
-    // A non-UTF-8 byte in rustc's diagnostic stream IS the
-    // verdict. Silently substituting replacement characters and
-    // continuing is refused — that would erase the signal adopters
-    // need to debug whatever produced the bad bytes.
-    let stderr = match std::str::from_utf8(stderr_bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            return Classification::plain(Verdict::MalformedDiagnostic {
-                byte_offset: e.valid_up_to(),
-                source: MalformedSource::RustcRendered,
-            });
-        }
-    };
-    let normalized = normalize_stderr(stderr, fx, ctx);
-    match (fx.kind, ok) {
-        (FixtureKind::CompilePass, true) => Classification::plain(Verdict::Ok),
-        (FixtureKind::CompilePass, false) => {
-            Classification::plain(Verdict::ExpectedPassButFailed { stderr: normalized })
-        }
-        (FixtureKind::CompileFail, true) => Classification::plain(Verdict::ExpectedFailButPassed),
-        (FixtureKind::CompileFail, false) => {
-            // Diff against snapshot.
-            match snapshot::try_read(fx) {
-                Ok(snapshot::ReadOutcome::Found {
-                    normalized: expected,
-                    seen,
-                }) => {
-                    // Snapshot lines pre-normalized to LF on read; post-split
-                    // lines are counted on the actual side too so both
-                    // numbers match what the diff algorithm sees.
-                    let expected_lines = expected.lines().count();
-                    let actual_lines = normalized.lines().count();
-                    let result = crate::diff::unified_diff(&expected, &normalized);
-                    // Capture LARGE_SNAPSHOT before consuming the
-                    // result via diff_to_verdict — the `warn` flag is
-                    // the only place this condition surfaces.
-                    let warning = match &result {
-                        crate::diff::DiffResult::Diff { warn: true, .. } => {
-                            Some(FixtureWarning::LargeSnapshot {
-                                expected_lines,
-                                actual_lines,
-                            })
-                        }
-                        _ => None,
-                    };
-                    let verdict = match crate::diff::diff_to_verdict(result) {
-                        Some(v) => v,
-                        None => Verdict::Ok,
-                    };
-                    let blessable = matches!(verdict, Verdict::SnapshotDiff { .. })
-                        .then_some((normalized, seen));
-                    Classification {
-                        verdict,
-                        warning,
-                        blessable,
-                    }
-                }
-                Ok(snapshot::ReadOutcome::Missing) => Classification {
-                    verdict: Verdict::SnapshotMissing {
-                        actual: normalized.clone(),
-                    },
-                    warning: None,
-                    blessable: Some((normalized, snapshot::Seen::Missing)),
-                },
-                Ok(snapshot::ReadOutcome::Malformed { byte_offset, .. }) => {
-                    Classification::plain(Verdict::MalformedDiagnostic {
-                        byte_offset,
-                        source: MalformedSource::Snapshot,
+/// verdict — it does not change the exit-code aggregation. See the diff
+/// complexity ceiling (spec §7.2) for the soft / hard thresholds.
+fn compare_with_snapshot(fx: &Fixture, normalized: String) -> Classification {
+    match snapshot::try_read(fx) {
+        Ok(snapshot::ReadOutcome::Found {
+            normalized: expected,
+            seen,
+        }) => {
+            // Snapshot lines pre-normalized to LF on read; post-split
+            // lines are counted on the actual side too so both
+            // numbers match what the diff algorithm sees.
+            let expected_lines = expected.lines().count();
+            let actual_lines = normalized.lines().count();
+            let result = crate::diff::unified_diff(&expected, &normalized);
+            // Capture LARGE_SNAPSHOT before consuming the
+            // result via diff_to_verdict — the `warn` flag is
+            // the only place this condition surfaces.
+            let warning = match &result {
+                crate::diff::DiffResult::Diff { warn: true, .. } => {
+                    Some(FixtureWarning::LargeSnapshot {
+                        expected_lines,
+                        actual_lines,
                     })
                 }
-                Err(_) => Classification::plain(Verdict::MalformedDiagnostic {
-                    byte_offset: 0,
-                    source: MalformedSource::Snapshot,
-                }),
+                _ => None,
+            };
+            let verdict = match crate::diff::diff_to_verdict(result) {
+                Some(v) => v,
+                None => Verdict::Ok,
+            };
+            let blessable =
+                matches!(verdict, Verdict::SnapshotDiff { .. }).then_some((normalized, seen));
+            Classification {
+                verdict,
+                warning,
+                blessable,
             }
         }
+        Ok(snapshot::ReadOutcome::Missing) => Classification {
+            verdict: Verdict::SnapshotMissing {
+                actual: normalized.clone(),
+            },
+            warning: None,
+            blessable: Some((normalized, snapshot::Seen::Missing)),
+        },
+        Ok(snapshot::ReadOutcome::Malformed {
+            byte_offset,
+            total_bytes,
+        }) => Classification::plain(Verdict::MalformedDiagnostic {
+            byte_offset,
+            source: MalformedSource::Snapshot,
+            total_bytes,
+        }),
+        Err(_) => Classification::plain(Verdict::MalformedDiagnostic {
+            byte_offset: 0,
+            source: MalformedSource::Snapshot,
+            total_bytes: 0,
+        }),
     }
 }
 
-/// Render the rustc `--error-format=json` JSON stream as plain text by
-/// concatenating each diagnostic's `rendered` field, then run the
-/// stderr normalizer.
-fn normalize_stderr(json_stderr: &str, fx: &Fixture, ctx: &WorkerContext) -> String {
-    let rendered = render_json_diagnostics(json_stderr);
-    let fixture_dir = fx.path.parent().unwrap_or(Path::new("."));
-    normalize::normalize(&rendered, &ctx.norm_ctx, fixture_dir)
-}
-
-/// Pull the `rendered` field out of every JSON diagnostic on stderr,
-/// concatenating in input order. Lines that aren't valid JSON pass
-/// through verbatim (rustc occasionally interleaves plain text).
-fn render_json_diagnostics(stderr: &str) -> String {
-    let mut out = String::with_capacity(stderr.len());
-    for line in stderr.lines() {
-        if !line.starts_with('{') {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        if let Some(rendered) = extract_rendered(line) {
-            out.push_str(&rendered);
-            // rustc's `rendered` typically ends in '\n' already; one
-            // is added only if missing.
-            if !rendered.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// Extract the value of the OUTERMOST `"rendered"` string field from a
-/// JSON line. Returns `None` if the field is absent, `null`, or
-/// non-string, or if the line is not valid JSON.
-///
-/// rustc emits each diagnostic as one JSON object. That object's
-/// `message` contains a `children` array (help/note sub-diagnostics,
-/// each carrying its own `rendered` field that is typically `null`)
-/// AND a top-level `rendered` string. Both the rustc-direct shape
-/// (`{"$message_type":"diagnostic","rendered":"…",…}`) and the
-/// cargo-wrapped shape
-/// (`{"reason":"compiler-message","message":{"rendered":"…",…}}`)
-/// are accepted; the rustc direct form is what `cargo-lihaaf` itself
-/// produces (see `spawn_and_monitor`) but adopters may pipe in either.
-///
-/// Implementation uses `serde_json` (already a hard dep via
-/// `manifest.json`) rather than a hand-rolled substring scan — the
-/// previous scan found the first `"rendered"` token textually and so
-/// latched onto a `null` from `children[0]` whenever children were
-/// serialized before the parent's own `rendered`, silently dropping
-/// the parent diagnostic.
-///
-/// Spec §6.1's no-regex rule is preserved: `serde_json` is not a
-/// regex engine.
-fn extract_rendered(line: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    // Cargo `--message-format=json` wrap: the diagnostic object is
-    // nested under `message`, and `message.rendered` is the parent
-    // rendered text. Note that this branch never matches the bare
-    // rustc shape because in that shape `message` is a string
-    // ("error[E…]: …"), not an object — `Value::get` on a string
-    // returns `None`.
-    if let Some(s) = v
-        .get("message")
-        .and_then(|m| m.get("rendered"))
-        .and_then(serde_json::Value::as_str)
-    {
-        return Some(s.to_owned());
-    }
-    // Bare rustc `--error-format=json` form (and the "single object
-    // with `rendered` at the top level" shape that existing tests cover).
-    v.get("rendered")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-}
-
-/// Outcome of a single rustc spawn + monitor pass.
-struct MonitorOutcome {
-    kind: MonitorKind,
-}
-
+/// How one rustc run ended.
 enum MonitorKind {
-    /// rustc finished. `stderr` is the raw bytes — UTF-8 validation is
-    /// the caller's responsibility. Any
-    /// non-UTF-8 sequence in the diagnostic stream surfaces as a
-    /// `MALFORMED_DIAGNOSTIC` verdict with the precise byte offset of
-    /// the first invalid byte; lossy decoding here would erase that
-    /// signal.
+    /// rustc exited on its own with status 0 or 1, and `stderr` is all it
+    /// wrote, read to the end. The bytes are validated by
+    /// [`rustc_output::parse`]; lossy decoding here would erase the byte
+    /// offset a `MALFORMED_DIAGNOSTIC` verdict reports.
     Exited {
-        ok: bool,
+        exit: CompilerExit,
         stderr: Vec<u8>,
+    },
+    /// rustc exited, but lihaaf could not read all it wrote to stderr
+    /// (`cause` says why). What was read is no complete account of the
+    /// run, so it is neither classified nor compared.
+    CaptureFailed {
+        cause: String,
     },
     HarnessKilledMemory,
     Timeout,
     ExternalKill {
         cause: String,
     },
+}
+
+/// How long lihaaf waits, once rustc has exited, for the end of its
+/// stderr. rustc has written everything by then; only a process it started
+/// that still holds the pipe can keep it open, and the output is then
+/// incomplete (see [`MonitorKind::CaptureFailed`]).
+const STDERR_GRACE: Duration = Duration::from_secs(5);
+
+/// How long lihaaf gives rustc to exit after `SIGTERM` before it sends
+/// `SIGKILL`.
+#[cfg(unix)]
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+
+/// A running fixture compiler and the thread reading its stderr.
+///
+/// When this value drops, the process is killed and reaped unless it was
+/// reaped already, so no early return — a failed wait, a panic in lihaaf —
+/// leaves a compiler running past its fixture, or a zombie behind.
+struct CompilerProcess {
+    child: Child,
+    reaped: bool,
+    /// What the reader thread read: everything rustc wrote, or the error
+    /// that stopped the read.
+    stderr: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+}
+
+impl CompilerProcess {
+    /// Spawn `cmd`, whose stderr is piped, and start reading its stderr on
+    /// a thread of its own, so a compiler that writes a lot never blocks
+    /// on a full pipe while lihaaf samples it.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the spawn, or of starting the reader thread (the
+    /// process is then killed and reaped).
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let mut child = cmd.spawn()?;
+        let pipe = child.stderr.take();
+        let (sender, receiver) = mpsc::channel();
+        let process = Self {
+            child,
+            reaped: false,
+            stderr: receiver,
+        };
+        let Some(mut pipe) = pipe else {
+            return Err(std::io::Error::other("rustc's stderr was not captured"));
+        };
+        thread::Builder::new()
+            .name("lihaaf-rustc-stderr".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let read = std::io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes);
+                // The receiver is gone only when the monitor stopped
+                // waiting for this output (the run was killed, or a process
+                // rustc started kept the pipe open); nobody is left to tell.
+                let _unwanted: Result<(), mpsc::SendError<_>> = sender.send(read);
+            })?;
+        Ok(process)
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The exit status, if the process has exited (it is reaped then).
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    /// Stop the process: `SIGTERM`, then `SIGKILL` after
+    /// [`TERMINATE_GRACE`] (on other platforms, kill at once), and reap
+    /// it.
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: `kill` reads no memory. The id is this child's, which
+            // is not reaped yet (`terminate` runs only while it is not), so
+            // it cannot name another process. Its result needs no check:
+            // a process that is already gone is reaped below either way.
+            let _signalled: libc::c_int = unsafe { libc::kill(pid, libc::SIGTERM) };
+            let deadline = Instant::now() + TERMINATE_GRACE;
+            while Instant::now() < deadline {
+                match self.try_wait() {
+                    Ok(Some(_)) => return,
+                    _ => thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        }
+        self.kill_and_reap();
+    }
+
+    /// Kill the process unless it was reaped, then reap it.
+    fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // An error means the process already exited (the wait below reaps
+        // it) or cannot be signalled at all; either way reaping is what is
+        // left to do.
+        let _killed: std::io::Result<()> = self.child.kill();
+        if self.child.wait().is_ok() {
+            self.reaped = true;
+        }
+    }
+
+    /// rustc's stderr, read to the end; see [`captured`].
+    fn stderr(&self, grace: Duration) -> Result<Vec<u8>, String> {
+        captured(&self.stderr, grace)
+    }
+}
+
+impl Drop for CompilerProcess {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// What the stderr reader sent on `receiver`, waiting at most `grace`.
+///
+/// # Errors
+///
+/// A cause for [`MonitorKind::CaptureFailed`] when the read failed, when
+/// the reader stopped without sending (it panicked), or when the pipe was
+/// still open after `grace` — a process rustc started holds it, so more
+/// output may follow.
+fn captured(
+    receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    grace: Duration,
+) -> Result<Vec<u8>, String> {
+    match receiver.recv_timeout(grace) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(format!("lihaaf could not read rustc's stderr: {error}")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the thread reading rustc's stderr stopped before the end of it".to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "rustc exited, but its stderr was still open {:.1} s later: a process it started \
+             holds the pipe, so its output may be incomplete",
+            grace.as_secs_f64()
+        )),
+    }
 }
 
 /// Apply the per-fixture rustc env block to `cmd`.
@@ -1621,6 +1590,18 @@ fn apply_dependency_args(cmd: &mut Command, deps: &FixtureDependencies) {
     }
 }
 
+/// The source argument of a fixture's rustc, last on its command line.
+/// Discovery gives an absolute path; a relative one is spelled
+/// `./<path>`, so the only argument without a flag cannot start with `@`
+/// either.
+fn source_argument(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(".").join(path)
+    }
+}
+
 /// The rustc invocation for `fx`, compiling into `attempt_dir` (see
 /// [`run_one`]). Every flag and its value are one argument (see
 /// [`attached`]), and every path reaches rustc as the operating system
@@ -1643,14 +1624,7 @@ fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Com
     apply_feature_cfgs(&mut cmd, &ctx.feature_cfgs);
     apply_allow_lints(&mut cmd, &ctx.allow_lints);
 
-    // The source last. Discovery gives an absolute path; a relative one is
-    // spelled `./<path>`, so the only argument without a flag cannot start
-    // with `@` either.
-    if fx.path.is_absolute() {
-        cmd.arg(&fx.path);
-    } else {
-        cmd.arg(Path::new(".").join(&fx.path));
-    }
+    cmd.arg(source_argument(&fx.path));
 
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::null());
@@ -1659,169 +1633,87 @@ fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Com
     cmd
 }
 
-fn spawn_and_monitor(
-    fx: &Fixture,
-    ctx: &WorkerContext,
-    attempt_dir: &Path,
-    _is_retry: bool,
-) -> MonitorOutcome {
-    let mut cmd = fixture_command(fx, ctx, attempt_dir);
+fn spawn_and_monitor(fx: &Fixture, ctx: &WorkerContext, attempt: &ManagedDir) -> MonitorKind {
+    let mut cmd = fixture_command(fx, ctx, attempt.path());
     if ctx.verbose {
         eprintln!("lihaaf: rustc invocation:\n  {cmd:?}");
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let mut process = match CompilerProcess::spawn(&mut cmd) {
+        Ok(process) => process,
         Err(e) => {
-            return MonitorOutcome {
-                kind: MonitorKind::ExternalKill {
-                    cause: format!(
-                        "could not spawn rustc ({}): {e}",
-                        Path::new(&ctx.rustc).display()
-                    ),
-                },
+            return MonitorKind::ExternalKill {
+                cause: format!(
+                    "could not spawn rustc ({}): {e}",
+                    Path::new(&ctx.rustc).display()
+                ),
             };
         }
     };
-    let pid = child.id();
-    let stderr_handle = child.stderr.take();
-
-    // Spawn a stderr reader on its own thread so a slow draining child
-    // doesn't deadlock the monitor.
-    let stderr_join: thread::JoinHandle<Vec<u8>> = thread::spawn(move || {
-        if let Some(mut h) = stderr_handle {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut h, &mut buf);
-            buf
-        } else {
-            Vec::new()
-        }
-    });
 
     let timeout = Duration::from_secs(ctx.timeout_secs as u64);
     let ceiling_kib = (ctx.memory_mb_ceiling as u64) * 1024;
     let start = Instant::now();
-    let mut harness_killed_memory = false;
-
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stderr = stderr_join.join().unwrap_or_default();
-                if harness_killed_memory {
-                    return MonitorOutcome {
-                        kind: MonitorKind::HarnessKilledMemory,
-                    };
-                }
-                if status.success() {
-                    return MonitorOutcome {
-                        kind: MonitorKind::Exited { ok: true, stderr },
-                    };
-                }
-                // rustc returns 1 for compilation errors, 101 for ICEs.
-                // Everything except a signal-kill is treated as a normal
-                // exit; a signal-kill (when not harness-initiated) is
-                // crash territory (spec §5.5).
-                #[cfg(unix)]
-                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-                #[cfg(not(unix))]
-                let signal: Option<i32> = None;
-                match (status.code(), signal) {
-                    (Some(1), _) => {
-                        return MonitorOutcome {
-                            kind: MonitorKind::Exited { ok: false, stderr },
-                        };
-                    }
-                    (Some(0), _) => {
-                        return MonitorOutcome {
-                            kind: MonitorKind::Exited { ok: true, stderr },
-                        };
-                    }
-                    (Some(code), _) => {
-                        return MonitorOutcome {
-                            kind: MonitorKind::ExternalKill {
-                                cause: format!("exit code: {code}"),
-                            },
-                        };
-                    }
-                    (None, Some(sig)) => {
-                        return MonitorOutcome {
-                            kind: MonitorKind::ExternalKill {
-                                cause: format!("signal: {sig}"),
-                            },
-                        };
-                    }
-                    (None, None) => {
-                        return MonitorOutcome {
-                            kind: MonitorKind::ExternalKill {
-                                cause: "process exited without code or signal".into(),
-                            },
-                        };
-                    }
-                }
-            }
+        match process.try_wait() {
+            Ok(Some(status)) => return exited(status, process.stderr(ctx.stderr_grace)),
             Ok(None) => {
                 // Still running.
                 if start.elapsed() >= timeout {
-                    terminate(&mut child);
-                    let _ = stderr_join.join();
-                    return MonitorOutcome {
-                        kind: MonitorKind::Timeout,
-                    };
+                    process.terminate();
+                    return MonitorKind::Timeout;
                 }
-                if let Some(rss_kib) = sample_rss_kib(pid)
+                if let Some(rss_kib) = sample_rss_kib(process.id())
                     && rss_kib > ceiling_kib
                 {
-                    harness_killed_memory = true;
-                    terminate(&mut child);
-                    // Loop back; the next try_wait will pick up the
-                    // exit; the next try_wait will classify HarnessKilledMemory.
+                    process.terminate();
+                    return MonitorKind::HarnessKilledMemory;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
-                return MonitorOutcome {
-                    kind: MonitorKind::ExternalKill {
-                        cause: format!("wait failed: {e}"),
-                    },
+                return MonitorKind::ExternalKill {
+                    cause: format!("wait failed: {e}"),
                 };
             }
         }
     }
 }
 
-/// Send SIGTERM, wait briefly, then SIGKILL.
-fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        // SIGTERM (15).
-        unsafe {
-            libc_kill(pid, 15);
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                _ => thread::sleep(Duration::from_millis(50)),
-            }
-        }
-        // SIGKILL.
-        let _ = child.kill();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-}
-
-/// Send a signal to a Unix process via `libc::kill`.
+/// A [`MonitorKind`] for a rustc that exited on its own with `status`,
+/// given what reading its stderr produced.
 ///
-/// Wrapper kept for call-site clarity — the signal numbers (SIGTERM=15
-/// at the call site above) stay close to the termination
-/// contract (spec §5.4) rather than scattering `libc::SIGTERM` across the module.
-#[cfg(unix)]
-unsafe fn libc_kill(pid: i32, sig: i32) {
-    unsafe { libc::kill(pid, sig) };
+/// rustc returns 1 for compilation errors and 0 for success; anything
+/// else — 101 for an internal compiler error, a signal that lihaaf did not
+/// send — is crash territory (spec §5.5), whatever stderr holds.
+fn exited(status: std::process::ExitStatus, stderr: Result<Vec<u8>, String>) -> MonitorKind {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    let exit = match (status.code(), signal) {
+        (Some(0), _) => CompilerExit::Success,
+        (Some(1), _) => CompilerExit::Failure,
+        (Some(code), _) => {
+            return MonitorKind::ExternalKill {
+                cause: format!("exit code: {code}"),
+            };
+        }
+        (None, Some(sig)) => {
+            return MonitorKind::ExternalKill {
+                cause: format!("signal: {sig}"),
+            };
+        }
+        (None, None) => {
+            return MonitorKind::ExternalKill {
+                cause: "process exited without code or signal".into(),
+            };
+        }
+    };
+    match stderr {
+        Ok(stderr) => MonitorKind::Exited { exit, stderr },
+        Err(cause) => MonitorKind::CaptureFailed { cause },
+    }
 }
 
 /// Sample per-process RSS in KiB. Dispatches to the platform-native
@@ -1955,141 +1847,6 @@ fn sample_rss_kib_windows(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn extract_rendered_basic_message() {
-        let line = r#"{"reason":"compiler-message","message":{"rendered":"error: oops\n  --> foo.rs:1:1\n"}}"#;
-        let r = extract_rendered(line).unwrap();
-        assert!(r.starts_with("error: oops"));
-    }
-
-    #[test]
-    fn extract_rendered_handles_escape_sequences() {
-        let line = r#"{"rendered":"a\\nb\nc"}"#;
-        let r = extract_rendered(line).unwrap();
-        assert_eq!(r, "a\\nb\nc");
-    }
-
-    #[test]
-    fn extract_rendered_returns_none_on_null() {
-        let line = r#"{"rendered":null}"#;
-        assert!(extract_rendered(line).is_none());
-    }
-
-    #[test]
-    fn extract_rendered_returns_none_when_field_absent() {
-        let line = r#"{"message":"no rendered key"}"#;
-        assert!(extract_rendered(line).is_none());
-    }
-
-    #[test]
-    fn extract_rendered_preserves_parent_when_child_rendered_is_null_bare_rustc() {
-        // rustc `--error-format=json` emits one object per diagnostic;
-        // `children` (help/note sub-diagnostics whose own `rendered` is
-        // typically `null`) is serialized BEFORE the parent's `rendered`.
-        // A naive "find the first `\"rendered\"` token" scan latches onto
-        // the child's `null` and drops the entire parent diagnostic. The
-        // fix must return the outermost (parent) `rendered`, not the first
-        // one it sees textually.
-        let line = concat!(
-            r#"{"$message_type":"diagnostic",""#,
-            r#"message":"not all trait items implemented","#,
-            r#""code":{"code":"E0046","explanation":null},"#,
-            r#""level":"error","#,
-            r#""spans":[],"#,
-            r#""children":[{"message":"`bar` from trait","code":null,"#,
-            r#""level":"help","spans":[],"children":[],"rendered":null}],"#,
-            r#""rendered":"error[E0046]: not all trait items implemented\n   --> a.rs:1:1\n"}"#,
-        );
-        let r = extract_rendered(line)
-            .expect("parent rendered must survive a null child rendered field");
-        assert!(
-            r.contains("E0046"),
-            "expected parent E0046 rendered text, got: {r:?}",
-        );
-        assert!(
-            r.contains("not all trait items implemented"),
-            "expected parent diagnostic body, got: {r:?}",
-        );
-    }
-
-    #[test]
-    fn extract_rendered_preserves_parent_when_child_rendered_is_null_cargo_wrap() {
-        // Same regression, cargo `--message-format=json` wrapped form:
-        // the diagnostic object is nested under `message`. Both shapes
-        // are covered by `extract_rendered`'s existing tests, so both
-        // shapes must survive the fix.
-        let line = concat!(
-            r#"{"reason":"compiler-message","message":{"#,
-            r#""message":"no method named `foo` found","#,
-            r#""children":[{"message":"consider using ...","level":"help","rendered":null}],"#,
-            r#""rendered":"error[E0599]: no method named `foo` found\n"}}"#,
-        );
-        let r = extract_rendered(line)
-            .expect("cargo-wrapped parent rendered must survive a null child rendered field");
-        assert!(
-            r.contains("E0599"),
-            "expected parent E0599 rendered text, got: {r:?}",
-        );
-    }
-
-    #[test]
-    fn render_json_diagnostics_does_not_reduce_primary_to_abort_only_footer() {
-        // End-to-end shape: rustc stream of a compile_fail fixture that
-        // produces a primary diagnostic with a help child (whose
-        // `rendered` is null), followed by the standard
-        // "aborting due to N previous error" + `rustc --explain` footer
-        // lines. Pre-fix, the primary was silently dropped and only the
-        // footer survived; `--bless` would write a snapshot containing
-        // ONLY the footer. Post-fix, the primary must survive in the
-        // rendered output so that `.stderr` snapshots stay honest.
-        let stderr = concat!(
-            r#"{"$message_type":"diagnostic","message":"primary","#,
-            r#""code":{"code":"E0046","explanation":null},"#,
-            r#""level":"error","children":[{"#,
-            r#""message":"help","code":null,"level":"help",""#,
-            r#"spans":[],"children":[],"rendered":null}],"#,
-            r#""rendered":"error[E0046]: not all trait items implemented\n   --> a.rs:1:1\n"}"#,
-            "\n",
-            r#"{"$message_type":"diagnostic","message":"aborting due to 1 previous error","#,
-            r#""level":"error","rendered":"error: aborting due to 1 previous error\n"}"#,
-            "\n",
-            r#"{"$message_type":"diagnostic","message":"For more information about this error, try `rustc --explain E0046`.","#,
-            r#""level":"failure-note","rendered":"For more information about this error, try `rustc --explain E0046`.\n"}"#,
-            "\n",
-        );
-        let out = render_json_diagnostics(stderr);
-        assert!(
-            out.contains("E0046"),
-            "primary E0046 diagnostic must be preserved, got: {out:?}",
-        );
-        assert!(
-            out.contains("not all trait items implemented"),
-            "primary rendered body must be preserved, got: {out:?}",
-        );
-        // Defensive: catch a regression where only the rustc footer
-        // ("aborting due to" + `rustc --explain`) survives. Concretely,
-        // if the primary is dropped the entire `out` reduces to those
-        // two trailing lines.
-        let abort_only_footer = "error: aborting due to 1 previous error\nFor more information about this error, try `rustc --explain E0046`.\n";
-        assert_ne!(
-            out, abort_only_footer,
-            "rendered output must not be reduced to the abort+explain footer",
-        );
-    }
-
-    #[test]
-    fn render_json_diagnostics_concatenates_in_order() {
-        let stderr = "\
-{\"rendered\":\"error: alpha\\n\"}
-{\"rendered\":\"error: beta\\n\"}
-plain text line
-";
-        let out = render_json_diagnostics(stderr);
-        assert!(out.contains("error: alpha"));
-        assert!(out.contains("error: beta"));
-        assert!(out.contains("plain text line"));
-    }
 
     #[test]
     fn parallelism_gate_starts_at_cap() {
@@ -2490,6 +2247,7 @@ plain text line
             },
             sysroot_lib_dir: PathBuf::from("/r/lib"),
             rustc: "rustc".into(),
+            stderr_grace: STDERR_GRACE,
             freshness_snapshot: FreshnessSnapshot {
                 managed_dylib_path: PathBuf::from("/p/target/lihaaf/lib.so"),
                 original_mtime_unix_secs: 0,
@@ -2506,61 +2264,6 @@ plain text line
                 original_identity: None,
                 follows_link: false,
             },
-        }
-    }
-
-    #[test]
-    fn classify_exit_emits_malformed_diagnostic_with_correct_offset() {
-        // A non-UTF-8 byte in rustc's stderr surfaces as
-        // MALFORMED_DIAGNOSTIC with the precise byte offset of the
-        // first invalid byte. A minimal WorkerContext is constructed
-        // (no rustc spawn — classify_exit is pure given its inputs)
-        // and fed bytes containing `0xFE` after 3 valid prefix
-        // bytes. Expected: byte_offset == 3.
-        let ctx = unit_test_ctx();
-        let fx = Fixture {
-            path: PathBuf::from("/p/tests/lihaaf/compile_fail/foo.rs"),
-            relative_path: "tests/lihaaf/compile_fail/foo.rs".into(),
-            stem: "foo".into(),
-            kind: FixtureKind::CompileFail,
-            dir_identity: None,
-        };
-        let mut bytes: Vec<u8> = b"abc".to_vec();
-        bytes.push(0xFE);
-        bytes.extend_from_slice(b"def");
-        let Classification {
-            verdict,
-            warning,
-            blessable,
-        } = classify_exit(&fx, &ctx, false, &bytes);
-        assert!(warning.is_none(), "malformed input has no warning");
-        assert!(blessable.is_none(), "malformed output is never blessable");
-        match verdict {
-            Verdict::MalformedDiagnostic {
-                byte_offset,
-                source,
-            } => {
-                assert_eq!(byte_offset, 3, "first invalid byte is at offset 3");
-                assert!(matches!(source, MalformedSource::RustcRendered));
-            }
-            other => panic!("expected MalformedDiagnostic, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_exit_malformed_at_offset_zero_when_first_byte_invalid() {
-        let ctx = unit_test_ctx();
-        let fx = Fixture {
-            path: PathBuf::from("/p/tests/lihaaf/compile_fail/x.rs"),
-            relative_path: "tests/lihaaf/compile_fail/x.rs".into(),
-            stem: "x".into(),
-            kind: FixtureKind::CompileFail,
-            dir_identity: None,
-        };
-        let bytes = vec![0xFE];
-        match classify_exit(&fx, &ctx, false, &bytes).verdict {
-            Verdict::MalformedDiagnostic { byte_offset, .. } => assert_eq!(byte_offset, 0),
-            other => panic!("expected MalformedDiagnostic, got {other:?}"),
         }
     }
 
@@ -2639,56 +2342,6 @@ plain text line
             .map(|arg| arg.to_os_string().into_vec())
             .collect();
         assert_eq!(native, [b"-Lnative=/r\xff/lib".to_vec()]);
-    }
-
-    /// A run creates its work directory inside the suite's work root and
-    /// removes only that: a fixture report name that climbs out of a
-    /// directory (as `..\..` used to, read as separators) used to become
-    /// the work directory, so its cleanup deleted a directory outside the
-    /// session's tree. With `--keep-output` the attempt directory stays.
-    #[cfg(unix)]
-    #[test]
-    fn a_run_stays_inside_its_work_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let work_root = tmp.path().join("session/0-default");
-        std::fs::create_dir_all(&work_root).unwrap();
-        // What the old mirrored work directory of `../../../outside/x.rs`
-        // resolved to: a directory beside the session tree.
-        let victim = tmp.path().join("outside/x.rs");
-        std::fs::create_dir_all(&victim).unwrap();
-        std::fs::write(victim.join("sentinel"), b"precious").unwrap();
-
-        let mut ctx = unit_test_ctx();
-        // `true` ignores its arguments and exits 0: a compile-pass run.
-        ctx.rustc = "true".into();
-        ctx.work_root = Arc::new(ManagedDir::open_root(&work_root).unwrap());
-        let mut fx = fixture_at("../../../outside/x.rs");
-        fx.stem = "..".into();
-        fx.kind = FixtureKind::CompilePass;
-        let job = Job {
-            position: 0,
-            fixture: fx.clone(),
-        };
-
-        let outcome = run_one(&job, &ctx);
-        let RunCompletion::Finished(result) = outcome.completion else {
-            panic!("expected a verdict");
-        };
-        assert!(matches!(result.verdict, Verdict::Ok), "{result:?}");
-        assert!(result.cleanup_failure.is_none(), "{result:?}");
-        assert_eq!(std::fs::read(victim.join("sentinel")).unwrap(), b"precious");
-        assert_eq!(std::fs::read_dir(&work_root).unwrap().count(), 0);
-
-        ctx.keep_output = true;
-        let kept = Job {
-            position: 1,
-            fixture: fx,
-        };
-        let RunCompletion::Finished(result) = run_one(&kept, &ctx).completion else {
-            panic!("expected a verdict");
-        };
-        assert!(matches!(result.verdict, Verdict::Ok), "{result:?}");
-        assert!(work_root.join("0001-__/attempt-1").is_dir());
     }
 
     #[test]
@@ -3101,298 +2754,99 @@ plain text line
         );
     }
 
-    // -- environment-failure guard --
-
-    /// One error-level diagnostic in rustc's `--error-format=json` shape.
-    fn rustc_error(code: Option<&str>, message: &str) -> String {
-        rustc_error_with_children(code, message, &[])
-    }
-
-    /// Like [`rustc_error`], with `(level, message)` child diagnostics —
-    /// the notes and help lines rustc attaches to an error.
-    fn rustc_error_with_children(
-        code: Option<&str>,
-        message: &str,
-        children: &[(&str, &str)],
-    ) -> String {
-        let prefix = code.map_or_else(|| "error".to_string(), |c| format!("error[{c}]"));
-        let children: Vec<serde_json::Value> = children
-            .iter()
-            .map(|(level, message)| {
-                serde_json::json!({
-                    "message": message, "code": null, "level": level,
-                    "spans": [], "children": [], "rendered": null,
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "$message_type": "diagnostic",
-            "message": message,
-            "code": code.map(|c| serde_json::json!({"code": c, "explanation": null})),
-            "level": "error",
-            "spans": [],
-            "children": children,
-            "rendered": format!("{prefix}: {message}\n"),
-        })
-        .to_string()
-    }
-
-    /// rustc's closing summary line, an error-level diagnostic.
-    fn aborting() -> String {
-        rustc_error(None, "aborting due to 1 previous error")
-    }
+    // -- classification of a finished rustc run --
 
     fn provided(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
     }
 
-    fn cause_of(stderr: &str, supplied: &BTreeSet<String>) -> Option<CrateLoadCause> {
-        environment_failure(stderr, supplied, supplied).map(|failure| failure.cause)
-    }
+    use crate::rustc_output::tests::{diagnostic_line, source_error, summary};
 
-    #[test]
-    fn environment_guard_classifies_crate_loader_errors_by_cause() {
-        let supplied = provided(&["consumer", "serde"]);
-        let cases = [
-            // A missing dependency of a supplied crate, reported against
-            // the supplied crate when it is reached through a `use`.
-            (
-                rustc_error(Some("E0463"), "can't find crate for `consumer`"),
-                CrateLoadCause::MissingCrate,
-            ),
-            (
-                rustc_error(Some("E0463"), "can't find crate for `serde`"),
-                CrateLoadCause::MissingCrate,
-            ),
-            // The same missing dependency in rustc's two-name form.
-            (
-                rustc_error(
-                    Some("E0463"),
-                    "can't find crate for `leaf` which `consumer` depends on",
-                ),
-                CrateLoadCause::MissingCrate,
-            ),
-            (
-                rustc_error(Some("E0463"), "can't find crate for `std`"),
-                CrateLoadCause::MissingStandardLibrary,
-            ),
-            (
-                rustc_error(
-                    Some("E0463"),
-                    "can't find crate for `core` which `consumer` depends on",
-                ),
-                CrateLoadCause::MissingStandardLibrary,
-            ),
-            (
-                rustc_error(
-                    Some("E0514"),
-                    "found crate `consumer` compiled by an incompatible version of rustc",
-                ),
-                CrateLoadCause::CompilerMismatch,
-            ),
-            (
-                rustc_error(
-                    Some("E0460"),
-                    "found possibly newer version of crate `leaf` which `consumer` depends on",
-                ),
-                CrateLoadCause::CompilerMismatch,
-            ),
-            (
-                rustc_error(
-                    Some("E0461"),
-                    "couldn't find crate `consumer` with expected target triple x86_64",
-                ),
-                CrateLoadCause::TargetMismatch,
-            ),
-            (
-                rustc_error(
-                    Some("E0464"),
-                    "multiple candidates for `rlib` dependency `leaf` found",
-                ),
-                CrateLoadCause::InvalidLibrary,
-            ),
-            (
-                rustc_error(
-                    Some("E0786"),
-                    "found invalid metadata files for crate `consumer`",
-                ),
-                CrateLoadCause::InvalidLibrary,
-            ),
-            (
-                rustc_error(
-                    None,
-                    "extern location for serde does not exist: /gone/libserde.rlib",
-                ),
-                CrateLoadCause::MissingCrate,
-            ),
-        ];
-        for (line, expected) in cases {
-            let stderr = [line.as_str(), &aborting()].join("\n");
-            assert_eq!(
-                cause_of(&stderr, &supplied),
-                Some(expected),
-                "must be an environment failure: {line}"
-            );
+    /// A compile_fail fixture `<stem>.rs` written in `dir`, carrying the
+    /// directory's identity as discovery records it.
+    fn written_fixture(dir: &Path, stem: &str, kind: FixtureKind) -> Fixture {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{stem}.rs"));
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        Fixture {
+            path,
+            relative_path: format!("tests/{stem}.rs"),
+            stem: stem.into(),
+            kind,
+            dir_identity: ManagedDir::open_root(dir).unwrap().identity(),
         }
     }
 
-    /// rustc's note when two builds of one crate meet, in the shapes
-    /// observed on rustc 1.96 and 1.100 (E0308 and E0277). lihaaf supplies
-    /// every crate a fixture can see — here `leaf` is a dependency of an
-    /// entry, in the dependency directory but not an `--extern` — so such a
-    /// mismatch means the environment handed out a wrong copy, whatever
-    /// the error code.
-    #[test]
-    fn duplicate_crate_notes_are_environment_failures() {
-        let direct = provided(&["consumer"]);
-        let graph = provided(&["consumer", "leaf"]);
-        let note = (
-            "note",
-            "there are multiple different versions of crate `leaf` in the dependency graph",
-        );
-        let help = (
-            "help",
-            "you can use `cargo tree` to explore your dependency tree",
-        );
-        let cases = [
-            rustc_error_with_children(Some("E0308"), "mismatched types", &[note, help]),
-            rustc_error_with_children(
-                Some("E0277"),
-                "the trait bound `consumer::Marker: leaf::Trait` is not satisfied",
-                &[("note", "required by a bound in `need`"), note],
-            ),
-        ];
-        for line in cases {
-            let stderr = [line.as_str(), &aborting()].join("\n");
-            let failure =
-                environment_failure(&stderr, &direct, &graph).expect("environment failure");
-            assert_eq!(
-                failure.cause,
-                CrateLoadCause::DuplicateCrate {
-                    crate_name: "leaf".into(),
-                    selection: None,
-                }
-            );
-            assert!(failure.diagnostics.starts_with("error[E0"), "{failure:?}");
-        }
+    /// A fresh, empty attempt directory under `root`.
+    fn attempt_in(root: &Path) -> ManagedDir {
+        let dir = root.join("attempt");
+        std::fs::create_dir_all(&dir).unwrap();
+        ManagedDir::open_root(&dir).unwrap()
+    }
 
-        // Not rustc's note: the phrase inside another message (a fixture's
-        // own `compile_error!` output, say), or a crate lihaaf does not
-        // supply. Those stay the fixture's own diagnostics.
-        for children in [
-            [(
-                "note",
-                "the fixture says: there are multiple different versions of crate `leaf` here",
-            )],
-            [(
-                "note",
-                "there are multiple different versions of crate `elsewhere` in the dependency \
-                 graph",
-            )],
+    fn failed_run(lines: &[String]) -> MonitorKind {
+        MonitorKind::Exited {
+            exit: CompilerExit::Failure,
+            stderr: lines.join("\n").into_bytes(),
+        }
+    }
+
+    fn verdict_of(classified: Classified) -> Verdict {
+        match classified {
+            Classified::Verdict(classification) => classification.verdict,
+            Classified::CrateLoadFailed(failure) => {
+                panic!("expected a verdict, got the environment failure {failure:?}")
+            }
+        }
+    }
+
+    /// Bytes that are not UTF-8, and a line that is not one complete
+    /// diagnostic, are `MALFORMED_DIAGNOSTIC` with their offset and the
+    /// output's length — never compared, never blessable.
+    #[test]
+    fn malformed_output_is_malformed_diagnostic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = unit_test_ctx();
+        let fx = written_fixture(tmp.path(), "foo", FixtureKind::CompileFail);
+        let attempt = attempt_in(tmp.path());
+        let mut bytes: Vec<u8> = b"abc".to_vec();
+        bytes.push(0xFE);
+        bytes.extend_from_slice(b"def");
+        let not_a_diagnostic = format!(
+            "{}\n{{\"rendered\":\"error: lost\\n\"}}\n",
+            source_error(Some("E0308"), "x")
+        );
+        for (stderr, offset, source) in [
+            (bytes, 3, MalformedSource::RustcRendered),
+            (vec![0xFE], 0, MalformedSource::RustcRendered),
+            (
+                not_a_diagnostic.clone().into_bytes(),
+                not_a_diagnostic.find("\n{").unwrap() + 1,
+                MalformedSource::RustcJson,
+            ),
         ] {
-            let stderr = [
-                rustc_error_with_children(Some("E0308"), "mismatched types", &children).as_str(),
-                &aborting(),
-            ]
-            .join("\n");
-            assert_eq!(
-                environment_failure(&stderr, &direct, &graph).map(|f| f.cause),
-                None,
-                "{children:?}"
-            );
+            let total = stderr.len();
+            let kind = MonitorKind::Exited {
+                exit: CompilerExit::Failure,
+                stderr,
+            };
+            match classify_monitor(&fx, &ctx, &attempt, kind) {
+                Classified::Verdict(Classification {
+                    verdict:
+                        Verdict::MalformedDiagnostic {
+                            byte_offset,
+                            source: found,
+                            total_bytes,
+                        },
+                    warning: None,
+                    blessable: None,
+                }) => {
+                    assert_eq!((byte_offset, total_bytes), (offset, total));
+                    assert_eq!(found, source);
+                }
+                other => panic!("expected MalformedDiagnostic, got {other:?}"),
+            }
         }
-    }
-
-    /// rustc exiting with an error status but no error-level JSON
-    /// diagnostic failed before compiling anything; its plain-text output
-    /// describes the invocation, so it must not reach the snapshot.
-    #[test]
-    fn failure_without_an_error_diagnostic_is_an_environment_failure() {
-        let supplied = provided(&["consumer"]);
-        let plain = "error: Failed to load argument file: IO Error: \
-                     /t/lihaaf/args: No such file or directory (os error 2)\n";
-        let failure =
-            environment_failure(plain, &supplied, &supplied).expect("environment failure");
-        assert_eq!(failure.cause, CrateLoadCause::NoDiagnostic);
-        assert_eq!(failure.diagnostics, plain, "the raw stderr is kept");
-
-        let warning_only = rustc_error(Some("E0463"), "can't find crate for `consumer`")
-            .replace("\"level\":\"error\"", "\"level\":\"warning\"");
-        assert_eq!(
-            cause_of(&warning_only, &supplied),
-            Some(CrateLoadCause::NoDiagnostic)
-        );
-        assert_eq!(cause_of("", &supplied), Some(CrateLoadCause::NoDiagnostic));
-    }
-
-    #[test]
-    fn internal_compiler_errors_count_as_error_diagnostics() {
-        let ice = rustc_error(None, "internal compiler error: unexpected panic").replace(
-            "\"level\":\"error\"",
-            "\"level\":\"error: internal compiler error\"",
-        );
-        assert_eq!(cause_of(&ice, &provided(&["consumer"])), None);
-    }
-
-    #[test]
-    fn environment_guard_leaves_fixture_diagnostics_alone() {
-        let supplied = provided(&["consumer", "serde"]);
-        let warning_e0463 = rustc_error(Some("E0463"), "can't find crate for `consumer`")
-            .replace("\"level\":\"error\"", "\"level\":\"warning\"");
-        let ordinary = [
-            // A fixture's own `extern crate missing;` is a legitimate
-            // compile_fail expectation.
-            rustc_error(Some("E0463"), "can't find crate for `not_a_real_crate`"),
-            rustc_error(
-                Some("E0433"),
-                "failed to resolve: use of unresolved module or unlinked crate `foo`",
-            ),
-            rustc_error(Some("E0308"), "mismatched types"),
-            rustc_error_with_children(
-                Some("E0308"),
-                "mismatched types",
-                &[("note", "expected struct `consumer::Marker`")],
-            ),
-            warning_e0463,
-            "plain text rustc sometimes interleaves".to_string(),
-            "{not json".to_string(),
-        ];
-        for line in ordinary {
-            // Every failed run that reached compilation ends with rustc's
-            // error-level summary.
-            let stderr = [line.as_str(), &aborting()].join("\n");
-            assert_eq!(
-                cause_of(&stderr, &supplied),
-                None,
-                "must stay an ordinary diagnostic: {line}"
-            );
-        }
-    }
-
-    #[test]
-    fn environment_guard_keeps_only_the_offending_rendered_text() {
-        let supplied = provided(&["consumer"]);
-        let stderr = [
-            rustc_error(Some("E0463"), "can't find crate for `consumer`"),
-            rustc_error(Some("E0308"), "mismatched types"),
-            rustc_error(
-                Some("E0786"),
-                "found invalid metadata files for crate `consumer`",
-            ),
-            rustc_error(None, "aborting due to 3 previous errors"),
-        ]
-        .join("\n");
-        let failure = environment_failure(&stderr, &supplied, &supplied).unwrap();
-        assert_eq!(
-            failure.cause,
-            CrateLoadCause::MissingCrate,
-            "the first offending diagnostic decides the cause"
-        );
-        assert_eq!(
-            failure.diagnostics,
-            "error[E0463]: can't find crate for `consumer`\n\
-             error[E0786]: found invalid metadata files for crate `consumer`\n"
-        );
     }
 
     #[test]
@@ -3402,37 +2856,28 @@ plain text line
         // output byte for byte, so snapshot comparison alone says OK.
         let tmp = tempfile::tempdir().unwrap();
         let ctx = unit_test_ctx();
-        let fx = Fixture {
-            path: tmp.path().join("compile_fail/uses_consumer.rs"),
-            relative_path: "tests/compile_fail/uses_consumer.rs".into(),
-            stem: "uses_consumer".into(),
-            kind: FixtureKind::CompileFail,
-            dir_identity: None,
-        };
-        std::fs::create_dir_all(fx.path.parent().unwrap()).unwrap();
-        let stderr = [
-            rustc_error(Some("E0463"), "can't find crate for `consumer`"),
-            aborting(),
-        ]
-        .join("\n");
-        std::fs::write(&fx.path, "").unwrap();
+        let fx = written_fixture(
+            &tmp.path().join("compile_fail"),
+            "uses_consumer",
+            FixtureKind::CompileFail,
+        );
+        let lines = [
+            source_error(Some("E0463"), "can't find crate for `consumer`"),
+            summary(),
+        ];
+        let output = rustc_output::parse(lines.join("\n").as_bytes()).unwrap();
         snapshot::bless(
             &fx,
-            &normalize_stderr(&stderr, &fx, &ctx),
+            &normalize_output(&output, &fx, &ctx),
             &snapshot::Seen::Missing,
         )
         .unwrap();
-
-        let verdict = classify_exit(&fx, &ctx, false, stderr.as_bytes()).verdict;
+        let verdict = compare_with_snapshot(&fx, normalize_output(&output, &fx, &ctx)).verdict;
         assert!(
             matches!(verdict, Verdict::Ok),
             "precondition: the poisoned snapshot matches, got {verdict:?}"
         );
-        let kind = MonitorKind::Exited {
-            ok: false,
-            stderr: stderr.clone().into_bytes(),
-        };
-        match classify_monitor(&fx, &ctx, kind) {
+        match classify_monitor(&fx, &ctx, &attempt_in(tmp.path()), failed_run(&lines)) {
             Classified::CrateLoadFailed(failure) => {
                 assert_eq!(failure.cause, CrateLoadCause::MissingCrate);
                 assert!(failure.diagnostics.contains("E0463"), "{failure:?}")
@@ -3441,63 +2886,530 @@ plain text line
         }
     }
 
+    /// Ordinary source errors reach the snapshot comparison: an
+    /// undeclared crate, a codeless `compile_error!`, and a diagnostic a
+    /// proc macro reports.
     #[test]
     fn ordinary_failures_still_reach_snapshot_comparison() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = unit_test_ctx();
-        let fx = Fixture {
-            path: tmp.path().join("bad_attr.rs"),
-            relative_path: "tests/compile_fail/bad_attr.rs".into(),
-            stem: "bad_attr".into(),
-            kind: FixtureKind::CompileFail,
-            dir_identity: None,
-        };
-        let kind = MonitorKind::Exited {
-            ok: false,
-            stderr: [
-                rustc_error(Some("E0463"), "can't find crate for `not_a_real_crate`"),
-                aborting(),
-            ]
-            .join("\n")
-            .into_bytes(),
-        };
-        match classify_monitor(&fx, &ctx, kind) {
-            Classified::Verdict(Classification {
-                verdict: Verdict::SnapshotMissing { actual },
-                ..
-            }) => {
-                assert!(actual.contains("not_a_real_crate"), "{actual}")
+        let fx = written_fixture(tmp.path(), "bad_attr", FixtureKind::CompileFail);
+        for error in [
+            source_error(Some("E0463"), "can't find crate for `not_a_real_crate`"),
+            source_error(None, "custom attribute panicked"),
+            diagnostic_line(
+                "error",
+                None,
+                "expected `,`",
+                true,
+                &[(
+                    "note",
+                    "this error originates in the attribute macro",
+                    false,
+                )],
+            ),
+        ] {
+            match verdict_of(classify_monitor(
+                &fx,
+                &ctx,
+                &attempt_in(tmp.path()),
+                failed_run(&[error.clone(), summary()]),
+            )) {
+                Verdict::SnapshotMissing { actual } => {
+                    assert!(actual.starts_with("error"), "{actual}")
+                }
+                other => panic!("{error}: expected SnapshotMissing, got {other:?}"),
             }
-            other => panic!("expected SnapshotMissing, got {other:?}"),
         }
     }
 
+    /// A successful exit counts only with a fresh, regular, non-empty
+    /// fixture binary and without errors: rustc exiting 0 with an E0463,
+    /// or without the binary, did not compile the fixture.
     #[test]
-    fn successful_runs_are_never_crate_load_failures() {
+    fn a_successful_exit_needs_the_binary_and_no_errors() {
+        let tmp = tempfile::tempdir().unwrap();
         let ctx = unit_test_ctx();
-        let fx = Fixture {
-            path: PathBuf::from("/p/tests/compile_pass/ok.rs"),
-            relative_path: "tests/compile_pass/ok.rs".into(),
-            stem: "ok".into(),
-            kind: FixtureKind::CompilePass,
-            dir_identity: None,
+        let pass = written_fixture(tmp.path(), "ok", FixtureKind::CompilePass);
+        let fail = written_fixture(tmp.path(), "fails", FixtureKind::CompileFail);
+        let succeeded = |lines: &[String]| MonitorKind::Exited {
+            exit: CompilerExit::Success,
+            stderr: lines.join("\n").into_bytes(),
         };
-        for stderr in [
-            rustc_error(Some("E0463"), "can't find crate for `consumer`"),
-            String::new(),
+        let warning = diagnostic_line(
+            "warning",
+            Some("unused_imports"),
+            "unused import",
+            true,
+            &[],
+        );
+        let with_binary = |bytes: &[u8]| {
+            let attempt = tempfile::tempdir().unwrap();
+            std::fs::write(attempt.path().join(FIXTURE_OUTPUT), bytes).unwrap();
+            attempt
+        };
+
+        let built = with_binary(b"binary");
+        let built_dir = ManagedDir::open_root(built.path()).unwrap();
+        assert!(matches!(
+            verdict_of(classify_monitor(
+                &pass,
+                &ctx,
+                &built_dir,
+                succeeded(std::slice::from_ref(&warning))
+            )),
+            Verdict::Ok
+        ));
+        assert!(matches!(
+            verdict_of(classify_monitor(&fail, &ctx, &built_dir, succeeded(&[]))),
+            Verdict::ExpectedFailButPassed
+        ));
+        match verdict_of(classify_monitor(
+            &pass,
+            &ctx,
+            &built_dir,
+            succeeded(&[source_error(
+                Some("E0463"),
+                "can't find crate for `consumer`",
+            )]),
+        )) {
+            Verdict::WorkerCrashed { cause } => {
+                assert!(
+                    cause.contains("exited successfully but reported 1 error"),
+                    "{cause}"
+                )
+            }
+            other => panic!("expected WorkerCrashed, got {other:?}"),
+        }
+
+        let empty = with_binary(b"");
+        let missing = tempfile::tempdir().unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            built.path().join(FIXTURE_OUTPUT),
+            linked.path().join(FIXTURE_OUTPUT),
+        )
+        .unwrap();
+        for (attempt, says) in [
+            (empty.path(), "wrote an empty fixture binary"),
+            (missing.path(), "wrote no fixture binary"),
+            #[cfg(unix)]
+            (linked.path(), "not a regular file"),
         ] {
-            let kind = MonitorKind::Exited {
-                ok: true,
-                stderr: stderr.into_bytes(),
-            };
-            assert!(matches!(
-                classify_monitor(&fx, &ctx, kind),
-                Classified::Verdict(Classification {
+            let attempt = ManagedDir::open_root(attempt).unwrap();
+            for fx in [&pass, &fail] {
+                match verdict_of(classify_monitor(
+                    fx,
+                    &ctx,
+                    &attempt,
+                    succeeded(std::slice::from_ref(&warning)),
+                )) {
+                    Verdict::WorkerCrashed { cause } => assert!(cause.contains(says), "{cause}"),
+                    other => panic!("expected WorkerCrashed ({says}), got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// What the stderr reader sends decides the capture: all bytes, or a
+    /// capture failure for a read error, a reader that stopped without
+    /// sending (it panicked), and a pipe still open after the grace.
+    #[test]
+    fn stderr_capture_failures_are_reported() {
+        let grace = Duration::from_millis(50);
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(b"all of it".to_vec())).unwrap();
+        assert_eq!(captured(&receiver, grace).unwrap(), b"all of it");
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Err(std::io::Error::other("the pipe broke")))
+            .unwrap();
+        let cause = captured(&receiver, grace).unwrap_err();
+        assert!(
+            cause.contains("could not read rustc's stderr: the pipe broke"),
+            "{cause}"
+        );
+
+        let (sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+        let reader = thread::spawn(move || {
+            let _held = sender;
+            panic!("the reader failed");
+        });
+        assert!(reader.join().is_err());
+        let cause = captured(&receiver, grace).unwrap_err();
+        assert!(cause.contains("stopped before the end of it"), "{cause}");
+
+        let (_sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+        let cause = captured(&receiver, grace).unwrap_err();
+        assert!(cause.contains("was still open"), "{cause}");
+    }
+
+    // -- fake compilers through `run_one` --
+
+    /// One fake rustc for every test of this module: a shell script that
+    /// sets `$out` to the fixture binary path lihaaf passed (`-o<path>`)
+    /// and `$src` to the source (the last argument), then sources
+    /// `$CARGO_MANIFEST_DIR/scenario.sh` — lihaaf sets that variable to
+    /// [`WorkerContext::crate_root`], so each test scripts its own
+    /// compiler in its own directory. Written once and executed once
+    /// before use: executing a file another thread may still hold open for
+    /// writing (a fork racing the write) fails with "text file busy", and
+    /// sourcing a scenario never executes a newly written file.
+    #[cfg(unix)]
+    fn fake_rustc() -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        static SCRIPT: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> =
+            std::sync::OnceLock::new();
+        SCRIPT
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("fake-rustc");
+                std::fs::write(
+                    &path,
+                    "#!/bin/sh\nout=\nsrc=\nfor arg in \"$@\"; do\n  case \"$arg\" in -o*) \
+                     out=\"${arg#-o}\" ;; esac\n  src=\"$arg\"\ndone\n\
+                     [ \"$1\" = --probe ] && exit 0\n. \"$CARGO_MANIFEST_DIR/scenario.sh\"\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                for _ in 0..200 {
+                    match Command::new(&path).arg("--probe").status() {
+                        Ok(status) if status.success() => return (dir, path),
+                        _ => thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                panic!("the fake rustc never became executable");
+            })
+            .1
+            .clone()
+    }
+
+    /// A context whose rustc is [`fake_rustc`] running `scenario` (shell,
+    /// with `$out`, `$src`, and `$CARGO_MANIFEST_DIR`), blessing, with a
+    /// work root under `root`.
+    #[cfg(unix)]
+    fn scripted_ctx(root: &Path, scenario: &str) -> WorkerContext {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("scenario.sh"), scenario).unwrap();
+        let session = root.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut ctx = unit_test_ctx();
+        ctx.rustc = fake_rustc().into();
+        ctx.crate_root = root.to_path_buf();
+        ctx.work_root = Arc::new(ManagedDir::open_root(&session).unwrap());
+        ctx.bless = true;
+        ctx
+    }
+
+    /// Write `lines`, one rustc JSON line each, to `root/<name>`.
+    #[cfg(unix)]
+    fn payload(root: &Path, name: &str, lines: &[String]) {
+        let mut text = lines.join("\n");
+        text.push('\n');
+        std::fs::write(root.join(name), text).unwrap();
+    }
+
+    /// Run `fx` once through [`run_one`].
+    #[cfg(unix)]
+    fn run_fixture(fx: &Fixture, ctx: &WorkerContext, position: usize) -> RunCompletion {
+        run_one(
+            &Job {
+                position,
+                fixture: fx.clone(),
+            },
+            ctx,
+        )
+        .completion
+    }
+
+    /// Every way rustc's run can fail to be an account of the fixture's
+    /// source — output that is not complete diagnostics, an internal
+    /// compiler error (with status 1 or 101), errors about rustc's own
+    /// invocation, no error at all, stderr a descendant kept open, a kill
+    /// lihaaf did not send, a fixture removed while rustc started — is
+    /// neither `OK` nor `BLESSED` under `--bless`, and leaves an existing
+    /// snapshot as it was and a missing one missing.
+    #[cfg(unix)]
+    #[test]
+    fn infrastructure_failures_are_never_compared_or_blessed() {
+        let real_rustc = crate::toolchain::capture().unwrap().rustc;
+        let error = source_error(Some("E0308"), "mismatched types");
+        let ice = diagnostic_line(
+            "error: internal compiler error",
+            None,
+            "unexpected panic",
+            false,
+            &[],
+        );
+        let no_rendered = error.replace(
+            "\"rendered\":\"error[E0308]: mismatched types\\n\"",
+            "\"rendered\":null",
+        );
+        let linker = diagnostic_line(
+            "error",
+            None,
+            "linking with `cc` failed: exit status: 1",
+            false,
+            &[("note", "/usr/bin/ld: cannot find -lmissing", false)],
+        );
+        let output = diagnostic_line(
+            "error",
+            None,
+            "couldn't create a temp dir: No space left on device (os error 28) at path \
+             \"ATTEMPT_DIR/rmeta1\"",
+            false,
+            &[],
+        );
+        let crashed = |completion: &RunCompletion, says: &str| {
+            matches!(completion, RunCompletion::Finished(FixtureResult {
+                verdict: Verdict::WorkerCrashed { cause }, ..
+            }) if cause.contains(says))
+        };
+        /// A scenario: its name, the fake compiler's script, and what the
+        /// run must end as.
+        type Case = (&'static str, String, Box<dyn Fn(&RunCompletion) -> bool>);
+        let cases: Vec<Case> = vec![
+            (
+                "a line that is not JSON",
+                "printf '%s\\n' '{not json' >&2; cat \"$CARGO_MANIFEST_DIR/error.json\" >&2; exit 1".into(),
+                Box::new(|c: &RunCompletion| matches!(c, RunCompletion::Finished(FixtureResult {
+                    verdict: Verdict::MalformedDiagnostic { source: MalformedSource::RustcJson, .. }, ..
+                }))),
+            ),
+            (
+                "a diagnostic without rendered text",
+                "cat \"$CARGO_MANIFEST_DIR/no_rendered.json\" \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(|c: &RunCompletion| matches!(c, RunCompletion::Finished(FixtureResult {
+                    verdict: Verdict::MalformedDiagnostic { source: MalformedSource::RustcJson, .. }, ..
+                }))),
+            ),
+            (
+                "an internal compiler error beside an ordinary error",
+                "cat \"$CARGO_MANIFEST_DIR/error.json\" \"$CARGO_MANIFEST_DIR/ice.json\" \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(move |c: &RunCompletion| crashed(c, "internal compiler error")),
+            ),
+            (
+                "an internal compiler error with status 101",
+                "cat \"$CARGO_MANIFEST_DIR/error.json\" \"$CARGO_MANIFEST_DIR/ice.json\" >&2; exit 101".into(),
+                Box::new(move |c: &RunCompletion| crashed(c, "exit code: 101")),
+            ),
+            (
+                "only rustc's closing summary",
+                "cat \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(|c: &RunCompletion| matches!(c, RunCompletion::CrateLoadFailed(CrateLoadFailure {
+                    cause: CrateLoadCause::NoDiagnostic, ..
+                }))),
+            ),
+            (
+                "a linker failure",
+                "cat \"$CARGO_MANIFEST_DIR/linker.json\" \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(|c: &RunCompletion| matches!(c, RunCompletion::CrateLoadFailed(CrateLoadFailure {
+                    cause: CrateLoadCause::LinkerFailed, ..
+                }))),
+            ),
+            (
+                "an output rustc cannot write",
+                "sed \"s|ATTEMPT_DIR|$(dirname \"$out\")|\" \"$CARGO_MANIFEST_DIR/output.json\" >&2; cat \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(|c: &RunCompletion| matches!(c, RunCompletion::CrateLoadFailed(CrateLoadFailure {
+                    cause: CrateLoadCause::OutputUnwritable, ..
+                }))),
+            ),
+            (
+                "stderr a process rustc started keeps open",
+                "sleep 3 & cat \"$CARGO_MANIFEST_DIR/error.json\" \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1".into(),
+                Box::new(move |c: &RunCompletion| crashed(c, "was still open")),
+            ),
+            (
+                "a kill lihaaf did not send",
+                "cat \"$CARGO_MANIFEST_DIR/error.json\" >&2; kill -9 $$".into(),
+                Box::new(move |c: &RunCompletion| crashed(c, "signal: 9")),
+            ),
+            (
+                "a fixture removed as rustc starts",
+                format!("rm -f \"$src\"; exec '{}' \"$@\"", Path::new(&real_rustc).display()),
+                Box::new(move |c: &RunCompletion| crashed(c, "could not read the fixture")),
+            ),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        for (index, (name, scenario, expect)) in cases.iter().enumerate() {
+            for recorded in [Some("error: recorded earlier\n"), None] {
+                let root = tmp
+                    .path()
+                    .join(format!("case-{index}-{}", recorded.is_some()));
+                let mut ctx = scripted_ctx(&root, scenario);
+                ctx.stderr_grace = Duration::from_millis(300);
+                ctx.sysroot_lib_dir = crate::toolchain::capture().unwrap().sysroot.join("lib");
+                payload(&root, "error.json", std::slice::from_ref(&error));
+                payload(&root, "ice.json", std::slice::from_ref(&ice));
+                payload(
+                    &root,
+                    "no_rendered.json",
+                    std::slice::from_ref(&no_rendered),
+                );
+                payload(&root, "summary.json", &[summary()]);
+                payload(&root, "linker.json", std::slice::from_ref(&linker));
+                payload(&root, "output.json", std::slice::from_ref(&output));
+                let fx =
+                    written_fixture(&root.join("compile_fail"), "case", FixtureKind::CompileFail);
+                let snapshot = snapshot::snapshot_path(&fx.path);
+                if let Some(bytes) = recorded {
+                    std::fs::write(&snapshot, bytes).unwrap();
+                }
+                let completion = run_fixture(&fx, &ctx, index);
+                assert!(expect(&completion), "{name}: {completion:?}");
+                match recorded {
+                    Some(bytes) => assert_eq!(
+                        std::fs::read_to_string(&snapshot).unwrap(),
+                        bytes,
+                        "{name}: the snapshot changed"
+                    ),
+                    None => assert!(!snapshot.exists(), "{name}: a snapshot was created"),
+                }
+            }
+        }
+    }
+
+    /// Positive controls for the same pipeline: a genuine source error is
+    /// compared and blessed from a missing and from an existing snapshot,
+    /// and a compile_pass run with warnings and its binary is `OK`.
+    #[cfg(unix)]
+    #[test]
+    fn genuine_diagnostics_are_compared_and_blessed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bless");
+        let ctx = scripted_ctx(
+            &root,
+            "cat \"$CARGO_MANIFEST_DIR/error.json\" \"$CARGO_MANIFEST_DIR/summary.json\" >&2; exit 1",
+        );
+        payload(
+            &root,
+            "error.json",
+            &[source_error(None, "custom error from compile_error!")],
+        );
+        payload(&root, "summary.json", &[summary()]);
+        for (position, recorded) in [None, Some("error: stale\n")].into_iter().enumerate() {
+            let fx = written_fixture(
+                &root.join(format!("compile_fail_{position}")),
+                "case",
+                FixtureKind::CompileFail,
+            );
+            let snapshot = snapshot::snapshot_path(&fx.path);
+            if let Some(bytes) = recorded {
+                std::fs::write(&snapshot, bytes).unwrap();
+            }
+            let completion = run_fixture(&fx, &ctx, position);
+            assert!(
+                matches!(
+                    &completion,
+                    RunCompletion::Finished(FixtureResult {
+                        verdict: Verdict::Blessed { .. },
+                        ..
+                    })
+                ),
+                "{completion:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&snapshot).unwrap(),
+                "error: custom error from compile_error!\nerror: aborting due to 1 previous error\n"
+            );
+        }
+
+        let root = tmp.path().join("pass");
+        let ctx = scripted_ctx(
+            &root,
+            "cat \"$CARGO_MANIFEST_DIR/warning.json\" >&2; printf binary > \"$out\"; exit 0",
+        );
+        payload(
+            &root,
+            "warning.json",
+            &[diagnostic_line(
+                "warning",
+                Some("unused_imports"),
+                "unused import",
+                true,
+                &[],
+            )],
+        );
+        let fx = written_fixture(&root.join("compile_pass"), "case", FixtureKind::CompilePass);
+        let completion = run_fixture(&fx, &ctx, 0);
+        assert!(
+            matches!(
+                &completion,
+                RunCompletion::Finished(FixtureResult {
                     verdict: Verdict::Ok,
-                    warning: None,
                     ..
                 })
-            ));
+            ),
+            "{completion:?}"
+        );
+    }
+
+    /// A fixture removed after the pre-dispatch check, before its rustc
+    /// would run, never reaches rustc: the fake compiler leaves a marker
+    /// that must not appear.
+    #[cfg(unix)]
+    #[test]
+    fn a_fixture_removed_before_its_run_never_reaches_rustc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("gone");
+        let ctx = scripted_ctx(&root, ": > \"$CARGO_MANIFEST_DIR/ran\"; exit 1");
+        let fx = written_fixture(&root.join("compile_fail"), "gone", FixtureKind::CompileFail);
+        std::fs::remove_file(&fx.path).unwrap();
+        match run_fixture(&fx, &ctx, 0) {
+            RunCompletion::Finished(FixtureResult {
+                verdict: Verdict::WorkerCrashed { cause },
+                ..
+            }) => assert!(
+                cause.contains("changed after lihaaf discovered it: it no longer exists"),
+                "{cause}"
+            ),
+            other => panic!("expected WorkerCrashed, got {other:?}"),
+        }
+        assert!(
+            !root.join("ran").exists(),
+            "rustc ran for a fixture that is gone"
+        );
+        assert!(!snapshot::snapshot_path(&fx.path).exists());
+    }
+
+    /// After an out-of-memory kill the retry compiles into a fresh attempt
+    /// directory, so a binary the killed attempt wrote cannot vouch for a
+    /// retry that exits 0 without writing one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retry_needs_its_own_fixture_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("retry");
+        let mut ctx = scripted_ctx(
+            &root,
+            "if [ ! -e \"$CARGO_MANIFEST_DIR/first\" ]; then\n  : > \"$CARGO_MANIFEST_DIR/first\"\n  \
+             printf binary > \"$out\"\n  exec dd if=/dev/zero of=/dev/null bs=256M count=100000\nfi\nexit 0",
+        );
+        ctx.memory_mb_ceiling = 64;
+        let fx = written_fixture(
+            &root.join("compile_pass"),
+            "retried",
+            FixtureKind::CompilePass,
+        );
+        let outcome = run_one(
+            &Job {
+                position: 0,
+                fixture: fx,
+            },
+            &ctx,
+        );
+        assert!(
+            outcome.harness_oom_observed,
+            "the first attempt was not killed for memory"
+        );
+        match outcome.completion {
+            RunCompletion::Finished(FixtureResult {
+                verdict: Verdict::WorkerCrashed { cause },
+                ..
+            }) => assert!(cause.contains("wrote no fixture binary"), "{cause}"),
+            other => panic!("expected WorkerCrashed, got {other:?}"),
         }
     }
 

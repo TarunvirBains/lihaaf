@@ -369,11 +369,21 @@ fixtures and are left alone.
 environment lihaaf built is unusable: it could not load a crate lihaaf supplies
 (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their
 dependencies, or a standard-library crate), it saw two different builds of one
-crate, or it exited with an error before reporting any diagnostic. lihaaf
-supplies every crate a fixture can see, so that output describes the
-environment, not the fixture: lihaaf stops dispatching, prints the cause with
-matching advice, and never compares the output against a snapshot or blesses
-it.
+crate, its linker failed or was missing, it could not write the fixture's
+output, it could not link one copy of a crate (`cannot satisfy dependencies so
+`std` only shows up once`), or it exited with an error before reporting any
+diagnostic besides its closing summary. lihaaf supplies every crate a fixture
+can see, so that output describes the environment, not the fixture: lihaaf
+stops dispatching, prints the cause with matching advice, and never compares
+the output against a snapshot or blesses it.
+
+Nothing else that is not an account of the fixture's source is compared or
+blessed either. A run rustc did not finish is `WORKER_CRASHED`: an internal
+compiler error (also beside ordinary errors), rustc unable to read the fixture,
+a successful exit that also reports errors or that wrote no fixture binary, or
+output lihaaf could not read to the end (a process rustc started kept its
+stderr open). rustc output that is not UTF-8, or a line of it that starts like
+a JSON diagnostic but is not one, is `MALFORMED_DIAGNOSTIC`.
 
 ## What lihaaf is not
 
