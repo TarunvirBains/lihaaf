@@ -49,6 +49,63 @@ fn run_lihaaf(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> O
     cmd.output().unwrap()
 }
 
+/// `dylib_crate` must name a member of the configuration package's
+/// workspace: a path dependency outside it, or a mistyped name, is
+/// CONFIG_INVALID listing the members, before anything is built.
+#[test]
+fn a_dylib_crate_outside_the_workspace_is_config_invalid_before_any_build() {
+    if !cargo_build_tests_enabled() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let manifest = |dylib: &str| {
+        format!(
+            r#"[package]
+name = "consumer-tests"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+other = {{ path = "../other" }}
+
+[workspace]
+
+[package.metadata.lihaaf]
+dylib_crate = "{dylib}"
+extern_crates = ["{dylib}"]
+fixture_dirs = ["fixtures"]
+"#
+        )
+    };
+    write(&root, "src/lib.rs", "");
+    write_marker_package(dir.path(), "other", "other");
+    write(
+        &root,
+        "fixtures/uses_other.rs",
+        "fn main() { let _ = other::Marker; }",
+    );
+    for dylib in ["other", "consumer-test"] {
+        write(&root, "Cargo.toml", &manifest(dylib));
+        let output = run_lihaaf(&root, &[], &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(64), "{dylib}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "dylib_crate `{dylib}` names no member of the workspace at {} (its members: \
+                 `consumer-tests`).",
+                root.display()
+            )),
+            "{dylib}: {stderr}"
+        );
+        assert!(
+            !root.join("target/lihaaf-build").exists(),
+            "{dylib}: nothing was built"
+        );
+    }
+}
+
 /// Both build paths resolve dependencies when the adopter's environment
 /// configures its own Cargo build directory (`run_lihaaf` sets
 /// `CARGO_BUILD_BUILD_DIR` to `build cache`). lihaaf pins the build

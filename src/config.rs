@@ -1744,28 +1744,44 @@ fn finalize_substitutions(
     Ok(out)
 }
 
-/// Validate the `dylib_crate` value after the empty-string check.
-///
-/// Currently rejects interior NUL bytes. The crate name is forwarded as a
-/// `-p` argv token to cargo; an interior NUL byte cannot appear in a POSIX
-/// argv token and spawn would reject it, surfacing as WORKER_CRASHED instead
-/// of an actionable CONFIG_INVALID.
+/// Validate the `dylib_crate` value after the empty-string check: it must
+/// be one package name (see [`validate_dylib_crate_for_serde`]). Whether a
+/// workspace member has that name is checked once Cargo describes the
+/// workspace, before anything is built.
 ///
 /// Factored out so it can be unit-tested directly — the TOML decoder already
 /// rejects NUL bytes before `parse` sees them, but programmatic construction
-/// paths (e.g., integration tests that build `Config` by hand) can still
-/// reach this validator.
+/// paths can still reach this validator.
 fn validate_dylib_crate(dylib_crate: &str) -> Result<(), Error> {
-    if dylib_crate.contains('\0') {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: "[package.metadata.lihaaf].dylib_crate contains a NUL byte.\n\
-                 Why this matters: the crate name is forwarded as a `-p` argv token to cargo; \
-                 an interior NUL byte cannot appear in a POSIX argv token and spawn would reject \
-                 it, surfacing as WORKER_CRASHED instead of an actionable CONFIG_INVALID."
-                .to_string(),
-        }));
-    }
-    Ok(())
+    validate_dylib_crate_for_serde(dylib_crate)
+        .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))
+}
+
+/// [`validate_dylib_crate`]'s rule and message: `dylib_crate` is one
+/// package name — ASCII letters, digits, `-`, and `_`, starting with a
+/// letter or `_`, the names `extern_crates` entries use — and nothing
+/// else: no `@<version>` (lihaaf builds the one workspace member of that
+/// name, whose version is its own), no package id spec, nothing Cargo
+/// could read as another `-p` argument.
+fn validate_dylib_crate_for_serde(dylib_crate: &str) -> Result<(), String> {
+    let shown = dylib_crate.escape_debug();
+    let problem = if dylib_crate.contains('\0') {
+        "contains a NUL byte".to_string()
+    } else if dylib_crate.contains('@') {
+        format!("\"{shown}\" carries a version")
+    } else if let Err(reason) = CrateSpec::parse(dylib_crate) {
+        format!("\"{shown}\" is not a package name: {reason}")
+    } else {
+        return Ok(());
+    };
+    Err(crate::error::ConfigDiagnostic::new(
+        format!("[package.metadata.lihaaf].dylib_crate {problem}."),
+        "lihaaf builds the workspace member with exactly this package name as the dylib \
+         (`cargo rustc -p <dylib_crate>`), and fixtures receive that one build.",
+        "set dylib_crate to the `name` in the [package] table of the crate to build, such as \
+         \"consumer\" — the same name extern_crates starts with.",
+    )
+    .message())
 }
 
 /// One `extern_crates` / `dev_deps` entry, parsed: a crate name with an
@@ -3177,6 +3193,35 @@ mod tests {
             "error did not mention `dylib_crate`: {msg}"
         );
         assert!(msg.contains("NUL"), "error did not mention `NUL`: {msg}");
+    }
+
+    /// `dylib_crate` is one package name: no version (lihaaf builds the one
+    /// member of that name), nothing Cargo would read as another argument.
+    #[test]
+    fn dylib_crate_must_be_a_package_name() {
+        for bad in ["consumer@1.0", "1consumer", "con sumer", "-p", "a/b", "c:d"] {
+            let toml = format!(
+                "[package]\nname = \"x\"\n[package.metadata.lihaaf]\n\
+                 dylib_crate = \"{bad}\"\nextern_crates = [\"{bad}\"]\n"
+            );
+            let msg = unwrap_invalid(parse_str(&toml).unwrap_err());
+            assert!(
+                msg.starts_with("[package.metadata.lihaaf].dylib_crate "),
+                "{bad}: {msg}"
+            );
+            assert!(msg.contains("\nWhy this matters: "), "{bad}: {msg}");
+            assert!(
+                msg.contains("\nFix: set dylib_crate to the `name`"),
+                "{bad}: {msg}"
+            );
+        }
+        for good in ["consumer", "consumer-macros", "_private", "Consumer2"] {
+            let toml = format!(
+                "[package]\nname = \"x\"\n[package.metadata.lihaaf]\n\
+                 dylib_crate = \"{good}\"\nextern_crates = [\"{good}\"]\n"
+            );
+            parse_str(&toml).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
     }
 
     #[test]

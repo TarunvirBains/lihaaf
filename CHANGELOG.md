@@ -259,6 +259,15 @@ existing setup.
   `dev_deps` entry that is not a crate name (ASCII letters, digits, `-`, `_`)
   with an optional `@<version>` is `CONFIG_INVALID` when the configuration
   loads.
+- **`dylib_crate` must name a member of the workspace.** A `dylib_crate`
+  that is not one package name (a version such as `"consumer@1.0"`, a name
+  starting with a digit or holding other characters) is `CONFIG_INVALID`
+  when the configuration loads, and one that names no member of the
+  workspace `cargo metadata` reports for the configuration package — a path
+  dependency outside the workspace, or a mistyped name — is `CONFIG_INVALID`
+  listing the members, before anything is built. 0.2 handed such a name to
+  `cargo rustc -p`, which built a non-member dependency or failed with
+  Cargo's own error. Make the crate a member of the workspace.
 - **The managed dylib copy moved.** It now lives in the suite's fixture
   dependency directory under Cargo's file name
   (`target/lihaaf/deps[-<suite>]/libconsumer.so`) instead of

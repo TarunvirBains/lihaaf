@@ -447,8 +447,12 @@ lihaaf: total wall-clock: 12.7s
 The harness validates `[package.metadata.lihaaf]` at startup before
 doing any work. Any of these conditions hard-error with a non-zero exit:
 
-- `dylib_crate` missing or empty.
-- `dylib_crate` does not name a workspace member or the current crate.
+- `dylib_crate` missing or empty, or not one package name (ASCII
+  letters, digits, `-`, `_`, starting with a letter or `_`; no
+  `@<version>`).
+- `dylib_crate` does not name a workspace member or the current crate:
+  a member of the workspace `cargo metadata` reports for the
+  configuration package. This is checked before anything is built.
 - `extern_crates` missing, empty, or `extern_crates[0] != dylib_crate`.
 - An entry of `extern_crates[1..]` or `dev_deps` is not a crate name
   (ASCII letters, digits, `-`, `_`, starting with a letter or `_`)

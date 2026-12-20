@@ -482,6 +482,44 @@ pub(crate) struct WorkspaceLayout {
     pub(crate) target_directory: PathBuf,
 }
 
+impl WorkspaceLayout {
+    /// Require `dylib_crate` to name a member of this workspace — the
+    /// configuration package itself, or another member (spec §3.4).
+    ///
+    /// lihaaf builds the dylib with `cargo rustc -p <dylib_crate>` in this
+    /// workspace and reads the dependency declarations it resolves entries
+    /// against from it; a name no member has would build something else,
+    /// or nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Outcome::ConfigInvalid`] naming the workspace and its members.
+    pub(crate) fn require_member(&self, dylib_crate: &str) -> Result<(), Error> {
+        if self.members.contains_key(dylib_crate) {
+            return Ok(());
+        }
+        let members = self
+            .members
+            .keys()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(crate::error::ConfigDiagnostic::new(
+            format!(
+                "dylib_crate `{dylib_crate}` names no member of the workspace at {} (its \
+                 members: {members}).",
+                self.root.display()
+            ),
+            "lihaaf builds the workspace member named dylib_crate as the dylib and reads the \
+             declarations fixtures' crates are resolved against from it; a crate outside the \
+             workspace, or a mistyped name, would build another crate or none.",
+            "set dylib_crate to the package name of one of the members listed, or make the \
+             crate a member of the workspace.",
+        )
+        .into_error())
+    }
+}
+
 /// The [`WorkspaceLayout`] of `manifest`'s workspace, from one
 /// `cargo metadata --no-deps` run (which reads no dependency sources and
 /// works offline).
@@ -724,6 +762,38 @@ mod tests {
             name: name.into(),
             features: BTreeMap::new(),
             dependencies,
+        }
+    }
+
+    /// `dylib_crate` must name a member of the workspace Cargo reports; any
+    /// other name is CONFIG_INVALID listing the members.
+    #[test]
+    fn the_dylib_crate_must_be_a_workspace_member() {
+        let layout = WorkspaceLayout {
+            root: PathBuf::from("/w"),
+            members: BTreeMap::from([
+                ("consumer".to_string(), PathBuf::from("/w/Cargo.toml")),
+                (
+                    "consumer-macros".to_string(),
+                    PathBuf::from("/w/macros/Cargo.toml"),
+                ),
+            ]),
+            target_directory: PathBuf::from("/w/target"),
+        };
+        layout.require_member("consumer").unwrap();
+        layout.require_member("consumer-macros").unwrap();
+        match layout.require_member("other") {
+            Err(Error::Session(Outcome::ConfigInvalid { message })) => {
+                assert!(
+                    message.starts_with(
+                        "dylib_crate `other` names no member of the workspace at /w (its \
+                         members: `consumer`, `consumer-macros`)."
+                    ),
+                    "{message}"
+                );
+                assert!(message.contains("\nFix: set dylib_crate"), "{message}");
+            }
+            other => panic!("expected CONFIG_INVALID, got {other:?}"),
         }
     }
 

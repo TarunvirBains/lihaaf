@@ -279,6 +279,10 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     // `Cargo.lock` its staged workspace carries over, and where a split
     // dylib crate lives.
     let workspace = declarations::workspace_layout(&manifest_path, &toolchain)?;
+    // The dylib crate must be a member of that workspace (the
+    // configuration package or another): lihaaf builds it there and reads
+    // its declarations from it.
+    workspace.require_member(&config.dylib_crate)?;
     let workspace_target = workspace.target_directory.clone();
     check_managed_overlap(&discovered, &workspace_target)?;
 
