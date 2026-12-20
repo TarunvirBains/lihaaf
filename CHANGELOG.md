@@ -1030,6 +1030,12 @@ existing setup.
   accepts — it passed an `n_max` beyond the u32 range, and it refuses
   `expected_exit_code` as the parser does — and its log no longer prints
   a gate verdict for the envelope it never evaluates.
+- **The compat report quotes the words of its commands.** `commands.baseline`
+  joined the baseline argv with spaces, so a word holding a space or quote
+  read as several; each word is now quoted for a POSIX shell (plain words
+  are unchanged), and the line is the command that ran. `commands.lihaaf`
+  is documented as a description of the inner session, not a command to
+  replay.
 - **`--compat` names the normalization keys it ignores.** Compat mode runs
   lihaaf with synthetic metadata, so an upstream manifest's
   `extra_substitutions`, `strip_lines`, `strip_line_prefixes`, and

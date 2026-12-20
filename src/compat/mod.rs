@@ -675,10 +675,13 @@ fn build_inner_cli(args: &cli::CompatArgs, overlay_manifest: &Path) -> crate::cl
     }
 }
 
-/// Render the inner `cargo lihaaf` invocation as a copy/paste-friendly
-/// shell-style string for the §3.3 envelope's `commands.lihaaf` field.
-/// Per §3.1 this is for human inspection only — the spec forbids
-/// constructing a shell command line in compat mode itself.
+/// Describe the inner session as a `cargo lihaaf` command line, each
+/// word quoted for a POSIX shell, for the §3.3 envelope's
+/// `commands.lihaaf` field. It is a description, not a command to
+/// replay: the inner session runs in-process with the fixtures compat
+/// discovered, their staged snapshots, and compat normalization, which
+/// no command line selects, and its `--filter` words stand for the
+/// `--compat-filter` selection.
 ///
 /// `overlay_manifest` is always under `compat_root` (it is staged at
 /// `<compat_root>/target/lihaaf-overlay/Cargo.toml`); the manifest
@@ -757,17 +760,26 @@ fn render_inner_command(
         parts.push("--filter".into());
         parts.push(f.clone());
     }
-    Ok(parts.join(" "))
+    Ok(shell_words(&parts))
 }
 
-/// Render an argv vector as a copy/paste-friendly shell-style string
-/// for the §3.3 envelope. Joins on single spaces; no quoting (per
-/// §3.1's "no shell command line" rule, the string is for human
-/// inspection only). Per the spec, callers wanting to re-execute the
-/// baseline must consume the structured argv vector recorded in the
-/// baseline sidecar, not parse this string.
+/// Render the baseline argv for the §3.3 envelope: each word quoted for a
+/// POSIX shell (see [`crate::command_line::quote`]), so a word holding a
+/// space or quote stays one word, and the line, run in the compat root,
+/// is the command that ran. The baseline itself spawns the argv with no
+/// shell (§3.1); tooling that re-executes it should read the structured
+/// argv the baseline sidecar records, not parse this string.
 fn render_argv(argv: &[String]) -> String {
-    argv.join(" ")
+    shell_words(argv)
+}
+
+/// `words` as one line, each quoted for a POSIX shell.
+fn shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| crate::command_line::quote(std::ffi::OsStr::new(word)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The inner session's error when the manifest leaves it nothing to run:
@@ -1240,6 +1252,18 @@ mod tests {
             "no `baseline_unknown` entry may appear in errors[]; the field \
              lives in results.baseline.unknown_count as a diagnostic counter"
         );
+    }
+
+    /// The baseline line quotes each argv word, so one holding a space,
+    /// a quote, or `$` stays one word, and plain words stay as written.
+    #[test]
+    fn render_argv_quotes_each_word() {
+        let argv = ["cargo", "test", "--test", "ui tests", "it's", "$HOME"].map(String::from);
+        assert_eq!(
+            render_argv(&argv),
+            "cargo test --test 'ui tests' 'it'\\''s' '$HOME'"
+        );
+        assert_eq!(render_argv(&["cargo".into(), "test".into()]), "cargo test");
     }
 
     /// **`render_inner_command` produces a repo-relative `--manifest-path`.**

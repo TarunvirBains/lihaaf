@@ -175,19 +175,19 @@ pub struct FixtureEvidence {
     pub detail: String,
 }
 
-/// Shell-renderable command strings for human display.
-///
-/// The strings are formatted for one-line copy/paste into a terminal,
-/// NOT for re-execution by a shell (§3.1 forbids shell command lines
-/// throughout compat mode). The §3.3 envelope records them for the
-/// operator to inspect, not for tooling to re-run.
+/// The two sides' commands, for the operator to read: one line each, every
+/// word quoted for a POSIX shell. Compat mode itself never runs a shell
+/// command line (§3.1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Commands {
-    /// The baseline `cargo test` invocation rendered as a shell-style
-    /// string.
+    /// The baseline argv that ran: pasted in the compat root, the line
+    /// runs it again (tooling should read the argv the baseline sidecar
+    /// records instead of parsing this).
     pub baseline: String,
-    /// The lihaaf compat-mode invocation rendered as a shell-style
-    /// string.
+    /// A description of the inner lihaaf session as a `cargo lihaaf`
+    /// command line; not a command to replay, since the session runs
+    /// in-process with compat's fixtures, staged snapshots, and
+    /// normalization, which no command line selects.
     pub lihaaf: String,
 }
 
