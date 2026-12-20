@@ -6,7 +6,8 @@
 //! with a report; this keeps behavior predictable. The flow maps onto:
 //!
 //! 1. Configuration load → [`crate::config::load`].
-//! 2. Toolchain capture → [`crate::toolchain::capture`].
+//! 2. Toolchain capture → `crate::toolchain::capture_in`, in the session's
+//!    directory.
 //! 3. Suite selection — apply `--suite` filtering across `config.suites`,
 //!    then fixture discovery → [`crate::discovery::collect`] and
 //!    `--filter` for every selected suite. A run that would select no
@@ -173,6 +174,30 @@ impl Report {
 ///   `cargo lihaaf --compat` rather than this function.
 /// - Other [`Error`] variants for I/O and subprocess failures.
 pub fn run(cli: Cli) -> Result<Report, Error> {
+    let cwd =
+        std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
+    run_with(cli, SessionInputs { cwd })
+}
+
+/// What a session takes besides its command line, for callers inside
+/// lihaaf: [`run`] supplies the process's own values, and compat mode the
+/// ones of the checkout it compares.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionInputs {
+    /// The directory every Cargo and compiler run of the session starts
+    /// in ([`Toolchain::cwd`]) — where Cargo reads its configuration and a
+    /// rustup proxy picks its toolchain — and the one a relative
+    /// `--manifest-path`, or the search for a manifest without one,
+    /// starts from.
+    pub(crate) cwd: PathBuf,
+}
+
+/// [`run`] with the session's inputs given (see [`SessionInputs`]).
+///
+/// # Errors
+///
+/// As [`run`].
+pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error> {
     // Mode-consistency validation. This is also enforced in
     // `cli::parse_from`, but a Rust caller can adjust the public fields
     // of a parsed `Cli` (and the compat driver builds one directly), which
@@ -214,12 +239,13 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
     };
 
     // Stage 1 — configuration load.
-    let manifest_path = resolve_manifest_path(&cli)?;
+    let manifest_path = resolve_manifest_path(&cli, &inputs.cwd)?;
     let crate_root = derive_crate_root(&manifest_path);
     let config = config::load(&manifest_path)?;
 
-    // Stage 2 — toolchain capture.
-    let toolchain = toolchain::capture()?;
+    // Stage 2 — toolchain capture, in the directory every Cargo and
+    // compiler run of the session starts in.
+    let toolchain = toolchain::capture_in(inputs.cwd.clone())?;
 
     // Stage 3 — suite selection.
     let selected_indexes = select_suites_by_cli(&config.suites, &cli.suite)?;
@@ -1996,16 +2022,11 @@ fn compute_parallelism(jobs: Option<NonZeroUsize>, suite: &Suite) -> NonZeroUsiz
     jobs.unwrap_or(cpu_cap).min(ram_cap)
 }
 
-fn resolve_manifest_path(cli: &Cli) -> Result<PathBuf, Error> {
+/// The manifest a session reads: `--manifest-path`, resolved against the
+/// session directory `cwd` when relative, or the first `Cargo.toml` in
+/// `cwd` or one of its ancestors.
+fn resolve_manifest_path(cli: &Cli, cwd: &Path) -> Result<PathBuf, Error> {
     if let Some(p) = &cli.manifest_path {
-        if !p.is_file() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "--manifest-path={} does not point at an existing file.\nWhy this matters: lihaaf needs the consumer's Cargo.toml.",
-                    p.display()
-                ),
-            }));
-        }
         // Absolutize relative manifest paths so downstream
         // [`derive_crate_root`] never falls into the
         // single-component-relative trap: `Path::parent` of
@@ -2014,17 +2035,26 @@ fn resolve_manifest_path(cli: &Cli) -> Result<PathBuf, Error> {
         // `CARGO_MANIFEST_DIR=""` for the bare `--manifest-path
         // Cargo.toml` invocation, which is not Cargo-equivalent.
         // Cargo's own `CARGO_MANIFEST_DIR` is absolute, so we match
-        // that shape by joining against `current_dir()` (lexical
+        // that shape by joining against the session directory (lexical
         // absolutization, no symlink resolution — Cargo itself does
         // not canonicalize).
-        return absolutize_manifest_path(p);
+        let p = absolutize_manifest_path(p, cwd);
+        if !p.is_file() {
+            return Err(Error::Session(Outcome::ConfigInvalid {
+                message: format!(
+                    "--manifest-path={} does not point at an existing file.\nWhy this matters: lihaaf needs the consumer's Cargo.toml.\nFix: pass the path of the crate's Cargo.toml, absolute or relative to {}.",
+                    p.display(),
+                    cwd.display()
+                ),
+            }));
+        }
+        return Ok(p);
     }
-    // Walk up from CWD looking for Cargo.toml. `current_dir()` is
-    // always absolute on the platforms we target, so candidates
-    // produced here are already absolute and need no further
-    // normalization.
-    let mut dir =
-        std::env::current_dir().map_err(|e| Error::io(e, "reading current directory", None))?;
+    // Walk up from the session directory looking for Cargo.toml. It is
+    // absolute (the process's current directory, or a canonical compat
+    // root), so candidates produced here are already absolute and need
+    // no further normalization.
+    let mut dir = cwd.to_path_buf();
     loop {
         let candidate = dir.join("Cargo.toml");
         if candidate.is_file() {
@@ -2032,9 +2062,12 @@ fn resolve_manifest_path(cli: &Cli) -> Result<PathBuf, Error> {
         }
         if !dir.pop() {
             return Err(Error::Session(Outcome::ConfigInvalid {
-                message:
-                    "no Cargo.toml found in the current directory or any parent.\nWhy this matters: lihaaf reads `[package.metadata.lihaaf]` from the consumer crate.\nFix: cd into a crate directory or pass --manifest-path."
-                        .into(),
+                message: format!(
+                    "no Cargo.toml found in {} or any parent.\nWhy this matters: lihaaf reads \
+                     `[package.metadata.lihaaf]` from the consumer crate.\nFix: cd into a crate \
+                     directory or pass --manifest-path.",
+                    cwd.display()
+                ),
             }));
         }
     }
@@ -2043,17 +2076,16 @@ fn resolve_manifest_path(cli: &Cli) -> Result<PathBuf, Error> {
 /// Lexically absolutize a manifest path supplied via `--manifest-path`.
 ///
 /// If the path is already absolute, return it unchanged. Otherwise,
-/// join it against the process's current working directory. Symlinks
+/// join it against the session directory `cwd` (absolute). Symlinks
 /// are not resolved — Cargo's own manifest-path handling is lexical,
 /// and resolving symlinks here would produce a `CARGO_MANIFEST_DIR`
 /// that diverges from what `cargo build --manifest-path …` would set.
-fn absolutize_manifest_path(p: &Path) -> Result<PathBuf, Error> {
+fn absolutize_manifest_path(p: &Path, cwd: &Path) -> PathBuf {
     if p.is_absolute() {
-        return Ok(p.to_path_buf());
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
     }
-    let cwd =
-        std::env::current_dir().map_err(|e| Error::io(e, "reading current directory", None))?;
-    Ok(cwd.join(p))
 }
 
 /// Derive the consumer-crate root from a (preferably absolute)
@@ -2634,8 +2666,8 @@ mod tests {
     /// `cargo build --manifest-path Cargo.toml` would set.
     #[test]
     fn absolutize_manifest_path_promotes_bare_cargo_toml_to_absolute() {
-        let abs = absolutize_manifest_path(&PathBuf::from("Cargo.toml"))
-            .expect("current_dir is readable in this test");
+        let cwd = std::env::current_dir().unwrap();
+        let abs = absolutize_manifest_path(&PathBuf::from("Cargo.toml"), &cwd);
         assert!(
             abs.is_absolute(),
             "absolutized manifest path must be absolute, got {abs:?}"
@@ -2649,9 +2681,8 @@ mod tests {
             !root.as_os_str().is_empty(),
             "derived crate root must never be empty"
         );
-        // The crate root is precisely the cwd in which the test runs,
-        // because `Cargo.toml` is a single-segment file name.
-        let cwd = std::env::current_dir().unwrap();
+        // The crate root is precisely the session directory, because
+        // `Cargo.toml` is a single-segment file name.
         assert_eq!(root, cwd);
     }
 
@@ -2662,8 +2693,38 @@ mod tests {
         let input = PathBuf::from("/etc/Cargo.toml");
         #[cfg(windows)]
         let input = PathBuf::from(r"C:\etc\Cargo.toml");
-        let out = absolutize_manifest_path(&input).unwrap();
+        let out = absolutize_manifest_path(&input, Path::new("/elsewhere"));
         assert_eq!(out, input);
+    }
+
+    /// A relative `--manifest-path`, and the search for a manifest without
+    /// one, start from the session directory, not the process's: compat
+    /// mode runs its inner session in the compat root whatever directory
+    /// lihaaf was started in.
+    #[test]
+    fn manifest_paths_resolve_against_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_dir = tmp.path().join("checkout");
+        std::fs::create_dir_all(session_dir.join("nested")).unwrap();
+        std::fs::write(session_dir.join("Cargo.toml"), "[package]\n").unwrap();
+
+        let mut cli = default_test_cli();
+        cli.manifest_path = Some(PathBuf::from("Cargo.toml"));
+        assert_eq!(
+            resolve_manifest_path(&cli, &session_dir).unwrap(),
+            session_dir.join("Cargo.toml")
+        );
+        cli.manifest_path = None;
+        assert_eq!(
+            resolve_manifest_path(&cli, &session_dir.join("nested")).unwrap(),
+            session_dir.join("Cargo.toml")
+        );
+        cli.manifest_path = Some(PathBuf::from("missing/Cargo.toml"));
+        let message = match resolve_manifest_path(&cli, &session_dir) {
+            Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
+            other => panic!("expected CONFIG_INVALID, got {other:?}"),
+        };
+        crate::error::assert_config_diagnostic(&message);
     }
 
     #[test]

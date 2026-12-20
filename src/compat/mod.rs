@@ -8,8 +8,8 @@
 //! with an in-memory `[package.metadata.lihaaf]` block, run the
 //! argv-only baseline (§3.4), discover trybuild fixtures via syn AST
 //! walk (§3.2.1), convert each fixture to the lihaaf-compatible
-//! directory tree, invoke `lihaaf::run` in-process for the inner
-//! session, capture the active toolchain (§3.4), and write the §3.3
+//! directory tree, run the inner session in-process in the compat
+//! root, capture the active toolchain (§3.4), and write the §3.3
 //! envelope. The cleanup guard catches panic / early-return paths and
 //! removes registered transient paths.
 //!
@@ -58,12 +58,15 @@ use crate::error::Error;
 ///    converted/{compile_pass,compile_fail}/`; the conversion tracks
 ///    every output path with the cleanup guard and clears the prior
 ///    tree on entry so stale snapshots cannot leak across runs.
-/// 7. Invoke `lihaaf::run` in-process with the overlay manifest path
-///    so the inner session reads the synthetic metadata block. The
+/// 7. Run the inner session in-process with the overlay manifest path
+///    so it reads the synthetic metadata block, and in the compat root
+///    — the directory the baseline runs in — so Cargo reads the same
+///    configuration and a rustup proxy picks the same toolchain. The
 ///    inner Cli sets `inner_compat_normalize: true` so the §3.2.2
 ///    short-`$CARGO` rewrite fires for compat snapshots.
 /// 8. Capture the active toolchain via `rustup show active-toolchain`
-///    (§3.4) with the rustc release-line fallback. Failures
+///    (§3.4) in the compat root, with the release line of the compiler
+///    the inner session runs as the fallback. Failures
 ///    here are recorded in the envelope's `errors[]` rather than
 ///    short-circuiting the write — §3.3 requires the envelope to be
 ///    the single CI artifact.
@@ -224,7 +227,18 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
 
     let lihaaf_started = Instant::now();
     let inner_cli = build_inner_cli(&args, &overlay_plan.sibling_manifest);
-    let inner_result = crate::session::run(inner_cli);
+    // The inner session runs where the baseline runs: Cargo reads its
+    // configuration (the compiler flags it resolves, `build.target-dir`),
+    // and a rustup proxy its toolchain, from the directory it starts in,
+    // so a session started from the caller's directory could build with
+    // other flags or another compiler than the baseline it is compared
+    // with.
+    let inner_result = crate::session::run_with(
+        inner_cli,
+        crate::session::SessionInputs {
+            cwd: compat_root.clone(),
+        },
+    );
     let lihaaf_dur_ms = u64::try_from(lihaaf_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let InnerSummary {
         pass: lihaaf_pass,

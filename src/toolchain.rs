@@ -214,16 +214,25 @@ fn programs_from_values(
     ))
 }
 
+/// [`capture_in`] the test's current directory.
+#[cfg(test)]
+pub(crate) fn capture() -> Result<Toolchain, Error> {
+    let cwd =
+        std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
+    capture_in(cwd)
+}
+
 /// Capture the toolchain the environment selects (see
-/// [`programs_from_env`]), run from the current directory.
+/// [`programs_from_env`]) for a session whose Cargo and compiler runs all
+/// start in `cwd`: the compiler is identified there, where a rustup proxy
+/// picks its toolchain, and `cwd` becomes the toolchain's
+/// [`Toolchain::cwd`].
 ///
 /// Invokes `rustc --version --verbose` and `rustc --print sysroot`. Both
 /// must succeed; either failure is a [`Error::SubprocessSpawn`] or a
 /// `ConfigInvalid` outcome (the user's environment cannot find rustc).
-pub fn capture() -> Result<Toolchain, Error> {
+pub(crate) fn capture_in(cwd: PathBuf) -> Result<Toolchain, Error> {
     let (rustc, cargo) = programs_from_env()?;
-    let cwd =
-        std::env::current_dir().map_err(|e| Error::io(e, "reading the current directory", None))?;
     capture_with(rustc, cargo, cwd)
 }
 
@@ -232,7 +241,7 @@ pub fn capture() -> Result<Toolchain, Error> {
 ///
 /// # Errors
 ///
-/// As [`capture`].
+/// As [`capture_in`].
 pub fn recapture(original: &Toolchain) -> Result<Toolchain, Error> {
     capture_with(
         original.rustc.clone(),
@@ -347,7 +356,11 @@ fn parse_version_verbose(text: &str) -> Option<RustcIdentity> {
 
 /// Capture the identity of the compiler `rustc` run in `cwd`, recording
 /// `cargo` as the session's Cargo.
-fn capture_with(rustc: OsString, cargo: OsString, cwd: PathBuf) -> Result<Toolchain, Error> {
+pub(crate) fn capture_with(
+    rustc: OsString,
+    cargo: OsString,
+    cwd: PathBuf,
+) -> Result<Toolchain, Error> {
     let program = Path::new(&rustc).display().to_string();
     let RustcIdentity {
         release_line,
@@ -445,7 +458,7 @@ fn printed_path(stdout: &[u8]) -> Option<PathBuf> {
 /// into rustc's commit_hash, so LLVM drift between two
 /// same-`(release_line, host, commit_hash, sysroot)` toolchains is
 /// implausible. If a real regression surfaces, a follow-up issue
-/// should add LLVM-version capture to [`capture`].
+/// should add LLVM-version capture to [`capture_in`].
 pub fn matches(original: &Toolchain, current: &Toolchain) -> bool {
     original.release_line == current.release_line
         && original.host == current.host

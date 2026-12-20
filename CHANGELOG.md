@@ -744,6 +744,17 @@ existing setup.
   panic. Paths written into the overlay manifest keep backslashes on Unix
   (they were rewritten to `/`, naming another path), and a checkout at a path
   that is not UTF-8 is reported instead of written lossily.
+- **Compat's inner session runs where its baseline runs.** The baseline
+  `cargo test` ran in `--compat-root`, but the inner lihaaf session —
+  toolchain capture, the probe of Cargo's flags, `cargo metadata`, the
+  dylib build, and every fixture's rustc — ran in the directory
+  `cargo lihaaf --compat` was started in. Started from outside the
+  checkout, it built the dylib without the checkout's `.cargo/config.toml`
+  flags, and a rustup proxy compiled with that directory's toolchain
+  rather than the checkout's `rust-toolchain.toml`, while the report
+  recorded the checkout's. The inner session now runs in the compat root
+  (the workspace root for `--package`), and without rustup the recorded
+  toolchain is the release line of the compiler identified there.
 - **Two suites can no longer share one fixture directory, and fixtures are
   rechecked before they run.** The cross-suite check compared configured
   spellings only, so a symbolic link let two suites use one directory (and

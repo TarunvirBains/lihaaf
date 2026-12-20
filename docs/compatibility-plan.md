@@ -307,8 +307,10 @@ Compat mode interacts with two toolchain-drift mechanisms:
 
 These two mechanisms are compatible if and only if the dylib build and every fixture dispatch resolve to the same `rust-toolchain.toml`. Compat mode enforces this:
 
-- The compat driver invokes `rustup show active-toolchain` before stage 3 of the lihaaf session and records the resolved toolchain string in the §3.3 envelope under `results.lihaaf.toolchain`.
+- The compat driver invokes `rustup show active-toolchain` in the compat root and records the resolved toolchain string in the §3.3 envelope under `results.lihaaf.toolchain`. Without rustup it records the release line of the compiler the inner session runs, identified in the same directory.
+- Every Cargo and compiler run of the inner session — toolchain capture, the probe of Cargo's flags, `cargo metadata`, the dylib build, and each fixture's rustc — starts in the compat root (the workspace root for `--package`), the directory the baseline `cargo test` runs in, whatever directory `cargo lihaaf --compat` was started in. Both sides therefore read the same `.cargo/config.toml` files and the same `rust-toolchain.toml`.
 - The dylib is built inside the same `rust-toolchain.toml` resolution as the fixture dispatch loop. The freshness check still runs per-dispatch and still hard-fails on drift; in compat mode, drift is impossible by construction unless the toolchain mutates mid-session.
+- A rustup proxy passes the toolchain it chose to the programs it runs in `RUSTUP_TOOLCHAIN`, which overrides any `rust-toolchain.toml`. `cargo lihaaf` is started by Cargo's proxy, so every run inherits the toolchain chosen for the directory `cargo lihaaf --compat` was started in. Start it from the checkout (as the pilot workflow does with `--compat-root .`) for the checkout's `rust-toolchain.toml` to apply.
 - The pilot fork's `rust-toolchain.toml` is the source of truth for the resolution. The compat driver does not override it.
 
 If the fork has no `rust-toolchain.toml`, the compat driver records the resolved toolchain in the §3.3 envelope and proceeds (no toolchain file is materialized; the resolution comes from `rustup`'s default, usually stable). For pilot reproducibility, the fork commits a `rust-toolchain.toml` once the pilot's baseline run is recorded; subsequent runs against the committed toolchain are byte-deterministic.
