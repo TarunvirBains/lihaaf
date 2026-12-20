@@ -53,7 +53,9 @@ version being published.
 
 - [ ] All issues in the release's milestone closed (verify current status
       on GitHub before publishing)
-- [ ] CI fully green on the release branch (no failing lanes)
+- [ ] CI fully green on the release branch (no failing lanes), including
+      every release-toolchain lane (Rust 1.95 through 1.100) and the
+      integration corpus's exact exit status
 - [ ] `Cargo.toml` `version` bumped from `X.Y.Z-beta.N` to `X.Y.Z`
 - [ ] `CHANGELOG.md` `[Unreleased]` section converted to
       `[X.Y.Z] — YYYY-MM-DD`
@@ -73,13 +75,22 @@ version being published.
 cargo fmt --all -- --check
 
 # Lint (jobs=2 to stay within WSL2 RAM budget)
-cargo clippy --all-features --jobs 2 -- -D warnings
+cargo clippy --all-targets --jobs 2 -- -D warnings
+cargo clippy --all-targets --all-features --jobs 2 -- -D warnings
+
+# Published text: no review or build-process vocabulary anywhere
+bash scripts/check-public-docs.sh --all
 
 # Library unit tests (safe on WSL2 — does NOT run OOM-prone integration tests)
 cargo test --lib --jobs 2
 
 # Docs — must build clean; broken intra-doc links fail docs.rs at publish
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --jobs 2
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --jobs 2
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --jobs 2
+
+# The files that ship, then the dry run
+cargo package --list
 
 # Publish dry-run
 cargo publish --dry-run

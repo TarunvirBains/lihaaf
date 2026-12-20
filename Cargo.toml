@@ -6,7 +6,6 @@ license = "MIT OR Apache-2.0"
 authors = ["Tarunvir Bains"]
 rust-version = "1.95"
 repository = "https://github.com/TarunvirBains/lihaaf"
-homepage = "https://github.com/TarunvirBains/lihaaf"
 description = "Fast compile-fail and compile-pass test harness for Rust proc macros; a faster trybuild-style workflow"
 keywords = ["trybuild", "proc-macro", "compile-fail", "testing", "rustc"]
 categories = ["development-tools::testing", "development-tools::procedural-macro-helpers"]
