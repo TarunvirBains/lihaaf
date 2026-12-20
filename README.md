@@ -181,7 +181,7 @@ By default, `lihaaf` removes all temporary compilation work directories and gene
 If you pass `--keep-output`, `lihaaf` disables this automatic cleanup:
 
 - **What is preserved:**
-  - **Standard Mode:** The temporary compilation directory for each fixture (containing object files, dependency info, and build artifacts) is preserved under the system's temporary directory.
+  - **Standard Mode:** Each fixture's work directory is preserved in the session's temporary directory under the target directory, `target/lihaaf-session-<random>/<n>-<suite>/<NNNN>-<stem>/`, where `<n>` is the suite's position in the metadata, `<NNNN>` the fixture's position in its suite's run, and `<stem>` the fixture's file stem (characters other than ASCII letters, digits, `-`, and `_` become `_`). Every rustc run compiles into its own `attempt-1/` (and `attempt-2/` after an out-of-memory retry) as the file `fixture`. lihaaf prints the session directory's path when the run ends.
   - **Compat Mode:** The staged manifest overlay (under `target/lihaaf-overlay/`), sidecar files, and copied/converted test fixtures are preserved in the worktree.
 - **Debugging Use Cases:** If a test fails in an unexpected way, you can navigate to the preserved directories, inspect the compiled outputs, check dependency configurations, or manually copy and execute the `rustc` command-line invocation to diagnose the issue.
 

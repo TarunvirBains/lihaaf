@@ -107,6 +107,15 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
 
     for dir in &existing_dirs {
         let kind = classify_dir(dir, marker);
+        // `resolve_fixture_dirs` keeps only directories inside the root.
+        let relative_dir = dir.strip_prefix(&canonical_crate_root).unwrap_or(dir);
+        let reported_dir = match report_name(relative_dir, "directory") {
+            Ok(name) => name,
+            Err(problem) => {
+                problems.push(format!("{}: {problem}", message_path(relative_dir)));
+                continue;
+            }
+        };
         let entries = std::fs::read_dir(dir)
             .map_err(|e| Error::io(e, "reading fixture_dirs", Some(dir.clone())))?;
         // Stems of every `.rs` entry and of every `.stderr` entry, to find
@@ -148,6 +157,16 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                 ));
                 continue;
             };
+            let file_name = match report_name(Path::new(entry.file_name().as_os_str()), "file") {
+                Ok(name) => name,
+                Err(problem) => {
+                    problems.push(format!(
+                        "{}: {problem}",
+                        message_path(&relative_dir.join(entry.file_name()))
+                    ));
+                    continue;
+                }
+            };
             let p = util::canonicalize_within_base(dir, &p).map_err(|e| {
                 Error::io(
                     e,
@@ -155,11 +174,13 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                     Some(p.clone()),
                 )
             })?;
-            let rel = util::relative_to(&p, &canonical_crate_root)
-                .unwrap_or_else(|err| err.non_absolute_path());
             fixtures.push(Fixture {
                 path: p,
-                relative_path: rel,
+                relative_path: if reported_dir.is_empty() {
+                    file_name
+                } else {
+                    format!("{reported_dir}/{file_name}")
+                },
                 stem: stem.to_string(),
                 kind,
             });
@@ -188,9 +209,11 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
                 "suite \"{}\": fixture directory entries lihaaf cannot use:\n{}\nWhy this \
                  matters: lihaaf would skip each of these silently — a fixture renamed away from \
                  its snapshot, or a snapshot left behind by a deleted fixture, would make a run \
-                 that tests less look like a pass.\nFix: rename or restore the fixture beside \
+                 that tests less look like a pass, and a name that reports cannot show exactly \
+                 would let two fixtures pass for one.\nFix: rename or restore the fixture beside \
                  each snapshot, delete snapshots whose fixture is gone, and make each fixture a \
-                 regular `.rs` file with a UTF-8 name.",
+                 regular `.rs` file whose path from the crate root is UTF-8 and has no \
+                 backslash.",
                 suite.name,
                 bullet_list(&problems),
             ),
@@ -319,6 +342,53 @@ fn resolve_fixture_dirs(
         }));
     }
     Ok(existing_dirs)
+}
+
+/// The report name of `relative`, a path inside the crate root: its
+/// components joined with `/`. Reports, `--filter`, and the session's
+/// bookkeeping identify a fixture by this name, so it must name exactly
+/// one path. `what` ("directory" or "file") words the problem.
+///
+/// # Errors
+///
+/// A component that is not UTF-8 (it could reach a report only lossily, so
+/// two paths could share a name), or — on Unix, where it is an ordinary
+/// file-name byte — one containing a backslash, which reports read as a
+/// separator (`a\b` and `a/b` would share a name, and `..\..` would look
+/// like a path that climbs out of the directory).
+fn report_name(relative: &Path, what: &str) -> Result<String, String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(component) = component else {
+            return Err(format!(
+                "the {what} path is not a plain path inside the crate root"
+            ));
+        };
+        let Some(part) = component.to_str() else {
+            return Err(format!(
+                "the {what} name is not UTF-8; fixture paths appear in reports and `--filter`"
+            ));
+        };
+        if cfg!(unix) && part.contains('\\') {
+            return Err(format!(
+                "the {what} name contains a backslash, which reports and `--filter` read as a \
+                 path separator"
+            ));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+/// `relative` for a message: its components joined with `/`, each shown
+/// as written (lossily when it is not UTF-8). Unlike a report name it may
+/// be ambiguous; it only has to point a reader at the entry.
+fn message_path(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// `path` relative to the crate root for messages, or as given when it
@@ -735,6 +805,95 @@ mod tests {
         let s = suite("default", vec!["tests/compile_fail"], "compile_fail");
         let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
         assert!(message.contains("the file name is not UTF-8"), "{message}");
+    }
+
+    /// On Unix a backslash is an ordinary file-name byte, but reports,
+    /// `--filter`, and the work directory used to read it as a separator:
+    /// a directory literally named `..\..` made a fixture's work directory
+    /// climb out of the session's temporary tree, and `a\b` and `a/b`
+    /// shared a report name.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_fixture_path_is_config_invalid() {
+        let tmp = tempdir().unwrap();
+        for dir in ["tests/..\\..", "tests/a\\b"] {
+            let fixture_dir = tmp.path().join(dir);
+            fs::create_dir_all(&fixture_dir).unwrap();
+            fs::write(fixture_dir.join("x.rs"), "").unwrap();
+            let s = suite("default", vec![dir], "compile_fail");
+            let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+            assert!(
+                message.contains(&format!("{dir}: the directory name contains a backslash")),
+                "{message}"
+            );
+        }
+
+        let ok = tmp.path().join("tests/ok");
+        fs::create_dir_all(&ok).unwrap();
+        fs::write(ok.join("fine.rs"), "").unwrap();
+        fs::write(ok.join("back\\slash.rs"), "").unwrap();
+        let s = suite("default", vec!["tests/ok"], "compile_fail");
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("tests/ok/back\\slash.rs: the file name contains a backslash"),
+            "{message}"
+        );
+        fs::remove_file(ok.join("back\\slash.rs")).unwrap();
+        assert_eq!(collect(&s, tmp.path()).unwrap().len(), 1);
+    }
+
+    /// A directory whose name is not UTF-8 used to reach reports through a
+    /// lossy conversion, so two different directories could share a name.
+    #[cfg(unix)]
+    #[test]
+    fn a_fixture_directory_name_that_is_not_utf8_is_config_invalid() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff");
+        let dir = tmp.path().join("tests").join(name);
+        if fs::create_dir_all(&dir).is_err() {
+            // The filesystem refuses non-UTF-8 names; nothing to check.
+            return;
+        }
+        fs::write(dir.join("x.rs"), "").unwrap();
+        let mut s = suite("default", vec![], "compile_fail");
+        s.fixture_dirs = vec![PathBuf::from("tests").join(name)];
+        let message = config_invalid_message(collect(&s, tmp.path()).unwrap_err());
+        assert!(
+            message.contains("the directory name is not UTF-8"),
+            "{message}"
+        );
+    }
+
+    /// Names that are unusual but unambiguous stay fixtures, reported as
+    /// written.
+    #[test]
+    fn unusual_but_unambiguous_fixture_names_are_kept() {
+        let tmp = tempdir().unwrap();
+        let cf = tmp.path().join("tests/with space/compile_fail");
+        fs::create_dir_all(&cf).unwrap();
+        for name in ["...rs", "a.b.rs", "ünïcode.rs"] {
+            fs::write(cf.join(name), "").unwrap();
+        }
+        let s = suite(
+            "default",
+            vec!["tests/with space/compile_fail"],
+            "compile_fail",
+        );
+        let reported: Vec<String> = collect(&s, tmp.path())
+            .unwrap()
+            .into_iter()
+            .map(|f| f.relative_path)
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                "tests/with space/compile_fail/...rs",
+                "tests/with space/compile_fail/a.b.rs",
+                "tests/with space/compile_fail/ünïcode.rs",
+            ]
+        );
     }
 
     #[test]

@@ -85,6 +85,80 @@ impl ManagedDir {
         })
     }
 
+    /// The directory's path, as the caller spelled it (for messages and
+    /// subprocess arguments).
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Create the directory `name` in this directory and open it. The
+    /// creation is exclusive: an entry already at `name` — a directory, a
+    /// file, or a symbolic link — is an error, never reused.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] when `name` exists; the I/O error
+    /// otherwise.
+    pub(crate) fn create_dir_new(&self, name: &OsStr) -> io::Result<ManagedDir> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            let fd = unix::create_dir_new(&self.fd, name, &path)?;
+            Ok(ManagedDir { path, fd })
+        }
+        #[cfg(not(unix))]
+        {
+            portable::create_dir_new(&path)?;
+            Ok(ManagedDir { path })
+        }
+    }
+
+    /// Create a new directory named `prefix` followed by random hex digits
+    /// and open it; returns its name and the directory.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the creation, or [`io::ErrorKind::AlreadyExists`]
+    /// when every random name tried was taken.
+    pub(crate) fn create_unique_dir(&self, prefix: &str) -> io::Result<(OsString, ManagedDir)> {
+        for _ in 0..TEMP_ATTEMPTS {
+            let random = temp_name();
+            let suffix = random.to_string_lossy();
+            let name = OsString::from(format!(
+                "{prefix}{}",
+                suffix.trim_start_matches(TEMP_PREFIX)
+            ));
+            match self.create_dir_new(&name) {
+                Ok(dir) => return Ok((name, dir)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(no_temp_name())
+    }
+
+    /// Remove the entry `name` from this directory, whatever it is. A
+    /// directory is removed with its contents, entry by entry relative to
+    /// its own open handle; a symbolic link is removed as a link, and
+    /// nothing it points at is touched — also when the link sits inside a
+    /// directory being removed. A missing entry is not an error.
+    ///
+    /// # Errors
+    ///
+    /// The first I/O error; entries removed before it stay removed.
+    pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        check_name(name)?;
+        #[cfg(unix)]
+        {
+            unix::remove(&self.fd, name)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::remove(&self.path.join(name))
+        }
+    }
+
     /// Replace the file `name` in this directory with `contents`,
     /// atomically: the bytes go to a new temporary file (created
     /// exclusively, so nothing already there is opened), are synced, and
@@ -155,6 +229,19 @@ fn write_and_sync(mut file: File, contents: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// The error for an entry at `path` that lihaaf expects to be a directory
+/// it manages but is a symbolic link or another kind of file.
+fn not_a_directory(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotADirectory,
+        format!(
+            "`{}` is not a directory (it is a symbolic link or a file); lihaaf does not follow \
+             links inside the directories it manages. Remove it and run again",
+            path.display()
+        ),
+    )
+}
+
 /// The error for running out of temporary names.
 fn no_temp_name() -> io::Error {
     io::Error::new(
@@ -185,12 +272,84 @@ mod unix {
         .union(Mode::ROTH)
         .union(Mode::WOTH);
 
+    /// Permissions of a new directory before the umask: what
+    /// `std::fs::create_dir` uses.
+    const DIR_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
+
+    /// Flags that open an existing directory entry only when it is a real
+    /// directory: `NOFOLLOW` refuses a symbolic link at the name and
+    /// `DIRECTORY` refuses anything else.
+    const DIR_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
     pub(super) fn open_root(path: &Path) -> io::Result<OwnedFd> {
         Ok(rustix::fs::open(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?)
+    }
+
+    /// Open the directory `name` in `dir` without following a link;
+    /// `path` names it in the error for anything other than a directory.
+    fn open_dir(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
+        rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(|errno| match errno {
+            // `ELOOP` for a symbolic link (`EMLINK` on FreeBSD), `ENOTDIR`
+            // for any other non-directory.
+            Errno::LOOP | Errno::MLINK | Errno::NOTDIR => super::not_a_directory(path),
+            other => other.into(),
+        })
+    }
+
+    pub(super) fn create_dir_new(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
+        rustix::fs::mkdirat(dir, name, DIR_MODE)?;
+        open_dir(dir, name, path)
+    }
+
+    /// The names in `dir`, without `.` and `..`.
+    fn child_names(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut names = Vec::new();
+        let mut stream = rustix::fs::Dir::read_from(dir)?;
+        while let Some(entry) = stream.read() {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_os_string());
+            }
+        }
+        Ok(names)
+    }
+
+    pub(super) fn remove(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        let kind = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => rustix::fs::FileType::from_raw_mode(stat.st_mode),
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        // Each step below acts on the entry's current state without
+        // following it, so an entry swapped for another kind between the
+        // stat and the step fails that step instead of redirecting it.
+        let flags = if kind == rustix::fs::FileType::Directory {
+            let child = match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
+                Ok(child) => child,
+                Err(Errno::NOENT) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            for entry in child_names(&child)? {
+                remove(&child, &entry)?;
+            }
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        match rustix::fs::unlinkat(dir, name, flags) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Create a new temporary file in `dir`: exclusively, without
@@ -254,6 +413,39 @@ mod portable {
             }
         }
         Err(super::no_temp_name())
+    }
+
+    pub(super) fn create_dir_new(path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)?;
+        let file_type = std::fs::symlink_metadata(path)?.file_type();
+        if file_type.is_dir() && !file_type.is_symlink() {
+            Ok(())
+        } else {
+            Err(super::not_a_directory(path))
+        }
+    }
+
+    pub(super) fn remove(path: &Path) -> io::Result<()> {
+        let file_type = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let removed = if file_type.is_dir() && !file_type.is_symlink() {
+            // The standard library's recursive removal does not follow
+            // links inside the tree.
+            std::fs::remove_dir_all(path)
+        } else if file_type.is_symlink() {
+            // Windows removes a link to a directory as a directory; the
+            // second attempt reports the error when neither applies.
+            std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+        } else {
+            std::fs::remove_file(path)
+        };
+        match removed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
     }
 
     pub(super) fn write_file_atomic(dir: &Path, name: &OsStr, contents: &[u8]) -> io::Result<()> {
@@ -324,6 +516,86 @@ mod tests {
             .unwrap_err();
         assert_eq!(std::fs::read(tmp.path().join("out/keep")).unwrap(), b"kept");
         assert!(temporaries(tmp.path()).is_empty());
+    }
+
+    /// Exclusive creation never reuses an existing entry, including a
+    /// symbolic link planted where lihaaf will create its directory.
+    #[test]
+    fn created_directories_are_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        let child = dir.create_dir_new(OsStr::new("child")).unwrap();
+        assert_eq!(child.path(), tmp.path().join("child"));
+        assert_eq!(
+            dir.create_dir_new(OsStr::new("child")).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), tmp.path().join("planted")).unwrap();
+            assert_eq!(
+                dir.create_dir_new(OsStr::new("planted"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        let (name, unique) = dir.create_unique_dir("prefix-").unwrap();
+        assert!(name.to_string_lossy().starts_with("prefix-"), "{name:?}");
+        assert_eq!(unique.path(), tmp.path().join(&name));
+    }
+
+    /// Removal deletes the tree but never what a link inside it, or the
+    /// link at the name itself, points at.
+    #[cfg(unix)]
+    #[test]
+    fn removal_does_not_follow_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"precious").unwrap();
+        let tree = tmp.path().join("tree/nested");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("file"), b"bytes").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("top-link")).unwrap();
+
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        dir.remove(OsStr::new("tree")).unwrap();
+        dir.remove(OsStr::new("top-link")).unwrap();
+        dir.remove(OsStr::new("absent")).unwrap();
+
+        assert!(!tmp.path().join("tree").exists());
+        assert!(tmp.path().join("top-link").symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read(outside.path().join("sentinel")).unwrap(),
+            b"precious"
+        );
+    }
+
+    /// The handle keeps naming the directory that was opened: replacing a
+    /// path component afterwards cannot redirect a removal.
+    #[cfg(unix)]
+    #[test]
+    fn operations_stay_in_the_opened_directory_when_its_path_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("victim")).unwrap();
+        std::fs::write(outside.path().join("victim/sentinel"), b"precious").unwrap();
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        std::fs::create_dir(managed.join("victim")).unwrap();
+
+        let dir = ManagedDir::open_root(&managed).unwrap();
+        std::fs::rename(&managed, tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &managed).unwrap();
+        dir.remove(OsStr::new("victim")).unwrap();
+
+        assert!(!tmp.path().join("moved/victim").exists());
+        assert_eq!(
+            std::fs::read(outside.path().join("victim/sentinel")).unwrap(),
+            b"precious"
+        );
     }
 
     #[test]

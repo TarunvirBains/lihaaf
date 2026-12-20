@@ -276,6 +276,14 @@ existing setup.
   snapshot (see Added). CI scripts that map exit codes should handle it;
   `--bless` never records such output.
 
+- **Fixture paths must name one fixture unambiguously.** A fixture whose path
+  from the crate root has a component that is not UTF-8, or — on Unix, where
+  it is an ordinary file-name character — contains a backslash, is now
+  `CONFIG_INVALID` (exit 64), naming the entry. Reports and `--filter` showed
+  such a path lossily or read the backslash as a separator, so two fixtures
+  could share a name, and a directory named `..\..` produced a work directory
+  outside the session's tree. Rename the directory or file.
+
 ### Fixed
 
 - **A panic while handling one fixture no longer loses verdicts.** lihaaf
@@ -297,11 +305,20 @@ existing setup.
   run saw a different environment its output was written anyway. The snapshot
   now holds exactly the normalized output of the run that produced the
   `SNAPSHOT_DIFF`, and rustc runs once per fixture.
-- **Per-fixture work directories are distinct.** Work directory names were
-  built by replacing path separators with `_`, so `ui_x/f.rs` and `ui/x_f.rs`
-  shared one directory and parallel workers could delete each other's output.
-  Each work directory now mirrors the fixture's relative path under
-  `<session temp>/fixtures/`.
+- **Per-fixture work directories are distinct and private.** Work directory
+  names were built by replacing path separators with `_`, so `ui_x/f.rs` and
+  `ui/x_f.rs` shared one directory and parallel workers could delete each
+  other's output, and rustc wrote each fixture's binary under the fixture's
+  stem — for `...rs`, the stem `..`, one directory up. Each fixture now gets a
+  new directory named by its position in the run,
+  `target/lihaaf-session-<random>/<n>-<suite>/<NNNN>-<stem>/` (`<stem>` keeps
+  only ASCII letters, digits, `-`, and `_`), created exclusively, and every
+  rustc run compiles into its own `attempt-<k>/` as the file `fixture`. No
+  fixture name or path becomes part of a path lihaaf creates or removes,
+  cleanup does not follow a link inside the directory, and a verdict that
+  goes missing is recovered for the fixture that was dispatched rather than
+  for its report name. `--keep-output` keeps this layout; the README used to
+  place it under the system's temporary directory.
 - **Rust 1.100 build-dir layout.** Cargo 1.100 gives every compilation unit its
   own `<profile>/build/<package>/<hash>/out/` directory instead of a shared
   `<profile>/deps/`, so fixtures failed with `error[E0463]: can't find crate for

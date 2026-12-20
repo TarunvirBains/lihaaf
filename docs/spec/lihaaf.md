@@ -464,6 +464,12 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   renamed away from its snapshot, deleted, or given a mistyped
   extension. Other files (a README, a `.gitkeep`) and subdirectories
   (helper modules) are not fixtures and are left alone.
+- A fixture's path from the crate root has a component that is not
+  UTF-8 or, on Unix, contains a backslash. Reports, `--filter`, and the
+  session identify a fixture by that path with `/` separators; a
+  component lihaaf could show only lossily, or a backslash it would read
+  as a separator, could give two fixtures one name (`a\b` and `a/b`), or
+  make a name look like a path that climbs out of its directory.
 - A selected suite's fixture directories hold no fixture.
 - `--filter` matches none of the selected suites' fixtures (a filter
   that matches only some suites' fixtures is fine; the other suites run
@@ -1126,7 +1132,7 @@ rustc
     --crate-type bin
     --error-format=json
     -C prefer-dynamic
-    -o <per_fixture_workdir>/<fixture_stem>
+    -o <attempt_dir>/fixture
     -L native=<sysroot_lib_dir>
     --extern <crate1>=<managed_dylib_path>
     -L dependency=<fixture_dependency_dir>
@@ -1154,8 +1160,18 @@ Where:
   NOT the cargo-managed original. All fixture workers use the same
   stable copy; cargo can freely touch its own artifact without
   affecting any in-progress fixture.
-- `<per_fixture_workdir>` is a per-fixture subdirectory under a
-  per-session temporary directory, created before the rustc spawn.
+- `<attempt_dir>` is a new directory inside the fixture's work
+  directory, created before the rustc spawn: `attempt-1`, and
+  `attempt-2` for the retry after an OOM kill (Section 5.4). The work
+  directory is `<session temp>/<n>-<suite>/<NNNN>-<stem>`: the session's
+  temporary directory is `target/lihaaf-session-<random>`, `<n>` is the
+  suite's position in the metadata, `<NNNN>` the fixture's position in
+  the suite's dispatch, and `<stem>` the fixture's file stem with every
+  character other than an ASCII letter, digit, `-`, or `_` replaced by
+  `_` (cut to 48 characters; it only helps a reader). Each directory is
+  created exclusively, never reused, and the output file is always named
+  `fixture`, so no fixture name or path becomes part of a path lihaaf
+  creates or removes.
 - `-C prefer-dynamic` links the fixture against the toolchain's shared
   standard library, as the dylib is (Section 13.3), and
   `<sysroot_lib_dir>` is the sysroot's library directory for the host
@@ -1324,8 +1340,11 @@ footprint as the trybuild model lihaaf exists to avoid. The verdict
 printed to stdout (and captured in any future `--report` output) is
 the persistent output. The binary is throwaway.
 
-**Cleanup-failure policy.** When the per-fixture `fs::remove_dir_all`
-call returns an error (permission denied, filesystem error, foreign
+Cleanup removes the work directory entry by entry relative to its open
+parent, without following any symbolic link inside it.
+
+**Cleanup-failure policy.** When the per-fixture removal returns an
+error (permission denied, filesystem error, foreign
 process holding a file open, transient I/O failure), lihaaf:
 
 1. Records the cleanup error against that fixture's verdict slot — the
@@ -1353,7 +1372,8 @@ This is a local-development escape hatch for when an engineer needs to
 inspect a binary or re-invoke rustc with different flags on a specific
 fixture. Never set in CI — it defeats the disk footprint guarantee.
 The preserved directories live under the per-session temporary
-directory and are printed to stderr at session end so the engineer
+directory, `target/lihaaf-session-<random>/`, laid out as the start of
+this section describes; its path is printed to stderr at session end so the engineer
 knows where to look.
 
 The per-session temporary directory (parent of all per-fixture work

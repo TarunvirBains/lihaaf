@@ -138,6 +138,32 @@ fn a_snapshot_without_its_fixture_stops_the_session() {
     );
 }
 
+/// On Unix a fixture directory literally named `..\..` used to be reported
+/// as `../..`, and its work directory climbed out of the session's
+/// temporary tree; its cleanup could delete a directory outside it. The
+/// name is now rejected before anything is built or created.
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_a_fixture_directory_name_stops_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer(root, "fixture_dirs = [\"fixtures/..\\\\..\"]\n");
+    write(
+        root,
+        "fixtures/..\\../ok.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    let output = run_lihaaf(root, &[]);
+    assert_config_invalid(
+        &output,
+        &["fixtures/..\\..: the directory name contains a backslash"],
+    );
+    assert!(
+        !root.join("target").exists(),
+        "nothing is created under the target directory"
+    );
+}
+
 #[test]
 fn a_suite_with_no_fixtures_stops_the_session() {
     let dir = tempfile::tempdir().unwrap();

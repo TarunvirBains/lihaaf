@@ -330,19 +330,30 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
         .map(|prepared| build_suite(&context, prepared))
         .collect::<Result<Vec<_>, Error>>()?;
 
-    // Dispatch. The per-session temp dir (shared across
-    // suites) holds each fixture's workdir; cleanup-residue /
+    // Dispatch. The per-session temp dir holds one directory per suite,
+    // each holding its fixtures' work directories; cleanup-residue /
     // --keep-output behavior applies to the whole session-temp parent.
-    let session_temp = create_session_temp_dir(&workspace_target)?;
-    let session_temp_path = session_temp.path().to_path_buf();
+    // Every suite's directory exists before the first fixture runs.
+    let session_temp = SessionTemp::create(&workspace_target)?;
+    let work_roots = built
+        .iter()
+        .map(|suite| {
+            let ordinal = config
+                .suites
+                .iter()
+                .position(|configured| configured.name == suite.suite.name)
+                .unwrap_or_default();
+            session_temp.suite_root(ordinal, &suite.suite.name)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
 
     let total_dispatch_start = std::time::Instant::now();
     let mut all_results: Vec<FixtureResult> = Vec::new();
     let mut suites_run: Vec<String> = Vec::with_capacity(built.len());
 
-    for suite in built {
+    for (suite, work_root) in built.into_iter().zip(work_roots) {
         let suite_name = suite.suite.name.clone();
-        match dispatch_suite(&context, suite, &session_temp_path) {
+        match dispatch_suite(&context, suite, work_root) {
             Ok(suite_results) => {
                 all_results.extend(suite_results);
                 suites_run.push(suite_name);
@@ -392,24 +403,116 @@ pub fn run(cli: Cli) -> Result<Report, Error> {
 
 /// Preserve the per-session temp directory when `--keep-output` is set
 /// (local-development escape hatch) or a workdir cleanup failed
-/// (`CLEANUP_RESIDUE`), and remove it otherwise.
-///
-/// `tempfile::TempDir` removes the directory on drop; `std::mem::forget`
-/// suppresses that drop while keeping the path alive on disk.
-fn keep_session_temp_if_needed(session_temp: tempfile::TempDir, cli: &Cli, cleanup_residue: bool) {
-    let path = session_temp.path().to_path_buf();
+/// (`CLEANUP_RESIDUE`), and remove it otherwise (when `session_temp`
+/// drops).
+fn keep_session_temp_if_needed(mut session_temp: SessionTemp, cli: &Cli, cleanup_residue: bool) {
     if cli.keep_output {
         eprintln!(
             "lihaaf: --keep-output set; per-fixture workdirs preserved under {}",
-            path.display()
+            session_temp.path().display()
         );
-        std::mem::forget(session_temp);
+        session_temp.keep = true;
     } else if cleanup_residue {
         eprintln!(
             "lihaaf: CLEANUP_RESIDUE detected; session-temp parent preserved at {}",
-            path.display()
+            session_temp.path().display()
         );
-        std::mem::forget(session_temp);
+        session_temp.keep = true;
+    }
+}
+
+/// The session's temporary directory, `<target>/lihaaf-session-<random>`.
+///
+/// It is created exclusively under a new random name in the target
+/// directory, and holds one directory per suite, `<n>-<suite>` (`n` the
+/// suite's position in the metadata), in which every fixture gets its work
+/// directory (see [`worker::WorkerContext::work_root`]). Unless it is
+/// kept, it is removed when this value drops — on every exit from
+/// [`run`], a panic included — relative to the target directory's open
+/// handle and without following any link inside it.
+struct SessionTemp {
+    /// The target directory the session directory lives in.
+    parent: crate::managed_fs::ManagedDir,
+    /// The session directory's name in `parent`.
+    name: std::ffi::OsString,
+    /// The session directory.
+    dir: crate::managed_fs::ManagedDir,
+    /// Leave the directory in place when this value drops.
+    keep: bool,
+}
+
+impl SessionTemp {
+    /// Create the session directory in `workspace_target`, creating that
+    /// directory first if needed.
+    fn create(workspace_target: &Path) -> Result<Self, Error> {
+        std::fs::create_dir_all(workspace_target).map_err(|e| {
+            Error::io(
+                e,
+                "creating session temp parent dir",
+                Some(workspace_target.to_path_buf()),
+            )
+        })?;
+        let parent = crate::managed_fs::ManagedDir::open_root(workspace_target).map_err(|e| {
+            Error::io(
+                e,
+                "opening the target directory",
+                Some(workspace_target.to_path_buf()),
+            )
+        })?;
+        let (name, dir) = parent.create_unique_dir("lihaaf-session-").map_err(|e| {
+            Error::io(
+                e,
+                "creating session temp dir",
+                Some(workspace_target.to_path_buf()),
+            )
+        })?;
+        Ok(Self {
+            parent,
+            name,
+            dir,
+            keep: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Create the work root of the suite at position `ordinal` in the
+    /// metadata.
+    fn suite_root(
+        &self,
+        ordinal: usize,
+        suite: &str,
+    ) -> Result<std::sync::Arc<crate::managed_fs::ManagedDir>, Error> {
+        // Suite names are ASCII letters, digits, `-`, and `_` (see
+        // `config::parse`), so the name is one plain path component.
+        let name = std::ffi::OsString::from(format!("{ordinal}-{suite}"));
+        self.dir
+            .create_dir_new(&name)
+            .map(std::sync::Arc::new)
+            .map_err(|e| {
+                Error::io(
+                    e,
+                    "creating a suite's directory in the session temp dir",
+                    Some(self.path().join(&name)),
+                )
+            })
+    }
+}
+
+impl Drop for SessionTemp {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        // Drop cannot return the error; say what is left behind instead.
+        if let Err(error) = self.parent.remove(&self.name) {
+            eprintln!(
+                "lihaaf: warning: could not remove the session temp dir {}: {error}",
+                self.path().display()
+            );
+        }
     }
 }
 
@@ -464,40 +567,63 @@ fn interruption_summary(
     )
 }
 
-fn create_session_temp_dir(workspace_target: &std::path::Path) -> Result<tempfile::TempDir, Error> {
-    std::fs::create_dir_all(workspace_target).map_err(|e| {
-        Error::io(
-            e,
-            "creating session temp parent dir",
-            Some(workspace_target.to_path_buf()),
-        )
-    })?;
-
-    tempfile::Builder::new()
-        .prefix("lihaaf-session-")
-        .tempdir_in(workspace_target)
-        .map_err(|e| {
-            Error::io(
-                e,
-                "creating session temp dir",
-                Some(workspace_target.to_path_buf()),
-            )
-        })
-}
-
 #[cfg(test)]
 mod session_temp_parent_tests {
-    use super::create_session_temp_dir;
+    use super::SessionTemp;
 
     #[test]
     fn creates_missing_target_parent_before_session_tempdir() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("fixture-crate").join("target");
 
-        let session_temp = create_session_temp_dir(&target).unwrap();
+        let session_temp = SessionTemp::create(&target).unwrap();
 
         assert!(target.is_dir());
         assert!(session_temp.path().starts_with(&target));
+    }
+
+    /// Suite roots are numbered children of the session directory, which
+    /// is removed when it drops unless kept.
+    #[test]
+    fn suite_roots_live_in_the_session_directory_until_it_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_temp = SessionTemp::create(tmp.path()).unwrap();
+        let root = session_temp.suite_root(1, "spatial").unwrap();
+        assert_eq!(root.path(), session_temp.path().join("1-spatial"));
+        let session_path = session_temp.path().to_path_buf();
+        assert!(
+            session_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("lihaaf-session-")
+        );
+        drop(root);
+        drop(session_temp);
+        assert!(!session_path.exists());
+
+        let mut kept = SessionTemp::create(tmp.path()).unwrap();
+        kept.keep = true;
+        let kept_path = kept.path().to_path_buf();
+        drop(kept);
+        assert!(kept_path.is_dir());
+    }
+
+    /// A link the session directory holds is removed as a link: the
+    /// directory it points at keeps its contents.
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_session_directory_does_not_follow_links_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel"), b"precious").unwrap();
+        let session_temp = SessionTemp::create(tmp.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), session_temp.path().join("link")).unwrap();
+        drop(session_temp);
+        assert_eq!(
+            std::fs::read(outside.path().join("sentinel")).unwrap(),
+            b"precious"
+        );
     }
 }
 
@@ -751,7 +877,7 @@ fn build_suite<'a>(
 fn dispatch_suite(
     context: &SessionContext<'_>,
     built: BuiltSuite<'_>,
-    session_temp: &Path,
+    work_root: std::sync::Arc<crate::managed_fs::ManagedDir>,
 ) -> Result<Vec<FixtureResult>, Stopped> {
     let SessionContext {
         cli,
@@ -804,7 +930,7 @@ fn dispatch_suite(
         cli.effective_bless(),
         cli.verbose,
         cli.keep_output,
-        session_temp.to_path_buf(),
+        work_root,
         norm_ctx,
         toolchain,
         built.freshness_snapshot,

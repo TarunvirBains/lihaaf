@@ -44,6 +44,7 @@ use crate::discovery::{Fixture, FixtureKind};
 use crate::dylib::FixtureDependencies;
 use crate::error::CrateLoadCause;
 use crate::freshness::{self, FreshnessFailure, FreshnessSnapshot};
+use crate::managed_fs::ManagedDir;
 use crate::normalize::{self, NormalizationContext};
 use crate::snapshot;
 use crate::toolchain::Toolchain;
@@ -100,9 +101,10 @@ pub struct WorkerContext {
     pub verbose: bool,
     /// Keep per-fixture work directories?
     pub keep_output: bool,
-    /// Per-session temp directory parent (one workdir per fixture
-    /// underneath).
-    pub session_temp: PathBuf,
+    /// The suite's directory in the session's temporary tree. Each
+    /// dispatched fixture gets a new work directory inside it (see
+    /// [`run_one`]), named by its dispatch position, never by its path.
+    pub work_root: Arc<ManagedDir>,
     /// Normalization context (re-used per fixture; cheap to clone).
     pub norm_ctx: NormalizationContext,
     /// Sysroot lib dir for `LD_LIBRARY_PATH`. Required when the dylib
@@ -156,7 +158,7 @@ impl WorkerContext {
         bless: bool,
         verbose: bool,
         keep_output: bool,
-        session_temp: PathBuf,
+        work_root: Arc<ManagedDir>,
         norm_ctx: NormalizationContext,
         toolchain: &Toolchain,
         freshness_snapshot: FreshnessSnapshot,
@@ -208,7 +210,7 @@ impl WorkerContext {
             bless,
             verbose,
             keep_output,
-            session_temp,
+            work_root,
             norm_ctx,
             sysroot_lib_dir: toolchain.sysroot.join("lib"),
             rustc: toolchain.rustc.clone(),
@@ -422,10 +424,22 @@ impl ParallelismGate {
     }
 }
 
-/// Runs one fixture: [`run_one`] in a session; tests inject their own.
-trait FixtureRunner: Fn(&Fixture, &WorkerContext) -> RunOneOutcome + Send + Sync {}
+/// One fixture as dispatch hands it to a runner.
+///
+/// `position` is the fixture's index in the dispatched slice: unique
+/// within a dispatch, it names the fixture's work directory and keys its
+/// verdict while the dispatch runs. The fixture's report name never
+/// becomes a filesystem path, and two fixtures are never told apart by it.
+#[derive(Debug, Clone)]
+struct Job {
+    position: usize,
+    fixture: Fixture,
+}
 
-impl<F: Fn(&Fixture, &WorkerContext) -> RunOneOutcome + Send + Sync> FixtureRunner for F {}
+/// Runs one fixture: [`run_one`] in a session; tests inject their own.
+trait FixtureRunner: Fn(&Job, &WorkerContext) -> RunOneOutcome + Send + Sync {}
+
+impl<F: Fn(&Job, &WorkerContext) -> RunOneOutcome + Send + Sync> FixtureRunner for F {}
 
 /// Run one fixture with `runner`, turning a panic into the fixture's
 /// `WORKER_CRASHED` verdict. A bug in lihaaf's handling of one fixture
@@ -437,13 +451,13 @@ impl<F: Fn(&Fixture, &WorkerContext) -> RunOneOutcome + Send + Sync> FixtureRunn
 /// atomically), so no state a later fixture reads can be left half
 /// updated. The work directory a panicking run leaves behind is removed
 /// with the session's temporary directory.
-fn run_guarded(runner: &impl FixtureRunner, fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
+fn run_guarded(runner: &impl FixtureRunner, job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
     let started = Instant::now();
-    match std::panic::catch_unwind(AssertUnwindSafe(|| runner(fx, ctx))) {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| runner(job, ctx))) {
         Ok(outcome) => outcome,
         Err(payload) => RunOneOutcome {
             completion: RunCompletion::Finished(crashed(
-                &fx.relative_path,
+                &job.fixture.relative_path,
                 format!("lihaaf worker panicked: {}", panic_message(&*payload)),
                 started.elapsed().as_millis() as u64,
             )),
@@ -478,7 +492,9 @@ fn crashed(relative_path: &str, cause: String, wall_ms: u64) -> FixtureResult {
 /// Give every dispatched fixture without a result — other than those in
 /// `without_verdict`, whose runs ended in an environment failure and have
 /// no verdict by design — a `WORKER_CRASHED` result, reported through
-/// `progress`.
+/// `progress`. Fixtures are identified by their dispatch position (see
+/// [`Job`]), and `fixtures[position]` supplies the report name of a
+/// recovered verdict.
 ///
 /// [`run_guarded`] turns a panicking run into a verdict, so this only
 /// fires if a worker thread itself died outside a run; `thread_panics`
@@ -487,9 +503,10 @@ fn crashed(relative_path: &str, cause: String, wall_ms: u64) -> FixtureResult {
 /// stopped dispatch a fixture with neither was never dispatched — never a
 /// lost verdict.
 fn record_lost_verdicts(
-    dispatched: &[String],
-    results: &mut Vec<FixtureResult>,
-    without_verdict: &[String],
+    fixtures: &[Fixture],
+    dispatched: &[usize],
+    results: &mut Vec<(usize, FixtureResult)>,
+    without_verdict: &[usize],
     thread_panics: &[String],
     progress: &impl Fn(&FixtureResult),
 ) {
@@ -502,15 +519,15 @@ fn record_lost_verdicts(
                  reporting one"
             .to_string(),
     };
-    for path in dispatched {
-        if without_verdict.contains(path)
-            || results.iter().any(|result| result.relative_path == *path)
+    for &position in dispatched {
+        if without_verdict.contains(&position)
+            || results.iter().any(|(reported, _)| *reported == position)
         {
             continue;
         }
-        let result = crashed(path, cause.clone(), 0);
+        let result = crashed(&fixtures[position].relative_path, cause.clone(), 0);
         progress(&result);
-        results.push(result);
+        results.push((position, result));
     }
 }
 
@@ -534,7 +551,7 @@ fn dispatch_serial(
     runner: &impl FixtureRunner,
 ) -> DispatchOutcome {
     let mut results: Vec<FixtureResult> = Vec::with_capacity(fixtures.len());
-    for fx in fixtures {
+    for (position, fx) in fixtures.iter().enumerate() {
         // Re-check the four freshness invariants before each dispatch.
         if let Err(failure) = freshness::check(&ctx.freshness_snapshot) {
             return DispatchOutcome {
@@ -544,7 +561,11 @@ fn dispatch_serial(
                 without_verdict: Vec::new(),
             };
         }
-        match run_guarded(runner, fx, ctx).completion {
+        let job = Job {
+            position,
+            fixture: fx.clone(),
+        };
+        match run_guarded(runner, &job, ctx).completion {
             RunCompletion::Finished(result) => {
                 progress(&result);
                 results.push(result);
@@ -569,8 +590,8 @@ fn dispatch_serial(
 
 /// Run all fixtures in a worker pool of up to `parallelism` threads.
 /// Verdicts emit in completion order via `progress`; the returned vec
-/// is sorted lexicographically by `relative_path` for the deterministic
-/// final report.
+/// is in `fixtures` order (discovery sorts it lexicographically by
+/// `relative_path`) for the deterministic final report.
 ///
 /// Each worker thread re-checks the four freshness invariants
 /// (existence / mtime / SHA-256 / rustc release) before pulling its
@@ -622,14 +643,23 @@ fn dispatch_pool_with(
     if parallelism <= 1 {
         return dispatch_serial(fixtures, ctx, |r| progress(r), &runner);
     }
-    let (tx, rx) = mpsc::channel::<FixtureResult>();
-    let queue: Arc<Mutex<std::collections::VecDeque<Fixture>>> =
-        Arc::new(Mutex::new(fixtures.iter().cloned().collect()));
-    // Every fixture a worker took from the queue, so a verdict that never
-    // arrives is noticed instead of silently missing, and every fixture
-    // whose run ended in an environment failure (no verdict by design).
-    let dispatched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let without_verdict: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel::<(usize, FixtureResult)>();
+    let queue: Arc<Mutex<std::collections::VecDeque<Job>>> = Arc::new(Mutex::new(
+        fixtures
+            .iter()
+            .enumerate()
+            .map(|(position, fixture)| Job {
+                position,
+                fixture: fixture.clone(),
+            })
+            .collect(),
+    ));
+    // The position of every fixture a worker took from the queue, so a
+    // verdict that never arrives is noticed instead of silently missing,
+    // and of every fixture whose run ended in an environment failure (no
+    // verdict by design).
+    let dispatched: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let without_verdict: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
     let freshness_failure: Arc<Mutex<Option<FreshnessFailure>>> = Arc::new(Mutex::new(None));
     let crate_load_failure: Arc<Mutex<Option<CrateLoadFailure>>> = Arc::new(Mutex::new(None));
     let gate = Arc::new(ParallelismGate::new(parallelism));
@@ -674,11 +704,11 @@ fn dispatch_pool_with(
                     lock(&q).clear();
                     break;
                 }
-                let Some(fx) = lock(&q).pop_front() else {
+                let Some(job) = lock(&q).pop_front() else {
                     break;
                 };
-                lock(&d).push(fx.relative_path.clone());
-                let outcome = run_guarded(&*r, &fx, &c);
+                lock(&d).push(job.position);
+                let outcome = run_guarded(&*r, &job, &c);
                 // Every harness-attributed OOM
                 // event reduces the cap by 1, on every
                 // subsequent dispatch across all workers.
@@ -689,12 +719,12 @@ fn dispatch_pool_with(
                     RunCompletion::Finished(result) => {
                         // The receiver outlives every worker; a failed
                         // send is caught by `record_lost_verdicts`.
-                        if t.send(result).is_err() {
+                        if t.send((job.position, result)).is_err() {
                             break;
                         }
                     }
                     RunCompletion::CrateLoadFailed(failure) => {
-                        lock(&nv).push(failure.fixture.clone());
+                        lock(&nv).push(job.position);
                         let mut slot = lock(&clf);
                         if slot.is_none() {
                             *slot = Some(failure);
@@ -713,10 +743,10 @@ fn dispatch_pool_with(
     }
     drop(tx);
 
-    let mut results: Vec<FixtureResult> = Vec::with_capacity(fixtures.len());
-    for r in rx {
-        progress(&r);
-        results.push(r);
+    let mut results: Vec<(usize, FixtureResult)> = Vec::with_capacity(fixtures.len());
+    for (position, result) in rx {
+        progress(&result);
+        results.push((position, result));
     }
     // Wake any worker still blocked on permit acquisition (e.g., a
     // worker that observed `g.cap` shrink below the number of live
@@ -730,20 +760,25 @@ fn dispatch_pool_with(
     let freshness_failure = lock(&freshness_failure).take();
     let crate_load_failure = lock(&crate_load_failure).take();
     let mut without_verdict = std::mem::take(&mut *lock(&without_verdict));
-    without_verdict.sort();
+    without_verdict.sort_unstable();
     record_lost_verdicts(
+        fixtures,
         &lock(&dispatched),
         &mut results,
         &without_verdict,
         &thread_panics,
         &progress,
     );
-    results.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    // Dispatch order is the fixtures' order: lexicographic by path.
+    results.sort_by_key(|(position, _)| *position);
     DispatchOutcome {
-        results,
+        results: results.into_iter().map(|(_, result)| result).collect(),
         freshness_failure,
         crate_load_failure,
-        without_verdict,
+        without_verdict: without_verdict
+            .into_iter()
+            .map(|position| fixtures[position].relative_path.clone())
+            .collect(),
     }
 }
 
@@ -811,29 +846,89 @@ struct EnvironmentFailure {
     diagnostics: String,
 }
 
+/// The file every fixture compiles to inside its attempt directory. A
+/// fixed name keeps rustc's output inside that directory whatever the
+/// fixture is called: the stem of `...rs` is `..`.
+const FIXTURE_OUTPUT: &str = "fixture";
+
+/// The name of the work directory of the fixture at dispatch `position`
+/// inside [`WorkerContext::work_root`]: the position, zero-padded, then
+/// the fixture's file stem with every byte other than an ASCII letter,
+/// digit, `-`, or `_` replaced by `_` and cut to 48 characters.
+///
+/// The position alone makes the name unique within a dispatch; the stem
+/// only helps a reader of a `--keep-output` tree find a fixture. Because
+/// the name is built from these safe characters, it is always one plain
+/// path component: a fixture's path never becomes part of a path lihaaf
+/// creates or removes.
+fn work_dir_name(position: usize, fx: &Fixture) -> OsString {
+    let readable: String = fx
+        .stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    OsString::from(format!("{position:04}-{readable}"))
+}
+
 /// Run one fixture: spawn rustc, monitor RSS + timeout, capture
 /// stderr, classify, normalize, diff, optionally bless. Cleanup is
 /// unconditional unless `keep_output` is set.
-fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
+///
+/// The fixture's work directory, [`work_dir_name`] in the suite's work
+/// root, is created exclusively, and each rustc run compiles into a new
+/// attempt directory inside it (`attempt-1`, and `attempt-2` for the retry
+/// after an OOM kill) as [`FIXTURE_OUTPUT`]. Nothing is reused from an
+/// earlier run, and cleanup removes the work directory without following
+/// any link inside it.
+fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
+    let fx = &job.fixture;
     let started = Instant::now();
-    let workdir = fixture_workdir(&ctx.session_temp, fx);
-    if let Err(e) = std::fs::create_dir_all(&workdir) {
-        return RunOneOutcome {
-            completion: RunCompletion::Finished(FixtureResult {
-                relative_path: fx.relative_path.clone(),
-                verdict: Verdict::WorkerCrashed {
-                    cause: format!("could not create workdir: {e}"),
-                },
-                cleanup_failure: None,
-                wall_ms: 0,
-                warning: None,
-            }),
-            harness_oom_observed: false,
-        };
-    }
+    let work_name = work_dir_name(job.position, fx);
+    let crash = |cause: String, harness_oom_observed: bool| RunOneOutcome {
+        completion: RunCompletion::Finished(crashed(
+            &fx.relative_path,
+            cause,
+            started.elapsed().as_millis() as u64,
+        )),
+        harness_oom_observed,
+    };
+    let work_dir = match ctx.work_root.create_dir_new(&work_name) {
+        Ok(dir) => dir,
+        Err(e) => {
+            return crash(
+                format!(
+                    "could not create the work directory {}: {e}",
+                    ctx.work_root.path().join(&work_name).display()
+                ),
+                false,
+            );
+        }
+    };
+    let attempt_dir = |attempt: u8| {
+        let name = OsString::from(format!("attempt-{attempt}"));
+        work_dir
+            .create_dir_new(&name)
+            .map(|dir| dir.path().to_path_buf())
+            .map_err(|e| {
+                format!(
+                    "could not create the attempt directory {}: {e}",
+                    work_dir.path().join(&name).display()
+                )
+            })
+    };
+    let first = match attempt_dir(1) {
+        Ok(path) => path,
+        Err(cause) => return crash(cause, false),
+    };
 
-    // First attempt.
-    let outcome = spawn_and_monitor(fx, ctx, &workdir, false);
+    let outcome = spawn_and_monitor(fx, ctx, &first, false);
     let (final_kind, harness_oom_observed) = match outcome.kind {
         MonitorKind::HarnessKilledMemory => {
             // First OOM. The OOM observation is reported
@@ -842,17 +937,18 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
             // double-OOMs. The reduction is on the first OOM, not the
             // double-OOM case.
             //
-            // Retry serially once before declaring
-            // MEMORY_EXHAUSTED. The workdir reset is best-effort: a
-            // leftover file from the killed attempt cannot change the
-            // retry's verdict, and a missing workdir makes rustc's own
-            // output step fail loudly.
-            let _ = std::fs::remove_dir_all(&workdir);
-            let _ = std::fs::create_dir_all(&workdir);
-            (spawn_and_monitor(fx, ctx, &workdir, true).kind, true)
+            // Retry serially once before declaring MEMORY_EXHAUSTED, in an
+            // attempt directory of its own: nothing the killed attempt left
+            // behind reaches the retry.
+            match attempt_dir(2) {
+                Ok(retry) => (spawn_and_monitor(fx, ctx, &retry, true).kind, true),
+                Err(cause) => (MonitorKind::ExternalKill { cause }, true),
+            }
         }
         kind => (kind, false),
     };
+    let work_path = work_dir.path().to_path_buf();
+    drop(work_dir);
     let wall_ms = started.elapsed().as_millis() as u64;
 
     let (verdict, warning) = match classify_monitor(fx, ctx, final_kind) {
@@ -877,10 +973,10 @@ fn run_one(fx: &Fixture, ctx: &WorkerContext) -> RunOneOutcome {
     let cleanup_failure = if ctx.keep_output {
         None
     } else {
-        match std::fs::remove_dir_all(&workdir) {
+        match ctx.work_root.remove(&work_name) {
             Ok(()) => None,
             Err(e) => Some(CleanupFailure {
-                path: workdir.clone(),
+                path: work_path,
                 message: e.to_string(),
             }),
         }
@@ -1176,26 +1272,6 @@ fn duplicate_crate_note(children: &[RustcDiagnostic], graph: &BTreeSet<String>) 
 /// The backtick-quoted spans of a rustc message, in order.
 fn backticked(message: &str) -> impl Iterator<Item = &str> {
     message.split('`').skip(1).step_by(2)
-}
-
-/// The per-fixture work directory: `<session_temp>/fixtures/` followed by
-/// the fixture's relative path, one directory level per path component
-/// (`tests/ui/x.rs` → `<session_temp>/fixtures/tests/ui/x.rs/`).
-///
-/// Mirroring the path keeps the mapping injective — two fixtures never
-/// share a work directory, so one fixture's cleanup can never delete
-/// another's in-flight output — and every component is valid on disk
-/// because it already names an existing file or directory. No work
-/// directory can be an ancestor of another: that would need one
-/// fixture's path to be a directory prefix of another's, which is
-/// impossible for two files. Flattening the path with a separator
-/// substitute is not injective (`ui_x/f.rs` and `ui/x_f.rs` collide).
-fn fixture_workdir(session_temp: &Path, fx: &Fixture) -> PathBuf {
-    let mut dir = session_temp.join("fixtures");
-    for component in fx.relative_path.split('/').filter(|c| !c.is_empty()) {
-        dir.push(component);
-    }
-    dir
 }
 
 /// Classify a worker's exit into a verdict plus an optional warning and,
@@ -1511,13 +1587,13 @@ fn apply_dependency_args(cmd: &mut Command, deps: &FixtureDependencies) {
     }
 }
 
-fn spawn_and_monitor(
-    fx: &Fixture,
-    ctx: &WorkerContext,
-    workdir: &Path,
-    _is_retry: bool,
-) -> MonitorOutcome {
-    let bin_path = workdir.join(&fx.stem);
+/// The rustc invocation for `fx`, compiling into `attempt_dir` (see
+/// [`run_one`]). Every path reaches rustc as the operating system spells
+/// it: arguments that embed a path are built as `OsString`s, never through
+/// a lossy display.
+fn fixture_command(fx: &Fixture, ctx: &WorkerContext, attempt_dir: &Path) -> Command {
+    let mut native = OsString::from("native=");
+    native.push(&ctx.sysroot_lib_dir);
     let mut cmd = Command::new(&ctx.rustc);
     cmd.arg("--edition")
         .arg(&ctx.edition)
@@ -1526,9 +1602,9 @@ fn spawn_and_monitor(
         .arg("-C")
         .arg("prefer-dynamic")
         .arg("-o")
-        .arg(&bin_path)
+        .arg(attempt_dir.join(FIXTURE_OUTPUT))
         .arg("-L")
-        .arg(format!("native={}", ctx.sysroot_lib_dir.display()))
+        .arg(native)
         // dylib comes through as the canonical extern.
         .arg("--extern")
         .arg({
@@ -1559,7 +1635,16 @@ fn spawn_and_monitor(
     cmd.stdout(Stdio::null());
 
     apply_rustc_env(&mut cmd, ctx);
+    cmd
+}
 
+fn spawn_and_monitor(
+    fx: &Fixture,
+    ctx: &WorkerContext,
+    attempt_dir: &Path,
+    _is_retry: bool,
+) -> MonitorOutcome {
+    let mut cmd = fixture_command(fx, ctx, attempt_dir);
     if ctx.verbose {
         eprintln!("lihaaf: rustc invocation:\n  {cmd:?}");
     }
@@ -2112,7 +2197,9 @@ plain text line
         let dylib = dir.join("libconsumer.so");
         std::fs::write(&dylib, b"managed dylib").unwrap();
         let mut ctx = unit_test_ctx();
-        ctx.session_temp = dir.join("session");
+        let session = dir.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        ctx.work_root = Arc::new(ManagedDir::open_root(&session).unwrap());
         ctx.freshness_snapshot = FreshnessSnapshot {
             managed_dylib_path: dylib.clone(),
             original_mtime_unix_secs: crate::dylib::mtime_unix_secs(&dylib).unwrap(),
@@ -2187,7 +2274,8 @@ plain text line
                         &ctx,
                         parallelism,
                         move |r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
-                        |fx: &Fixture, _: &WorkerContext| {
+                        |job: &Job, _: &WorkerContext| {
+                            let fx = &job.fixture;
                             if fx.stem == "c_boom" {
                                 panic!("injected failure in {}", fx.stem);
                             }
@@ -2241,10 +2329,10 @@ plain text line
                 &ctx,
                 2,
                 |_: &FixtureResult| {},
-                |fx: &Fixture, _: &WorkerContext| match fx.stem.as_str() {
+                |job: &Job, _: &WorkerContext| match job.fixture.stem.as_str() {
                     "a_oom" => {
                         thread::sleep(Duration::from_millis(20));
-                        ok_run(fx, true)
+                        ok_run(&job.fixture, true)
                     }
                     "b_boom" => {
                         thread::sleep(Duration::from_millis(60));
@@ -2252,7 +2340,7 @@ plain text line
                     }
                     _ => {
                         thread::sleep(Duration::from_millis(10));
-                        ok_run(fx, false)
+                        ok_run(&job.fixture, false)
                     }
                 },
             )
@@ -2273,30 +2361,39 @@ plain text line
     /// design. Fixtures that were never dispatched stay absent.
     #[test]
     fn every_dispatched_fixture_without_a_result_is_worker_crashed() {
-        let dispatched: Vec<String> = ["t/a.rs", "t/b.rs", "t/c.rs", "t/d.rs"]
+        let fixtures: Vec<Fixture> = ["t/a.rs", "t/b.rs", "t/c.rs", "t/d.rs"]
             .iter()
-            .map(|s| (*s).to_string())
+            .map(|path| fixture_at(path))
             .collect();
-        let ok = |path: &str| FixtureResult {
-            relative_path: path.into(),
-            verdict: Verdict::Ok,
-            cleanup_failure: None,
-            wall_ms: 1,
-            warning: None,
+        let ok = |position: usize| {
+            (
+                position,
+                FixtureResult {
+                    relative_path: fixtures[position].relative_path.clone(),
+                    verdict: Verdict::Ok,
+                    cleanup_failure: None,
+                    wall_ms: 1,
+                    warning: None,
+                },
+            )
         };
-        let mut results = vec![ok("t/a.rs")];
+        let mut results = vec![ok(0)];
         let reported = Mutex::new(Vec::new());
         record_lost_verdicts(
-            &dispatched,
+            &fixtures,
+            &[0, 1, 2, 3],
             &mut results,
-            &["t/c.rs".to_string()],
+            &[2],
             &["worker exploded".to_string()],
             &|r: &FixtureResult| lock(&reported).push(r.relative_path.clone()),
         );
-        let paths: Vec<&str> = results.iter().map(|r| r.relative_path.as_str()).collect();
+        let paths: Vec<&str> = results
+            .iter()
+            .map(|(_, r)| r.relative_path.as_str())
+            .collect();
         assert_eq!(paths, ["t/a.rs", "t/b.rs", "t/d.rs"]);
         assert_eq!(*lock(&reported), ["t/b.rs", "t/d.rs"]);
-        match &results[1].verdict {
+        match &results[1].1.verdict {
             Verdict::WorkerCrashed { cause } => assert_eq!(
                 cause,
                 "lihaaf lost this fixture's verdict: the worker thread running it panicked \
@@ -2306,13 +2403,38 @@ plain text line
         }
 
         let mut results = Vec::new();
-        record_lost_verdicts(&dispatched[..1], &mut results, &[], &[], &|_| {});
-        match &results[0].verdict {
+        record_lost_verdicts(&fixtures, &[0], &mut results, &[], &[], &|_| {});
+        match &results[0].1.verdict {
             Verdict::WorkerCrashed { cause } => {
                 assert!(cause.contains("stopped without reporting one"), "{cause}")
             }
             other => panic!("expected WORKER_CRASHED, got {other:?}"),
         }
+    }
+
+    /// A verdict belongs to one dispatched fixture, not to a report name:
+    /// when two fixtures carry the same name, the result of one does not
+    /// hide the lost verdict of the other.
+    #[test]
+    fn a_shared_report_name_does_not_hide_a_lost_verdict() {
+        let fixtures = vec![fixture_at("t/same.rs"), fixture_at("t/same.rs")];
+        let mut results = vec![(
+            0,
+            FixtureResult {
+                relative_path: "t/same.rs".into(),
+                verdict: Verdict::Ok,
+                cleanup_failure: None,
+                wall_ms: 1,
+                warning: None,
+            },
+        )];
+        record_lost_verdicts(&fixtures, &[0, 1], &mut results, &[], &[], &|_| {});
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results[1].0, 1);
+        assert!(matches!(
+            results[1].1.verdict,
+            Verdict::WorkerCrashed { .. }
+        ));
     }
 
     /// Minimal `WorkerContext` for unit tests of pure-function logic
@@ -2334,7 +2456,8 @@ plain text line
             bless: false,
             verbose: false,
             keep_output: false,
-            session_temp: PathBuf::from("/tmp/lihaaf-session"),
+            // Opened only: classification never creates work directories.
+            work_root: Arc::new(ManagedDir::open_root(&std::env::temp_dir()).unwrap()),
             norm_ctx: NormalizationContext {
                 workspace_root: PathBuf::from("/p"),
                 sysroot: PathBuf::from("/r"),
@@ -2432,44 +2555,118 @@ plain text line
         }
     }
 
+    /// A work directory name is one plain component made of safe
+    /// characters, whatever the fixture is called, and the dispatch
+    /// position keeps names distinct.
     #[test]
-    fn fixture_workdir_mirrors_the_relative_path() {
-        let temp = Path::new("/t/session");
-        assert_eq!(
-            fixture_workdir(temp, &fixture_at("tests/lihaaf/compile_fail/foo.rs")),
-            PathBuf::from("/t/session/fixtures/tests/lihaaf/compile_fail/foo.rs")
-        );
+    fn work_dir_names_are_one_safe_component() {
+        let long = "x".repeat(200);
+        let mut stems = vec!["..", ".", "...", "ünïcode", "with space", long.as_str()];
+        if cfg!(unix) {
+            stems.push("a\\b");
+        }
+        let mut names = BTreeSet::new();
+        for (position, stem) in stems.iter().enumerate() {
+            let mut fx = fixture_at("t/x.rs");
+            fx.stem = (*stem).to_string();
+            let name = work_dir_name(position, &fx);
+            let text = name.to_str().unwrap();
+            assert!(text.starts_with(&format!("{position:04}-")), "{text}");
+            assert!(text.len() <= 4 + 1 + 48, "{text}");
+            assert!(
+                text.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{text}"
+            );
+            assert!(names.insert(name));
+        }
     }
 
-    /// Paths a separator-substituting scheme maps to the same name must
-    /// get distinct work directories: parallel fixtures sharing one would
-    /// delete each other's output.
+    /// rustc's output is the fixed file name inside the attempt
+    /// directory: the stem of `...rs` is `..`, which used to put the output
+    /// in the directory above.
     #[test]
-    fn fixture_workdirs_are_distinct_for_colliding_flattened_names() {
-        let temp = Path::new("/t/session");
-        let mut colliding = vec!["ui_x/f.rs", "ui/x_f.rs", "ui/x/f.rs"];
-        // Colons and backslashes are ordinary file-name bytes only on Unix;
-        // on Windows a relative fixture path cannot contain them.
-        if cfg!(unix) {
-            colliding.extend(["a:b/c.rs", "a/b:c.rs", "a\\b/c.rs", "a/b\\c.rs"]);
-        }
-        let dirs: BTreeSet<PathBuf> = colliding
+    fn fixture_output_stays_in_the_attempt_directory() {
+        let ctx = unit_test_ctx();
+        let mut fx = fixture_at("t/...rs");
+        fx.stem = "..".into();
+        let attempt = Path::new("/t/session/0-default/0000-__/attempt-1");
+        let cmd = fixture_command(&fx, &ctx, attempt);
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        let output = args
             .iter()
-            .map(|path| fixture_workdir(temp, &fixture_at(path)))
+            .position(|arg| *arg == "-o")
+            .map(|index| args[index + 1])
+            .unwrap();
+        assert_eq!(Path::new(output), attempt.join(FIXTURE_OUTPUT));
+    }
+
+    /// A path reaches rustc byte for byte: the native search argument for
+    /// the sysroot used to go through a lossy display.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_sysroot_reaches_the_native_search_argument() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let mut ctx = unit_test_ctx();
+        ctx.sysroot_lib_dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/r\xff/lib"));
+        let cmd = fixture_command(&fixture_at("t/x.rs"), &ctx, Path::new("/t/a"));
+        let native: Vec<Vec<u8>> = cmd
+            .get_args()
+            .filter(|arg| arg.as_bytes().starts_with(b"native="))
+            .map(|arg| arg.to_os_string().into_vec())
             .collect();
-        assert_eq!(dirs.len(), colliding.len(), "{dirs:?}");
-        // No work directory may contain another one either: removing the
-        // outer directory would delete the inner fixture's output.
-        for outer in &dirs {
-            for inner in &dirs {
-                assert!(
-                    outer == inner || !inner.starts_with(outer),
-                    "{} contains {}",
-                    outer.display(),
-                    inner.display()
-                );
-            }
-        }
+        assert_eq!(native, [b"native=/r\xff/lib".to_vec()]);
+    }
+
+    /// A run creates its work directory inside the suite's work root and
+    /// removes only that: a fixture report name that climbs out of a
+    /// directory (as `..\..` used to, read as separators) used to become
+    /// the work directory, so its cleanup deleted a directory outside the
+    /// session's tree. With `--keep-output` the attempt directory stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_stays_inside_its_work_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_root = tmp.path().join("session/0-default");
+        std::fs::create_dir_all(&work_root).unwrap();
+        // What the old mirrored work directory of `../../../outside/x.rs`
+        // resolved to: a directory beside the session tree.
+        let victim = tmp.path().join("outside/x.rs");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("sentinel"), b"precious").unwrap();
+
+        let mut ctx = unit_test_ctx();
+        // `true` ignores its arguments and exits 0: a compile-pass run.
+        ctx.rustc = "true".into();
+        ctx.work_root = Arc::new(ManagedDir::open_root(&work_root).unwrap());
+        let mut fx = fixture_at("../../../outside/x.rs");
+        fx.stem = "..".into();
+        fx.kind = FixtureKind::CompilePass;
+        let job = Job {
+            position: 0,
+            fixture: fx.clone(),
+        };
+
+        let outcome = run_one(&job, &ctx);
+        let RunCompletion::Finished(result) = outcome.completion else {
+            panic!("expected a verdict");
+        };
+        assert!(matches!(result.verdict, Verdict::Ok), "{result:?}");
+        assert!(result.cleanup_failure.is_none(), "{result:?}");
+        assert_eq!(std::fs::read(victim.join("sentinel")).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(&work_root).unwrap().count(), 0);
+
+        ctx.keep_output = true;
+        let kept = Job {
+            position: 1,
+            fixture: fx,
+        };
+        let RunCompletion::Finished(result) = run_one(&kept, &ctx).completion else {
+            panic!("expected a verdict");
+        };
+        assert!(matches!(result.verdict, Verdict::Ok), "{result:?}");
+        assert!(work_root.join("0001-__/attempt-1").is_dir());
     }
 
     #[test]
@@ -2696,7 +2893,7 @@ plain text line
             false,
             false,
             false,
-            PathBuf::from("/tmp/lihaaf-session"),
+            Arc::new(ManagedDir::open_root(&std::env::temp_dir()).unwrap()),
             NormalizationContext::new(PathBuf::from("/p"), PathBuf::from("/r")),
             &crate::toolchain::Toolchain {
                 release_line: "rustc 1.95.0 (test 2026-01-01)".into(),
@@ -3257,7 +3454,6 @@ plain text line
         let mut ctx = unit_test_ctx();
         ctx.crate_root = tmp.path().to_path_buf();
         ctx.managed_dylib = managed.clone();
-        ctx.session_temp = session_temp;
         ctx.sysroot_lib_dir = toolchain.sysroot.join("lib");
         ctx.bless = true;
         ctx.freshness_snapshot = FreshnessSnapshot {
@@ -3303,7 +3499,13 @@ plain text line
             })
             .collect();
 
-        for first in [&with_snapshot, &without_snapshot] {
+        for (round, first) in [&with_snapshot, &without_snapshot].into_iter().enumerate() {
+            // One work root per dispatch, as each suite gets in a session:
+            // a run that ends in an environment failure leaves its work
+            // directory for the session's cleanup.
+            let work_root = session_temp.join(round.to_string());
+            std::fs::create_dir_all(&work_root).unwrap();
+            ctx.work_root = Arc::new(ManagedDir::open_root(&work_root).unwrap());
             let mut fixtures = vec![first.clone()];
             fixtures.extend(unrelated.iter().cloned());
             let outcome = dispatch_serial(
