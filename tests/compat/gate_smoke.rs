@@ -93,9 +93,29 @@ fn verdict_exit_code(label: &str) -> i32 {
     }
 }
 
+/// The mismatch type a fixture whose baseline result is `baseline` and
+/// whose lihaaf verdict is `lihaaf` has, as `docs/compatibility-plan.md`
+/// §3.3 tabulates it.
+fn mismatch_type(baseline: &str, lihaaf: &str) -> &'static str {
+    match (baseline, lihaaf) {
+        (_, "TIMEOUT" | "MEMORY_EXHAUSTED" | "WORKER_CRASHED" | "MALFORMED_DIAGNOSTIC") => {
+            "infra_error"
+        }
+        ("fail", "OK") => "baseline_only_fail",
+        ("pass", "BLESSED" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_TOO_LARGE") => "snapshot_mismatch",
+        ("pass", "EXPECTED_FAIL_BUT_PASSED" | "EXPECTED_PASS_BUT_FAILED") => "verdict_mismatch",
+        ("pass", "SNAPSHOT_MISSING") => "lihaaf_only_fail",
+        other => panic!("not a mismatch: {other:?}"),
+    }
+}
+
+/// The reason every excluded fixture of these envelopes has.
+const NOT_SELECTED: &str = "not selected by --compat-filter";
+
 /// Add one fixture's evidence to `env`, with the counts, lists, and exit
-/// codes it implies: a trybuild failure fails `cargo test` (101), and
-/// lihaaf's exit code is its most severe run verdict's.
+/// codes it implies: a trybuild failure fails `cargo test` (101),
+/// lihaaf's exit code is its most severe run verdict's, a mismatch is
+/// listed with its type, and an excluded fixture with its reason.
 fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &str, outcome: &str) {
     match baseline {
         "pass" => env.results.baseline.pass += 1,
@@ -108,7 +128,7 @@ fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &st
     match (outcome, lihaaf) {
         ("excluded", _) => env.excluded_fixtures.push(CompatExcludedFixture {
             fixture: name.into(),
-            reason: "not selected by --compat-filter".into(),
+            reason: NOT_SELECTED.into(),
         }),
         (_, "OK" | "BLESSED") => env.results.lihaaf.pass += 1,
         (_, "not_run" | "unfinished") => {}
@@ -121,7 +141,7 @@ fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &st
         env.results.mismatch_count += 1;
         env.mismatch_examples.push(CompatMismatchExample {
             fixture: name.into(),
-            mismatch_type: "snapshot_mismatch".into(),
+            mismatch_type: mismatch_type(baseline, lihaaf).into(),
             notes: String::new(),
         });
     }
@@ -131,7 +151,11 @@ fn add_fixture(env: &mut CompatEnvelope, name: &str, baseline: &str, lihaaf: &st
         baseline: baseline.into(),
         lihaaf: lihaaf.into(),
         outcome: outcome.into(),
-        detail: String::new(),
+        detail: if outcome == "excluded" {
+            NOT_SELECTED.into()
+        } else {
+            String::new()
+        },
     });
 }
 
@@ -438,4 +462,48 @@ fn a_pilot_whose_fixtures_fail_on_both_sides_scores_through_reexport() {
     assert_eq!(env.results.baseline.exit_code, 101);
     assert_eq!(env.results.lihaaf.exit_code, 1);
     assert_eq!(compat_check_gate(&baseline, &env), CompatGateOutcome::Allow);
+}
+
+/// The evidence corpus the pilot workflow's parse step is checked against
+/// too (`scripts/run-pilot-gate-tests.sh`): the gate scores or refuses
+/// each envelope as the corpus says, so the two validators judge every
+/// case alike — a baseline killed after printing a failure, forged
+/// outcomes and mismatch types, excluded fixtures claiming verdicts,
+/// labels and schemas the gate does not know, exit codes their side's
+/// results do not imply. An envelope that does not deserialize is
+/// refused.
+#[test]
+fn the_shared_evidence_corpus_is_judged_as_it_says() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/compat-gate/corpus.json"
+    );
+    let corpus: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let n_max = u32::try_from(corpus["n_max"].as_u64().unwrap()).unwrap();
+    let cases = corpus["cases"].as_array().unwrap();
+    assert!(cases.len() >= 20, "the corpus holds {} cases", cases.len());
+    let mut verdicts = std::collections::BTreeSet::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let wanted = case["verdict"].as_str().unwrap();
+        verdicts.insert(wanted);
+        let judged = match serde_json::from_value::<CompatEnvelope>(case["envelope"].clone()) {
+            Err(_) => "refused".to_string(),
+            Ok(envelope) => {
+                let baseline = one_crate_baseline("corpus-pilot", n_max);
+                match compat_check_gate(&baseline, &envelope) {
+                    CompatGateOutcome::Allow => "scores".to_string(),
+                    CompatGateOutcome::Block(_) => "refused".to_string(),
+                    other => format!("{other:?}"),
+                }
+            }
+        };
+        assert_eq!(judged, wanted, "{name}");
+    }
+    assert_eq!(
+        verdicts.into_iter().collect::<Vec<_>>(),
+        ["refused", "scores"],
+        "the corpus has cases of both kinds"
+    );
 }

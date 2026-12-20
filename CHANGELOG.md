@@ -589,6 +589,28 @@ existing setup.
   or whose baseline failed with every fixture passing (another test, its
   build) cannot score — run only the trybuild test with
   `--compat-cargo-test-argv`.
+- **The §5 gate checks each outcome against the fixture's two sides.** The
+  gate checked an envelope's totals and lists against its per-fixture
+  evidence, but took each fixture's claimed `outcome` and each mismatch's
+  `mismatch_type` as written, so an otherwise consistent envelope could
+  call a fixture trybuild passed and lihaaf crashed on a match and score at
+  `n_max = 0`; it also accepted any non-zero baseline exit beside a
+  recognized failure — the `-1` of a baseline killed by a signal included —
+  and any schema version, mode, or crate name. The gate
+  (`compat_check_gate`) now derives each run fixture's outcome and
+  mismatch type from its `baseline` and `lihaaf` values with the same
+  table the report's join uses, requires every excluded fixture to be
+  `not_run` and listed with the reason its evidence gives, refuses kinds,
+  baseline results, and lihaaf values it does not know, requires the
+  baseline's exit code to be a status of its own (not negative), and reads
+  only schema-1 `compat` envelopes of a Cargo package name. The pilot
+  template's parse step checks the same rules — including each exit code,
+  which it used to accept with a warning while setting `scoreable` — and
+  now fails the job wherever the gate would not score; its `enrollable`
+  output is gone (`scoreable` alone decides the stage-3 row). Both are
+  tested against one corpus of envelopes,
+  `tests/fixtures/compat-gate/corpus.json`
+  (`scripts/run-pilot-gate-tests.sh` runs the template's script in CI).
 - **A `.stderr` entry must be a regular file.** A snapshot path that is a
   symbolic link, a directory, or a FIFO is now `CONFIG_INVALID` (exit 64).
   Replace a symlinked snapshot with the file itself.

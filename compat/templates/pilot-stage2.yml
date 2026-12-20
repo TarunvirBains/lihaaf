@@ -53,9 +53,10 @@ name: lihaaf compat stage-2 (pilot)
 #   is the fork commit this run checked out.
 # - The parse step validates the envelope's shape and its per-fixture
 #   evidence (`fixtures`, written by lihaaf 0.3.0 and later) the way the
-#   §5 gate does, fails the job when the comparison is incomplete, and
-#   proposes a stage-3 `compat/baseline.toml` row only for a run the gate
-#   could score.
+#   §5 gate does — every outcome and mismatch type against the two sides'
+#   results, each exit code against its own side's — fails the job when
+#   the gate could not score the comparison, and proposes a stage-3
+#   `compat/baseline.toml` row only for a run it could.
 
 on:
   workflow_call:
@@ -260,13 +261,17 @@ jobs:
         # fork commit.
         #
         # The checks mirror the §5 gate (`src/compat/gate.rs`): the
-        # envelope's shape, `errors == []`, and per-fixture evidence
-        # (`fixtures`) that shows a complete comparison the counts,
-        # `mismatch_count`, `mismatch_examples`, and `excluded_fixtures`
-        # match exactly. A missing, stale, malformed, or incomplete
-        # envelope fails the job. A complete one whose exit code
-        # disagrees with its own side's per-fixture results (which the
-        # gate does not accept) passes with a warning and no stage-3 row.
+        # envelope's shape, `errors == []`, per-fixture evidence
+        # (`fixtures`) that shows a complete comparison — each outcome and
+        # mismatch type the one its two sides give it, each exclusion with
+        # its reason — that the counts, `mismatch_count`,
+        # `mismatch_examples`, and `excluded_fixtures` match exactly, and
+        # each exit code the one its own side's results imply. Anything
+        # the gate could not score — a missing, stale, malformed, or
+        # incomplete envelope, contradictory evidence, an exit code that
+        # disagrees with its side's results — fails the job, with no
+        # stage-3 row. `scripts/run-pilot-gate-tests.sh` runs this script
+        # over the evidence corpus the gate's tests read.
         #
         # Python 3.11+ stdlib `json` only — no `jq` dep — to keep parse
         # behavior deterministic across runner image upgrades. Outputs
@@ -291,7 +296,6 @@ jobs:
               "baseline_exit_code": "",
               "lihaaf_exit_code": "",
               "scoreable": "false",
-              "enrollable": "false",
           }
 
 
@@ -406,7 +410,10 @@ jobs:
                   "it has no per-fixture evidence (`fixtures`): it was written by a lihaaf "
                   "older than 0.3.0, which does not record the comparison"
               )
-          fixtures = entries("fixtures", ("fixture", "baseline", "lihaaf", "outcome"))
+          fixtures = entries("fixtures", ("fixture", "kind", "baseline", "lihaaf", "outcome"))
+          for e in fixtures:
+              if not isinstance(e.get("detail", ""), str):
+                  rejected(f"the `fixtures` entry `{e['fixture']}` has a `detail` that is not a string")
           if mismatch_count != len(mismatches):
               rejected(
                   f"`results.mismatch_count` is {mismatch_count}, but `mismatch_examples` "
@@ -420,6 +427,10 @@ jobs:
               lihaaf_exit_code=str(lihaaf_exit),
           )
 
+          # From here the checks are the §5 gate's (`check_gate` in
+          # `src/compat/gate.rs`), and both read the same evidence corpus
+          # (`tests/fixtures/compat-gate/corpus.json`, checked by
+          # `scripts/run-pilot-gate-tests.sh` and `tests/compat/gate_smoke.rs`).
           if errors:
               kinds = ", ".join(sorted({e["error_type"] for e in errors}))
               unscoreable(f"{len(errors)} `errors` entries ({kinds})")
@@ -428,11 +439,76 @@ jobs:
           names = [e["fixture"] for e in fixtures]
           if len(set(names)) != len(names):
               unscoreable("a fixture is listed twice in `fixtures`")
+
+          # The exit code each verdict implies, as `lihaaf::ExitCode`
+          # numbers it; the session's is the most severe (largest) one.
+          verdict_exit_codes = {
+              "OK": 0,
+              "BLESSED": 0,
+              "EXPECTED_FAIL_BUT_PASSED": 1,
+              "EXPECTED_PASS_BUT_FAILED": 1,
+              "SNAPSHOT_DIFF": 1,
+              "SNAPSHOT_MISSING": 2,
+              "TIMEOUT": 3,
+              "MEMORY_EXHAUSTED": 4,
+              "WORKER_CRASHED": 5,
+              "SNAPSHOT_DIFF_TOO_LARGE": 6,
+              "MALFORMED_DIAGNOSTIC": 7,
+          }
+          # The mismatch type each verdict has against a baseline pass (an
+          # infrastructure verdict has `infra_error` whatever the baseline).
+          against_a_pass = {
+              "BLESSED": "snapshot_mismatch",
+              "SNAPSHOT_DIFF": "snapshot_mismatch",
+              "SNAPSHOT_DIFF_TOO_LARGE": "snapshot_mismatch",
+              "EXPECTED_FAIL_BUT_PASSED": "verdict_mismatch",
+              "EXPECTED_PASS_BUT_FAILED": "verdict_mismatch",
+              "SNAPSHOT_MISSING": "lihaaf_only_fail",
+          }
+          infrastructure = {"TIMEOUT", "MEMORY_EXHAUSTED", "WORKER_CRASHED", "MALFORMED_DIAGNOSTIC"}
+
+
+          def compare(baseline, lihaaf):
+              """The outcome and mismatch type a run fixture's two sides give
+              it: the truth table of `compare` in `src/compat/join.rs`."""
+              if lihaaf in ("not_run", "unfinished"):
+                  return "incomplete", None
+              if lihaaf in infrastructure:
+                  return "mismatch", "infra_error"
+              if baseline not in ("pass", "fail"):
+                  return "incomplete", None
+              if lihaaf == "OK":
+                  return ("match", None) if baseline == "pass" else ("mismatch", "baseline_only_fail")
+              if baseline == "pass":
+                  return "mismatch", against_a_pass[lihaaf]
+              return "match", None
+
+
+          mismatch_types = {}
           for e in fixtures:
+              name, lihaaf = e["fixture"], e["lihaaf"]
+              if e["kind"] not in ("pass", "compile_fail"):
+                  unscoreable(f"`{name}` has a kind the gate does not know: {e['kind']!r}")
+              if e["baseline"] not in ("pass", "fail", "unknown"):
+                  unscoreable(f"`{name}` has a baseline result the gate does not know: {e['baseline']!r}")
+              if lihaaf not in ("not_run", "unfinished") and lihaaf not in verdict_exit_codes:
+                  unscoreable(f"`{name}` has a lihaaf verdict the gate does not know: {lihaaf!r}")
+              if e["outcome"] == "excluded":
+                  if lihaaf != "not_run":
+                      unscoreable(f"`{name}` is excluded, but its evidence gives it the lihaaf verdict {lihaaf!r}")
+                  continue
               if e["outcome"] == "incomplete":
-                  unscoreable(f"`{e['fixture']}` was not compared: {e.get('detail', '')}")
-              if e["outcome"] not in ("match", "mismatch", "excluded"):
-                  unscoreable(f"`{e['fixture']}` has an unknown outcome {e['outcome']!r}")
+                  unscoreable(f"`{name}` was not compared: {e.get('detail', '')}")
+              if e["outcome"] not in ("match", "mismatch"):
+                  unscoreable(f"`{name}` has an unknown outcome {e['outcome']!r}")
+              derived, mismatch_type = compare(e["baseline"], lihaaf)
+              if derived != e["outcome"]:
+                  unscoreable(
+                      f"`{name}` claims the outcome {e['outcome']!r}, but baseline "
+                      f"{e['baseline']!r} and lihaaf {lihaaf!r} make it {derived!r}"
+                  )
+              if mismatch_type:
+                  mismatch_types[name] = mismatch_type
           run = [e for e in fixtures if e["outcome"] != "excluded"]
           if not run:
               unscoreable("every recognized fixture is excluded")
@@ -459,74 +535,70 @@ jobs:
           for name, (claimed, evidenced) in shown.items():
               if claimed != evidenced:
                   unscoreable(f"`{name}` is {claimed}, but the per-fixture evidence shows {evidenced}")
-          if sorted(m["fixture"] for m in mismatches) != sorted(
-              e["fixture"] for e in fixtures if e["outcome"] == "mismatch"
-          ):
+          listed_types = {}
+          for m in mismatches:
+              if m["fixture"] in listed_types:
+                  unscoreable(f"`mismatch_examples` lists `{m['fixture']}` twice")
+              listed_types[m["fixture"]] = m["mismatch_type"]
+          if set(listed_types) != set(mismatch_types):
               unscoreable(
                   "`mismatch_examples` does not name exactly the fixtures the evidence shows "
                   "as mismatches"
               )
-          if sorted(x["fixture"] for x in excluded) != sorted(
-              e["fixture"] for e in fixtures if e["outcome"] == "excluded"
-          ):
+          for name, mismatch_type in mismatch_types.items():
+              if listed_types[name] != mismatch_type:
+                  unscoreable(
+                      f"`mismatch_examples` gives `{name}` the type {listed_types[name]!r}, but "
+                      f"its evidence makes it {mismatch_type!r}"
+                  )
+          shown_excluded = {e["fixture"]: e.get("detail", "") for e in fixtures if e["outcome"] == "excluded"}
+          listed_excluded = {}
+          for x in excluded:
+              if x["fixture"] in listed_excluded:
+                  unscoreable(f"`excluded_fixtures` lists `{x['fixture']}` twice")
+              listed_excluded[x["fixture"]] = x["reason"]
+          if set(listed_excluded) != set(shown_excluded):
               unscoreable(
                   "`excluded_fixtures` does not name exactly the fixtures the evidence shows "
                   "as excluded"
               )
+          for name, reason in shown_excluded.items():
+              if listed_excluded[name] != reason:
+                  unscoreable(f"`excluded_fixtures` gives `{name}` another reason than its evidence does")
           if baseline_pass + baseline_fail != lihaaf_pass + lihaaf_fail + len(excluded):
               unscoreable(
                   f"per-side totals diverge: baseline {baseline_pass + baseline_fail}, lihaaf "
                   f"{lihaaf_pass + lihaaf_fail} with {len(excluded)} excluded"
               )
-          outputs["scoreable"] = "true"
 
-          # The §5 gate checks each side's exit code against that side's
-          # own per-fixture results (`src/compat/gate.rs`, rule 4): lihaaf's
-          # is its most severe run verdict's exit code, and trybuild's
-          # `cargo test` fails exactly when a recognized fixture failed. The
-          # two need not be equal; mismatches count against `n_max`.
-          verdict_exit_codes = {
-              "OK": 0,
-              "BLESSED": 0,
-              "EXPECTED_FAIL_BUT_PASSED": 1,
-              "EXPECTED_PASS_BUT_FAILED": 1,
-              "SNAPSHOT_DIFF": 1,
-              "SNAPSHOT_MISSING": 2,
-              "TIMEOUT": 3,
-              "MEMORY_EXHAUSTED": 4,
-              "WORKER_CRASHED": 5,
-              "SNAPSHOT_DIFF_TOO_LARGE": 6,
-              "MALFORMED_DIAGNOSTIC": 7,
-          }
-          problems = []
-          unknown = sorted({e["lihaaf"] for e in run if e["lihaaf"] not in verdict_exit_codes})
-          if unknown:
-              problems.append(f"lihaaf verdicts the gate does not know: {', '.join(unknown)}")
-          else:
-              implied = max(verdict_exit_codes[e["lihaaf"]] for e in run)
-              if lihaaf_exit != implied:
-                  problems.append(
-                      f"lihaaf exited {lihaaf_exit}, but its per-fixture verdicts imply {implied}"
-                  )
+          # Each side's exit code against that side's own per-fixture
+          # results (rule 4 of the gate): lihaaf's is its most severe run
+          # verdict's exit code, and trybuild's `cargo test` exits with a
+          # status of its own (a negative one stands for a signal or an
+          # abnormal end) that fails exactly when a recognized fixture
+          # failed. The two need not be equal; mismatches count against
+          # `n_max`.
+          implied = max(verdict_exit_codes[e["lihaaf"]] for e in run)
+          if lihaaf_exit != implied:
+              unscoreable(f"lihaaf exited {lihaaf_exit}, but its per-fixture verdicts imply {implied}")
+          if baseline_exit < 0:
+              unscoreable(
+                  f"the baseline exited {baseline_exit}: it did not exit with a status of its own "
+                  "(a signal, or an abnormal end), so it may have stopped before trybuild printed "
+                  "every result"
+              )
           failed = [e["fixture"] for e in fixtures if e["baseline"] == "fail"]
           if baseline_exit == 0 and failed:
-              problems.append(
+              unscoreable(
                   f"the baseline exited 0, but trybuild failed {len(failed)} recognized fixture(s)"
               )
           if baseline_exit != 0 and not failed:
-              problems.append(
+              unscoreable(
                   f"the baseline exited {baseline_exit}, but trybuild failed no recognized "
                   "fixture (another test or the build failed; narrow --compat-cargo-test-argv "
                   "to the trybuild test)"
               )
-          if problems:
-              annotate(
-                  "warning",
-                  "no stage-3 row: " + "; ".join(problems) + ". The §5 gate scores only exit "
-                  "codes that agree with their own side's per-fixture results",
-              )
-          else:
-              outputs["enrollable"] = "true"
+          outputs["scoreable"] = "true"
           finish(0)
           PY
 
@@ -592,7 +664,7 @@ jobs:
         # env: block defeats that vector for the whole step.
         #
         # The TOML-row condition sits INSIDE the run body as a
-        # shell-side test of the parse step's `enrollable` output rather
+        # shell-side test of the parse step's `scoreable` output rather
         # than a step-level `if:` predicate, so the diagnostic table is
         # still rendered when there is no row (envelope missing,
         # rejected, or unscoreable) — operators get the exit codes and
@@ -609,7 +681,6 @@ jobs:
           BASELINE_EXIT: ${{ steps.parse.outputs.baseline_exit_code }}
           LIHAAF_EXIT: ${{ steps.parse.outputs.lihaaf_exit_code }}
           SCOREABLE: ${{ steps.parse.outputs.scoreable }}
-          ENROLLABLE: ${{ steps.parse.outputs.enrollable }}
           ARTIFACT_NAME: ${{ steps.artifact-name.outputs.name }}
         run: |
           set -euo pipefail
@@ -632,16 +703,14 @@ jobs:
             echo "| scoreable | \`$SCOREABLE\` |"
             echo "| envelope artifact | \`$ARTIFACT_NAME\` |"
             echo
-            if [ "$ENROLLABLE" = "true" ]; then
+            if [ "$SCOREABLE" = "true" ]; then
               echo "Stage-3 enrollment: open a PR to \`TarunvirBains/lihaaf\` adding a row to \`compat/baseline.toml\`:"
               echo
               echo "\`\`\`toml"
               echo "[$CRATE_NAME]"
               echo "n_max = $MISMATCH_COUNT"
               echo "\`\`\`"
-            elif [ "$SCOREABLE" = "true" ]; then
-              echo "Stage-3 enrollment row NOT generated: the comparison is complete, but an exit code disagrees with its own side's per-fixture results, which the §5 gate does not accept. See the parse step's warning."
             else
-              echo "Stage-3 enrollment row NOT generated: there is no envelope from this run, or it was rejected or cannot score. See the parse step's annotations."
+              echo "Stage-3 enrollment row NOT generated: there is no envelope from this run, or it was rejected or cannot score (contradictory evidence, or an exit code that disagrees with its own side's per-fixture results, included). See the parse step's annotations."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

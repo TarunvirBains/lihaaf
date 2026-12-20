@@ -329,44 +329,33 @@ impl Joined {
             self.lihaaf_fail += 1;
         }
         let label = verdict.label();
-
-        let class = classify(verdict);
-        if class == Class::Infrastructure {
-            if !matches!(
-                baseline_side,
-                Some(BaselineEvidence::Pass | BaselineEvidence::Fail)
-            ) {
-                self.unknown_baseline(fixture, baseline_side);
-            }
-            self.mismatch(fixture, baseline_side, label, "infra_error");
-            return;
-        }
-        let baseline_passed = match baseline_side {
-            Some(BaselineEvidence::Pass) => true,
-            Some(BaselineEvidence::Fail) => false,
-            _ => {
-                let why = self.unknown_baseline(fixture, baseline_side);
-                self.fixtures
-                    .push(evidence(fixture, baseline_side, label, "incomplete", why));
-                return;
-            }
-        };
-        let mismatch_type = match (class, baseline_passed) {
-            (Class::Pass, true) | (Class::Blessed | Class::Failed(_), false) => None,
-            (Class::Pass, false) => Some("baseline_only_fail"),
-            (Class::Blessed, true) => Some("snapshot_mismatch"),
-            (Class::Failed(kind), true) => Some(kind),
-            (Class::Infrastructure, _) => Some("infra_error"),
-        };
-        match mismatch_type {
-            None => self.fixtures.push(evidence(
+        let comparison = compare(baseline_label(baseline_side), label);
+        // A run fixture without a baseline result is an error, whatever
+        // its lihaaf verdict: an infrastructure verdict is still a
+        // mismatch, and any other leaves the comparison incomplete.
+        let unknown_why = (!matches!(
+            baseline_side,
+            Some(BaselineEvidence::Pass | BaselineEvidence::Fail)
+        ))
+        .then(|| self.unknown_baseline(fixture, baseline_side));
+        match comparison {
+            Comparison::Match => self.fixtures.push(evidence(
                 fixture,
                 baseline_side,
                 label,
                 "match",
                 String::new(),
             )),
-            Some(mismatch_type) => self.mismatch(fixture, baseline_side, label, mismatch_type),
+            Comparison::Mismatch(mismatch_type) => {
+                self.mismatch(fixture, baseline_side, label, mismatch_type);
+            }
+            Comparison::Incomplete => self.fixtures.push(evidence(
+                fixture,
+                baseline_side,
+                label,
+                "incomplete",
+                unknown_why.unwrap_or_default(),
+            )),
         }
     }
 
@@ -430,20 +419,60 @@ enum Class {
     Infrastructure,
 }
 
-/// The class of `verdict`. A verdict this function does not name (one a
-/// later release adds) is infrastructure: it is never taken for a match.
-fn classify(verdict: &Verdict) -> Class {
-    match verdict {
-        Verdict::Ok => Class::Pass,
-        Verdict::Blessed { .. } => Class::Blessed,
-        Verdict::SnapshotDiff { .. } | Verdict::SnapshotDiffTooLarge { .. } => {
-            Class::Failed("snapshot_mismatch")
-        }
-        Verdict::ExpectedFailButPassed | Verdict::ExpectedPassButFailed { .. } => {
+/// The class of the verdict labelled `label` (see
+/// [`crate::verdict::Verdict::label`]). A label this function does not
+/// name — an infrastructure verdict, or one a later release adds — is
+/// infrastructure: it is never taken for a match.
+fn classify_label(label: &str) -> Class {
+    match label {
+        "OK" => Class::Pass,
+        "BLESSED" => Class::Blessed,
+        "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_TOO_LARGE" => Class::Failed("snapshot_mismatch"),
+        "EXPECTED_FAIL_BUT_PASSED" | "EXPECTED_PASS_BUT_FAILED" => {
             Class::Failed("verdict_mismatch")
         }
-        Verdict::SnapshotMissing { .. } => Class::Failed("lihaaf_only_fail"),
+        "SNAPSHOT_MISSING" => Class::Failed("lihaaf_only_fail"),
         _ => Class::Infrastructure,
+    }
+}
+
+/// What one run fixture's comparison is, from its two sides as the
+/// envelope's evidence names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    /// The two sides agree.
+    Match,
+    /// They disagree, as the mismatch type says.
+    Mismatch(&'static str),
+    /// A side has no result.
+    Incomplete,
+}
+
+/// The comparison of a run fixture whose baseline result is `baseline`
+/// (`pass`, `fail`, or `unknown`) and whose lihaaf side is `lihaaf` (a
+/// verdict label, `unfinished`, or `not_run`): the truth table of the
+/// module docs. The join derives every outcome and mismatch type from it,
+/// and the §5 gate checks the evidence an envelope claims against it, so
+/// the two read one table.
+pub(crate) fn compare(baseline: &str, lihaaf: &str) -> Comparison {
+    if matches!(lihaaf, "not_run" | "unfinished") {
+        return Comparison::Incomplete;
+    }
+    let class = classify_label(lihaaf);
+    if class == Class::Infrastructure {
+        return Comparison::Mismatch("infra_error");
+    }
+    let baseline_passed = match baseline {
+        "pass" => true,
+        "fail" => false,
+        _ => return Comparison::Incomplete,
+    };
+    match (class, baseline_passed) {
+        (Class::Pass, true) | (Class::Blessed | Class::Failed(_), false) => Comparison::Match,
+        (Class::Pass, false) => Comparison::Mismatch("baseline_only_fail"),
+        (Class::Blessed, true) => Comparison::Mismatch("snapshot_mismatch"),
+        (Class::Failed(kind), true) => Comparison::Mismatch(kind),
+        (Class::Infrastructure, _) => Comparison::Mismatch("infra_error"),
     }
 }
 
@@ -618,6 +647,52 @@ mod tests {
             Path::new("/checkout"),
             Path::new("/checkout"),
         )
+    }
+
+    /// The truth table every outcome and mismatch type comes from, which
+    /// the §5 gate also checks claimed evidence against: an
+    /// infrastructure verdict (or one this release does not name) is a
+    /// mismatch whatever the baseline says, a side without a result is
+    /// incomplete, and every other pair compares.
+    #[test]
+    fn the_truth_table_compares_each_pair_of_sides() {
+        use Comparison::{Incomplete, Match, Mismatch};
+        let cases = [
+            ("pass", "OK", Match),
+            ("fail", "OK", Mismatch("baseline_only_fail")),
+            ("pass", "BLESSED", Mismatch("snapshot_mismatch")),
+            ("fail", "BLESSED", Match),
+            ("pass", "SNAPSHOT_DIFF", Mismatch("snapshot_mismatch")),
+            (
+                "pass",
+                "SNAPSHOT_DIFF_TOO_LARGE",
+                Mismatch("snapshot_mismatch"),
+            ),
+            (
+                "pass",
+                "EXPECTED_FAIL_BUT_PASSED",
+                Mismatch("verdict_mismatch"),
+            ),
+            (
+                "pass",
+                "EXPECTED_PASS_BUT_FAILED",
+                Mismatch("verdict_mismatch"),
+            ),
+            ("pass", "SNAPSHOT_MISSING", Mismatch("lihaaf_only_fail")),
+            ("fail", "SNAPSHOT_DIFF", Match),
+            ("fail", "SNAPSHOT_MISSING", Match),
+            ("pass", "TIMEOUT", Mismatch("infra_error")),
+            ("fail", "MEMORY_EXHAUSTED", Mismatch("infra_error")),
+            ("unknown", "WORKER_CRASHED", Mismatch("infra_error")),
+            ("pass", "MALFORMED_DIAGNOSTIC", Mismatch("infra_error")),
+            ("pass", "A_VERDICT_FROM_LATER", Mismatch("infra_error")),
+            ("unknown", "OK", Incomplete),
+            ("pass", "not_run", Incomplete),
+            ("fail", "unfinished", Incomplete),
+        ];
+        for (baseline, lihaaf, expected) in cases {
+            assert_eq!(compare(baseline, lihaaf), expected, "{baseline} / {lihaaf}");
+        }
     }
 
     /// Two fixtures whose results swapped between the sides have equal

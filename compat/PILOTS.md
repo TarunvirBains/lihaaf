@@ -284,12 +284,12 @@ that the orchestrator does without them.
 
 Operators inspect each job's step summary in the orchestrator's
 Actions run. Each pilot's step summary includes a ready-to-paste
-TOML row for the stage-3 PR only when the envelope is from that run,
-shows a complete comparison, and has exit codes the gate accepts, so a
-missing, stale, or incomplete envelope never produces a TOML row. A run
-whose envelope is missing, stale, malformed, or incomplete fails its
-job; a complete one with an exit code that disagrees with its own side's
-per-fixture results passes with a warning and no row.
+TOML row for the stage-3 PR only when the envelope is from that run and
+the §5 gate could score it: a complete comparison whose evidence agrees
+with itself and whose exit codes agree with their own side's results. A
+run whose envelope is missing, stale, malformed, incomplete, or
+contradictory, or has an exit code that disagrees with its own side's
+per-fixture results, fails its job with no row.
 
 ### Auth
 

@@ -27,8 +27,13 @@
 //!
 //! The gate accepts an envelope when EVERY rule below is satisfied,
 //! mirroring the gate field list in `docs/compatibility-plan.md` §3.3
-//! and §5:
+//! and §5. The pilot workflow's parse step
+//! (`compat/templates/pilot-stage2.yml`) checks the same rules; both read
+//! the evidence corpus `tests/fixtures/compat-gate/corpus.json` in their
+//! tests, so they judge every case alike.
 //!
+//! 0. The envelope is a schema-1 envelope of `mode` `compat`, for a
+//!    `crate_name` that is a Cargo package name.
 //! 1. `crate_name` exists in `baseline.toml` (otherwise the pilot is not
 //!    enrolled and the gate is a NO-OP — the workflow shows a "no
 //!    ceiling configured" message and lets the PR proceed).
@@ -36,19 +41,27 @@
 //!    error invalidates the run).
 //! 3. The per-fixture evidence (`fixtures`) shows a complete comparison
 //!    the counts stand for: at least one fixture compared, none
-//!    incomplete, no fixture listed twice, and every count,
+//!    incomplete, no fixture listed twice, every kind, baseline result,
+//!    and lihaaf verdict one the gate knows, every outcome and mismatch
+//!    type the one the fixture's two sides give it (the truth table of
+//!    [`crate::compat::join::compare`], which the report's join derives
+//!    them from too), every excluded fixture without a verdict and listed
+//!    with the reason its evidence gives, and every count,
 //!    `mismatch_count`, `mismatch_examples`, and `excluded_fixtures`
 //!    exactly what the evidence says. Totals alone can hide two fixtures
 //!    whose results swapped, or a fixture no side ran; an envelope
 //!    without evidence (from a lihaaf that did not record it), or whose
-//!    fields disagree with it, cannot score.
+//!    fields disagree with it or with each other, cannot score.
 //! 4. Each side's exit code agrees with its own per-fixture results:
 //!    - `results.lihaaf.exit_code` is the one the run fixtures' lihaaf
 //!      verdicts imply — the most severe verdict's exit code, `0` exactly
 //!      when every run fixture is `OK` or `BLESSED`. A session whose exit
 //!      code says more than its verdicts (a cleanup residue, say) cannot
 //!      score.
-//!    - `results.baseline.exit_code` is `0` exactly when trybuild passed
+//!    - `results.baseline.exit_code` is a status of the baseline's own
+//!      (not negative: `-1` stands for a signal, and a negative Windows
+//!      status for an abnormal end, after which trybuild may not have
+//!      printed every result), and `0` exactly when trybuild passed
 //!      every recognized fixture it has a result for: a failing fixture
 //!      fails the baseline `cargo test`, and a baseline that failed with
 //!      every fixture passing failed for a reason its per-fixture results
@@ -222,6 +235,9 @@ pub fn parse_baseline(
 /// and does not write to stdout/stderr; the caller renders the
 /// [`GateOutcome`] for the workflow log.
 pub fn check_gate(baseline: &BTreeMap<String, Ceiling>, envelope: &CompatEnvelope) -> GateOutcome {
+    if let Some(problem) = schema_problem(envelope) {
+        return GateOutcome::Block(problem);
+    }
     let Some((crate_name, ceiling)) = baseline.get_key_value(&envelope.crate_name) else {
         return GateOutcome::NotEnrolled;
     };
@@ -272,6 +288,37 @@ pub fn check_gate(baseline: &BTreeMap<String, Ceiling>, envelope: &CompatEnvelop
     GateOutcome::Allow
 }
 
+/// What, if anything, keeps `envelope` from being a schema-1 compat
+/// envelope the gate can read (rule 0 of the module docs): its
+/// `schema_version`, its `mode`, and a `crate_name` that is a Cargo
+/// package name — what the pilot workflow checks before anything else.
+fn schema_problem(envelope: &CompatEnvelope) -> Option<String> {
+    if envelope.schema_version != 1 {
+        return Some(format!(
+            "schema_version = {}, but the gate reads schema 1 only",
+            envelope.schema_version
+        ));
+    }
+    if envelope.mode != "compat" {
+        return Some(format!(
+            "mode = `{}`, but the gate scores only `compat` envelopes",
+            envelope.mode
+        ));
+    }
+    let package_name = !envelope.crate_name.is_empty()
+        && envelope
+            .crate_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !package_name {
+        return Some(format!(
+            "crate_name = `{}` is not a Cargo package name (ASCII letters, digits, `-`, `_`)",
+            envelope.crate_name
+        ));
+    }
+    None
+}
+
 /// What, if anything, makes a side's exit code disagree with its own
 /// per-fixture results (rule 4 of the module docs). Called once the
 /// evidence is known to be complete (rule 3).
@@ -279,17 +326,11 @@ fn exit_code_problem(envelope: &CompatEnvelope) -> Option<String> {
     let fixtures = &envelope.fixtures;
 
     // lihaaf: the exit code its verdicts imply, the most severe one's.
+    // Every run fixture has a verdict the gate knows (rule 3).
     let mut implied = crate::exit::ExitCode::Ok;
     for fixture in fixtures.iter().filter(|f| f.outcome != "excluded") {
-        match crate::verdict::exit_code_of_label(&fixture.lihaaf) {
-            Some(code) => implied = implied.merge(code),
-            None => {
-                return Some(format!(
-                    "fixture `{}` has a lihaaf verdict the gate does not know (`{}`), so the \
-                     exit code its verdicts imply is unknown",
-                    fixture.fixture, fixture.lihaaf
-                ));
-            }
+        if let Some(code) = crate::verdict::exit_code_of_label(&fixture.lihaaf) {
+            implied = implied.merge(code);
         }
     }
     let lihaaf_exit = envelope.results.lihaaf.exit_code;
@@ -303,13 +344,22 @@ fn exit_code_problem(envelope: &CompatEnvelope) -> Option<String> {
         ));
     }
 
-    // trybuild: `cargo test` passes exactly when no fixture failed.
+    // trybuild: `cargo test` exits with a status of its own, and passes
+    // exactly when no fixture failed.
+    let baseline_exit = envelope.results.baseline.exit_code;
+    if baseline_exit < 0 {
+        return Some(format!(
+            "baseline.exit_code = {baseline_exit}: the baseline did not exit with a status of its \
+             own (`-1` stands for a signal; on Windows a negative status is an abnormal end), so \
+             it may have stopped before trybuild printed every result and the comparison cannot \
+             score"
+        ));
+    }
     let failed: Vec<&str> = fixtures
         .iter()
         .filter(|f| f.baseline == "fail")
         .map(|f| f.fixture.as_str())
         .collect();
-    let baseline_exit = envelope.results.baseline.exit_code;
     if baseline_exit == 0 && !failed.is_empty() {
         return Some(format!(
             "baseline.exit_code = 0, but trybuild failed {} recognized fixture(s) (first: `{}`), \
@@ -344,6 +394,8 @@ fn evidence_problem(envelope: &CompatEnvelope) -> Option<String> {
         );
     }
     let mut names = std::collections::BTreeSet::new();
+    // The mismatch type each `mismatch` fixture's comparison has.
+    let mut mismatch_types: BTreeMap<&str, &str> = BTreeMap::new();
     for fixture in fixtures {
         if !names.insert(fixture.fixture.as_str()) {
             return Some(format!(
@@ -351,20 +403,8 @@ fn evidence_problem(envelope: &CompatEnvelope) -> Option<String> {
                 fixture.fixture
             ));
         }
-        match fixture.outcome.as_str() {
-            "match" | "mismatch" | "excluded" => {}
-            "incomplete" => {
-                return Some(format!(
-                    "fixture `{}` was not compared ({}): an incomplete comparison cannot score",
-                    fixture.fixture, fixture.detail
-                ));
-            }
-            other => {
-                return Some(format!(
-                    "fixture `{}` has an outcome the gate does not know (`{other}`)",
-                    fixture.fixture
-                ));
-            }
+        if let Some(problem) = fixture_problem(fixture, &mut mismatch_types) {
+            return Some(problem);
         }
     }
     if fixtures.iter().all(|f| f.outcome == "excluded") {
@@ -419,49 +459,137 @@ fn evidence_problem(envelope: &CompatEnvelope) -> Option<String> {
         }
     }
 
-    fn listed(names: Vec<&str>) -> std::collections::BTreeSet<&str> {
-        names.into_iter().collect()
-    }
-    let mismatched = listed(
-        fixtures
-            .iter()
-            .filter(|f| f.outcome == "mismatch")
-            .map(|f| f.fixture.as_str())
-            .collect(),
-    );
-    let examples = listed(
-        envelope
-            .mismatch_examples
-            .iter()
-            .map(|m| m.fixture.as_str())
-            .collect(),
-    );
-    if examples != mismatched || envelope.mismatch_examples.len() != mismatched.len() {
+    // `mismatch_examples` names each mismatch once, with the type its
+    // comparison has.
+    if envelope.mismatch_examples.len() != mismatch_types.len() {
         return Some(
             "mismatch_examples does not name exactly the fixtures the evidence shows as \
              mismatches"
                 .to_string(),
         );
     }
-    let excluded = listed(
-        fixtures
-            .iter()
-            .filter(|f| f.outcome == "excluded")
-            .map(|f| f.fixture.as_str())
-            .collect(),
-    );
-    let excluded_listed = listed(
-        envelope
-            .excluded_fixtures
-            .iter()
-            .map(|e| e.fixture.as_str())
-            .collect(),
-    );
-    if excluded_listed != excluded || envelope.excluded_fixtures.len() != excluded.len() {
+    let mut examples: BTreeMap<&str, &str> = BTreeMap::new();
+    for example in &envelope.mismatch_examples {
+        examples.insert(example.fixture.as_str(), example.mismatch_type.as_str());
+    }
+    if examples.keys().ne(mismatch_types.keys()) {
+        return Some(
+            "mismatch_examples does not name exactly the fixtures the evidence shows as \
+             mismatches"
+                .to_string(),
+        );
+    }
+    for (fixture, expected_type) in &mismatch_types {
+        let claimed = examples.get(fixture).copied().unwrap_or_default();
+        if claimed != *expected_type {
+            return Some(format!(
+                "mismatch_examples gives fixture `{fixture}` the type `{claimed}`, but its \
+                 evidence makes it `{expected_type}`"
+            ));
+        }
+    }
+
+    // `excluded_fixtures` names each excluded fixture once, with the
+    // reason its evidence gives.
+    let excluded: BTreeMap<&str, &str> = fixtures
+        .iter()
+        .filter(|f| f.outcome == "excluded")
+        .map(|f| (f.fixture.as_str(), f.detail.as_str()))
+        .collect();
+    let mut excluded_listed: BTreeMap<&str, &str> = BTreeMap::new();
+    for entry in &envelope.excluded_fixtures {
+        excluded_listed.insert(entry.fixture.as_str(), entry.reason.as_str());
+    }
+    if excluded_listed.keys().ne(excluded.keys())
+        || envelope.excluded_fixtures.len() != excluded.len()
+    {
         return Some(
             "excluded_fixtures does not name exactly the fixtures the evidence shows as excluded"
                 .to_string(),
         );
+    }
+    for (fixture, reason) in &excluded {
+        if excluded_listed.get(fixture) != Some(reason) {
+            return Some(format!(
+                "excluded_fixtures gives fixture `{fixture}` another reason than its evidence \
+                 does"
+            ));
+        }
+    }
+    None
+}
+
+/// What, if anything, is wrong with one fixture's evidence on its own:
+/// a kind, baseline result, or lihaaf side the gate does not know, an
+/// excluded fixture with a verdict, an incomplete fixture, or an outcome
+/// its two sides do not give (see [`crate::compat::join::compare`]). A
+/// mismatch's type is recorded in `mismatch_types` for the check against
+/// `mismatch_examples`.
+fn fixture_problem<'a>(
+    fixture: &'a crate::compat::report::FixtureEvidence,
+    mismatch_types: &mut BTreeMap<&'a str, &'static str>,
+) -> Option<String> {
+    use crate::compat::join::Comparison;
+
+    let name = fixture.fixture.as_str();
+    if !matches!(fixture.kind.as_str(), "pass" | "compile_fail") {
+        return Some(format!(
+            "fixture `{name}` has a kind the gate does not know (`{}`)",
+            fixture.kind
+        ));
+    }
+    if !matches!(fixture.baseline.as_str(), "pass" | "fail" | "unknown") {
+        return Some(format!(
+            "fixture `{name}` has a baseline result the gate does not know (`{}`)",
+            fixture.baseline
+        ));
+    }
+    let lihaaf = fixture.lihaaf.as_str();
+    if !matches!(lihaaf, "not_run" | "unfinished")
+        && crate::verdict::exit_code_of_label(lihaaf).is_none()
+    {
+        return Some(format!(
+            "fixture `{name}` has a lihaaf verdict the gate does not know (`{lihaaf}`), so the \
+             exit code its verdicts imply is unknown"
+        ));
+    }
+    let derived = match fixture.outcome.as_str() {
+        "excluded" => {
+            if lihaaf != "not_run" {
+                return Some(format!(
+                    "fixture `{name}` is excluded, but its evidence gives it the lihaaf verdict \
+                     `{lihaaf}`: compat runs no excluded fixture"
+                ));
+            }
+            return None;
+        }
+        "incomplete" => {
+            return Some(format!(
+                "fixture `{name}` was not compared ({}): an incomplete comparison cannot score",
+                fixture.detail
+            ));
+        }
+        "match" | "mismatch" => crate::compat::join::compare(&fixture.baseline, lihaaf),
+        other => {
+            return Some(format!(
+                "fixture `{name}` has an outcome the gate does not know (`{other}`)"
+            ));
+        }
+    };
+    let derived_outcome = match derived {
+        Comparison::Match => "match",
+        Comparison::Mismatch(kind) => {
+            mismatch_types.insert(name, kind);
+            "mismatch"
+        }
+        Comparison::Incomplete => "incomplete",
+    };
+    if derived_outcome != fixture.outcome {
+        return Some(format!(
+            "fixture `{name}` claims the outcome `{}`, but baseline `{}` and lihaaf `{lihaaf}` \
+             make it `{derived_outcome}`",
+            fixture.outcome, fixture.baseline
+        ));
     }
     None
 }
@@ -545,9 +673,14 @@ mod tests {
         env
     }
 
+    /// The reason every excluded fixture of these envelopes has.
+    const NOT_SELECTED: &str = "not selected by --compat-filter";
+
     /// Add one fixture's evidence to `env`, with the counts, lists, and
     /// exit codes it implies: a trybuild failure fails `cargo test` (101),
-    /// and lihaaf's exit code is its most severe run verdict's.
+    /// lihaaf's exit code is its most severe run verdict's, a mismatch is
+    /// listed with the type its two sides give it, and an excluded
+    /// fixture with its reason.
     fn add_fixture(
         env: &mut CompatEnvelope,
         name: &str,
@@ -566,7 +699,7 @@ mod tests {
         match outcome {
             "excluded" => env.excluded_fixtures.push(ExcludedFixture {
                 fixture: name.into(),
-                reason: "not selected by --compat-filter".into(),
+                reason: NOT_SELECTED.into(),
             }),
             _ if matches!(lihaaf, "OK" | "BLESSED") => env.results.lihaaf.pass += 1,
             _ if matches!(lihaaf, "not_run" | "unfinished") => {}
@@ -579,10 +712,14 @@ mod tests {
             env.results.lihaaf.exit_code = env.results.lihaaf.exit_code.max(code);
         }
         if outcome == "mismatch" {
+            let mismatch_type = match crate::compat::join::compare(baseline, lihaaf) {
+                crate::compat::join::Comparison::Mismatch(kind) => kind,
+                other => panic!("{baseline} / {lihaaf} is no mismatch: {other:?}"),
+            };
             env.results.mismatch_count += 1;
             env.mismatch_examples.push(MismatchExample {
                 fixture: name.into(),
-                mismatch_type: "snapshot_mismatch".into(),
+                mismatch_type: mismatch_type.into(),
                 notes: String::new(),
             });
         }
@@ -592,7 +729,11 @@ mod tests {
             baseline: baseline.into(),
             lihaaf: lihaaf.into(),
             outcome: outcome.into(),
-            detail: String::new(),
+            detail: if outcome == "excluded" {
+                NOT_SELECTED.into()
+            } else {
+                String::new()
+            },
         });
     }
 
@@ -881,6 +1022,133 @@ mod tests {
         miscounted.results.lihaaf.pass += 1;
         miscounted.results.lihaaf.fail -= 1;
         assert_blocks(&demo(5), &miscounted, &["results.lihaaf.pass"]);
+    }
+
+    /// A baseline killed by a signal (exit code `-1`) after it printed a
+    /// failing fixture matched lihaaf's failure, and any non-zero exit
+    /// satisfied a recognized failure: such a run scored with no mismatch.
+    /// A negative exit code is no status of the baseline's own.
+    #[test]
+    fn check_gate_blocks_a_baseline_without_an_exit_status_of_its_own() {
+        let mut env = envelope_with("demo", 0);
+        add_fixture(&mut env, "tests/ui/f.rs", "fail", "SNAPSHOT_DIFF", "match");
+        assert_eq!(check_gate(&demo(0), &env), GateOutcome::Allow);
+        for exit_code in [-1, -1_073_741_819] {
+            env.results.baseline.exit_code = exit_code;
+            assert_blocks(
+                &demo(0),
+                &env,
+                &[
+                    &format!("baseline.exit_code = {exit_code}"),
+                    "status of its own",
+                ],
+            );
+        }
+    }
+
+    /// Every claimed outcome and mismatch type is checked against the one
+    /// the fixture's two sides give it, and an excluded fixture must be
+    /// excluded as its evidence says: an otherwise consistent envelope
+    /// forging any of them scored.
+    #[test]
+    fn check_gate_blocks_evidence_its_two_sides_contradict() {
+        let baseline = demo(0);
+
+        // baseline pass, lihaaf WORKER_CRASHED, claimed a match: the
+        // counts, the exit codes (5), and the lists all agree with that.
+        let mut forged_match = envelope_with("demo", 0);
+        forged_match.fixtures[0].lihaaf = "WORKER_CRASHED".into();
+        forged_match.results.lihaaf.pass = 0;
+        forged_match.results.lihaaf.fail = 1;
+        forged_match.results.lihaaf.exit_code = 5;
+        assert_blocks(
+            &baseline,
+            &forged_match,
+            &[
+                "`tests/ui/match.rs`",
+                "claims the outcome `match`",
+                "`mismatch`",
+            ],
+        );
+
+        let mut forged_type = envelope_with("demo", 1);
+        forged_type.mismatch_examples[0].mismatch_type = "infra_error".into();
+        assert_blocks(
+            &demo(1),
+            &forged_type,
+            &["`infra_error`", "`snapshot_mismatch`"],
+        );
+
+        let mut forged_mismatch = envelope_with("demo", 0);
+        forged_mismatch.fixtures[0].outcome = "mismatch".into();
+        forged_mismatch.results.mismatch_count = 1;
+        forged_mismatch
+            .mismatch_examples
+            .push(crate::compat::report::MismatchExample {
+                fixture: "tests/ui/match.rs".into(),
+                mismatch_type: "snapshot_mismatch".into(),
+                notes: String::new(),
+            });
+        assert_blocks(&demo(1), &forged_mismatch, &["make it `match`"]);
+
+        let mut ran_excluded = envelope_with("demo", 0);
+        add_fixture(
+            &mut ran_excluded,
+            "tests/ui/skip.rs",
+            "pass",
+            "not_run",
+            "excluded",
+        );
+        ran_excluded.fixtures[1].lihaaf = "OK".into();
+        assert_blocks(&baseline, &ran_excluded, &["is excluded", "`OK`"]);
+
+        let mut other_reason = envelope_with("demo", 0);
+        add_fixture(
+            &mut other_reason,
+            "tests/ui/skip.rs",
+            "pass",
+            "not_run",
+            "excluded",
+        );
+        other_reason.excluded_fixtures[0].reason = "unsupported: elsewhere".into();
+        assert_blocks(&baseline, &other_reason, &["another reason"]);
+
+        let mut unknown_kind = envelope_with("demo", 0);
+        unknown_kind.fixtures[0].kind = "should_panic".into();
+        assert_blocks(&baseline, &unknown_kind, &["kind", "`should_panic`"]);
+
+        let mut unknown_baseline = envelope_with("demo", 0);
+        unknown_baseline.fixtures[0].baseline = "skipped".into();
+        assert_blocks(
+            &baseline,
+            &unknown_baseline,
+            &["baseline result", "`skipped`"],
+        );
+    }
+
+    /// The gate reads schema-1 `compat` envelopes of a Cargo package, as
+    /// the pilot workflow does, before it looks the crate up: it read any
+    /// schema version, mode, and crate name.
+    #[test]
+    fn check_gate_blocks_what_is_not_a_schema_one_compat_envelope() {
+        let mut schema = envelope_with("demo", 0);
+        schema.schema_version = 2;
+        assert_blocks(&demo(0), &schema, &["schema_version = 2"]);
+
+        let mut mode = envelope_with("demo", 0);
+        mode.mode = "strict".into();
+        assert_blocks(&demo(0), &mode, &["mode = `strict`"]);
+
+        for name in ["", "not a name", "demo\n"] {
+            let env = envelope_with(name, 0);
+            let enrolled = BTreeMap::from([(name.to_string(), Ceiling { n_max: 0 })]);
+            assert_blocks(&enrolled, &env, &["not a Cargo package name"]);
+        }
+        // Not enrolled still means not enrolled for a well-formed one.
+        assert_eq!(
+            check_gate(&BTreeMap::new(), &envelope_with("other-crate_2", 0)),
+            GateOutcome::NotEnrolled
+        );
     }
 
     /// An envelope without evidence, one whose every fixture is excluded,
