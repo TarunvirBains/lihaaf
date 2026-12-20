@@ -190,29 +190,6 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     let discovery_output =
         discovery::discover_in(&member_root, &compat_root, &args.compat_trybuild_macro)?;
 
-    // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
-    // (per the dual-root routing). Cargo writes `Cargo.lock` at the
-    // workspace root; the baseline `cargo test` invocation must run
-    // from the workspace root for cargo to discover the lockfile +
-    // workspace state. `compat_root` aliases `workspace_root` here.
-    let baseline_sidecar = compat_root
-        .join("target")
-        .join("lihaaf-compat-baseline.json");
-    let recognized: Vec<baseline::FixtureId> = discovery_output
-        .fixtures
-        .iter()
-        .map(|f| baseline::FixtureId {
-            repo_relative_path: PathBuf::from(f.relative_path.clone()),
-        })
-        .collect();
-    let baseline_result = baseline::run_baseline_with_recognized_fixtures(
-        &args.compat_cargo_test_argv,
-        &compat_root,
-        &baseline_sidecar,
-        &recognized,
-    )?;
-    guard.track(baseline_sidecar.clone(), &compat_root);
-
     // The conversion manifest: which recognized fixtures run (selected by
     // `--compat-filter`, supported), staged under the overlay's `target/`.
     let converted = fixture_convert::convert_fixtures(
@@ -221,6 +198,25 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         &args.compat_filter,
         &guard,
     )?;
+
+    // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
+    // (per the dual-root routing). Cargo writes `Cargo.lock` at the
+    // workspace root; the baseline `cargo test` invocation must run
+    // from the workspace root for cargo to discover the lockfile +
+    // workspace state. `compat_root` aliases `workspace_root` here.
+    let baseline_sidecar = compat_root
+        .join("target")
+        .join("lihaaf-compat-baseline.json");
+    // Every recognized fixture's result is searched for in the baseline's
+    // output by the paths trybuild prints for it, from the same manifest
+    // the inner session runs.
+    let baseline_result = baseline::run_baseline_with_recognized_fixtures(
+        &args.compat_cargo_test_argv,
+        &compat_root,
+        &baseline_sidecar,
+        &converted.baseline_ids(),
+    )?;
+    guard.track(baseline_sidecar.clone(), &compat_root);
 
     let lihaaf_started = Instant::now();
     let inner_cli = build_inner_cli(&args, &overlay_plan.sibling_manifest);

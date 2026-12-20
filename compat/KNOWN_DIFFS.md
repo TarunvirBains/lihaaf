@@ -24,33 +24,20 @@ without a corresponding KNOWN_DIFFS row is a red flag in review.
 
 ## Tracked divergences
 
-### Wrapper-vs-per-fixture totals correlation (open)
+### Wrapper-vs-per-fixture totals correlation (resolved)
 
-**Symptom:** `results.baseline.pass + results.baseline.fail` reports
-per-libtest-test counts (one wrapper-function per `#[test] fn ui()`),
-while `results.lihaaf.pass + results.lihaaf.fail` reports per-fixture
-counts (one per `.rs` file under `tests/ui/`). The §5 totals rule's
-"equal unless `excluded_fixtures` accounts for the delta" doesn't hold
-for the typical trybuild usage pattern where ONE wrapper test invokes
-N internal fixtures.
+**Symptom:** `results.baseline.pass + results.baseline.fail` came from
+libtest's result lines on stdout — one wrapper test (`#[test] fn ui()`)
+for N fixtures — while `results.lihaaf.pass + results.lihaaf.fail`
+counted fixtures, so the §5 totals rule could not hold for the usual
+trybuild layout.
 
-**Affects:** Any pilot crate using the trybuild wrapper pattern
-(`t.pass(...)` / `t.compile_fail(...)` inside a `#[test]` fn). Most
-existing trybuild adopters.
-
-**Workaround:** Pilot enrollment in
-`compat/baseline.toml` is operationally on hold for crates with the
-wrapper pattern. Crates whose trybuild tests expose one libtest test
-per fixture (uncommon) work today.
-
-**Resolution path:** The conservative parser needs
-wrapper-aware semantics — recognize the libtest wrapper line as a
-wrapper (not a per-fixture verdict), and either skip it or correlate
-it to the union of internal fixtures. Spec revision may be required at
-`docs/compatibility-plan.md:239-244` to clarify the per-side totals
-contract.
-
-Tracked since `1fced5c`.
+**Resolution:** The baseline now reads the per-fixture result lines
+trybuild itself prints to stderr (`test tests/ui/foo.rs ... ok`), matched
+to each recognized fixture by the exact path trybuild prints, and the
+baseline totals count fixtures. The wrapper line counts only toward
+`results.baseline.unknown_count`. Pilots with the wrapper pattern can be
+enrolled.
 
 ### Windows read-only artifact cleanup (open)
 

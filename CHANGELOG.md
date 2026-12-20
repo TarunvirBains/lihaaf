@@ -793,6 +793,19 @@ existing setup.
   recorded the checkout's. The inner session now runs in the compat root
   (the workspace root for `--package`), and without rustup the recorded
   toolchain is the release line of the compiler identified there.
+- **Compat's baseline reads the results trybuild prints.** The baseline
+  parser read libtest's stdout, where trybuild prints nothing per fixture
+  (its `test tests/ui/foo.rs ... ok` lines go to stderr), so every real
+  fixture's baseline result was unknown and the baseline totals were 0.
+  It also folded `::`, separators, and `.rs` when matching names (two
+  fixtures could take one line) and counted a fixture again for every
+  line naming it. The baseline now reads both streams and decides a
+  fixture's result from exactly one line naming a path trybuild printed
+  for it (`ok` passes; `error`, `mismatch`, and `wip` fail), checking the
+  kind trybuild names when it names one; no line, several lines, the
+  other kind, or an unknown verdict leaves the result unknown, with the
+  reason. A trybuild result line naming a fixture discovery did not
+  recognize is recorded too.
 - **Two suites can no longer share one fixture directory, and fixtures are
   rechecked before they run.** The cross-suite check compared configured
   spellings only, so a symbolic link let two suites use one directory (and

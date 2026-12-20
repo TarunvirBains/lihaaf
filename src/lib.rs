@@ -172,6 +172,8 @@ pub use compat::baseline::run_baseline as compat_baseline_run;
 // tests. Hidden re-exports; the supported entry to compat mode is
 // `cargo lihaaf --compat`.
 #[doc(hidden)]
+pub use compat::baseline::BaselineEvidence as CompatBaselineEvidence;
+#[doc(hidden)]
 pub use compat::baseline::BaselineMismatch as CompatBaselineMismatch;
 #[doc(hidden)]
 pub use compat::baseline::BaselineVerdict as CompatBaselineVerdict;
@@ -180,7 +182,7 @@ pub use compat::baseline::FixtureId as CompatFixtureId;
 #[doc(hidden)]
 pub use compat::baseline::ParsedBaseline as CompatParsedBaseline;
 #[doc(hidden)]
-pub use compat::baseline::parse_libtest_output as compat_parse_libtest_output;
+pub use compat::baseline::parse_baseline_output as compat_parse_baseline_output;
 #[doc(hidden)]
 pub use compat::baseline::run_baseline_with_recognized_fixtures as compat_baseline_run_with_recognized_fixtures;
 

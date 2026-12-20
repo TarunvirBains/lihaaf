@@ -103,6 +103,9 @@ pub struct ConvertedFixture {
     pub kind: FixtureKind,
     /// The file compiled, where it lives.
     pub source: PathBuf,
+    /// The paths trybuild prints for the fixture (the baseline matches
+    /// its result lines by them).
+    pub trybuild_paths: Vec<String>,
     /// Where it is staged: `None` for an excluded fixture.
     pub staged: Option<StagedFixture>,
     /// Why it is not run: `None` for a fixture the inner session runs.
@@ -130,6 +133,20 @@ pub struct ConversionManifest {
 }
 
 impl ConversionManifest {
+    /// Every recognized fixture — excluded ones too — as the baseline's
+    /// output is searched for it: trybuild runs them all, and an excluded
+    /// fixture's baseline result still counts toward the baseline totals.
+    pub(crate) fn baseline_ids(&self) -> Vec<crate::compat::baseline::FixtureId> {
+        self.fixtures
+            .iter()
+            .map(|fixture| crate::compat::baseline::FixtureId {
+                fixture: fixture.fixture.clone(),
+                trybuild_paths: fixture.trybuild_paths.clone(),
+                kind: fixture.kind,
+            })
+            .collect()
+    }
+
     /// The fixtures the inner session runs, as the session takes them:
     /// each compiled where it lives, named by its report name, with its
     /// snapshot in the staged tree.
@@ -238,6 +255,7 @@ pub fn convert_fixtures(
             fixture: fixture.relative_path.clone(),
             kind: fixture.kind,
             source: fixture.fixture_path.clone(),
+            trybuild_paths: fixture.trybuild_paths.clone(),
             staged,
             excluded,
         });

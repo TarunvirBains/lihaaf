@@ -1,5 +1,6 @@
 //! Compat mode's baseline (issues #8 + #9): an argv-only runner for the
-//! baseline command, with conservative libtest-output parsing.
+//! baseline command, with conservative parsing of the results trybuild
+//! prints.
 //!
 //! Spawns the baseline `cargo test` invocation that fork CI compares
 //! against. The exact argv vector is supplied by the caller (the
@@ -31,15 +32,15 @@
 //!   [`None`]; [`BaselineResult::unknown_count`] stays `0`. Emits the
 //!   sidecar at `schema_version == 1`.
 //! - **Per-fixture** ([`run_baseline_with_recognized_fixtures`]): runs the
-//!   same capture, then funnels the libtest output through
-//!   [`parse_libtest_output`] against a caller-supplied recognized-
-//!   fixture set (compat discovery populates it from a syn AST walk of
-//!   the target crate). Populates `pass` / `fail` / `unknown_count` /
-//!   `mismatch_entries` per the `docs/compatibility-plan.md` §1
-//!   conservatism rule: fixture-level pass/fail is only reported when
-//!   the libtest test name correlates to an explicitly recognized
-//!   fixture; otherwise the line goes to `unknown_count`. Emits the
-//!   sidecar at `schema_version == 2`.
+//!   same capture, then funnels both output streams through
+//!   [`parse_baseline_output`] against a caller-supplied recognized-
+//!   fixture set (the compat driver passes its conversion manifest).
+//!   Populates `pass` / `fail` / `unknown_count` / `mismatch_entries`
+//!   and each fixture's evidence per the `docs/compatibility-plan.md` §1
+//!   conservatism rule: a fixture's result is reported only when exactly
+//!   one trybuild result line names one of its registered paths;
+//!   otherwise it is unknown, with the reason. Emits the sidecar at
+//!   `schema_version == 2`.
 //!
 //! ### Sidecar JSON shape
 //!
@@ -94,24 +95,25 @@
 //! > the implementation must not infer fixture-level truth from
 //! > arbitrary libtest output.
 //!
-//! Practically: [`parse_libtest_output`] emits `Some(pass)` / `Some(fail)`
-//! counts whenever the caller supplied at least one recognized fixture.
-//! Both counts are `0` when no libtest line correlates to any recognized
-//! fixture (rather than `None`); uncorrelated libtest lines and recognized
-//! fixtures absent from output both bump `unknown_count`.
-//! Every other libtest line (unrecognized test names, recognized
-//! fixtures absent from output, garbled lines) is `unknown_count++`.
-//! Empty recognized-fixture set ⇒ `pass.is_none() && fail.is_none()`,
-//! and every parsed line counts as unknown. The `unknown_count`
-//! itself is kept for diagnostic visibility in the §3.3 envelope's
-//! `results.baseline.unknown_count` — the §5 pilot gate does NOT
-//! key off `unknown_count` (every adopter run produces a wrapper
-//! libtest line so `unknown_count >= 1` is the steady state).
+//! Practically: [`parse_baseline_output`] emits `Some(pass)` /
+//! `Some(fail)` counts whenever the caller supplied at least one
+//! recognized fixture (both `0` when none has a single result, rather
+//! than `None`). Every result line it cannot assign — libtest's own
+//! (the `#[test]` wrapper's included), one naming no recognized fixture,
+//! a garbled one — and every recognized fixture without a single result
+//! is `unknown_count++`. Empty recognized-fixture set ⇒
+//! `pass.is_none() && fail.is_none()`, and every result line counts as
+//! unknown. The `unknown_count` itself is kept for diagnostic visibility
+//! in the §3.3 envelope's `results.baseline.unknown_count`; the §5 pilot
+//! gate does not key off it (the wrapper line alone makes it at least
+//! 1). A recognized fixture whose result is unknown is what leaves a
+//! comparison incomplete: the compat driver reports each one.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::compat::discovery::FixtureKind;
 use crate::error::Error;
 use crate::util;
 
@@ -132,24 +134,25 @@ use crate::util;
 // `tests/compat/argv_baseline_no_shell.rs` assert the captured shape.
 #[allow(dead_code)]
 pub struct BaselineResult {
-    /// Number of fixtures libtest reported as passing. Populated only
-    /// when fixture-level baseline output is recognized. The basic
-    /// [`run_baseline`] entry point always returns `None`;
-    /// [`run_baseline_with_recognized_fixtures`] returns `Some(n)` only
-    /// when at least one recognized fixture correlated to a libtest
-    /// verdict.
+    /// Number of recognized fixtures trybuild reported as passing. The
+    /// basic [`run_baseline`] entry point always returns `None`;
+    /// [`run_baseline_with_recognized_fixtures`] returns `Some(n)`
+    /// whenever it was given recognized fixtures.
     pub pass: Option<u32>,
-    /// Number of fixtures libtest reported as failing. Same nullable
-    /// rule as [`Self::pass`].
+    /// Number of recognized fixtures trybuild reported as failing. Same
+    /// nullable rule as [`Self::pass`].
     pub fail: Option<u32>,
-    /// Number of fixtures whose libtest output didn't match a
-    /// recognized trybuild invocation. Always populated. The basic
-    /// [`run_baseline`] entry point always returns `0`.
-    /// [`run_baseline_with_recognized_fixtures`] increments this for
-    /// every unrecognized libtest line, every recognized fixture absent
-    /// from libtest output, and every garbled verdict line — see
-    /// [`parse_libtest_output`] for the full classification rule.
+    /// Result lines not assigned to a recognized fixture, plus recognized
+    /// fixtures without a single result (see [`parse_baseline_output`]).
+    /// Always populated; the basic [`run_baseline`] entry point always
+    /// returns `0`.
     pub unknown_count: u32,
+    /// Every recognized fixture and what the baseline's output says about
+    /// it, sorted by fixture. Empty for the coarse baseline.
+    pub fixtures: Vec<(String, BaselineEvidence)>,
+    /// The paths of trybuild result lines naming a fixture discovery did
+    /// not recognize, sorted. Empty for the coarse baseline.
+    pub unrecognized_results: Vec<String>,
     /// Exit code from the child process. On a signal-terminated child
     /// (no real exit code; `ExitStatus::code()` returns [`None`]) this
     /// is `-1` — the §3.3 envelope renders the signal in `errors[]`
@@ -168,13 +171,10 @@ pub struct BaselineResult {
     /// invocation. This is a byte-for-byte copy of the input slice —
     /// no quoting, no shell-escape normalization.
     pub argv: Vec<String>,
-    /// Per-fixture mismatch records produced by [`parse_libtest_output`]
-    /// for the per-fixture baseline. Always sorted by `fixture`
-    /// (forward-slash ASCII byte order). Empty for the coarse baseline
-    /// ([`run_baseline`]) and for any per-fixture run where no
-    /// recognized fixture correlated to a libtest verdict; the §3.3
-    /// envelope writer transforms these into the `mismatch_examples`
-    /// array.
+    /// The decided per-fixture results [`parse_baseline_output`]
+    /// produced, sorted by `fixture`. Empty for the coarse baseline
+    /// ([`run_baseline`]) and for any per-fixture run where no recognized
+    /// fixture has a single result.
     pub mismatch_entries: Vec<BaselineMismatch>,
 }
 
@@ -200,71 +200,53 @@ const SIDECAR_SCHEMA_VERSION_V2: u32 = 2;
 /// signal-style termination (rare on that platform).
 const SIGNAL_TERMINATED_EXIT_SENTINEL: i32 = -1;
 
-/// One trybuild fixture that compat discovery (a syn AST walk) recognized in
-/// the target crate's test sources. Passed into
-/// [`run_baseline_with_recognized_fixtures`] and
-/// [`parse_libtest_output`] so the parser knows which fixtures are
-/// authorized to contribute to fixture-level pass/fail counts.
+/// One trybuild fixture that compat discovery recognized, as the
+/// baseline's output is searched for it.
 ///
-/// Callers of the per-fixture baseline (the conservative-baseline
-/// integration tests) construct this directly. Discovery produces a richer
-/// `DiscoveredFixture` type with the originating `(call_site,
-/// fixture_path)` pair; this type carries only the repo-relative
-/// fixture path because that is the single field
-/// [`parse_libtest_output`] needs.
-///
-/// `repo_relative_path` is stored as a [`PathBuf`] (platform-native
-/// separators) but [`parse_libtest_output`] internally compares
-/// against a forward-slash projection so Windows checkouts work the
-/// same as POSIX.
+/// Callers of the per-fixture baseline (the compat driver, from its
+/// conversion manifest, and the conservative-baseline integration tests)
+/// construct this directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureId {
-    /// Repo-relative path to the fixture file, e.g.
-    /// `tests/trybuild/compile_fail/foo.rs`. Comparison is
-    /// forward-slash-normalized before matching against libtest
-    /// output so a path that happens to use `\` separators on
-    /// Windows still correlates correctly.
-    pub repo_relative_path: PathBuf,
+    /// The fixture's report name: its path relative to the compat root,
+    /// forward-slash.
+    pub fixture: String,
+    /// The paths trybuild prints for the fixture's tests — a registered
+    /// literal, or a path a glob expanded to. Its result lines are matched
+    /// by these exactly: no separator, `::`, or extension folding.
+    pub trybuild_paths: Vec<String>,
+    /// What compat expects trybuild to run the fixture as. trybuild names
+    /// the kind on each result line when a run holds both kinds; a line
+    /// naming the other kind leaves the fixture's result unknown.
+    pub kind: FixtureKind,
 }
 
 /// The §3.3 envelope's `MismatchExample` raw input for one recognized
-/// fixture. The §3.3 envelope writer sorts these by `fixture` and
-/// transforms them into the final `mismatch_examples` array; this
-/// module produces them unsorted and exposes them on
-/// [`BaselineResult::mismatch_entries`] for that downstream step.
-///
-/// One `BaselineMismatch` is emitted per recognized fixture for which
-/// the parser saw a libtest verdict line. The parser carries the raw
-/// libtest verdict (`Pass` / `Fail`) plus the fixture path; the §3.3
-/// envelope assembly joins this with the lihaaf-side outcome to
-/// decide the `mismatch_type` (`baseline_only_fail`,
-/// `lihaaf_only_fail`, etc.).
-///
-/// `baseline_verdict` is the libtest reading; the parser deliberately
-/// does **not** synthesize a comparison against lihaaf here (that is
-/// the envelope-assembly step's job).
+/// fixture: what the baseline said about it. One `BaselineMismatch` is
+/// emitted per recognized fixture whose result the baseline's output
+/// decided; the compat driver joins it with the lihaaf-side outcome to
+/// decide whether, and how, the two disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineMismatch {
-    /// Repo-relative, forward-slash path to the fixture. Sorted on
-    /// this field by the §3.3 envelope writer.
+    /// The fixture's report name. Sorted on this field.
     pub fixture: String,
-    /// What libtest said about this fixture, classified into the
-    /// conservative `Pass` / `Fail` bucket. Unrecognized verdict
-    /// shapes never reach this struct — they go to
-    /// [`BaselineResult::unknown_count`] instead.
+    /// What trybuild reported for this fixture, classified into the
+    /// conservative `Pass` / `Fail` bucket. Unrecognized result shapes
+    /// never reach this struct — the fixture's result is unknown instead.
     pub baseline_verdict: BaselineVerdict,
 }
 
-/// Conservative classification of a single libtest verdict line.
+/// Conservative classification of a single fixture result.
 /// Only two variants are possible because the parser is
-/// fail-closed: anything that does not match a documented verdict
-/// shape (`... ok`, `... FAILED`) is dropped into `unknown_count`
-/// rather than coerced into one of these buckets.
+/// fail-closed: anything that does not match a documented result
+/// shape leaves the fixture's result unknown rather than coerced into
+/// one of these buckets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineVerdict {
-    /// Libtest line ended with `... ok`.
+    /// trybuild printed `ok`.
     Pass,
-    /// Libtest line ended with `... FAILED`.
+    /// trybuild printed `error`, `mismatch`, or `wip` (a snapshot it had
+    /// to write: the run fails).
     Fail,
 }
 
@@ -272,7 +254,7 @@ impl BaselineVerdict {
     /// Stable string form for the v2 sidecar JSON. Stays lowercase
     /// so the on-disk shape is `jq`-friendly and matches the §3.3
     /// envelope's lowercase enum convention.
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             BaselineVerdict::Pass => "pass",
             BaselineVerdict::Fail => "fail",
@@ -280,52 +262,50 @@ impl BaselineVerdict {
     }
 }
 
-/// Output of [`parse_libtest_output`]. Mirrors the four per-fixture fields
-/// of [`BaselineResult`] (`pass`, `fail`, `unknown_count`,
-/// `mismatch_entries`) but is a standalone return type so the parser
-/// is unit-testable without spawning a child process.
+/// What the baseline's output says about one recognized fixture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineEvidence {
+    /// One result, `ok`.
+    Pass,
+    /// One result, a failure.
+    Fail,
+    /// No single result the parser can stand behind; the reason.
+    Unknown(String),
+}
+
+/// Output of [`parse_baseline_output`].
 ///
-/// Determinism: `mismatch_entries` is sorted by `fixture` (forward-
-/// slash ASCII byte order) before being returned. The §3.3 envelope
-/// writer asserts the same ordering on its own output; producing it
-/// sorted here means the envelope's sort is a no-op against this input,
-/// and downstream consumers reading the sidecar JSON see a stable
-/// layout.
+/// Determinism: `fixtures` and `mismatch_entries` are sorted by fixture
+/// (ASCII byte order), `unrecognized_results` by path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedBaseline {
-    /// Number of recognized fixtures the parser saw passing in
-    /// libtest output. `None` when the recognized-fixture set was
-    /// empty AND no recognized matches happened — that case is
-    /// distinct from `Some(0)` (recognized fixtures were supplied
-    /// but all of them either failed or were absent from output).
+    /// Number of recognized fixtures with one `ok` result. `None` when
+    /// no fixture was recognized — distinct from `Some(0)` (fixtures were
+    /// recognized, none passed).
     pub pass: Option<u32>,
-    /// Number of recognized fixtures the parser saw failing. Same
+    /// Number of recognized fixtures with one failing result. Same
     /// nullable rule as [`Self::pass`].
     pub fail: Option<u32>,
-    /// Number of libtest lines that could not be assigned a
-    /// fixture-level verdict. Always populated. Increments for:
-    ///
-    /// 1. Every verdict line when the recognized-fixture set is empty.
-    /// 2. Verdict lines whose libtest test name does not equal any
-    ///    recognized fixture's stem (forward-slash form of
-    ///    `repo_relative_path` minus its `.rs` extension; exact
-    ///    match — substring matching would let fixture
-    ///    `tests/ui/foo.rs` collide with libtest line
-    ///    `tests/ui/foo_extra`).
-    /// 3. Recognized fixtures the parser never saw in output (the
-    ///    "absence of evidence is not pass" rule).
-    /// 4. Verdict lines with malformed shape after ANSI stripping
-    ///    (truncated, unexpected token order, etc.).
+    /// Results the parser could not assign to a recognized fixture, plus
+    /// recognized fixtures without a single result: every libtest result
+    /// line (a `#[test] fn ui()` wrapper's included), every trybuild
+    /// result line naming no recognized fixture, every malformed result
+    /// line, and every recognized fixture whose result is unknown.
     pub unknown_count: u32,
-    /// Per-fixture entries the §3.3 envelope writer will
-    /// turn into `mismatch_examples`. Sorted by `fixture` (forward-
-    /// slash ASCII byte order). Populated only for recognized
-    /// fixtures the parser correlated to a libtest verdict.
+    /// Every recognized fixture and what the output says about it,
+    /// sorted by fixture.
+    pub fixtures: Vec<(String, BaselineEvidence)>,
+    /// The paths of trybuild result lines naming a fixture discovery did
+    /// not recognize, sorted: trybuild ran a fixture the comparison does
+    /// not include.
+    pub unrecognized_results: Vec<String>,
+    /// The decided results — one per fixture with [`BaselineEvidence::Pass`]
+    /// or [`BaselineEvidence::Fail`] — sorted by fixture.
     pub mismatch_entries: Vec<BaselineMismatch>,
 }
 
 /// Strip ANSI CSI escape sequences from `s` in place, returning a new
-/// owned [`String`]. Used by [`parse_libtest_output`] so a libtest
+/// owned [`String`]. Used by [`parse_baseline_output`] so a libtest
 /// build that emits `\x1b[31mFAILED\x1b[0m` (color-on terminal) is
 /// indistinguishable from the CI/cargo-test-with-`--color=never`
 /// form.
@@ -369,235 +349,183 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Canonicalize a libtest test-name or a fixture path into a single
-/// comparable form. The transformations are:
-///
-/// 1. Forward-slash normalize (`\` → `/`) so Windows-built test
-///    binaries that emit `tests\ui\foo` match the same fixture as
-///    `tests/ui/foo`.
-/// 2. Replace `::` with `/` so the libtest module-path shape
-///    `tests::ui::foo` correlates to `tests/ui/foo`.
-/// 3. Strip a trailing `.rs` extension so fixture paths
-///    (`tests/ui/foo.rs`) and libtest names that preserve the
-///    extension (`tests/ui/foo.rs`) collapse to the same canonical
-///    form as the extension-less libtest shape (`tests/ui/foo`).
-///
-/// Applied to BOTH the recognized-fixture path and the libtest
-/// test-name before exact-match comparison. Order matters: `::` → `/`
-/// must precede `.rs`-stripping so a name like `tests::foo.rs` (rare
-/// but possible) folds to `tests/foo` rather than `tests::foo`.
-fn canonical_test_name(s: &str) -> String {
-    let forward = util::to_forward_slash(s);
-    let no_colons = forward.replace("::", "/");
-    no_colons
-        .strip_suffix(".rs")
-        .map(str::to_string)
-        .unwrap_or(no_colons)
+/// What a result line's verdict word says, for a fixture.
+fn verdict_of(word: &str) -> Option<BaselineVerdict> {
+    match word {
+        "ok" => Some(BaselineVerdict::Pass),
+        "error" | "mismatch" | "wip" => Some(BaselineVerdict::Fail),
+        _ => None,
+    }
 }
 
-/// Conservative parser for libtest stdout. See module-level docs for
-/// the conservatism rule (§1).
+/// Whether `name` (a result line's test name) is a libtest test name —
+/// a Rust path (`ui`, `tests::ui`) or a doc test
+/// (`src/lib.rs - item (line 3)`) — rather than a path trybuild printed.
+fn libtest_name(name: &str) -> bool {
+    let rust_path = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':');
+    let doc_test = name.contains(" - ") && name.ends_with(')');
+    rust_path || doc_test
+}
+
+/// One result line: the test name, the kind trybuild named (when it did),
+/// and the verdict word.
+struct ResultLine<'a> {
+    name: &'a str,
+    kind: Option<FixtureKind>,
+    word: &'a str,
+}
+
+/// Read `line` as a result line: `test <name>[ [should pass]| [should
+/// fail to compile]] ... <word>...`. `None` for a line that is not one;
+/// `Some(Err(()))` for a line starting `test ` that is malformed.
+fn result_line(line: &str) -> Option<Result<ResultLine<'_>, ()>> {
+    let rest = line.trim_start().strip_prefix("test ")?;
+    // libtest's summary line (`test result: ok. 3 passed; ...`).
+    if rest.starts_with("result") {
+        return None;
+    }
+    let Some((mut name, verdict)) = rest.rsplit_once(" ... ") else {
+        return Some(Err(()));
+    };
+    let mut kind = None;
+    if let Some(stripped) = name.strip_suffix(" [should pass]") {
+        name = stripped;
+        kind = Some(FixtureKind::Pass);
+    } else if let Some(stripped) = name.strip_suffix(" [should fail to compile]") {
+        name = stripped;
+        kind = Some(FixtureKind::CompileFail);
+    }
+    let word = verdict.split_whitespace().next().unwrap_or("");
+    Some(Ok(ResultLine { name, kind, word }))
+}
+
+/// Conservative parser for the baseline's output. See module-level docs
+/// for the conservatism rule (§1).
 ///
-/// Inputs:
-///
-/// - `stdout`: the raw stdout text captured from the baseline
-///   `cargo test` run. ANSI escape sequences are stripped before
-///   parsing so color-on and color-off output produce identical
-///   results.
-/// - `recognized_fixtures`: compat discovery's output, identifying
-///   which trybuild fixtures the parser is authorized to assign
-///   fixture-level verdicts to. An empty slice triggers the maximally
-///   conservative path: every verdict line becomes
-///   `unknown_count++`, and `pass` / `fail` stay [`None`].
-///
-/// Output: [`ParsedBaseline`]. See its docs for the field semantics.
-///
-/// ### Parsing shape
-///
-/// Libtest emits one verdict per test in the shape:
+/// trybuild prints one result line per fixture it runs, to stderr:
 ///
 /// ```text
-/// test <test_name> ... ok
-/// test <test_name> ... FAILED
+/// test tests/ui/missing.rs [should fail to compile] ... ok
+/// test tests/ui/extra.rs ... mismatch
 /// ```
 ///
-/// Lines not starting with `"test "` are ignored unconditionally
-/// (this skips `running N tests`, `test result: ...`, `failures:`,
-/// stack traces, and every other shape libtest emits around the
-/// per-test lines). Lines starting with `"test "` but missing the
-/// `" ... "` separator are counted as `unknown_count` — they are
-/// either malformed or a libtest variant the parser does not
-/// recognize, and the safe answer is "unknown" per §1.
+/// naming the fixture by the path it was registered (or a glob expanded
+/// it) as, with ` [should pass]` / ` [should fail to compile]` when the
+/// run holds both kinds, and the verdict `ok`, `error`, `mismatch`, or
+/// `wip` (a snapshot it wrote: the run fails). libtest prints its own
+/// result lines (`test ui ... ok`, the `#[test]` wrapper) to stdout.
+/// Both streams are read, so an argv that merges them still works; ANSI
+/// escapes are stripped first.
 ///
-/// ### Fixture-to-test-name correlation
-///
-/// Libtest reports the **test function name** (e.g. `tests::trybuild`),
-/// not the individual fixture path. Compat discovery's output maps
-/// `(call_site, fixture_path)` pairs; the parser here uses an
-/// **exact match** against the canonical form of `repo_relative_path`.
-/// Both sides are run through `canonical_test_name` before
-/// comparison: `::` is folded to `/`, trailing `.rs` is stripped, and
-/// path separators are forward-slashed. This accepts every libtest
-/// test-name shape (`tests/ui/foo`, `tests/ui/foo.rs`,
-/// `tests::ui::foo`) while preserving the prefix-collision guard — a
-/// recognized fixture `tests/ui/foo.rs` must not also match a
-/// libtest line `test tests/ui/foo_extra ... ok`.
-pub fn parse_libtest_output(stdout: &str, recognized_fixtures: &[FixtureId]) -> ParsedBaseline {
-    // Pre-compute the canonical form of every recognized fixture.
-    // `iter().find` is O(n) per verdict line, but n is bounded by the
-    // recognized-fixture count which is the syn AST walk's output
-    // (typically tens to hundreds of fixtures per crate; constant-time
-    // lookup adds complexity that buys little).
-    let normalized: Vec<(String, &FixtureId)> = recognized_fixtures
-        .iter()
-        .map(|fid| {
-            let raw = fid.repo_relative_path.to_string_lossy().into_owned();
-            (canonical_test_name(&raw), fid)
-        })
-        .collect();
-
-    // Strip ANSI before line splitting — color codes can wrap the
-    // entire verdict (`\x1b[32mtest foo ... ok\x1b[0m`) or just the
-    // verdict word (`test foo ... \x1b[31mFAILED\x1b[0m`); stripping
-    // once at the front means the line-parser sees plain bytes
-    // regardless of which shape cargo emitted.
-    let cleaned = strip_ansi(stdout);
-
-    let mut pass_count: u32 = 0;
-    let mut fail_count: u32 = 0;
-    let mut unknown_count: u32 = 0;
-    // Track which recognized fixtures were correlated so we can
-    // count the ones libtest never named.
-    let mut matched_indices: Vec<bool> = vec![false; normalized.len()];
-    let mut mismatch_entries: Vec<BaselineMismatch> = Vec::new();
-
-    for raw_line in cleaned.lines() {
-        let line = raw_line.trim_start();
-        // Only `test ` (with the single trailing space) is a verdict
-        // line. The `tests::` Rust module path would be `test `
-        // too, but libtest prefixes the line with the literal word
-        // `test` followed by the test name; the `s` would be part
-        // of the test name token, not the prefix.
-        if !line.starts_with("test ") {
-            continue;
+/// A recognized fixture's result comes from lines naming one of its
+/// [`FixtureId::trybuild_paths`] exactly. It is decided only by exactly
+/// one such line whose verdict is known and whose kind, when named, is
+/// the fixture's; otherwise it is unknown, with the reason — no result
+/// (the baseline did not run it), several (duplicate evidence, which
+/// would otherwise be counted twice), the other kind, or an unknown
+/// verdict. Every other result line counts toward `unknown_count`; one on
+/// stderr naming a path with a trybuild verdict is also listed in
+/// [`ParsedBaseline::unrecognized_results`]: trybuild ran a fixture
+/// discovery did not recognize.
+pub fn parse_baseline_output(
+    stdout: &str,
+    stderr: &str,
+    recognized: &[FixtureId],
+) -> ParsedBaseline {
+    // Each printed path names exactly one recognized fixture: two
+    // fixtures are two files, and one file is one fixture.
+    let mut by_path: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (index, fixture) in recognized.iter().enumerate() {
+        for path in &fixture.trybuild_paths {
+            by_path.insert(path.as_str(), index);
         }
+    }
 
-        // Find the ` ... ` separator. `split_once` is `O(n)` per
-        // line; libtest verdict lines are short (typically < 200
-        // bytes) so this is fine. No regex (§6.1).
-        let after_prefix = &line["test ".len()..];
-        let Some((test_name, verdict_part)) = after_prefix.split_once(" ... ") else {
-            // Malformed verdict line. Could be `test result: ok.
-            // 12 passed; ...` — that starts with `test ` but lacks
-            // the ` ... ` separator. Conservative answer: unknown.
-            // We deliberately don't bump unknown_count for these
-            // summary lines (they are NOT per-test verdicts), so
-            // distinguish via the additional check below.
-            //
-            // Heuristic: if the candidate test_name contains `:`
-            // (e.g. `test result:`) or starts with `result`, this
-            // is a summary line, not a per-test verdict. Skip.
-            if after_prefix.starts_with("result") || after_prefix.starts_with("result:") {
+    let mut observed: Vec<Vec<(Option<FixtureKind>, String)>> = vec![Vec::new(); recognized.len()];
+    let mut unknown_count: u32 = 0;
+    let mut unrecognized_results: Vec<String> = Vec::new();
+    for (text, is_stderr) in [(strip_ansi(stdout), false), (strip_ansi(stderr), true)] {
+        for line in text.lines() {
+            let Some(parsed) = result_line(line) else {
                 continue;
-            }
-            // Otherwise this is a malformed per-test verdict. Per
-            // the conservatism rule, count as unknown.
-            unknown_count = unknown_count.saturating_add(1);
-            continue;
-        };
-
-        // Verdict classification. Libtest emits exactly one of
-        // `ok`, `FAILED`, `ignored`, or `bench` (the last two are
-        // not relevant for trybuild output, but we tolerate them by
-        // dropping into unknown). The verdict token may be followed
-        // by additional text (timing info on `--report-time`).
-        let verdict_token = verdict_part.split_whitespace().next().unwrap_or("");
-        let verdict = match verdict_token {
-            "ok" => BaselineVerdict::Pass,
-            "FAILED" => BaselineVerdict::Fail,
-            // `ignored`, `bench`, unknown verdict words — count as
-            // unknown rather than coercing into pass/fail.
-            _ => {
+            };
+            let Ok(result) = parsed else {
+                // Malformed: unknown, never coerced into a verdict.
                 unknown_count = unknown_count.saturating_add(1);
                 continue;
+            };
+            if let Some(&index) = by_path.get(result.name) {
+                observed[index].push((result.kind, result.word.to_string()));
+                continue;
             }
-        };
-
-        // Correlate the test name against the recognized fixtures.
-        // Empty recognized set ⇒ every verdict line is unknown
-        // (the conservatism rule's strongest form).
-        if normalized.is_empty() {
             unknown_count = unknown_count.saturating_add(1);
-            continue;
-        }
-
-        // Exact match against the fixture's canonical form. Both
-        // sides go through `canonical_test_name` so `tests/ui/foo`,
-        // `tests/ui/foo.rs`, and `tests::ui::foo` all correlate to a
-        // recognized `tests/ui/foo.rs` fixture, while preserving the
-        // prefix-collision guard — `tests/ui/foo_extra` canonicalizes
-        // distinctly from `tests/ui/foo`.
-        let test_name_canon = canonical_test_name(test_name);
-        let matched: Option<usize> = normalized
-            .iter()
-            .position(|(stem, _)| test_name_canon == stem.as_str());
-
-        let Some(idx) = matched else {
-            // Libtest named a test the parser couldn't correlate
-            // to a recognized fixture. Conservative answer: unknown.
-            unknown_count = unknown_count.saturating_add(1);
-            continue;
-        };
-
-        matched_indices[idx] = true;
-        match verdict {
-            BaselineVerdict::Pass => pass_count = pass_count.saturating_add(1),
-            BaselineVerdict::Fail => fail_count = fail_count.saturating_add(1),
-        }
-        // Use the ORIGINAL `repo_relative_path` (forward-slash projected)
-        // rather than reconstructing from the canonical form + `.rs`.
-        // The canonical form folds `::` to `/` and strips `.rs`, so
-        // reconstruction is lossy for any fixture whose original path
-        // diverges from its canonical stem (and the hard-coded `.rs`
-        // suffix is fragile for any future non-`.rs` fixture).
-        let original =
-            util::to_forward_slash(&normalized[idx].1.repo_relative_path.to_string_lossy());
-        mismatch_entries.push(BaselineMismatch {
-            fixture: original,
-            baseline_verdict: verdict,
-        });
-    }
-
-    // Recognized fixtures the parser never saw a verdict for: the
-    // "absence of evidence is not pass" rule. No mismatch entry is
-    // emitted for these — there's nothing for the §3.3 envelope to
-    // mismatch against (the baseline verdict is genuinely unknown).
-    for seen in &matched_indices {
-        if !*seen {
-            unknown_count = unknown_count.saturating_add(1);
+            if is_stderr && verdict_of(result.word).is_some() && !libtest_name(result.name) {
+                unrecognized_results.push(result.name.to_string());
+            }
         }
     }
 
-    // Determinism: sort by fixture forward-slash ASCII byte order.
-    mismatch_entries.sort_by(|a, b| a.fixture.cmp(&b.fixture));
+    let mut fixtures: Vec<(String, BaselineEvidence)> = Vec::with_capacity(recognized.len());
+    let mut mismatch_entries: Vec<BaselineMismatch> = Vec::new();
+    let (mut pass_count, mut fail_count) = (0u32, 0u32);
+    for (fixture, results) in recognized.iter().zip(observed) {
+        let evidence = match results.as_slice() {
+            [] => BaselineEvidence::Unknown(
+                "trybuild printed no result for it (the baseline did not run it)".to_string(),
+            ),
+            [(Some(kind), _)] if *kind != fixture.kind => BaselineEvidence::Unknown(format!(
+                "trybuild ran it as {}, not {}",
+                kind.method(),
+                fixture.kind.method()
+            )),
+            [(_, word)] => match verdict_of(word) {
+                Some(BaselineVerdict::Pass) => BaselineEvidence::Pass,
+                Some(BaselineVerdict::Fail) => BaselineEvidence::Fail,
+                None => BaselineEvidence::Unknown(format!("trybuild printed `{word}` for it")),
+            },
+            several => BaselineEvidence::Unknown(format!(
+                "trybuild printed {} results for it",
+                several.len()
+            )),
+        };
+        match &evidence {
+            BaselineEvidence::Pass => {
+                pass_count = pass_count.saturating_add(1);
+                mismatch_entries.push(BaselineMismatch {
+                    fixture: fixture.fixture.clone(),
+                    baseline_verdict: BaselineVerdict::Pass,
+                });
+            }
+            BaselineEvidence::Fail => {
+                fail_count = fail_count.saturating_add(1);
+                mismatch_entries.push(BaselineMismatch {
+                    fixture: fixture.fixture.clone(),
+                    baseline_verdict: BaselineVerdict::Fail,
+                });
+            }
+            BaselineEvidence::Unknown(_) => unknown_count = unknown_count.saturating_add(1),
+        }
+        fixtures.push((fixture.fixture.clone(), evidence));
+    }
 
-    // `pass` / `fail` populated only when the parser had a recognized
-    // set to work with. Empty recognized set ⇒ both `None` even if
-    // `unknown_count > 0`. Parser-internal invariant: `Some(0)`
-    // (recognized fixtures present, none passed) is meaningfully
-    // different from `None` (no fixtures recognized) — the §3.3
-    // envelope writer keys off this distinction when rendering the
-    // baseline counts.
-    let (pass, fail) = if normalized.is_empty() {
+    fixtures.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    mismatch_entries.sort_by(|a, b| a.fixture.as_bytes().cmp(b.fixture.as_bytes()));
+    unrecognized_results.sort();
+    unrecognized_results.dedup();
+    let (pass, fail) = if recognized.is_empty() {
         (None, None)
     } else {
         (Some(pass_count), Some(fail_count))
     };
-
     ParsedBaseline {
         pass,
         fail,
         unknown_count,
+        fixtures,
+        unrecognized_results,
         mismatch_entries,
     }
 }
@@ -730,28 +658,30 @@ pub fn run_baseline(
         dur_ms,
         sidecar_path: sidecar_path.to_path_buf(),
         argv: argv.to_vec(),
+        fixtures: Vec::new(),
+        unrecognized_results: Vec::new(),
         mismatch_entries: Vec::new(),
     })
 }
 
 /// Run the baseline `cargo test` invocation with conservative
-/// fixture-level libtest parsing layered on top.
+/// fixture-level result parsing layered on top.
 ///
 /// Same argv-only / no-shell guarantees as [`run_baseline`]. After
-/// the capture completes, [`parse_libtest_output`] is called against
-/// `stdout` with `recognized_fixtures`; the parsed counts and
-/// mismatch entries are written into the returned [`BaselineResult`].
+/// the capture completes, [`parse_baseline_output`] reads both of its
+/// streams for `recognized_fixtures`; the parsed counts, each fixture's
+/// evidence, and the decided results are written into the returned
+/// [`BaselineResult`].
 ///
 /// Side effects: writes the v2 sidecar JSON (see module-level docs)
 /// to `sidecar_path`.
 ///
 /// **Conservatism.** When `recognized_fixtures.is_empty()`,
 /// [`BaselineResult::pass`] and [`BaselineResult::fail`] stay [`None`]
-/// and every verdict line in `stdout` increments
-/// [`BaselineResult::unknown_count`]. This is the §1 rule — the
-/// envelope's `results.baseline.{pass,fail}` are honest about
-/// fixture-level absence rather than inferring counts from arbitrary
-/// libtest output.
+/// and every result line increments [`BaselineResult::unknown_count`].
+/// This is the §1 rule — the envelope's `results.baseline.{pass,fail}`
+/// are honest about fixture-level absence rather than inferring counts
+/// from arbitrary test output.
 ///
 /// Errors: same shape as [`run_baseline`] — `Cli` on empty argv,
 /// `SubprocessSpawn` on OS spawn refusal, `Io` on wait/write, and
@@ -769,8 +699,8 @@ pub fn run_baseline_with_recognized_fixtures(
         stderr,
     } = spawn_and_capture(argv, cwd)?;
 
-    // Parse libtest output conservatively.
-    let parsed = parse_libtest_output(&stdout, recognized_fixtures);
+    // trybuild prints its results to stderr, libtest to stdout.
+    let parsed = parse_baseline_output(&stdout, &stderr, recognized_fixtures);
 
     write_sidecar_v2(sidecar_path, argv, exit_code, &stdout, &stderr, &parsed)?;
 
@@ -782,7 +712,9 @@ pub fn run_baseline_with_recognized_fixtures(
         dur_ms,
         sidecar_path: sidecar_path.to_path_buf(),
         argv: argv.to_vec(),
-        mismatch_entries: parsed.mismatch_entries,
+        fixtures: parsed.fixtures.clone(),
+        unrecognized_results: parsed.unrecognized_results.clone(),
+        mismatch_entries: parsed.mismatch_entries.clone(),
     })
 }
 
@@ -1037,62 +969,68 @@ mod tests {
         assert_eq!(out, "prefix");
     }
 
-    /// `parse_libtest_output` on an empty recognized-fixture set
-    /// counts every verdict line as unknown and leaves pass/fail
-    /// `None`. This is the conservatism rule in its strongest form.
-    #[test]
-    fn parse_empty_recognized_set_yields_all_unknown() {
-        let stdout = "test foo ... ok\ntest bar ... FAILED\n";
-        let result = parse_libtest_output(stdout, &[]);
-        assert_eq!(result.pass, None);
-        assert_eq!(result.fail, None);
-        assert_eq!(result.unknown_count, 2);
-        assert!(result.mismatch_entries.is_empty());
+    fn fixture(name: &str, kind: FixtureKind) -> FixtureId {
+        FixtureId {
+            fixture: name.to_string(),
+            trybuild_paths: vec![name.to_string()],
+            kind,
+        }
     }
 
-    /// `parse_libtest_output` correlates a libtest line whose
-    /// test-name canonicalizes to the same form as a recognized
-    /// fixture and bumps the right counter.
+    /// With no recognized fixture, every result line is unknown and
+    /// pass/fail stay `None`: the conservatism rule in its strongest form.
     #[test]
-    fn parse_recognized_pass_correlates() {
-        let recognized = vec![FixtureId {
-            repo_relative_path: PathBuf::from("tests/foo.rs"),
-        }];
-        // The libtest test name `tests/foo` canonicalizes to the
-        // same form as the recognized fixture `tests/foo.rs`.
-        let stdout = "test tests/foo ... ok\n";
-        let result = parse_libtest_output(stdout, &recognized);
-        assert_eq!(result.pass, Some(1));
-        assert_eq!(result.fail, Some(0));
-        assert_eq!(result.unknown_count, 0);
-        assert_eq!(result.mismatch_entries.len(), 1);
-        assert_eq!(result.mismatch_entries[0].fixture, "tests/foo.rs");
+    fn parse_empty_recognized_set_yields_all_unknown() {
+        let result = parse_baseline_output(
+            "test ui ... ok\n",
+            "test tests/ui/a.rs ... ok\ntest tests/ui/b.rs ... mismatch\n",
+            &[],
+        );
+        assert_eq!(result.pass, None);
+        assert_eq!(result.fail, None);
+        assert_eq!(result.unknown_count, 3);
+        assert!(result.mismatch_entries.is_empty());
         assert_eq!(
-            result.mismatch_entries[0].baseline_verdict,
-            BaselineVerdict::Pass
+            result.unrecognized_results,
+            ["tests/ui/a.rs", "tests/ui/b.rs"]
         );
     }
 
-    /// `parse_libtest_output` ignores summary lines and stack
-    /// traces — anything not starting with `"test "` plus a
-    /// `" ... "` separator is dropped on the floor (not counted as
-    /// unknown, not counted as pass/fail).
+    /// trybuild's per-fixture lines (on stderr) decide a recognized
+    /// fixture's result; libtest's wrapper line (on stdout) is unknown.
+    #[test]
+    fn trybuild_result_lines_decide_recognized_fixtures() {
+        let recognized = [
+            fixture("tests/ui/a.rs", FixtureKind::CompileFail),
+            fixture("tests/ui/b.rs", FixtureKind::CompileFail),
+        ];
+        let result = parse_baseline_output(
+            "running 1 test\ntest ui ... FAILED\n\ntest result: FAILED. 0 passed\n",
+            "test tests/ui/a.rs ... ok\ntest tests/ui/b.rs ... mismatch\n",
+            &recognized,
+        );
+        assert_eq!((result.pass, result.fail), (Some(1), Some(1)));
+        assert_eq!(result.unknown_count, 1, "the wrapper line");
+        assert_eq!(
+            result.fixtures,
+            [
+                ("tests/ui/a.rs".to_string(), BaselineEvidence::Pass),
+                ("tests/ui/b.rs".to_string(), BaselineEvidence::Fail),
+            ]
+        );
+        assert!(result.unrecognized_results.is_empty());
+    }
+
+    /// Summary lines and stack traces are not result lines.
     #[test]
     fn parse_ignores_summary_and_non_verdict_lines() {
-        let stdout = "\n\
-            running 5 tests\n\
-            test tests/foo ... ok\n\
-            test result: ok. 1 passed; 0 failed; 0 ignored\n\
-            \n\
-            failures:\n\
-            \n";
-        let recognized = vec![FixtureId {
-            repo_relative_path: PathBuf::from("tests/foo.rs"),
-        }];
-        let result = parse_libtest_output(stdout, &recognized);
-        assert_eq!(result.pass, Some(1));
-        assert_eq!(result.fail, Some(0));
-        // Note: 0 unknowns here despite many non-verdict lines.
+        let recognized = [fixture("tests/foo.rs", FixtureKind::Pass)];
+        let result = parse_baseline_output(
+            "\nrunning 5 tests\ntest result: ok. 1 passed; 0 failed; 0 ignored\n\nfailures:\n",
+            "test tests/foo.rs ... ok\nthread 'ui' panicked at src/run.rs:1:1:\n",
+            &recognized,
+        );
+        assert_eq!((result.pass, result.fail), (Some(1), Some(0)));
         assert_eq!(result.unknown_count, 0);
     }
 
@@ -1108,6 +1046,8 @@ mod tests {
             pass: Some(3),
             fail: Some(1),
             unknown_count: 0,
+            fixtures: Vec::new(),
+            unrecognized_results: Vec::new(),
             mismatch_entries: vec![BaselineMismatch {
                 fixture: "tests/a.rs".to_string(),
                 baseline_verdict: BaselineVerdict::Pass,
@@ -1188,6 +1128,8 @@ mod tests {
             pass: None,
             fail: None,
             unknown_count: 5,
+            fixtures: Vec::new(),
+            unrecognized_results: Vec::new(),
             mismatch_entries: Vec::new(),
         };
         write_sidecar_v2(&path, &["x".to_string()], 0, "", "", &parsed).unwrap();
