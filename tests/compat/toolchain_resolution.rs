@@ -27,17 +27,6 @@
 //!   would race with parallel tests). Asserts the returned string is
 //!   a rustc release line (starts with `"rustc "`).
 //!
-//! - **`respects_compat_root_param`** writes a `rust-toolchain.toml` to
-//!   a tempdir, passes that path as the `compat_root` parameter to the
-//!   public entry, and asserts the returned identifier reflects the pin.
-//!   The fix in this commit moved `rustup show active-toolchain`'s cwd
-//!   from "the test runner's cwd" to "the explicit `compat_root`
-//!   parameter"; without this test bites, a regression that re-introduced
-//!   the cwd-based resolution would silently re-record the wrong
-//!   toolchain. The test no longer mutates process cwd, so no
-//!   serialization mutex is needed. The pin uses `stable` so the test
-//!   does not depend on `rustup` having `nightly` installed.
-//!
 //! - **`captures_name_the_compiler_the_compat_root_selects`** pins a
 //!   second installed toolchain in a compat root's `rust-toolchain.toml`
 //!   and runs both captures from another directory, in a child process
@@ -48,7 +37,9 @@
 //!   pinned compiler: the recorded toolchain, and the fallback release
 //!   line, which used to identify the compiler in the directory
 //!   `cargo lihaaf` started in. Skips without rustup or a second
-//!   toolchain.
+//!   toolchain. (A test in this process that pins a toolchain in the
+//!   compat root and expects it back would pass whatever directory the
+//!   capture used, so there is none.)
 //!
 //! ## Why no PATH mutation
 //!
@@ -133,41 +124,6 @@ fn falls_back_to_rustc_release_when_rustup_absent() {
         captured.bytes().any(|b| b.is_ascii_digit()),
         "rustc release line must contain a version digit; got {captured:?}"
     );
-}
-
-#[test]
-fn respects_compat_root_param() {
-    if !rustup_available() {
-        eprintln!("rustup not available; skipping");
-        return;
-    }
-    // The pin uses `stable` because every rustup install on a contributor
-    // or CI machine has the default toolchain ready. Pinning `nightly`
-    // would skip on machines without nightly installed; pinning a fixed
-    // version like `1.95.0` would break when the runner image rolls.
-    let pin = "stable";
-
-    let temp = tempfile::tempdir().expect("tempdir for rust-toolchain.toml pin");
-    let manifest = temp.path().join("rust-toolchain.toml");
-    std::fs::write(&manifest, format!("[toolchain]\nchannel = \"{pin}\"\n"))
-        .expect("write rust-toolchain.toml");
-
-    // Pass the tempdir as the compat_root parameter — no cwd mutation
-    // required. The fix in this commit moved the rustup-resolution cwd
-    // from the test runner's cwd to this explicit parameter; if a
-    // regression drops the `current_dir(compat_root)` call on the
-    // subprocess, the capture would record the test runner's pinned
-    // toolchain instead of `stable` (the test runner pins lihaaf's own
-    // toolchain, typically a fixed version like `1.95.0`).
-    let captured = compat_capture_active_toolchain(temp.path())
-        .expect("rustup capture under pinned compat_root must succeed");
-    assert!(
-        captured.starts_with(pin),
-        "captured toolchain {captured:?} must start with the pinned channel {pin:?}; the \
-         compat_root-based resolution did not take effect"
-    );
-    // `temp` is dropped here — TempDir's Drop cleans the directory.
-    drop(temp);
 }
 
 /// A path that names no program, so the capture takes its fallback.
