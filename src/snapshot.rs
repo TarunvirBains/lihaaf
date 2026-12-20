@@ -129,6 +129,19 @@ pub fn try_read(fx: &Fixture) -> Result<ReadOutcome, Error> {
 /// [`Error::Io`] naming the snapshot when any check fails or the write
 /// does; the snapshot is unchanged.
 pub fn bless(fx: &Fixture, normalized_stderr: &str, seen: &Seen) -> Result<PathBuf, Error> {
+    bless_checked(fx, normalized_stderr, seen, || {})
+}
+
+/// [`bless`], running `after_checks` under the lock between the checks
+/// and the write. A writer that ignores lihaaf's lock (an editor, another
+/// tool) can still create the snapshot in that window, which the write
+/// itself must then refuse; tests put a file there through this hook.
+fn bless_checked(
+    fx: &Fixture,
+    normalized_stderr: &str,
+    seen: &Seen,
+    after_checks: impl FnOnce(),
+) -> Result<PathBuf, Error> {
     let p = snapshot_path(&fx.path);
     let mut bytes: Vec<u8> = normalized_stderr.bytes().collect();
     // Ensure exactly one trailing LF.
@@ -156,6 +169,7 @@ pub fn bless(fx: &Fixture, normalized_stderr: &str, seen: &Seen) -> Result<PathB
                  run again to compare against the current snapshot",
             ));
         }
+        after_checks();
         match seen {
             Seen::Missing => dir.write_file_new(&snapshot_name, &bytes),
             Seen::Bytes(_) => dir.write_file_atomic(&snapshot_name, &bytes),
@@ -369,14 +383,36 @@ mod tests {
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"error: mine\n");
     }
 
-    /// A missing snapshot is created only if none appeared meanwhile.
+    /// A snapshot that appeared after the comparison found none is caught
+    /// by the check under the lock, and left as it is.
     #[test]
-    fn bless_never_overwrites_a_snapshot_that_appeared() {
+    fn bless_refuses_a_snapshot_that_appeared_before_its_checks() {
         let tmp = tempdir().unwrap();
         let fixture = fixture_in(tmp.path(), "appeared");
         let snapshot = tmp.path().join("appeared.stderr");
         std::fs::write(&snapshot, b"error: theirs\n").unwrap();
         bless(&fixture, "error: mine", &Seen::Missing).unwrap_err();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"error: theirs\n");
+    }
+
+    /// A snapshot created after the checks passed — by a writer that does
+    /// not take lihaaf's lock — is never replaced: a missing snapshot is
+    /// written only where nothing exists, so the write itself refuses.
+    #[test]
+    fn bless_never_replaces_a_snapshot_created_after_its_checks() {
+        let tmp = tempdir().unwrap();
+        let fixture = fixture_in(tmp.path(), "late");
+        let snapshot = tmp.path().join("late.stderr");
+        let error = bless_checked(&fixture, "error: mine", &Seen::Missing, || {
+            std::fs::write(&snapshot, b"error: theirs\n").unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("appeared while lihaaf was writing it"),
+            "{error}"
+        );
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"error: theirs\n");
     }
 

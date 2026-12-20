@@ -38,6 +38,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::Suite;
+use crate::diff::DiffResult;
 use crate::discovery::{Fixture, FixtureKind};
 use crate::dylib::FixtureDependencies;
 use crate::error::CrateLoadCause;
@@ -508,13 +509,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// A `WORKER_CRASHED` result for the fixture at `relative_path`.
 fn crashed(relative_path: &str, cause: String, wall_ms: u64) -> FixtureResult {
-    FixtureResult {
-        relative_path: relative_path.to_string(),
-        verdict: Verdict::WorkerCrashed { cause },
-        cleanup_failure: None,
-        wall_ms,
-        warning: None,
-    }
+    FixtureResult::new(relative_path, Verdict::WorkerCrashed { cause }, wall_ms)
 }
 
 /// Give every dispatched fixture without a result — other than those in
@@ -858,6 +853,9 @@ struct Classification {
     /// seen a different environment — and only while the snapshot is still
     /// what the comparison saw (see [`snapshot::bless`]).
     blessable: Option<(String, snapshot::Seen)>,
+    /// Whether the normalized output that was compared points into the
+    /// standard library (see [`FixtureResult::output_points_into_std`]).
+    output_points_into_std: bool,
 }
 
 impl Classification {
@@ -866,6 +864,7 @@ impl Classification {
             verdict,
             warning: None,
             blessable: None,
+            output_points_into_std: false,
         }
     }
 }
@@ -991,7 +990,7 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
     drop(attempt);
     drop(work_dir);
 
-    let (verdict, warning) = match classified {
+    let settled = match classified {
         Classified::Verdict(classification) => bless_if_requested(fx, ctx, classification),
         Classified::CrateLoadFailed(failure) => {
             // No verdict, no bless, no per-fixture cleanup record: the
@@ -1025,10 +1024,12 @@ fn run_one(job: &Job, ctx: &WorkerContext) -> RunOneOutcome {
     RunOneOutcome {
         completion: RunCompletion::Finished(FixtureResult {
             relative_path: fx.relative_path.clone(),
-            verdict,
+            verdict: settled.verdict,
             cleanup_failure,
             wall_ms,
-            warning,
+            warning: settled.warning,
+            bless_failure: settled.bless_failure,
+            output_points_into_std: settled.output_points_into_std,
         }),
         harness_oom_observed,
     }
@@ -1161,42 +1162,64 @@ fn normalize_output(output: &RustcOutput, fx: &Fixture, ctx: &WorkerContext) -> 
     normalize::normalize(&output.rendered(), &ctx.norm_ctx, fixture_dir)
 }
 
+/// A classified run after the bless path: the final verdict and what the
+/// fixture's result reports beside it.
+struct Settled {
+    verdict: Verdict,
+    warning: Option<FixtureWarning>,
+    bless_failure: Option<crate::verdict::BlessFailure>,
+    output_points_into_std: bool,
+}
+
 /// Bless path: with `--bless`, a `SnapshotDiff` or `SnapshotMissing`
 /// verdict writes the classified run's normalized stderr to the snapshot
 /// and becomes `Blessed`. rustc is not run again: a second run could see
 /// a different environment and would record output nobody classified.
-/// The bless transition does not affect any LARGE_SNAPSHOT warning that
-/// may already be attached — the warning is about the input shape, not
-/// the verdict.
+/// The bless transition keeps any `LARGE_SNAPSHOT` warning — the warning
+/// is about the input's size, not the verdict.
 ///
 /// A snapshot that cannot be written leaves the verdict unchanged, so the
-/// run still reports the difference instead of claiming it was blessed.
+/// run still reports the difference instead of claiming it was blessed,
+/// and the reason is kept as the result's [`FixtureResult::bless_failure`]
+/// (the session prints it) instead of being dropped.
 fn bless_if_requested(
     fx: &Fixture,
     ctx: &WorkerContext,
     classification: Classification,
-) -> (Verdict, Option<FixtureWarning>) {
+) -> Settled {
     let Classification {
         verdict,
         warning,
         blessable,
+        output_points_into_std,
     } = classification;
-    if !ctx.bless {
-        return (verdict, warning);
-    }
-    let Some((actual, seen)) = blessable else {
-        return (verdict, warning);
+    let (true, Some((actual, seen))) = (ctx.bless, blessable) else {
+        return Settled {
+            verdict,
+            warning,
+            bless_failure: None,
+            output_points_into_std,
+        };
     };
-    match (&verdict, snapshot::bless(fx, &actual, &seen)) {
-        (Verdict::SnapshotDiff { .. }, Ok(snapshot_path)) => {
-            (Verdict::Blessed { snapshot_path }, warning)
-        }
-        // SnapshotMissing carries no LARGE_SNAPSHOT signal, so any
-        // incidental warning is dropped with the transition.
-        (Verdict::SnapshotMissing { .. }, Ok(snapshot_path)) => {
-            (Verdict::Blessed { snapshot_path }, None)
-        }
-        _ => (verdict, warning),
+    match snapshot::bless(fx, &actual, &seen) {
+        Ok(snapshot_path) => Settled {
+            verdict: Verdict::Blessed { snapshot_path },
+            warning,
+            bless_failure: None,
+            output_points_into_std,
+        },
+        Err(error) => Settled {
+            verdict,
+            warning,
+            bless_failure: Some(crate::verdict::BlessFailure {
+                snapshot_path: snapshot::snapshot_path(&fx.path),
+                message: match error {
+                    crate::error::Error::Io { source, .. } => source.to_string(),
+                    other => other.to_string(),
+                },
+            }),
+            output_points_into_std,
+        },
     }
 }
 
@@ -1224,65 +1247,100 @@ fn attach_selection(cause: &mut CrateLoadCause, externs: &[crate::dylib::Resolve
 /// warning and, for a snapshot that differs or is missing, the normalized
 /// output `--bless` would record.
 ///
-/// The warning (currently only `LARGE_SNAPSHOT`) rides alongside the
-/// verdict — it does not change the exit-code aggregation. See the diff
-/// complexity ceiling (spec §7.2) for the soft / hard thresholds.
+/// The size ceilings (spec §7.2) apply first, whether the snapshot exists
+/// or not: output or a snapshot past the hard ceiling is
+/// `SNAPSHOT_DIFF_TOO_LARGE` — never blessable, so a missing snapshot is
+/// not created from output that large — and past the soft ceiling the
+/// verdict carries a `LARGE_SNAPSHOT` warning, also when the snapshot
+/// matches or is missing. A snapshot lihaaf cannot read (an I/O error, a
+/// fixture directory replaced during the run) is `WORKER_CRASHED` with the
+/// error, not a made-up malformed offset.
 fn compare_with_snapshot(fx: &Fixture, normalized: String) -> Classification {
-    match snapshot::try_read(fx) {
-        Ok(snapshot::ReadOutcome::Found {
-            normalized: expected,
-            seen,
-        }) => {
-            // Snapshot lines pre-normalized to LF on read; post-split
-            // lines are counted on the actual side too so both
-            // numbers match what the diff algorithm sees.
-            let expected_lines = expected.lines().count();
-            let actual_lines = normalized.lines().count();
-            let result = crate::diff::unified_diff(&expected, &normalized);
-            // Capture LARGE_SNAPSHOT before consuming the
-            // result via diff_to_verdict — the `warn` flag is
-            // the only place this condition surfaces.
-            let warning = match &result {
-                crate::diff::DiffResult::Diff { warn: true, .. } => {
-                    Some(FixtureWarning::LargeSnapshot {
-                        expected_lines,
-                        actual_lines,
-                    })
-                }
-                _ => None,
-            };
-            let verdict = match crate::diff::diff_to_verdict(result) {
-                Some(v) => v,
-                None => Verdict::Ok,
-            };
-            let blessable =
-                matches!(verdict, Verdict::SnapshotDiff { .. }).then_some((normalized, seen));
-            Classification {
-                verdict,
-                warning,
-                blessable,
-            }
+    let output_points_into_std = normalized.contains(normalize::STD_SOURCE_PLACEHOLDER);
+    let (expected, seen) = match snapshot::try_read(fx) {
+        Err(error) => {
+            return Classification::plain(Verdict::WorkerCrashed {
+                cause: format!("lihaaf could not read the snapshot: {error}"),
+            });
         }
-        Ok(snapshot::ReadOutcome::Missing) => Classification {
-            verdict: Verdict::SnapshotMissing {
-                actual: normalized.clone(),
-            },
-            warning: None,
-            blessable: Some((normalized, snapshot::Seen::Missing)),
-        },
         Ok(snapshot::ReadOutcome::Malformed {
             byte_offset,
             total_bytes,
-        }) => Classification::plain(Verdict::MalformedDiagnostic {
-            byte_offset,
-            source: MalformedSource::Snapshot,
-            total_bytes,
-        }),
-        Err(_) => Classification::plain(Verdict::MalformedDiagnostic {
-            byte_offset: 0,
-            source: MalformedSource::Snapshot,
-            total_bytes: 0,
-        }),
+        }) => {
+            return Classification::plain(Verdict::MalformedDiagnostic {
+                byte_offset,
+                source: MalformedSource::Snapshot,
+                total_bytes,
+            });
+        }
+        Ok(snapshot::ReadOutcome::Missing) => (None, snapshot::Seen::Missing),
+        Ok(snapshot::ReadOutcome::Found {
+            normalized: expected,
+            seen,
+        }) => (Some(expected), seen),
+    };
+    let expected_text = expected.as_deref().unwrap_or("");
+    if let Some(DiffResult::TooLarge {
+        actual_lines,
+        expected_lines,
+        actual_head,
+        expected_head,
+    }) = crate::diff::past_hard_ceiling(expected_text, &normalized)
+    {
+        return Classification {
+            output_points_into_std,
+            ..Classification::plain(Verdict::SnapshotDiffTooLarge {
+                actual_lines,
+                expected_lines,
+                actual_head,
+                expected_head,
+            })
+        };
+    }
+    let expected_lines = crate::diff::line_count(expected_text);
+    let actual_lines = crate::diff::line_count(&normalized);
+    let warning = (expected_lines.max(actual_lines) > crate::diff::SOFT_LINE_CEILING).then_some(
+        FixtureWarning::LargeSnapshot {
+            expected_lines,
+            actual_lines,
+        },
+    );
+    let Some(expected) = expected else {
+        return Classification {
+            verdict: Verdict::SnapshotMissing {
+                actual: normalized.clone(),
+            },
+            warning,
+            blessable: Some((normalized, snapshot::Seen::Missing)),
+            output_points_into_std,
+        };
+    };
+    let (verdict, blessable) = match crate::diff::unified_diff(&expected, &normalized) {
+        DiffResult::NoChange => (Verdict::Ok, None),
+        DiffResult::Diff { diff, .. } => (Verdict::SnapshotDiff { diff }, Some((normalized, seen))),
+        // Both sides are under the hard ceiling (checked above), so the
+        // diff never reports them too large; should it, the verdict says
+        // so rather than comparing.
+        DiffResult::TooLarge {
+            actual_lines,
+            expected_lines,
+            actual_head,
+            expected_head,
+        } => (
+            Verdict::SnapshotDiffTooLarge {
+                actual_lines,
+                expected_lines,
+                actual_head,
+                expected_head,
+            },
+            None,
+        ),
+    };
+    Classification {
+        verdict,
+        warning,
+        blessable,
+        output_points_into_std,
     }
 }
 
@@ -2002,13 +2060,11 @@ mod tests {
     /// An `OK` run of `fx`, optionally reporting a harness OOM kill.
     fn ok_run(fx: &Fixture, harness_oom_observed: bool) -> RunOneOutcome {
         RunOneOutcome {
-            completion: RunCompletion::Finished(FixtureResult {
-                relative_path: fx.relative_path.clone(),
-                verdict: Verdict::Ok,
-                cleanup_failure: None,
-                wall_ms: 1,
-                warning: None,
-            }),
+            completion: RunCompletion::Finished(FixtureResult::new(
+                fx.relative_path.clone(),
+                Verdict::Ok,
+                1,
+            )),
             harness_oom_observed,
         }
     }
@@ -2144,13 +2200,7 @@ mod tests {
         let ok = |position: usize| {
             (
                 position,
-                FixtureResult {
-                    relative_path: fixtures[position].relative_path.clone(),
-                    verdict: Verdict::Ok,
-                    cleanup_failure: None,
-                    wall_ms: 1,
-                    warning: None,
-                },
+                FixtureResult::new(fixtures[position].relative_path.clone(), Verdict::Ok, 1),
             )
         };
         let mut results = vec![ok(0)];
@@ -2194,16 +2244,7 @@ mod tests {
     #[test]
     fn a_shared_report_name_does_not_hide_a_lost_verdict() {
         let fixtures = vec![fixture_at("t/same.rs"), fixture_at("t/same.rs")];
-        let mut results = vec![(
-            0,
-            FixtureResult {
-                relative_path: "t/same.rs".into(),
-                verdict: Verdict::Ok,
-                cleanup_failure: None,
-                wall_ms: 1,
-                warning: None,
-            },
-        )];
+        let mut results = vec![(0, FixtureResult::new("t/same.rs", Verdict::Ok, 1))];
         record_lost_verdicts(&fixtures, &[0, 1], &mut results, &[], &[], &|_| {});
         assert_eq!(results.len(), 2, "{results:?}");
         assert_eq!(results[1].0, 1);
@@ -2840,6 +2881,7 @@ mod tests {
                         },
                     warning: None,
                     blessable: None,
+                    ..
                 }) => {
                     assert_eq!((byte_offset, total_bytes), (offset, total));
                     assert_eq!(found, source);
@@ -3413,6 +3455,16 @@ mod tests {
         }
     }
 
+    /// A blessable classification of `fx` whose snapshot read `seen`.
+    fn blessable(verdict: Verdict, seen: snapshot::Seen) -> Classification {
+        Classification {
+            verdict,
+            warning: None,
+            blessable: Some(("error: new\n".into(), seen)),
+            output_points_into_std: false,
+        }
+    }
+
     /// The snapshot `--bless` writes is the normalized output of the run
     /// that was classified.
     #[test]
@@ -3420,71 +3472,181 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut ctx = unit_test_ctx();
         ctx.bless = true;
-        let fx = Fixture {
-            path: tmp.path().join("drifted.rs"),
-            relative_path: "tests/compile_fail/drifted.rs".into(),
-            stem: "drifted".into(),
-            kind: FixtureKind::CompileFail,
-            dir_identity: None,
-        };
-        std::fs::write(&fx.path, "").unwrap();
+        let fx = written_fixture(tmp.path(), "drifted", FixtureKind::CompileFail);
         std::fs::write(snapshot::snapshot_path(&fx.path), "error: old\n").unwrap();
-        let classification = Classification {
-            verdict: Verdict::SnapshotDiff {
-                diff: "--- expected\n+++ actual\n".into(),
-            },
-            warning: None,
-            blessable: Some((
-                "error: new\n".into(),
+        let settled = bless_if_requested(
+            &fx,
+            &ctx,
+            blessable(
+                Verdict::SnapshotDiff {
+                    diff: "--- expected\n+++ actual\n".into(),
+                },
                 snapshot::Seen::Bytes(crate::util::sha256_bytes(b"error: old\n")),
-            )),
-        };
-        let (verdict, _) = bless_if_requested(&fx, &ctx, classification);
-        assert!(matches!(verdict, Verdict::Blessed { .. }), "{verdict:?}");
+            ),
+        );
+        assert!(
+            matches!(settled.verdict, Verdict::Blessed { .. }),
+            "{:?}",
+            settled.verdict
+        );
+        assert!(settled.bless_failure.is_none());
         assert_eq!(
             std::fs::read_to_string(snapshot::snapshot_path(&fx.path)).unwrap(),
             "error: new\n"
         );
     }
 
-    /// A snapshot that cannot be written must not be reported as blessed.
+    /// A snapshot that cannot be written is not reported as blessed: the
+    /// fixture keeps its verdict, and the reason is kept with the result
+    /// (it used to be dropped, leaving a `SNAPSHOT_DIFF` under `--bless`
+    /// with no word of why).
     #[test]
-    fn bless_keeps_the_verdict_when_the_snapshot_cannot_be_written() {
+    fn a_snapshot_that_cannot_be_written_keeps_the_verdict_and_says_why() {
         let tmp = tempfile::tempdir().unwrap();
         let mut ctx = unit_test_ctx();
         ctx.bless = true;
-        // The snapshot's parent is a regular file, so the write fails.
-        let blocker = tmp.path().join("not_a_dir");
-        std::fs::write(&blocker, "").unwrap();
-        let fx = Fixture {
-            path: blocker.join("x.rs"),
-            relative_path: "tests/compile_fail/x.rs".into(),
-            stem: "x".into(),
-            kind: FixtureKind::CompileFail,
-            dir_identity: None,
-        };
-        let diff = Classification {
-            verdict: Verdict::SnapshotDiff { diff: "d".into() },
-            warning: None,
-            blessable: Some(("error: new\n".into(), snapshot::Seen::Missing)),
-        };
-        let (verdict, _) = bless_if_requested(&fx, &ctx, diff);
-        assert!(
-            matches!(verdict, Verdict::SnapshotDiff { .. }),
-            "{verdict:?}"
-        );
-        let missing = Classification {
-            verdict: Verdict::SnapshotMissing {
+        let fx = written_fixture(tmp.path(), "raced", FixtureKind::CompileFail);
+        let snapshot = snapshot::snapshot_path(&fx.path);
+        // Another run wrote the snapshot after this one compared against
+        // its absence.
+        std::fs::write(&snapshot, "error: written by another run\n").unwrap();
+        for verdict in [
+            Verdict::SnapshotDiff { diff: "d".into() },
+            Verdict::SnapshotMissing {
                 actual: "error: new\n".into(),
             },
-            warning: None,
-            blessable: Some(("error: new\n".into(), snapshot::Seen::Missing)),
-        };
-        let (verdict, _) = bless_if_requested(&fx, &ctx, missing);
-        assert!(
-            matches!(verdict, Verdict::SnapshotMissing { .. }),
-            "{verdict:?}"
+        ] {
+            let label = verdict.label();
+            let settled =
+                bless_if_requested(&fx, &ctx, blessable(verdict, snapshot::Seen::Missing));
+            assert_eq!(settled.verdict.label(), label);
+            let failure = settled.bless_failure.expect("the reason is kept");
+            assert_eq!(failure.snapshot_path, snapshot);
+            assert!(
+                failure.message.contains("the snapshot changed"),
+                "{failure:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&snapshot).unwrap(),
+            "error: written by another run\n"
         );
+        // Without `--bless`, nothing is attempted and nothing reported.
+        ctx.bless = false;
+        let settled = bless_if_requested(
+            &fx,
+            &ctx,
+            blessable(
+                Verdict::SnapshotDiff { diff: "d".into() },
+                snapshot::Seen::Missing,
+            ),
+        );
+        assert!(settled.bless_failure.is_none());
+    }
+
+    /// The size ceilings apply before the snapshot is compared, whether it
+    /// exists or not: output past the hard ceiling is
+    /// `SNAPSHOT_DIFF_TOO_LARGE` and never blessable — a missing snapshot
+    /// used to be `SNAPSHOT_MISSING` and blessed from it — and past the
+    /// soft ceiling the warning comes with a matching, differing, or
+    /// missing snapshot alike (and stays when the snapshot is blessed).
+    #[test]
+    fn snapshot_size_ceilings_apply_to_missing_equal_and_different_snapshots() {
+        let lines = |count: usize, tag: &str| -> String {
+            (0..count).map(|i| format!("{tag} {i}\n")).collect()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = unit_test_ctx();
+        ctx.bless = true;
+        let huge = lines(crate::diff::HARD_LINE_CEILING + 1, "line");
+        let large = lines(crate::diff::SOFT_LINE_CEILING + 1, "line");
+        for (name, recorded, actual) in [
+            ("huge_missing", None, &huge),
+            ("huge_equal", Some(&huge), &huge),
+            ("huge_different", Some(&large), &huge),
+            ("huge_snapshot", Some(&huge), &large),
+        ] {
+            let fx = written_fixture(&tmp.path().join(name), name, FixtureKind::CompileFail);
+            let snapshot = snapshot::snapshot_path(&fx.path);
+            if let Some(bytes) = recorded {
+                std::fs::write(&snapshot, bytes).unwrap();
+            }
+            let classification = compare_with_snapshot(&fx, actual.trim_end().to_string());
+            assert!(
+                matches!(classification.verdict, Verdict::SnapshotDiffTooLarge { .. }),
+                "{name}: {:?}",
+                classification.verdict.label()
+            );
+            assert!(classification.blessable.is_none(), "{name}");
+            let settled = bless_if_requested(&fx, &ctx, classification);
+            assert!(settled.bless_failure.is_none(), "{name}");
+            match recorded {
+                Some(bytes) => assert_eq!(&std::fs::read_to_string(&snapshot).unwrap(), bytes),
+                None => assert!(!snapshot.exists(), "{name}: a snapshot was created"),
+            }
+        }
+
+        let warned = |classification: &Classification| {
+            matches!(
+                classification.warning,
+                Some(FixtureWarning::LargeSnapshot { actual_lines, .. })
+                    if actual_lines == crate::diff::SOFT_LINE_CEILING + 1
+            )
+        };
+        let different = lines(crate::diff::SOFT_LINE_CEILING + 1, "other");
+        for (name, recorded, expect) in [
+            ("large_missing", None, "SNAPSHOT_MISSING"),
+            ("large_equal", Some(&large), "OK"),
+            ("large_different", Some(&different), "SNAPSHOT_DIFF"),
+        ] {
+            let fx = written_fixture(&tmp.path().join(name), name, FixtureKind::CompileFail);
+            if let Some(bytes) = recorded {
+                std::fs::write(snapshot::snapshot_path(&fx.path), bytes).unwrap();
+            }
+            let classification = compare_with_snapshot(&fx, large.trim_end().to_string());
+            assert_eq!(classification.verdict.label(), expect, "{name}");
+            assert!(
+                warned(&classification),
+                "{name}: {:?}",
+                classification.warning
+            );
+            let settled = bless_if_requested(&fx, &ctx, classification);
+            if expect != "OK" {
+                assert!(matches!(settled.verdict, Verdict::Blessed { .. }), "{name}");
+            }
+            assert!(
+                settled.warning.is_some(),
+                "{name}: the warning stays after blessing"
+            );
+        }
+    }
+
+    /// A snapshot that cannot be read is reported with the error that
+    /// stopped the read, as `WORKER_CRASHED`, instead of a malformed
+    /// snapshot at a made-up offset 0.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_snapshot_is_worker_crashed_with_the_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = written_fixture(
+            &tmp.path().join("compile_fail"),
+            "x",
+            FixtureKind::CompileFail,
+        );
+        // The fixture directory is replaced after discovery recorded it.
+        let dir = tmp.path().join("compile_fail");
+        std::fs::rename(&dir, tmp.path().join("moved")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        match compare_with_snapshot(&fx, "error: x".into()).verdict {
+            Verdict::WorkerCrashed { cause } => {
+                assert!(
+                    cause.starts_with("lihaaf could not read the snapshot: "),
+                    "{cause}"
+                );
+                assert!(cause.contains("no longer the directory"), "{cause}");
+            }
+            other => panic!("expected WorkerCrashed, got {other:?}"),
+        }
     }
 
     /// End to end through the real rustc: a managed dylib rustc cannot

@@ -875,13 +875,7 @@ mod tests {
     use crate::cli::Cli;
 
     fn result_with(verdict: crate::verdict::Verdict) -> crate::verdict::FixtureResult {
-        crate::verdict::FixtureResult {
-            relative_path: "tests/ui/x.rs".into(),
-            verdict,
-            cleanup_failure: None,
-            wall_ms: 0,
-            warning: None,
-        }
+        crate::verdict::FixtureResult::new("tests/ui/x.rs", verdict, 0)
     }
 
     fn report_with(results: Vec<crate::verdict::FixtureResult>) -> crate::session::Report {

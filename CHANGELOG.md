@@ -376,6 +376,24 @@ existing setup.
   `aborting due to` summary (`NoDiagnostic`). For compile_fail fixtures such
   output used to reach the snapshot comparison, where `--bless` could record
   it.
+- **Snapshot size ceilings apply to missing and matching snapshots.** Output
+  past the 100,000-line hard ceiling used to be `SNAPSHOT_MISSING` when the
+  snapshot was missing, and `--bless` created a snapshot from it; it is now
+  `SNAPSHOT_DIFF_TOO_LARGE` (exit 6) and never blessed. Output past the
+  10,000-line soft ceiling now gets its `LARGE_SNAPSHOT` warning when the
+  snapshot matches or is missing too, and the warning stays when the fixture
+  is blessed.
+- **A snapshot that cannot be read is `WORKER_CRASHED`.** An I/O error reading
+  a snapshot, or a fixture directory replaced during the run, used to be
+  reported as `MALFORMED_DIAGNOSTIC` at byte offset 0 (exit 7); it is now
+  `WORKER_CRASHED` (exit 5) whose cause quotes the error.
+- **`--bless` says why it did not write a snapshot.** A snapshot `--bless`
+  refused to write — another run changed it after the comparison, the fixture
+  is gone, the write failed — kept its `SNAPSHOT_DIFF` / `SNAPSHOT_MISSING`
+  verdict with no word of why. lihaaf now prints `lihaaf: warning: <fixture>:
+  the snapshot was not blessed: <why> (<snapshot>)`, even under `--quiet`,
+  and Rust callers find the reason in the new
+  `FixtureResult::bless_failure` (`lihaaf::verdict::BlessFailure`).
 
 ### Fixed
 
@@ -404,6 +422,16 @@ existing setup.
   left running by any other early end of its monitoring (a failed wait, a
   panic in lihaaf); and lihaaf no longer waits without limit for a stderr pipe
   that a process rustc started still holds.
+- **The snapshot diff runs in bounded memory.** The shortest-edit-script
+  search kept one array the size of both inputs for every round, so two
+  large snapshots that differ throughout could need gigabytes. The search now
+  stops after 2,000 edits and keeps only the positions each round reaches;
+  sides further apart are shown with every line between their common first
+  and last lines replaced. Diffs within that budget are unchanged.
+- **The `rust-src` warning no longer reads blessed snapshots back.** Whether a
+  blessed snapshot points into the standard library is taken from the output
+  the run blessed, so a snapshot that cannot be read again no longer drops a
+  fixture from the warning silently.
 - **A panic while handling one fixture no longer loses verdicts.** lihaaf
   reports a panic in its own handling of a fixture as that fixture's
   `WORKER_CRASHED` verdict (`lihaaf worker panicked: <message>`) and keeps

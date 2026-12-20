@@ -2165,6 +2165,18 @@ side and a hard ceiling of 100,000 lines:
   legitimate use for snapshots that large should split the fixture
   rather than tune lihaaf to handle them.
 
+The ceilings apply to the fixture's normalized output and its snapshot
+before anything else is decided, so they hold equally when the snapshot
+matches, differs, or is missing: output past the hard ceiling is never
+blessed into a missing snapshot, and output between the ceilings carries
+the warning whatever the comparison finds.
+
+The diff's memory is bounded as well as its input. The search for the
+shortest edit script stops after 2,000 edits and keeps only the positions
+each round of the search can reach; two sides further apart than that are
+reported with every line between their common first and last lines
+replaced, which is still a correct unified diff, just not a minimal one.
+
 **Non-UTF-8 / binary-content handling.** Rustc's `--error-format=json`
 emits well-formed UTF-8 strings for the `rendered` field; the
 upstream invariant is that diagnostic text is UTF-8 with the BOM
@@ -2200,6 +2212,14 @@ CI-side scripts that prefer injecting env to rewriting invocations.
 `--bless` is destructive — it overwrites checked-in `.stderr` files
 without confirmation. The harness assumes adopters have version
 control and review diffs before committing.
+
+A snapshot lihaaf does not write despite `--bless` is reported on its own
+line, `lihaaf: warning: <fixture>: the snapshot was not blessed: <why>
+(<snapshot>)`, whatever `--quiet` says, and the fixture keeps its
+`SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` verdict; a Rust caller finds the
+reason in the result's `bless_failure`. Output that is no account of the
+fixture's source (Section 5.3) or past the hard ceiling (Section 7.2) is
+never blessable in the first place.
 
 A snapshot is written only into the fixture's own directory, and only
 while that is still the directory discovery read (a directory replaced

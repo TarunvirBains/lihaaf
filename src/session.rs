@@ -1400,12 +1400,11 @@ fn std_source_warning(results: &[FixtureResult], rust_src_installed: bool) -> Op
             differs(&r.verdict)
                 || (!rust_src_installed
                     && match &r.verdict {
-                        Verdict::SnapshotMissing { actual } => {
-                            actual.contains(STD_SOURCE_PLACEHOLDER)
-                        }
-                        Verdict::Blessed { snapshot_path } => {
-                            std::fs::read_to_string(snapshot_path)
-                                .is_ok_and(|snapshot| snapshot.contains(STD_SOURCE_PLACEHOLDER))
+                        // What was blessed is the output the run compared,
+                        // so the result says it without reading the
+                        // snapshot back.
+                        Verdict::SnapshotMissing { .. } | Verdict::Blessed { .. } => {
+                            r.output_points_into_std
                         }
                         _ => false,
                     })
@@ -1556,30 +1555,47 @@ fn print_per_suite_aggregate(suite: &Suite, results: &[FixtureResult]) {
     );
 }
 
-/// Render any non-fatal warnings attached to a fixture result. Today
-/// this is only `LARGE_SNAPSHOT` (the diff complexity ceiling, spec §7.2), but
-/// the emit point is generic so additional warning kinds slot in
-/// without touching the dispatch loop.
-///
-/// The format is fixed:
-/// `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`.
-/// The line is separate from the verdict line and does NOT alter the
-/// fixture's verdict or the session exit code.
+/// Render the notes attached to a fixture result, on lines of their own
+/// after its verdict line, whatever `--quiet` says: the `LARGE_SNAPSHOT`
+/// warning (the diff complexity ceiling, spec §7.2) and why `--bless`
+/// did not record a snapshot ([`fixture_notes`]).
 fn emit_fixture_warnings(r: &FixtureResult) {
-    use crate::verdict::FixtureWarning;
-    if let Some(w) = &r.warning {
-        match w {
-            FixtureWarning::LargeSnapshot {
-                expected_lines,
-                actual_lines,
-            } => {
-                eprintln!(
-                    "lihaaf: LARGE_SNAPSHOT {} ({}/{} lines)",
-                    r.relative_path, expected_lines, actual_lines
-                );
-            }
-        }
+    for line in fixture_notes(r) {
+        eprintln!("{line}");
     }
+}
+
+/// The lines [`emit_fixture_warnings`] prints for `r`, in fixed formats:
+///
+/// - `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`;
+/// - `lihaaf: warning: <path>: the snapshot was not blessed: <why>
+///   (<snapshot path>)`.
+///
+/// Neither alters the fixture's verdict or the session's exit code; a
+/// snapshot that was not blessed keeps its `SNAPSHOT_DIFF` /
+/// `SNAPSHOT_MISSING` verdict, which already fails the run.
+fn fixture_notes(r: &FixtureResult) -> Vec<String> {
+    use crate::verdict::FixtureWarning;
+    let mut lines = Vec::new();
+    if let Some(FixtureWarning::LargeSnapshot {
+        expected_lines,
+        actual_lines,
+    }) = &r.warning
+    {
+        lines.push(format!(
+            "lihaaf: LARGE_SNAPSHOT {} ({}/{} lines)",
+            r.relative_path, expected_lines, actual_lines
+        ));
+    }
+    if let Some(failure) = &r.bless_failure {
+        lines.push(format!(
+            "lihaaf: warning: {}: the snapshot was not blessed: {} ({})",
+            r.relative_path,
+            failure.message,
+            failure.snapshot_path.display()
+        ));
+    }
+    lines
 }
 
 /// Bucketed counts for the aggregate line. Captures the four
@@ -1836,20 +1852,17 @@ mod tests {
     #[test]
     fn std_source_warning_names_snapshots_at_stake_without_rust_src() {
         use crate::verdict::{FixtureResult, Verdict};
-        let result = |path: &str, verdict| FixtureResult {
-            relative_path: path.into(),
-            verdict,
-            cleanup_failure: None,
-            wall_ms: 0,
-            warning: None,
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let blessed = tmp.path().join("blessed.stderr");
-        std::fs::write(
-            &blessed,
-            "note: x\n --> $RUST/lib/rustlib/src/rust/library/alloc/src/slice.rs\n",
-        )
-        .unwrap();
+        let result = |path: &str, verdict| FixtureResult::new(path, verdict, 0);
+        // What a blessed result says about its output is read from the
+        // result: the snapshot is not read back (here it does not even
+        // exist).
+        let mut blessed = result(
+            "b.rs",
+            Verdict::Blessed {
+                snapshot_path: PathBuf::from("/nonexistent/blessed.stderr"),
+            },
+        );
+        blessed.output_points_into_std = true;
         let std_diff = "-   --> $RUST/lib/rustlib/src/rust/library/core/src/option.rs\n";
         let results = vec![
             result(
@@ -1858,12 +1871,7 @@ mod tests {
                     diff: std_diff.into(),
                 },
             ),
-            result(
-                "b.rs",
-                Verdict::Blessed {
-                    snapshot_path: blessed,
-                },
-            ),
+            blessed,
             result(
                 "c.rs",
                 Verdict::SnapshotDiff {
@@ -1903,26 +1911,53 @@ mod tests {
             warning.contains("If it was recorded without rust-src, re-bless it here"),
             "{warning}"
         );
-        let missing = [result(
+        let mut missing = result(
             "e.rs",
             Verdict::SnapshotMissing {
                 actual: std_diff.into(),
             },
-        )];
+        );
+        missing.output_points_into_std = true;
+        let missing = [missing];
         assert_eq!(std_source_warning(&missing, true), None);
         assert!(std_source_warning(&missing, false).is_some());
+    }
+
+    /// A snapshot `--bless` did not write is named with the reason, next
+    /// to any `LARGE_SNAPSHOT` warning: the verdict alone (still
+    /// `SNAPSHOT_DIFF`) used to be all a refused bless left behind.
+    #[test]
+    fn fixture_notes_name_large_snapshots_and_refused_blesses() {
+        use crate::verdict::{BlessFailure, FixtureResult, FixtureWarning, Verdict};
+        let mut result = FixtureResult::new(
+            "tests/compile_fail/x.rs",
+            Verdict::SnapshotDiff { diff: "d".into() },
+            0,
+        );
+        assert!(fixture_notes(&result).is_empty());
+        result.warning = Some(FixtureWarning::LargeSnapshot {
+            expected_lines: 10_001,
+            actual_lines: 10_002,
+        });
+        result.bless_failure = Some(BlessFailure {
+            snapshot_path: PathBuf::from("/p/tests/compile_fail/x.stderr"),
+            message: "the snapshot changed after lihaaf compared against it".into(),
+        });
+        assert_eq!(
+            fixture_notes(&result),
+            [
+                "lihaaf: LARGE_SNAPSHOT tests/compile_fail/x.rs (10001/10002 lines)",
+                "lihaaf: warning: tests/compile_fail/x.rs: the snapshot was not blessed: the \
+                 snapshot changed after lihaaf compared against it \
+                 (/p/tests/compile_fail/x.stderr)",
+            ]
+        );
     }
 
     #[test]
     fn interruption_summary_names_completed_suites_and_blessed_snapshots() {
         use crate::verdict::{FixtureResult, Verdict};
-        let result = |verdict| FixtureResult {
-            relative_path: "x".into(),
-            verdict,
-            cleanup_failure: None,
-            wall_ms: 0,
-            warning: None,
-        };
+        let result = |verdict| FixtureResult::new("x", verdict, 0);
         let results = vec![
             result(Verdict::Ok),
             result(Verdict::Blessed {
@@ -1950,26 +1985,14 @@ mod tests {
         // This test exercises the default-None case so a future change
         // that drops the field would fail to compile, signaling intent.
         use crate::verdict::{FixtureResult, Verdict};
-        let r = FixtureResult {
-            relative_path: "x".into(),
-            verdict: Verdict::Ok,
-            cleanup_failure: None,
-            wall_ms: 0,
-            warning: None,
-        };
+        let r = FixtureResult::new("x", Verdict::Ok, 0);
         assert!(r.warning.is_none());
     }
 
     #[test]
     fn aggregate_counts_buckets_per_section_3_3() {
         use crate::verdict::{FixtureResult, Verdict};
-        let r = |label: &str, v: Verdict| FixtureResult {
-            relative_path: label.to_string(),
-            verdict: v,
-            cleanup_failure: None,
-            wall_ms: 0,
-            warning: None,
-        };
+        let r = |label: &str, v: Verdict| FixtureResult::new(label.to_string(), v, 0);
         let results = vec![
             r("a", Verdict::Ok),
             r(

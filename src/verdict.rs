@@ -183,25 +183,68 @@ pub struct FixtureResult {
     /// Wall-clock time the worker took, for the report.
     pub wall_ms: u64,
     /// Optional non-fatal warning attached to this fixture. The
-    /// canonical case is `LARGE_SNAPSHOT` — the diff exceeded the warning
-    /// soft ceiling but stayed under the hard ceiling, so the verdict
-    /// is unaffected (still `Ok` / `SnapshotDiff` / etc.) but the
-    /// session reporter prints a warning line.
+    /// canonical case is `LARGE_SNAPSHOT` — the fixture's output or its
+    /// snapshot exceeded the warning soft ceiling but stayed under the
+    /// hard ceiling, so the verdict is unaffected (still `Ok` /
+    /// `SnapshotDiff` / `SnapshotMissing` / `Blessed`) but the session
+    /// reporter prints a warning line.
     pub warning: Option<FixtureWarning>,
+    /// `Some` when `--bless` was set and the fixture's output could have
+    /// been recorded, but its snapshot was not written: another run
+    /// changed or created the snapshot after the comparison, the fixture
+    /// or its directory changed, or the write failed. The verdict stays
+    /// `SNAPSHOT_DIFF` / `SNAPSHOT_MISSING`, and the session prints why.
+    pub bless_failure: Option<BlessFailure>,
+    /// Whether the normalized output this fixture compared (and, for
+    /// `BLESSED`, recorded) points into the standard library's sources —
+    /// what the session's `rust-src` warning needs, without reading the
+    /// snapshot again.
+    pub(crate) output_points_into_std: bool,
+}
+
+impl FixtureResult {
+    /// A result with `verdict`, no warning, cleanup failure, or bless
+    /// failure.
+    pub(crate) fn new(relative_path: impl Into<String>, verdict: Verdict, wall_ms: u64) -> Self {
+        Self {
+            relative_path: relative_path.into(),
+            verdict,
+            cleanup_failure: None,
+            wall_ms,
+            warning: None,
+            bless_failure: None,
+            output_points_into_std: false,
+        }
+    }
+}
+
+/// Why `--bless` did not record a fixture's output (see
+/// [`FixtureResult::bless_failure`]). Produced by [`crate::run`];
+/// `#[non_exhaustive]`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct BlessFailure {
+    /// The snapshot that was to be written.
+    pub snapshot_path: PathBuf,
+    /// Why it was not: the check that refused the write, or the write's
+    /// error.
+    pub message: String,
 }
 
 /// Non-fatal per-fixture warning. Distinct from [`Verdict`] because
 /// warnings ride alongside a verdict rather than replacing one — a
-/// `LARGE_SNAPSHOT` fixture can still pass; the warning surfaces for
-/// user visibility without touching the exit-code aggregation.
+/// `LARGE_SNAPSHOT` fixture can still pass, or be blessed; the warning
+/// surfaces for user visibility without touching the exit-code
+/// aggregation.
 /// `#[non_exhaustive]`, like its variant: a `match` needs a wildcard arm,
 /// and a pattern naming the variant's fields needs `..`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum FixtureWarning {
-    /// The fixture's diff input exceeded the warning soft ceiling
-    /// (10K lines) but stayed under the hard ceiling (100K lines). The
-    /// session reporter renders this as
+    /// The fixture's normalized output or its snapshot exceeded the
+    /// warning soft ceiling (10K lines) but stayed under the hard ceiling
+    /// (100K lines) — whether the snapshot matched, differed, or was
+    /// missing. The session reporter renders this as
     /// `lihaaf: LARGE_SNAPSHOT <path> (<expected>/<actual> lines)`.
     #[non_exhaustive]
     LargeSnapshot {

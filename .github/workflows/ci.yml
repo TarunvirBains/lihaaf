@@ -184,6 +184,7 @@ jobs:
         # staged suite's dependency collector, for one).
         run: >-
           cargo +1.95.0 test
+          --test blessing
           --test cargo_dependency_layout
           --test compat_inner_session
           --test fixture_selection
