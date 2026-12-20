@@ -269,6 +269,7 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
                 start_dir: compat_root.clone(),
                 session_dir: Some(compat_root.clone()),
                 fixtures: Some(units),
+                protected: protected_inputs(&discovery_output.fixtures, &member_root, &compat_root),
             },
         )
     } else {
@@ -668,6 +669,37 @@ fn ignored_normalization_keys_warning(manifest: &Path) -> Option<String> {
             manifest.display()
         )
     })
+}
+
+/// What the inner session must protect besides the fixtures it runs (see
+/// [`crate::session::SessionInputs::protected`]): every trybuild fixture
+/// discovery found — also those `--compat-filter` or an unsupported shape
+/// leaves out of the run, which are files of the checkout all the same —
+/// and the package directories compat mode compares (`member_root`, and
+/// the `compat_root` it lies in). A fixture under the session's own
+/// directories (`target/lihaaf-build/`, with the checkout's target
+/// directory given) used to be removed by `--no-cache` when the filter
+/// left it out.
+fn protected_inputs(
+    fixtures: &[discovery::DiscoveredFixture],
+    member_root: &Path,
+    compat_root: &Path,
+) -> Vec<(String, PathBuf)> {
+    let mut protected: Vec<(String, PathBuf)> = fixtures
+        .iter()
+        .map(|fixture| {
+            (
+                format!("the trybuild fixture {}", fixture.relative_path),
+                fixture.fixture_path.clone(),
+            )
+        })
+        .collect();
+    protected.push((
+        "the package compat mode compares".to_string(),
+        member_root.to_path_buf(),
+    ));
+    protected.push(("the compat root".to_string(), compat_root.to_path_buf()));
+    protected
 }
 
 fn build_inner_cli(args: &cli::CompatArgs, overlay_manifest: &Path) -> crate::cli::Cli {

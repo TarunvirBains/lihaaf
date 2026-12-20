@@ -540,7 +540,19 @@ existing setup.
   absent. It used to look at the selected fixtures only, so `--no-cache`,
   which removes every suite's build directory, and the dependency
   directories each run recreates could delete fixtures, snapshots, and
-  helpers the run did not select.
+  helpers the run did not select. The check now also covers every member
+  of the workspace (a dylib package elsewhere in it included), every path
+  dependency the dylib and configuration packages declare, and in compat
+  mode every trybuild fixture discovery found, also those `--compat-filter`
+  or an unsupported shape leaves out: each could lie in a build directory
+  `--no-cache` removed — a separate dylib member under
+  `target/lihaaf-build/`, a path dependency in a target directory outside
+  the workspace, a filtered-out fixture with the checkout's target
+  directory given. A name of lihaaf's in any letter case is lihaaf's
+  (`target/LIHAAF-BUILD` is the directory `--no-cache` removes on a
+  filesystem that folds case, and its fixtures were deleted), and lihaaf's
+  directories are opened by the names it removes, not only found by a
+  case-sensitive listing, before their identities are compared.
   Configuration parsing no longer folds `..` when it compares two suites'
   spellings; the on-disk check above replaces that comparison. The marker
   and letter-case rules also apply when a `Config` is deserialized, which now

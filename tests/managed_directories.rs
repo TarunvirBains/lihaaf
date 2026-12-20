@@ -8,6 +8,12 @@
 //! The checks that stop before any build run without
 //! `LIHAAF_RUN_CARGO_BUILD_TESTS` (they run `cargo metadata` only); the
 //! one that needs the probe build is gated on it.
+//!
+//! The letter-case checks run in a directory whose filesystem folds case
+//! when one is at hand — the temporary directory on macOS, or the
+//! directory `LIHAAF_CASE_FOLDING_DIR` names — where a name in capitals
+//! is the very directory lihaaf removes, and on the temporary directory's
+//! filesystem otherwise.
 #![cfg(unix)]
 
 use std::fs;
@@ -39,9 +45,14 @@ fn write_consumer(root: &Path) {
 }
 
 fn run_lihaaf(root: &Path, args: &[&str]) -> Output {
+    run_lihaaf_in(root, &root.join("target"), args)
+}
+
+/// [`run_lihaaf`] with the target directory `target`.
+fn run_lihaaf_in(root: &Path, target: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
         .current_dir(root)
-        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_TARGET_DIR", target)
         .env("CARGO_NET_OFFLINE", "true")
         .arg("lihaaf")
         .args(args)
@@ -406,4 +417,144 @@ fn a_linked_build_directory_is_refused_or_removed_as_a_link() {
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
     assert_eq!(tree(outside.path()), before);
     assert!(!link.symlink_metadata().unwrap().is_symlink());
+}
+
+/// The packages a run builds are inputs of it: a workspace member — here
+/// the dylib package — inside `target/lihaaf-build/`, and a path
+/// dependency outside the workspace inside the build directory of a target
+/// directory elsewhere, used to go unchecked, and `--no-cache` removed each
+/// with the build directory. The session stops naming each package, and
+/// their files stay.
+#[test]
+fn packages_inside_a_managed_directory_stop_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer-tests\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [workspace]\nmembers = [\"target/lihaaf-build/dylib\"]\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"dylib-pkg\"\n\
+         extern_crates = [\"dylib-pkg\"]\nfixture_dirs = [\"fixtures\"]\n",
+    );
+    write(root, "src/lib.rs", "");
+    write(
+        root,
+        "target/lihaaf-build/dylib/Cargo.toml",
+        "[package]\nname = \"dylib-pkg\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        root,
+        "target/lihaaf-build/dylib/src/lib.rs",
+        "pub struct Marker;\n",
+    );
+    write(root, "target/lihaaf-build/dylib/notes.txt", "keep me");
+    write(
+        root,
+        "fixtures/ok.rs",
+        "fn main() { let _ = dylib_pkg::Marker; }",
+    );
+    let before = contents(&root.join("target/lihaaf-build/dylib"));
+    for args in [&["--no-cache"][..], &[]] {
+        assert_inputs_refused(
+            &run_lihaaf(root, args),
+            &["the directory of workspace member `dylib-pkg`: "],
+        );
+        assert_eq!(
+            contents(&root.join("target/lihaaf-build/dylib")),
+            before,
+            "{args:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let target = dir.path().join("elsewhere");
+    write(
+        &root,
+        "Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nleaf = { path = \"../elsewhere/lihaaf-build/leaf\" }\n\n\
+         [workspace]\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+         extern_crates = [\"consumer\"]\nfixture_dirs = [\"fixtures\"]\n",
+    );
+    write(&root, "src/lib.rs", "pub use leaf::Marker;\n");
+    write(
+        &target,
+        "lihaaf-build/leaf/Cargo.toml",
+        "[package]\nname = \"leaf\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &target,
+        "lihaaf-build/leaf/src/lib.rs",
+        "pub struct Marker;\n",
+    );
+    write(
+        &root,
+        "fixtures/ok.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    let before = contents(&target.join("lihaaf-build/leaf"));
+    for args in [&["--no-cache"][..], &[]] {
+        assert_inputs_refused(
+            &run_lihaaf_in(&root, &target, args),
+            &["the directory of `leaf`, a path dependency of `consumer`: "],
+        );
+        assert_eq!(
+            contents(&target.join("lihaaf-build/leaf")),
+            before,
+            "{args:?}"
+        );
+    }
+}
+
+/// A temporary directory on a filesystem that folds letter case, when one
+/// is at hand (see the module docs); `None` otherwise.
+fn case_folding_tempdir() -> Option<tempfile::TempDir> {
+    let folds = |dir: &Path| {
+        fs::create_dir(dir.join("Probe")).unwrap();
+        dir.join("probe").is_dir()
+    };
+    if let Some(base) = std::env::var_os("LIHAAF_CASE_FOLDING_DIR") {
+        let dir = tempfile::tempdir_in(base).unwrap();
+        assert!(
+            folds(dir.path()),
+            "LIHAAF_CASE_FOLDING_DIR names a directory whose filesystem does not fold case"
+        );
+        return Some(dir);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    folds(dir.path()).then_some(dir)
+}
+
+/// Fixtures inside `target/LIHAAF-BUILD`. Where the filesystem folds case,
+/// that is the directory lihaaf removes as `target/lihaaf-build`, and
+/// `--no-cache` deleted the fixtures: lihaaf compared names, and chose the
+/// directories whose identities it compared, case-sensitively. A name of
+/// lihaaf's in any letter case is lihaaf's, on any filesystem — the
+/// session stops naming the fixture directory, and every file stays.
+#[test]
+fn fixtures_inside_a_managed_directory_in_capitals_stop_the_session() {
+    let dir = case_folding_tempdir().unwrap_or_else(|| tempfile::tempdir().unwrap());
+    let root = dir.path();
+    write_consumer_with(root, &["target/LIHAAF-BUILD/cases"], "");
+    write(
+        root,
+        "target/LIHAAF-BUILD/cases/sentinel.rs",
+        "fn main() {}\n",
+    );
+    write(root, "target/LIHAAF-BUILD/notes.txt", "keep me");
+    let before = contents(&root.join("target/LIHAAF-BUILD"));
+    for args in [&["--no-cache"][..], &[]] {
+        assert_inputs_refused(
+            &run_lihaaf(root, args),
+            &["suite \"default\"'s fixture directory \"target/LIHAAF-BUILD/cases\""],
+        );
+        assert_eq!(
+            contents(&root.join("target/LIHAAF-BUILD")),
+            before,
+            "{args:?}"
+        );
+    }
 }

@@ -422,6 +422,48 @@ fn compat_refuses_a_report_that_would_replace_an_input() {
     }
 }
 
+/// A trybuild fixture `--compat-filter` leaves out is a file of the
+/// checkout all the same. With the checkout's own target directory given
+/// (`CARGO_TARGET_DIR`), one in `target/lihaaf-build/` — the inner
+/// session's build directory, which `--no-cache` removes — used to be
+/// deleted, because the inner session protected only the fixtures it ran.
+/// It protects every fixture compat mode discovered: the session stops,
+/// the report says why, and the fixture keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn compat_protects_fixtures_its_filter_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let filtered = "target/lihaaf-build/cases/filtered_out.rs";
+    checkout_registering(root, &["tests/pass/kept.rs", filtered]);
+    write(root, "target/lihaaf-build/cases/notes.txt", "keep me");
+    let before = fs::read(root.join(filtered)).unwrap();
+    let target = root.join("target");
+    let envelope = run_compat_with(
+        root,
+        &[
+            "--no-cache",
+            "--compat-filter",
+            "kept",
+            "--compat-cargo-test-argv",
+            r#"["true"]"#,
+        ],
+        &[("CARGO_TARGET_DIR", target.to_str().unwrap())],
+    );
+    let refused = envelope["errors"].as_array().unwrap().iter().any(|error| {
+        error["detail"].as_str().is_some_and(|detail| {
+            detail.contains("inputs of the run inside a directory lihaaf manages")
+                && detail.contains(&format!("the trybuild fixture {filtered}: "))
+        })
+    });
+    assert!(refused, "{envelope}");
+    assert_eq!(fs::read(root.join(filtered)).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(root.join("target/lihaaf-build/cases/notes.txt")).unwrap(),
+        "keep me"
+    );
+}
+
 /// The installed rustup toolchain, other than the one `rustc` resolves
 /// to outside any toolchain file, that a `rust-toolchain.toml` can pin: its
 /// channel name and the release line its `rustc` reports. `None` when

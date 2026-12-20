@@ -491,13 +491,23 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   removes and recreates (`--no-cache` every suite's). The inputs are
   every suite's existing fixture directories — selected or not, whatever
   `--filter` keeps, holding fixtures, only helper modules, or nothing —
-  the directory of each selected fixture and of its snapshot, and the
-  configuration package's directory. The check runs under the session
-  lock, before anything is removed or recreated, and compares where
-  directories are rather than how they are spelled: by canonical path,
-  and where the platform reports identities, by the identity of every
-  directory on the way, so a mount or another letter case on a
-  filesystem that folds case is the same directory. A symbolic link at
+  the directory of each selected fixture and of its snapshot, the
+  configuration package's directory, the package directory of every
+  member of its workspace (the dylib package among them), the directory
+  of every path dependency the dylib and configuration packages declare,
+  and in compat mode every trybuild fixture discovery found — those
+  `--compat-filter` or an unsupported shape leaves out of the run too —
+  and the checkout's package directories. The check runs under the
+  session lock, before anything is removed or recreated, and compares
+  where directories are rather than how they are spelled: by canonical
+  path, a name of lihaaf's in any letter case counting as lihaaf's
+  (lihaaf cannot tell whether the target directory's filesystem folds
+  case, where `LIHAAF-BUILD` is the directory it removes as
+  `lihaaf-build`), and where the platform reports identities, by the
+  identity of every directory on the way against lihaaf's directories as
+  they exist — each name lihaaf removes or recreates opened as lihaaf
+  spells it — so a mount or another letter case on a filesystem that
+  folds case is the same directory. A symbolic link at
   one of lihaaf's names is no directory of lihaaf's (it is refused, or
   removed as a link). A missing fixture directory of a suite the run does
   not select is no input; one lihaaf cannot inspect (a directory on its
