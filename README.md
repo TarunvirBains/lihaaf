@@ -497,11 +497,14 @@ unverified.
 - `sha2` — dylib SHA-256 for stale-state checks.
 - `semver` 1 — matches the version requirements of declared dependencies
   against the versions Cargo built, with Cargo's own rules.
-- `tempfile` — per-session temporary directory.
 - `libc` 0.2 (Unix only) — `kill(2)` for worker termination,
   `sysconf(_SC_PAGESIZE)` for RSS unit conversion, and
   `proc_pidinfo(PROC_PIDTASKINFO)` for macOS RSS sampling. The canonical
   curated source for POSIX FFI signatures.
+- `rustix` 1 (Unix only) — directory-handle filesystem calls (`openat`,
+  `mkdirat`, `unlinkat`, `linkat`, ...): every write and removal in lihaaf's
+  own directories names its target relative to an open directory, so a
+  symbolic link swapped in beneath the target directory cannot redirect it.
 - `windows-sys` 0.59 (Windows only) — `OpenProcess` + `GetProcessMemoryInfo`
   for RSS sampling; `LockFileEx` / `UnlockFileEx` for the session lock.
 - `syn` 2 — compat-mode fixture discovery via AST analysis (spec §3.2.1).
