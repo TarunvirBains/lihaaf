@@ -510,6 +510,13 @@ existing setup.
 
 ### Fixed
 
+- **The summary says why a fixture crashed or its output was malformed.**
+  A `WORKER_CRASHED` or `MALFORMED_DIAGNOSTIC` fixture showed only its label;
+  the detail sections after the summary now print the crash's cause and
+  where the malformed output was found (byte offset and length), in fixture
+  order among the diffs — also under `--quiet` and for an interrupted
+  session. `--verbose` now prints each fixture's raw rustc stderr after its
+  run, as documented.
 - **Compiler flags are resolved for the compiler the build runs.** When
   plain `cargo` resolves another compiler than lihaaf's (a `build.rustc`),
   lihaaf took the compiler flags its probe saw under that compiler, while

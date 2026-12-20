@@ -2627,6 +2627,11 @@ fixture_dirs = ["fixtures/compile_pass", "fixtures/compile_fail"]
         !stderr.contains("warning: fixtures/compile_pass/by_library.rs"),
         "{stderr}"
     );
+    // `--verbose` also prints what rustc wrote, before normalization.
+    assert!(
+        stderr.contains("lihaaf: rustc stderr for fixtures/compile_fail/by_package.rs:\n{"),
+        "{stderr}"
+    );
 }
 
 /// lihaaf reads dependency declarations with `cargo metadata --no-deps`,

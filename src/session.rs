@@ -770,6 +770,59 @@ fn interruption_summary(
 }
 
 #[cfg(test)]
+mod verdict_detail_tests {
+    use super::verdict_details;
+    use crate::verdict::{FixtureResult, MalformedSource, Verdict};
+
+    /// A crashed worker's cause and where a malformed diagnostic was found
+    /// are printed after the summary — under `--quiet` and in an
+    /// interrupted session too, which print the same summary — in fixture
+    /// order among the diff blocks; the label alone said nothing of why.
+    #[test]
+    fn crash_causes_and_malformed_details_are_printed() {
+        let results = [
+            FixtureResult::new(
+                "tests/a.rs",
+                Verdict::WorkerCrashed {
+                    cause: "rustc reported an internal compiler error: boom".into(),
+                },
+                1,
+            ),
+            FixtureResult::new(
+                "tests/b.rs",
+                Verdict::SnapshotDiff {
+                    diff: "-x\n+y".into(),
+                },
+                1,
+            ),
+            FixtureResult::new(
+                "tests/c.rs",
+                Verdict::MalformedDiagnostic {
+                    byte_offset: 17,
+                    source: MalformedSource::RustcJson,
+                    total_bytes: 240,
+                },
+                1,
+            ),
+            FixtureResult::new("tests/d.rs", Verdict::Ok, 1),
+        ];
+        assert_eq!(
+            verdict_details(&results),
+            [
+                "\n=== tests/a.rs (WORKER_CRASHED) ===\nrustc reported an internal compiler error: \
+                 boom"
+                    .to_string(),
+                "\n=== tests/b.rs (SNAPSHOT_DIFF) ===\n-x\n+y".to_string(),
+                "\n=== tests/c.rs (MALFORMED_DIAGNOSTIC) ===\na line of rustc's output starts like a \
+                 JSON diagnostic but is not a complete one: at byte 17 of 240; nothing was \
+                 compared or blessed"
+                    .to_string(),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod session_temp_parent_tests {
     use super::SessionTemp;
 
@@ -1703,7 +1756,6 @@ fn print_aggregate(
     wall_ms: u64,
     cleanup_residue: bool,
 ) {
-    use crate::verdict::Verdict;
     let mut counts: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
     for r in results {
@@ -1758,46 +1810,67 @@ fn print_aggregate(
         }
     }
 
-    // Render diff verdicts in full so adopters see the change.
-    for r in results {
-        match &r.verdict {
-            Verdict::SnapshotDiff { diff } => {
-                eprintln!("\n=== {} (SNAPSHOT_DIFF) ===\n{diff}", r.relative_path);
-            }
-            Verdict::SnapshotMissing { actual } => {
-                eprintln!(
-                    "\n=== {} (SNAPSHOT_MISSING) ===\n--- actual normalized stderr ---\n{actual}",
-                    r.relative_path
-                );
-            }
-            Verdict::ExpectedFailButPassed => {
-                eprintln!(
-                    "\n=== {} (EXPECTED_FAIL_BUT_PASSED) ===\nfixture compiled successfully but is in a compile_fail dir",
-                    r.relative_path
-                );
-            }
-            Verdict::ExpectedPassButFailed { stderr } => {
-                eprintln!(
-                    "\n=== {} (EXPECTED_PASS_BUT_FAILED) ===\n{stderr}",
-                    r.relative_path
-                );
-            }
-            Verdict::SnapshotDiffTooLarge {
-                actual_lines,
-                expected_lines,
-                actual_head,
-                expected_head,
-            } => {
-                eprintln!(
-                    "\n=== {} (SNAPSHOT_DIFF_TOO_LARGE) ===\nactual: {actual_lines} lines, expected: {expected_lines} lines",
-                    r.relative_path
-                );
-                eprintln!("--- actual head ---\n{actual_head}");
-                eprintln!("--- expected head ---\n{expected_head}");
-            }
-            _ => {}
-        }
+    // Render diff verdicts in full so adopters see the change, and the
+    // cause of every verdict whose label alone does not say what happened.
+    for detail in verdict_details(results) {
+        eprintln!("{detail}");
     }
+}
+
+/// The detail block [`print_aggregate`] prints after the summary for each
+/// result whose label alone does not say what happened: a diff, a missing
+/// snapshot, an unexpected pass or failure, a snapshot past the size
+/// ceiling, a crashed worker's cause, and where a malformed diagnostic
+/// was found. Each starts with an empty line and `=== <fixture> (<LABEL>)
+/// ===`.
+fn verdict_details(results: &[FixtureResult]) -> Vec<String> {
+    results.iter().filter_map(verdict_detail).collect()
+}
+
+/// The detail block of one result, if its verdict has one (see
+/// [`verdict_details`]).
+fn verdict_detail(r: &FixtureResult) -> Option<String> {
+    use crate::verdict::{MalformedSource, Verdict};
+    let header = format!("\n=== {} ({}) ===", r.relative_path, r.verdict.label());
+    let body = match &r.verdict {
+        Verdict::SnapshotDiff { diff } => diff.clone(),
+        Verdict::SnapshotMissing { actual } => {
+            format!("--- actual normalized stderr ---\n{actual}")
+        }
+        Verdict::ExpectedFailButPassed => {
+            "fixture compiled successfully but is in a compile_fail dir".to_string()
+        }
+        Verdict::ExpectedPassButFailed { stderr } => stderr.clone(),
+        Verdict::SnapshotDiffTooLarge {
+            actual_lines,
+            expected_lines,
+            actual_head,
+            expected_head,
+        } => format!(
+            "actual: {actual_lines} lines, expected: {expected_lines} lines\n--- actual head ---\n\
+             {actual_head}\n--- expected head ---\n{expected_head}"
+        ),
+        Verdict::WorkerCrashed { cause } => cause.clone(),
+        Verdict::MalformedDiagnostic {
+            byte_offset,
+            source,
+            total_bytes,
+        } => {
+            let what = match source {
+                MalformedSource::RustcRendered => "rustc's output holds bytes that are not UTF-8",
+                MalformedSource::RustcJson => {
+                    "a line of rustc's output starts like a JSON diagnostic but is not a \
+                     complete one"
+                }
+                MalformedSource::Snapshot => "the snapshot holds bytes that are not UTF-8",
+            };
+            format!(
+                "{what}: at byte {byte_offset} of {total_bytes}; nothing was compared or blessed"
+            )
+        }
+        _ => return None,
+    };
+    Some(format!("{header}\n{body}"))
 }
 
 /// One-line per-suite aggregate emitted between suites in a multi-suite

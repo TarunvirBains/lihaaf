@@ -1588,7 +1588,15 @@ fn spawn_and_monitor(fx: &Fixture, ctx: &WorkerContext, attempt: &ManagedDir) ->
     let start = Instant::now();
     loop {
         match process.try_wait() {
-            Ok(Some(status)) => return exited(status, process.stderr(ctx.stderr_grace)),
+            Ok(Some(status)) => {
+                let stderr = process.stderr(ctx.stderr_grace);
+                if ctx.verbose
+                    && let Ok(bytes) = &stderr
+                {
+                    eprintln!("{}", verbose_stderr(&fx.relative_path, bytes));
+                }
+                return exited(status, stderr);
+            }
             Ok(None) => {
                 // Still running.
                 if start.elapsed() >= timeout {
@@ -1609,6 +1617,18 @@ fn spawn_and_monitor(fx: &Fixture, ctx: &WorkerContext, attempt: &ManagedDir) ->
                 };
             }
         }
+    }
+}
+
+/// What `--verbose` prints of a fixture's rustc stderr: everything rustc
+/// wrote, before normalization, under a line naming the fixture.
+fn verbose_stderr(relative_path: &str, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim_end();
+    if text.is_empty() {
+        format!("lihaaf: rustc stderr for {relative_path}: (empty)")
+    } else {
+        format!("lihaaf: rustc stderr for {relative_path}:\n{text}")
     }
 }
 
