@@ -446,8 +446,19 @@ existing setup.
   symbolic link or `..` (checked for every suite, selected or not); a fixture
   directory reached through a link whose name and target disagree on
   containing the marker; a `fixture_dirs` entry, default ones included, that
-  is a symbolic link to nothing; and a fixture directory inside
-  `target/lihaaf/`, `target/lihaaf-build*/`, or `target/lihaaf-session-*/`.
+  is a symbolic link to nothing; and a fixture directory, or the
+  configuration package's directory, inside `target/lihaaf/`,
+  `target/lihaaf-build*/`, or `target/lihaaf-session-*/`. That last check
+  covers every suite's fixture directories — selected or not, whatever
+  `--filter` keeps, holding fixtures, only helper modules, or nothing —
+  runs under the session lock before anything is removed or recreated,
+  and compares where directories are (through symbolic links, and by
+  directory identity where the platform reports one); a fixture
+  directory lihaaf cannot inspect is an error instead of counting as
+  absent. It used to look at the selected fixtures only, so `--no-cache`,
+  which removes every suite's build directory, and the dependency
+  directories each run recreates could delete fixtures, snapshots, and
+  helpers the run did not select.
   Configuration parsing no longer folds `..` when it compares two suites'
   spellings; the on-disk check above replaces that comparison. The marker
   and letter-case rules also apply when a `Config` is deserialized, which now

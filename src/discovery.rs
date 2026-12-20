@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Suite;
 use crate::error::{Error, Outcome};
-use crate::managed_fs::{EntryKind, FileIdentity, ManagedDir};
+use crate::managed_fs::{EntryKind, FileIdentity, Located, ManagedDir};
 use crate::util;
 
 /// One discovered fixture.
@@ -310,27 +310,63 @@ pub fn collect(suite: &Suite, crate_root: &Path) -> Result<Vec<Fixture>, Error> 
     Ok(fixtures)
 }
 
-/// The directories `suite.fixture_dirs` resolve to, as far as they do:
-/// each configured entry joined to `crate_root` and canonicalized, paired
-/// with the entry as configured. Entries that do not resolve are left out
-/// — [`collect`] reports them for a suite that runs.
-pub fn resolved_fixture_dirs(suite: &Suite, crate_root: &Path) -> Vec<(PathBuf, PathBuf)> {
-    suite
-        .fixture_dirs
-        .iter()
-        .filter_map(|dir| {
-            let joined = if dir.is_absolute() {
-                dir.clone()
-            } else {
-                crate_root.join(dir)
-            };
-            joined
-                .canonicalize()
-                .ok()
-                .filter(|canonical| canonical.is_dir())
-                .map(|canonical| (dir.clone(), canonical))
-        })
-        .collect()
+/// One `fixture_dirs` entry of a suite that names something on disk (see
+/// [`configured_fixture_dirs`]).
+#[derive(Debug, Clone)]
+pub(crate) struct ConfiguredDir {
+    /// The entry as configured.
+    pub(crate) configured: PathBuf,
+    /// Where it is.
+    pub(crate) located: Located,
+}
+
+/// Every `suite.fixture_dirs` entry that names something: each joined to
+/// `crate_root` and located, with symbolic links followed (see
+/// [`Located::find`]). An entry that names nothing — it, or a directory on
+/// the way to it, does not exist — is left out: only a suite that runs
+/// needs its directories, and [`collect`] reports them for it.
+///
+/// The session reads these for every suite, selected or not: two suites
+/// may not share a directory, and no directory lihaaf removes or recreates
+/// may hold one.
+///
+/// # Errors
+///
+/// [`Error::Io`] naming the entry when lihaaf cannot tell whether it names
+/// anything (a directory on the way to it cannot be searched, say): it
+/// could be one of those cases.
+pub(crate) fn configured_fixture_dirs(
+    suite: &Suite,
+    crate_root: &Path,
+) -> Result<Vec<ConfiguredDir>, Error> {
+    let mut found = Vec::new();
+    for dir in &suite.fixture_dirs {
+        let joined = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            crate_root.join(dir)
+        };
+        let located = Located::find(&joined).map_err(|e| {
+            Error::io(
+                e,
+                format!(
+                    "inspecting suite \"{}\"'s fixture directory \"{}\" (lihaaf checks every \
+                     suite's fixture directories, selected or not, before it removes or recreates \
+                     its own directories)",
+                    suite.name,
+                    dir.display()
+                ),
+                Some(joined.clone()),
+            )
+        })?;
+        if let Some(located) = located {
+            found.push(ConfiguredDir {
+                configured: dir.clone(),
+                located,
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// Recheck `fixtures` (one suite's selection) right before they are

@@ -71,6 +71,116 @@ pub(crate) enum EntryKind {
     Other,
 }
 
+/// Where an existing file or directory is: its canonical path and, where
+/// the platform reports identities, the identity of the entry and of every
+/// directory above it. A check can then tell whether it lies inside a
+/// directory however either is spelled: through a symbolic link, with
+/// `..`, or — on a filesystem that folds letter case — in another case,
+/// which a comparison of paths alone would miss.
+#[derive(Debug, Clone)]
+pub(crate) struct Located {
+    canonical: PathBuf,
+    is_dir: bool,
+    /// The entry's identity, then each enclosing directory's up to the
+    /// root; empty where the platform reports none.
+    chain: Vec<FileIdentity>,
+}
+
+impl Located {
+    /// What `path` names, symbolic links followed (it is a path the
+    /// caller chose); `Ok(None)` when nothing is there: the path, or a
+    /// directory on the way to it, does not exist, or a file stands where
+    /// a directory would.
+    ///
+    /// # Errors
+    ///
+    /// Any other error of resolving `path` or reading an identity on it (a
+    /// directory lihaaf may not search, say): lihaaf cannot tell what is
+    /// there.
+    pub(crate) fn find(path: &Path) -> io::Result<Option<Self>> {
+        let absent = |error: &io::Error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        };
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let metadata = match std::fs::metadata(&canonical) {
+            Ok(metadata) => metadata,
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        let chain = {
+            use std::os::unix::fs::MetadataExt;
+
+            let identity = |metadata: &std::fs::Metadata| FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+            let mut chain = vec![identity(&metadata)];
+            for ancestor in canonical.ancestors().skip(1) {
+                chain.push(identity(&std::fs::metadata(ancestor)?));
+            }
+            chain
+        };
+        #[cfg(not(unix))]
+        let chain = Vec::new();
+        Ok(Some(Self {
+            is_dir: metadata.is_dir(),
+            canonical,
+            chain,
+        }))
+    }
+
+    /// The canonical path.
+    pub(crate) fn canonical(&self) -> &Path {
+        &self.canonical
+    }
+
+    /// Whether the entry is a directory.
+    pub(crate) fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+
+    /// The entry's own identity (`None` where the platform reports none).
+    pub(crate) fn identity(&self) -> Option<FileIdentity> {
+        self.chain.first().copied()
+    }
+
+    /// Whether the entry is the one whose identity is `identity`, or lies
+    /// inside that directory.
+    pub(crate) fn is_within(&self, identity: FileIdentity) -> bool {
+        self.chain.contains(&identity)
+    }
+
+    /// A location with the given canonical path and identity chain, for
+    /// tests of checks that compare them.
+    #[cfg(test)]
+    pub(crate) fn for_tests(canonical: PathBuf, chain: Vec<FileIdentity>) -> Self {
+        Self {
+            canonical,
+            is_dir: true,
+            chain,
+        }
+    }
+}
+
+#[cfg(test)]
+impl FileIdentity {
+    /// An identity no file has, for tests of checks that compare them.
+    pub(crate) fn for_tests(inode: u64) -> Self {
+        Self {
+            device: u64::MAX,
+            inode,
+        }
+    }
+}
+
 /// A file opened for reading after checking that it is a regular file: a
 /// symbolic link at its last path component is refused rather than
 /// followed (on Unix; elsewhere the check precedes the open), as is a FIFO
@@ -320,6 +430,65 @@ impl ManagedDir {
     /// none).
     pub(crate) fn identity(&self) -> Option<FileIdentity> {
         self.identity
+    }
+
+    /// The directory's canonical path, checked (where the platform reports
+    /// identities) to still name the opened directory.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of resolving the path, or an error naming it when it
+    /// now names another directory.
+    pub(crate) fn canonical_path(&self) -> io::Result<PathBuf> {
+        let canonical = std::fs::canonicalize(&self.path)?;
+        Self::open_expected(&canonical, self.identity)?;
+        Ok(canonical)
+    }
+
+    /// Open the existing directory `name` in this directory without
+    /// following a link at its name and without creating anything: `None`
+    /// when nothing is at `name`, or something other than a real
+    /// directory (a symbolic link, a file) is.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the lookup or the open.
+    pub(crate) fn open_existing_dir(&self, name: &OsStr) -> io::Result<Option<ManagedDir>> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            if unix::entry_kind(&self.fd, name)? != Some(EntryKind::Directory) {
+                return Ok(None);
+            }
+            match unix::open_dir(&self.fd, name, &path) {
+                Ok(fd) => Ok(Some(ManagedDir {
+                    path,
+                    identity: Some(unix::identity(&fd)?),
+                    fd,
+                })),
+                // Gone, or replaced by something other than a directory,
+                // since the lookup.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(
+                (portable::entry_kind(&path)? == Some(EntryKind::Directory)).then(|| ManagedDir {
+                    path,
+                    identity: None,
+                }),
+            )
+        }
     }
 
     /// What the entry `name` is, without following a link; `None` when
@@ -1745,6 +1914,102 @@ mod tests {
                 "{refused}: {error}"
             );
         }
+    }
+
+    /// A located path is where it physically is: links resolved, inside
+    /// every directory on its way by identity, and nothing at all — rather
+    /// than an error — when it, or a directory on its way, does not exist
+    /// or a file stands where a directory would.
+    #[cfg(unix)]
+    #[test]
+    fn locations_resolve_links_and_know_their_enclosing_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree/inner");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tmp.path().join("file"), b"").unwrap();
+        std::os::unix::fs::symlink(&tree, tmp.path().join("alias")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("dangling")).unwrap();
+
+        let real = Located::find(&tree).unwrap().unwrap();
+        let aliased = Located::find(&tmp.path().join("alias")).unwrap().unwrap();
+        assert_eq!(aliased.canonical(), real.canonical());
+        assert_eq!(aliased.identity(), real.identity());
+        assert!(real.is_dir());
+        let parent = ManagedDir::open_root(&tmp.path().join("tree"))
+            .unwrap()
+            .identity()
+            .unwrap();
+        assert!(real.is_within(parent) && aliased.is_within(parent));
+        assert!(real.is_within(real.identity().unwrap()));
+        let file = Located::find(&tmp.path().join("file")).unwrap().unwrap();
+        assert!(!file.is_dir() && !file.is_within(parent));
+
+        for absent in ["missing", "missing/below", "dangling", "file/below"] {
+            assert!(
+                Located::find(&tmp.path().join(absent)).unwrap().is_none(),
+                "{absent}"
+            );
+        }
+    }
+
+    /// A directory on the way that cannot be searched is an error: lihaaf
+    /// cannot tell what is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_location_behind_an_unsearchable_directory_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let searchable = std::fs::read_dir(&locked).is_ok();
+        let found = Located::find(&locked.join("inner"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if searchable {
+            // Permission bits do not stop this user (root).
+            return;
+        }
+        assert_eq!(found.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// An existing directory opens without following a link and without
+    /// creating anything; a link, a file, or nothing at the name is no
+    /// directory. The canonical path is checked against the opened
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn existing_directories_open_without_following_or_creating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        std::fs::write(tmp.path().join("file"), b"").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("link")).unwrap();
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+
+        let opened = dir.open_existing_dir(OsStr::new("dir")).unwrap().unwrap();
+        assert_eq!(
+            opened.identity(),
+            Located::find(&tmp.path().join("dir"))
+                .unwrap()
+                .unwrap()
+                .identity()
+        );
+        for none in ["file", "link", "absent"] {
+            assert!(
+                dir.open_existing_dir(OsStr::new(none)).unwrap().is_none(),
+                "{none}"
+            );
+        }
+        assert!(!tmp.path().join("absent").exists());
+
+        assert_eq!(
+            opened.canonical_path().unwrap(),
+            tmp.path().canonicalize().unwrap().join("dir")
+        );
+        std::fs::rename(tmp.path().join("dir"), tmp.path().join("moved")).unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        opened.canonical_path().unwrap_err();
     }
 
     #[test]

@@ -325,7 +325,12 @@ Constraints (validated before anything is built):
   agree with its target on whether the name contains the marker.
 - Fixture directories must not lie inside lihaaf's own directories in the
   target directory (`target/lihaaf/`, `target/lihaaf-build*/`,
-  `target/lihaaf-session-*/`), which lihaaf removes and recreates.
+  `target/lihaaf-session-*/`), which lihaaf removes and recreates
+  (`--no-cache` every suite's). Every suite's directories are checked —
+  selected or not, whatever `--filter` keeps, holding fixtures, only helper
+  modules, or nothing — and so is the package's own directory, by where
+  they are rather than how they are spelled; a fixture directory lihaaf
+  cannot inspect is an error.
 - `dylib_crate` is not per-suite — one consumer crate per session.
 - `features` does not inherit (a named suite that omits `features`
   gets `[]`, not the default suite's features).

@@ -485,10 +485,24 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   `fixture_dirs` entry (also a default one) that is a symbolic link
   whose target does not exist.
 - Two suites' fixture directories that are one directory on disk
-  (Section 3.6), or a selected fixture directory inside one of the
-  directories lihaaf manages in the target directory (`target/lihaaf/`,
+  (Section 3.6), or an input of the run inside one of the directories
+  lihaaf manages in the target directory (`target/lihaaf/`,
   `target/lihaaf-build*/`, `target/lihaaf-session-*/`), which lihaaf
-  removes and recreates.
+  removes and recreates (`--no-cache` every suite's). The inputs are
+  every suite's existing fixture directories — selected or not, whatever
+  `--filter` keeps, holding fixtures, only helper modules, or nothing —
+  the directory of each selected fixture and of its snapshot, and the
+  configuration package's directory. The check runs under the session
+  lock, before anything is removed or recreated, and compares where
+  directories are rather than how they are spelled: by canonical path,
+  and where the platform reports identities, by the identity of every
+  directory on the way, so a mount or another letter case on a
+  filesystem that folds case is the same directory. A symbolic link at
+  one of lihaaf's names is no directory of lihaaf's (it is refused, or
+  removed as a link). A missing fixture directory of a suite the run does
+  not select is no input; one lihaaf cannot inspect (a directory on its
+  way cannot be searched) is an error rather than a directory that is not
+  there.
 - A `.stderr` entry in a fixture directory is not a regular file (a
   symbolic link, a directory, a FIFO): lihaaf reads and blesses only
   regular snapshot files, so a link could not redirect a comparison or a

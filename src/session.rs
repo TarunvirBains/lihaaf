@@ -15,7 +15,11 @@
 //!    workspace, as Cargo reports it, whatever directory lihaaf was
 //!    started in — and toolchain capture there
 //!    (`crate::toolchain::capture_in`). Every Cargo and compiler run of
-//!    the session starts in that directory.
+//!    the session starts in that directory. Then, under the session lock
+//!    and before anything is removed or recreated, no input of the run —
+//!    every suite's fixture directories, selected or not, the selected
+//!    fixtures' directories and snapshot homes, the package's directory —
+//!    may lie inside lihaaf's directories in the target directory.
 //! 4. Checks, for every selected suite before any build: the staged
 //!    suite workspace → [`crate::suite_workspace::prepare`] and the
 //!    normalization root.
@@ -314,7 +318,19 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
         discovered.push((suite, fixtures));
     }
     check_fixture_selection(&selection, &cli.filter)?;
-    check_shared_fixture_dirs(&config, &crate_root)?;
+    // Every suite's fixture directories, selected or not, filtered or not:
+    // the checks below protect them all.
+    let fixture_dirs = config
+        .suites
+        .iter()
+        .map(|suite| {
+            Ok((
+                suite,
+                discovery::configured_fixture_dirs(suite, &crate_root)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    check_shared_fixture_dirs(&fixture_dirs)?;
 
     // List mode short-circuits before any Cargo or compiler run.
     // Multi-suite list mode prints each selected suite's fixtures; the
@@ -368,7 +384,6 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     let (workspace, base_declarations) =
         declarations::read_workspace(&manifest_path, &config.dylib_crate, &toolchain)?;
     let workspace_target = workspace.target_directory.clone();
-    check_managed_overlap(&discovered, &workspace_target)?;
 
     // The target directory is the root of everything lihaaf manages: it
     // is opened once (symbolic links on the way to it are the adopter's
@@ -383,6 +398,12 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     // generated session state. The binding is intentionally kept only
     // for its `Drop`.
     let _session_lock = lock::SessionLock::acquire(&lihaaf_dir)?;
+
+    // Before anything is removed or recreated, and under the lock, so no
+    // other session changes lihaaf's directories meanwhile: none of them
+    // may hold an input of this run.
+    let inputs = run_inputs(&fixture_dirs, &discovered, &crate_root)?;
+    check_managed_overlap(&inputs, &target_root)?;
 
     // `--no-cache`: force a fresh dylib build by removing
     // every per-suite manifest, lihaaf-build target dir, and fixture
@@ -1643,38 +1664,31 @@ fn check_fixture_selection(
 /// Every suite is checked, selected or not: sharing a directory is a
 /// configuration error whichever suites a run selects. Compared by
 /// canonical path and, where the platform reports one, by directory
-/// identity.
-fn check_shared_fixture_dirs(config: &Config, crate_root: &Path) -> Result<(), Error> {
-    type Seen<'a> = (
-        &'a str,
-        PathBuf,
-        PathBuf,
-        Option<crate::managed_fs::FileIdentity>,
-    );
-    let mut seen: Vec<Seen<'_>> = Vec::new();
+/// identity. `fixture_dirs` is every suite's located directories (see
+/// [`discovery::configured_fixture_dirs`]).
+fn check_shared_fixture_dirs(
+    fixture_dirs: &[(&Suite, Vec<discovery::ConfiguredDir>)],
+) -> Result<(), Error> {
+    let mut seen: Vec<(&str, &discovery::ConfiguredDir)> = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    for suite in &config.suites {
-        for (configured, canonical) in discovery::resolved_fixture_dirs(suite, crate_root) {
-            let identity = crate::managed_fs::ManagedDir::open_root(&canonical)
-                .ok()
-                .and_then(|dir| dir.identity());
-            if let Some((other, other_configured, ..)) =
-                seen.iter()
-                    .find(|(other, _, other_canonical, other_identity)| {
-                        *other != suite.name
-                            && (*other_canonical == canonical
-                                || (identity.is_some() && *other_identity == identity))
-                    })
-            {
+    for (suite, dirs) in fixture_dirs {
+        for dir in dirs.iter().filter(|dir| dir.located.is_dir()) {
+            let located = &dir.located;
+            if let Some((other, other_dir)) = seen.iter().find(|(other, other_dir)| {
+                *other != suite.name
+                    && (other_dir.located.canonical() == located.canonical()
+                        || (located.identity().is_some()
+                            && other_dir.located.identity() == located.identity()))
+            }) {
                 problems.push(format!(
                     "\"{}\" in suite \"{}\" and \"{}\" in suite \"{other}\" are one directory ({})",
-                    configured.display(),
+                    dir.configured.display(),
                     suite.name,
-                    other_configured.display(),
-                    canonical.display()
+                    other_dir.configured.display(),
+                    located.canonical().display()
                 ));
             }
-            seen.push((&suite.name, configured, canonical, identity));
+            seen.push((&suite.name, dir));
         }
     }
     if problems.is_empty() {
@@ -1695,72 +1709,217 @@ fn check_shared_fixture_dirs(config: &Config, crate_root: &Path) -> Result<(), E
     }))
 }
 
-/// Reject a selected fixture directory, or the directory a fixture's
-/// snapshot lives in, inside one of the directories lihaaf manages in the
-/// target directory — `lihaaf/`, `lihaaf-build[-<suite>]/`,
-/// `lihaaf-session-<random>/` — which lihaaf removes and recreates, so the
-/// fixtures or their snapshots could vanish during the run (or be deleted
-/// by `--no-cache`).
-fn check_managed_overlap(
-    discovered: &[(&Suite, Vec<discovery::Fixture>)],
-    workspace_target: &Path,
-) -> Result<(), Error> {
-    // A target directory that does not exist yet holds no fixtures.
-    let Ok(target) = workspace_target.canonicalize() else {
-        return Ok(());
-    };
-    let mut problems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (suite, fixtures) in discovered {
-        // A fixture's own directory, and its snapshot's when that is
-        // elsewhere (compat mode's staged tree): `--bless` writes there.
-        let dirs = fixtures.iter().flat_map(|fixture| {
-            [fixture.path.parent(), fixture.snapshot.anchor.parent()]
-                .into_iter()
-                .flatten()
-        });
+/// One input of a run, where it is: a directory it reads fixtures,
+/// snapshots, or sources from, which no directory lihaaf removes or
+/// recreates may hold.
+#[derive(Debug)]
+struct Input {
+    /// What it is, for messages.
+    what: String,
+    located: crate::managed_fs::Located,
+}
+
+/// The inputs of a run (see [`check_managed_overlap`]): every existing
+/// fixture directory of every suite (`fixture_dirs`, see
+/// [`discovery::configured_fixture_dirs`]) — selected or not, whatever
+/// `--filter` kept, holding fixtures or only helpers or nothing — the
+/// directory of every selected fixture and of its snapshot (in compat
+/// mode, the checkout's sources and the staged snapshots), and the
+/// configuration package's directory. A directory named twice is one
+/// input.
+///
+/// # Errors
+///
+/// [`Error::Io`] naming a directory lihaaf cannot inspect.
+fn run_inputs(
+    fixture_dirs: &[(&Suite, Vec<discovery::ConfiguredDir>)],
+    selected: &[(&Suite, Vec<discovery::Fixture>)],
+    crate_root: &Path,
+) -> Result<Vec<Input>, Error> {
+    fn add(inputs: &mut Vec<Input>, what: String, located: crate::managed_fs::Located) {
+        if !inputs
+            .iter()
+            .any(|input| input.located.canonical() == located.canonical())
+        {
+            inputs.push(Input { what, located });
+        }
+    }
+    let mut inputs: Vec<Input> = Vec::new();
+    for (suite, dirs) in fixture_dirs {
         for dir in dirs {
-            let Ok(inside) = dir.strip_prefix(&target) else {
-                continue;
-            };
-            let Some(first) = inside
-                .components()
-                .next()
-                .and_then(|component| component.as_os_str().to_str())
-            else {
-                continue;
-            };
-            if first == "lihaaf"
-                || first == "lihaaf-build"
-                || first.starts_with("lihaaf-build-")
-                || first.starts_with("lihaaf-session-")
-            {
-                problems.insert(format!(
-                    "suite \"{}\": {} is inside {}",
+            add(
+                &mut inputs,
+                format!(
+                    "suite \"{}\"'s fixture directory \"{}\"",
                     suite.name,
-                    dir.display(),
-                    target.join(first).display()
-                ));
+                    dir.configured.display()
+                ),
+                dir.located.clone(),
+            );
+        }
+    }
+    let locate = |path: &Path, what: &str| {
+        crate::managed_fs::Located::find(path).map_err(|e| {
+            Error::io(
+                e,
+                format!(
+                    "inspecting {what} (lihaaf checks every input of a run before it removes or \
+                     recreates its own directories)"
+                ),
+                Some(path.to_path_buf()),
+            )
+        })
+    };
+    // A fixture's directory, and its snapshot's (elsewhere in compat
+    // mode, where `--bless` writes): each distinct directory once.
+    let mut seen: std::collections::BTreeSet<&Path> = std::collections::BTreeSet::new();
+    for (suite, fixtures) in selected {
+        for fixture in fixtures {
+            for (dir, role) in [
+                (fixture.path.parent(), "directory"),
+                (fixture.snapshot.anchor.parent(), "snapshot directory"),
+            ] {
+                let Some(dir) = dir else {
+                    continue;
+                };
+                if !seen.insert(dir) {
+                    continue;
+                }
+                let what = format!(
+                    "the {role} of suite \"{}\"'s fixture {}",
+                    suite.name, fixture.relative_path
+                );
+                if let Some(located) = locate(dir, &what)? {
+                    add(&mut inputs, what, located);
+                }
             }
         }
     }
+    let what = "the configuration package's directory";
+    if let Some(located) = locate(crate_root, what)? {
+        add(&mut inputs, what.to_string(), located);
+    }
+    Ok(inputs)
+}
+
+/// Whether `name`, an entry of the target directory, is one of lihaaf's
+/// directories there: `lihaaf`, `lihaaf-build`, `lihaaf-build-<suite>`, or
+/// `lihaaf-session-<random>`.
+fn is_managed_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name == "lihaaf"
+            || name == "lihaaf-build"
+            || name.starts_with("lihaaf-build-")
+            || name.starts_with("lihaaf-session-")
+    })
+}
+
+/// Reject a run with an input (see [`run_inputs`]) inside one of the
+/// directories lihaaf manages in the target directory, `target_root` —
+/// `lihaaf/`, `lihaaf-build[-<suite>]/`, `lihaaf-session-<random>/` — which
+/// it removes and recreates: `--no-cache` removes every suite's, and every
+/// run recreates the selected suites' dependency directories and staged
+/// workspaces. An input there could vanish during this run or a later one,
+/// whichever suites and fixtures it selects.
+///
+/// An input is inside one when its canonical path leads through one of
+/// those names, or — where the platform reports identities — when one of
+/// the directories on its way is one of lihaaf's directories as they exist
+/// now: the same directory however it is spelled, also in another letter
+/// case on a filesystem that folds case.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] naming every such input; [`Error::Io`] when
+/// the target directory cannot be read.
+fn check_managed_overlap(
+    inputs: &[Input],
+    target_root: &crate::managed_fs::ManagedDir,
+) -> Result<(), Error> {
+    let io = |e, context: &str| {
+        Error::io(
+            e,
+            context.to_string(),
+            Some(target_root.path().to_path_buf()),
+        )
+    };
+    let target = target_root
+        .canonical_path()
+        .map_err(|e| io(e, "resolving the target directory"))?;
+    // lihaaf's directories in the target directory, as they exist now.
+    let mut managed: Vec<(std::ffi::OsString, Option<crate::managed_fs::FileIdentity>)> =
+        Vec::new();
+    for name in target_root
+        .child_names()
+        .map_err(|e| io(e, "reading the target directory"))?
+    {
+        if !is_managed_name(&name) {
+            continue;
+        }
+        if let Some(dir) = target_root
+            .open_existing_dir(&name)
+            .map_err(|e| io(e, "inspecting lihaaf's directories in the target directory"))?
+        {
+            managed.push((name, dir.identity()));
+        }
+    }
+    let problems = overlaps(inputs, &target, &managed);
     if problems.is_empty() {
         return Ok(());
     }
-    Err(Error::Session(Outcome::ConfigInvalid {
-        message: format!(
-            "fixture directories inside a directory lihaaf manages:\n{}\n\
-             Why this matters: lihaaf removes and recreates its directories in the target \
-             directory, so these fixtures could disappear during a run, and `--no-cache` would \
-             delete them.\n\
-             Fix: keep fixtures outside `target/lihaaf/`, `target/lihaaf-build*/`, and \
-             `target/lihaaf-session-*/`.",
+    Err(crate::error::ConfigDiagnostic::new(
+        format!(
+            "inputs of the run inside a directory lihaaf manages:\n{}",
             problems
                 .iter()
                 .map(|line| format!("  - {line}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         ),
-    }))
+        "lihaaf removes and recreates its directories in the target directory — `--no-cache` \
+         every suite's, selected or not — so fixtures, snapshots, helpers, or sources in one of \
+         them could disappear during a run, whichever suites and fixtures it selects.",
+        "keep fixture directories and packages outside `target/lihaaf/`, \
+         `target/lihaaf-build*/`, and `target/lihaaf-session-*/`.",
+    )
+    .into_error())
+}
+
+/// One line per input of `inputs` inside one of lihaaf's directories in
+/// the target directory `target` (canonical): by the first name of its
+/// path below `target`, or by the identities of `managed` (each existing
+/// directory's name and identity) — see [`check_managed_overlap`].
+fn overlaps(
+    inputs: &[Input],
+    target: &Path,
+    managed: &[(std::ffi::OsString, Option<crate::managed_fs::FileIdentity>)],
+) -> std::collections::BTreeSet<String> {
+    let mut problems = std::collections::BTreeSet::new();
+    for input in inputs {
+        let canonical = input.located.canonical();
+        let by_name = canonical
+            .strip_prefix(target)
+            .ok()
+            .and_then(|inside| inside.components().next())
+            .map(|first| first.as_os_str().to_os_string())
+            .filter(|first| is_managed_name(first));
+        let by_identity = || {
+            managed.iter().find_map(|(name, identity)| {
+                identity
+                    .is_some_and(|identity| input.located.is_within(identity))
+                    .then(|| name.clone())
+            })
+        };
+        if let Some(name) = by_name.or_else(by_identity) {
+            problems.insert(format!(
+                "{}: {} is inside {}",
+                input.what,
+                canonical.display(),
+                target.join(name).display()
+            ));
+        }
+    }
+    problems
 }
 
 /// Print [`std_source_warning`] for this run, if it applies.
@@ -2811,12 +2970,17 @@ mod tests {
 
     /// A fixture whose snapshot lives in one of lihaaf's own directories
     /// is refused like a fixture that does: `--no-cache` or the session
-    /// could delete the snapshot `--bless` writes there.
+    /// could delete the snapshot `--bless` writes there. A snapshot staged
+    /// elsewhere in the target directory — where compat mode stages them —
+    /// is fine.
     #[test]
     fn a_snapshot_home_inside_a_managed_directory_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
-        std::fs::create_dir_all(target.join("lihaaf/staged")).unwrap();
+        for dir in ["lihaaf/staged", "compat-staged"] {
+            std::fs::create_dir_all(target.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join("tests/ui")).unwrap();
         let source = tmp.path().join("tests/ui/a.rs");
         let fixture = |anchor: PathBuf| discovery::Fixture {
             path: source.clone(),
@@ -2830,14 +2994,188 @@ mod tests {
             },
         };
         let suite = suite(DEFAULT_SUITE_NAME, 1024);
-        let inside = vec![(&suite, vec![fixture(target.join("lihaaf/staged/a.rs"))])];
-        let message = match check_managed_overlap(&inside, &target) {
+        let target_root = crate::managed_fs::ManagedDir::open_root(&target).unwrap();
+        let check = |anchor: PathBuf| {
+            let selected = vec![(&suite, vec![fixture(anchor)])];
+            check_managed_overlap(
+                &run_inputs(&[], &selected, tmp.path()).unwrap(),
+                &target_root,
+            )
+        };
+        let message = match check(target.join("lihaaf/staged/a.rs")) {
             Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
             other => panic!("expected CONFIG_INVALID, got {other:?}"),
         };
-        assert!(message.contains("lihaaf/staged"), "{message}");
-        let elsewhere = vec![(&suite, vec![fixture(target.join("compat-staged/a.rs"))])];
-        check_managed_overlap(&elsewhere, &target).unwrap();
+        crate::error::assert_config_diagnostic(&message);
+        assert!(
+            message.contains("the snapshot directory of suite \"default\"'s fixture tests/ui/a.rs")
+                && message.contains("lihaaf/staged"),
+            "{message}"
+        );
+        check(target.join("compat-staged/a.rs")).unwrap();
+    }
+
+    /// Every input of a run is protected, not only the fixtures a run
+    /// selects: every suite's existing fixture directories (a missing one
+    /// is no input, a file named as one is), the selected fixtures'
+    /// directories, and the configuration package's directory, each
+    /// directory once.
+    #[test]
+    fn the_inputs_of_a_run_cover_every_configured_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["cases/compile_fail", "named/helpers-only/support"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("cases/compile_fail/a.rs"), "").unwrap();
+        std::fs::write(root.join("a-file"), "").unwrap();
+        let mut default = suite(DEFAULT_SUITE_NAME, 1024);
+        default.fixture_dirs = vec!["cases/compile_fail".into()];
+        let mut named = suite("named", 1024);
+        named.fixture_dirs = vec![
+            "named/helpers-only".into(),
+            "a-file".into(),
+            "missing/dir".into(),
+        ];
+        let fixture_dirs = [&default, &named]
+            .into_iter()
+            .map(|suite| {
+                (
+                    suite,
+                    discovery::configured_fixture_dirs(suite, root).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let selected = vec![(&default, discovery::collect(&default, root).unwrap())];
+        let inputs = run_inputs(&fixture_dirs, &selected, root).unwrap();
+        let mut whats: Vec<&str> = inputs.iter().map(|input| input.what.as_str()).collect();
+        whats.sort_unstable();
+        assert_eq!(
+            whats,
+            [
+                "suite \"default\"'s fixture directory \"cases/compile_fail\"",
+                "suite \"named\"'s fixture directory \"a-file\"",
+                "suite \"named\"'s fixture directory \"named/helpers-only\"",
+                "the configuration package's directory",
+            ]
+        );
+    }
+
+    /// A configured directory lihaaf cannot inspect is an error, not a
+    /// directory that is not there: it could be inside one of lihaaf's
+    /// directories. A missing one, a dangling link included, is no input.
+    #[cfg(unix)]
+    #[test]
+    fn a_fixture_directory_that_cannot_be_inspected_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("locked/cases")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        let mut named = suite("named", 1024);
+        named.fixture_dirs = vec!["dangling".into(), "nowhere/cases".into()];
+        assert!(
+            discovery::configured_fixture_dirs(&named, root)
+                .unwrap()
+                .is_empty()
+        );
+        named.fixture_dirs = vec!["locked/cases".into()];
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let searchable = std::fs::read_dir(root.join("locked")).is_ok();
+        let result = discovery::configured_fixture_dirs(&named, root);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        if searchable {
+            // Permission bits do not stop this user (root): nothing to check.
+            return;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("inspecting suite \"named\"'s fixture directory \"locked/cases\""),
+            "{error}"
+        );
+    }
+
+    /// An input is inside one of lihaaf's directories by the first name of
+    /// its path below the target directory, or by identity: a directory on
+    /// its way that is one of lihaaf's directories, however the path spells
+    /// it — another letter case on a filesystem that folds case, a mount of
+    /// it elsewhere. Neighbors with similar names are not lihaaf's.
+    #[test]
+    fn an_input_is_inside_a_managed_directory_by_name_or_by_identity() {
+        use crate::managed_fs::{FileIdentity, Located};
+
+        let target = Path::new("/w/target");
+        let input = |what: &str, canonical: &str, chain: &[u64]| Input {
+            what: what.to_string(),
+            located: Located::for_tests(
+                canonical.into(),
+                chain.iter().copied().map(FileIdentity::for_tests).collect(),
+            ),
+        };
+        let managed = [
+            ("lihaaf-build".into(), Some(FileIdentity::for_tests(7))),
+            ("lihaaf".into(), None),
+        ];
+        let inputs = [
+            input("named", "/w/target/lihaaf-build-fast/cases", &[1, 2, 3]),
+            input("session", "/w/target/lihaaf-session-1a2b/x", &[4]),
+            input("folded", "/w/target/LIHAAF-BUILD/cases", &[8, 7, 3]),
+            input("mounted", "/mnt/cases", &[9, 7]),
+            input("neighbor", "/w/target/lihaaf-buildx/cases", &[10, 3]),
+            input("overlay", "/w/target/lihaaf-overlay/tests", &[11, 3]),
+            input("outside", "/w/tests/ui", &[12]),
+        ];
+        let problems: Vec<String> = overlaps(&inputs, target, &managed).into_iter().collect();
+        assert_eq!(
+            problems,
+            [
+                "folded: /w/target/LIHAAF-BUILD/cases is inside /w/target/lihaaf-build",
+                "mounted: /mnt/cases is inside /w/target/lihaaf-build",
+                "named: /w/target/lihaaf-build-fast/cases is inside \
+                 /w/target/lihaaf-build-fast",
+                "session: /w/target/lihaaf-session-1a2b/x is inside \
+                 /w/target/lihaaf-session-1a2b",
+            ]
+        );
+    }
+
+    /// A symbolic link at one of lihaaf's names is no directory of lihaaf's:
+    /// a build refuses it and `--no-cache` removes only the link, so what
+    /// it points at — inputs included — is safe. A real directory there is
+    /// lihaaf's.
+    #[cfg(unix)]
+    #[test]
+    fn only_real_directories_at_managed_names_hold_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let elsewhere = tmp.path().join("elsewhere/cases");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), target.join("lihaaf-build"))
+            .unwrap();
+        let target_root = crate::managed_fs::ManagedDir::open_root(&target).unwrap();
+        let inputs = [Input {
+            what: "linked".into(),
+            located: crate::managed_fs::Located::find(&elsewhere)
+                .unwrap()
+                .unwrap(),
+        }];
+        check_managed_overlap(&inputs, &target_root).unwrap();
+
+        std::fs::create_dir_all(target.join("lihaaf-build-fast/cases")).unwrap();
+        let inputs = [Input {
+            what: "inside".into(),
+            located: crate::managed_fs::Located::find(&target.join("lihaaf-build-fast/cases"))
+                .unwrap()
+                .unwrap(),
+        }];
+        let message = check_managed_overlap(&inputs, &target_root)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("inside: "), "{message}");
     }
 
     /// A relative `--manifest-path`, and the search for a manifest without

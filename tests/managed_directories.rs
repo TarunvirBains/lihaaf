@@ -126,14 +126,243 @@ fn fixtures_inside_a_managed_directory_stop_the_session() {
     );
     for args in [&["--no-cache"][..], &[]] {
         let output = run_lihaaf(root, args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(64), "{stderr}");
-        assert!(
-            stderr.contains("fixture directories inside a directory lihaaf manages"),
-            "{stderr}"
-        );
+        assert_inputs_refused(&output, &["suite \"default\"'s fixture directory"]);
         assert!(root.join("target/lihaaf/fixtures/ok.rs").is_file());
     }
+}
+
+/// Every file under `dir`, recursively, with its bytes: what a refused
+/// run must leave exactly as it was.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    tree(dir)
+        .into_iter()
+        .filter(|entry| dir.join(entry).is_file())
+        .map(|entry| {
+            let bytes = fs::read(dir.join(&entry)).unwrap();
+            (entry, bytes)
+        })
+        .collect()
+}
+
+/// The session stopped with `CONFIG_INVALID` naming each of `inputs` as
+/// inside a directory lihaaf manages, before anything was built.
+fn assert_inputs_refused(output: &Output, inputs: &[&str]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("inputs of the run inside a directory lihaaf manages:"),
+        "{stderr}"
+    );
+    for input in inputs {
+        assert!(stderr.contains(input), "{input}: {stderr}");
+    }
+    assert!(!stderr.contains("dylib in "), "nothing is built: {stderr}");
+}
+
+/// A consumer whose default suite runs `fixtures/compile_pass/ok.rs`,
+/// with `extra` appended to its `[package.metadata.lihaaf]` table and
+/// `default_dirs` as the default suite's further fixture directories.
+fn write_consumer_with(root: &Path, default_dirs: &[&str], extra: &str) {
+    let dirs = std::iter::once("fixtures/compile_pass")
+        .chain(default_dirs.iter().copied())
+        .map(|dir| format!("\"{dir}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    write(
+        root,
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             [package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n\
+             extern_crates = [\"consumer\"]\nfixture_dirs = [{dirs}]\n{extra}"
+        ),
+    );
+    write(root, "src/lib.rs", "pub struct Marker;");
+    write(
+        root,
+        "fixtures/compile_pass/ok.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+}
+
+/// A suite the run does not select can keep its fixtures in a directory
+/// lihaaf manages: `--no-cache` removed every suite's build directory, so
+/// running only the default suite deleted the other suite's fixtures,
+/// snapshots, and helpers. The session stops, selected suite or not.
+#[test]
+fn fixtures_of_an_unselected_suite_inside_a_managed_directory_stop_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer_with(
+        root,
+        &[],
+        "\n[[package.metadata.lihaaf.suite]]\nname = \"fast\"\n\
+         fixture_dirs = [\"target/lihaaf-build-fast/cases\"]\n",
+    );
+    write(
+        root,
+        "target/lihaaf-build-fast/cases/fast.rs",
+        "fn main() {}\n",
+    );
+    write(
+        root,
+        "target/lihaaf-build-fast/cases/helpers/mod.rs",
+        "pub fn help() {}\n",
+    );
+    let before = contents(&root.join("target/lihaaf-build-fast"));
+    for args in [
+        &["--suite", "default", "--no-cache"][..],
+        &["--suite", "default"],
+    ] {
+        assert_inputs_refused(
+            &run_lihaaf(root, args),
+            &["suite \"fast\"'s fixture directory \"target/lihaaf-build-fast/cases\""],
+        );
+        assert_eq!(
+            contents(&root.join("target/lihaaf-build-fast")),
+            before,
+            "{args:?}"
+        );
+    }
+}
+
+/// `--filter` used to drop fixtures from the check as well as from the
+/// run, so the recreated dependency directory deleted the fixtures it
+/// filtered out. Directories that hold only helper modules, or nothing,
+/// were never checked at all. The session stops for each, before anything
+/// is built or removed.
+#[test]
+fn filtered_helper_only_and_empty_directories_inside_a_managed_directory_stop_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer_with(
+        root,
+        &[
+            "target/lihaaf/deps/cases",
+            "target/lihaaf/deps/helpers",
+            "target/lihaaf/cargo-probe/empty",
+        ],
+        "",
+    );
+    write(root, "target/lihaaf/deps/cases/other.rs", "fn main() {}\n");
+    write(
+        root,
+        "target/lihaaf/deps/helpers/support/mod.rs",
+        "pub fn help() {}\n",
+    );
+    fs::create_dir_all(root.join("target/lihaaf/cargo-probe/empty")).unwrap();
+    // The inputs; the session lock beside them is lihaaf's own.
+    let inputs = ["deps/cases", "deps/helpers", "cargo-probe/empty"]
+        .map(|input| root.join("target/lihaaf").join(input));
+    let before = inputs.each_ref().map(|input| contents(input));
+    for args in [&["--filter", "ok"][..], &["--filter", "ok", "--no-cache"]] {
+        assert_inputs_refused(
+            &run_lihaaf(root, args),
+            &[
+                "fixture directory \"target/lihaaf/deps/cases\"",
+                "fixture directory \"target/lihaaf/deps/helpers\"",
+                "fixture directory \"target/lihaaf/cargo-probe/empty\"",
+            ],
+        );
+        assert!(inputs.iter().all(|input| input.is_dir()), "{args:?}");
+        assert_eq!(
+            inputs.each_ref().map(|input| contents(input)),
+            before,
+            "{args:?}"
+        );
+    }
+}
+
+/// A fixture directory reached through a symbolic link into a directory
+/// lihaaf manages is inside it: the check compares where directories are,
+/// not how they are spelled — for a suite the run does not select too.
+#[test]
+fn a_fixture_directory_linked_into_a_managed_directory_stops_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer_with(
+        root,
+        &[],
+        "\n[[package.metadata.lihaaf.suite]]\nname = \"fast\"\nfixture_dirs = [\"fast-cases\"]\n",
+    );
+    write(root, "target/lihaaf-build/cases/fast.rs", "fn main() {}\n");
+    std::os::unix::fs::symlink(
+        root.join("target/lihaaf-build/cases"),
+        root.join("fast-cases"),
+    )
+    .unwrap();
+    let before = contents(&root.join("target/lihaaf-build"));
+    assert_inputs_refused(
+        &run_lihaaf(root, &["--suite", "default", "--no-cache"]),
+        &["suite \"fast\"'s fixture directory \"fast-cases\""],
+    );
+    assert_eq!(contents(&root.join("target/lihaaf-build")), before);
+}
+
+/// A configured fixture directory lihaaf cannot inspect used to count as
+/// absent, so it went unchecked; it could be inside a directory lihaaf
+/// removes. The session stops naming it. (A missing one is no input.)
+#[test]
+fn a_fixture_directory_that_cannot_be_inspected_stops_the_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer_with(
+        root,
+        &[],
+        "\n[[package.metadata.lihaaf.suite]]\nname = \"locked\"\n\
+         fixture_dirs = [\"locked/cases\"]\n",
+    );
+    write(root, "locked/cases/x.rs", "fn main() {}\n");
+    let locked = root.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let searchable = fs::read_dir(&locked).is_ok();
+    let output = run_lihaaf(root, &["--suite", "default"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if searchable {
+        // Permission bits do not stop this user (root): nothing to check.
+        return;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("inspecting suite \"locked\"'s fixture directory \"locked/cases\""),
+        "{stderr}"
+    );
+    assert!(!root.join("target/lihaaf").exists(), "{stderr}");
+    assert_eq!(
+        fs::read(root.join("locked/cases/x.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+}
+
+/// What the checks leave alone: a suite whose directories do not exist,
+/// when the run does not select it, and fixtures in the target directory
+/// outside lihaaf's own directories — under `--no-cache` too.
+#[test]
+fn inputs_outside_lihaafs_directories_run() {
+    if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer_with(
+        root,
+        &["target/fixtures-outside"],
+        "\n[[package.metadata.lihaaf.suite]]\nname = \"later\"\n\
+         fixture_dirs = [\"not/written/yet\"]\n",
+    );
+    write(
+        root,
+        "target/fixtures-outside/also_ok.rs",
+        "fn main() { let _ = consumer::Marker; }",
+    );
+    let output = run_lihaaf(root, &["--suite", "default", "--no-cache"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("2 ok, 0 failed"), "{stderr}");
+    assert!(root.join("target/fixtures-outside/also_ok.rs").is_file());
 }
 
 /// `target/lihaaf/cargo-probe` as a link: the probe package used to be
