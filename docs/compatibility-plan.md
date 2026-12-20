@@ -150,7 +150,11 @@ Discovery uses static AST analysis via `syn`. Implementing this as a string-scan
 
 ### 3.2.2 Snapshot vocabulary alignment
 
-Trybuild's checked-in `.stderr` snapshots use the same four placeholder names lihaaf does: `$DIR`, `$WORKSPACE`, `$RUST`, `$CARGO`. The first three rewrite to the same forms in both normalizers. The fourth diverges:
+Trybuild's checked-in `.stderr` snapshots use the same four placeholder names lihaaf does: `$DIR`, `$WORKSPACE`, `$RUST`, `$CARGO`. `$WORKSPACE` and `$RUST` rewrite to the same forms in both normalizers. The other two diverge.
+
+**The fixture's own directory.** Trybuild's current normalization (`RelativeToDir` and later, in trybuild 1.0.116's `src/normalize.rs`) names the fixture's directory on `-->` / `:::` lines relative to the package trybuild runs in — `--> tests/ui/foo.rs:3:5` — and that is the form `TRYBUILD=overwrite` writes. Snapshots older trybuild versions wrote use `$DIR/tests/ui/foo.rs` or `$DIR/foo.rs`, and trybuild still accepts all three, because it compares a snapshot against every one of its normalizations. lihaaf compiles each compat fixture where it lives and names that directory `$DIR` (`--> $DIR/foo.rs:3:5`), as in a normal session. So that a snapshot trybuild accepts compares equal to lihaaf's output of the same diagnostic, the compat driver rewrites the first two forms to `$DIR/foo.rs` in the staged copy of each snapshot (`fixture_convert::name_fixture_dir_as_lihaaf`); the adopter's snapshot is never changed, and nothing else in the copy is. The staged copies, and what `--bless` writes into them, are therefore in lihaaf's form — what the adopter's snapshots will say after migrating.
+
+**`$CARGO`.**
 
 - Trybuild emits `$CARGO/<crate>-<ver>/<rest>` — registry host directory and 16-byte index hash stripped (see `trybuild/src/normalize.rs:304-317`). Trybuild recognizes both `/registry/src/github.com-<hash>/` (cargo ≤ 1.69 layouts and `[source]` overrides) and `/registry/src/index.crates.io-<hash>/` (cargo ≥ 1.70 sparse registry) via a two-branch `find().or_else()` (`trybuild/src/normalize.rs:305-306`).
 - Lihaaf emits `$CARGO/registry/src/index.crates.io-<hash>/<crate>-<ver>/<rest>` — full registry layout preserved via a literal-prefix substitution (see `lihaaf/src/normalize.rs:83`, which does `push_path(reg, "$CARGO/registry")`).
@@ -167,7 +171,7 @@ A direct first-run comparison would diff on any fixture that references a dep's 
 
 | Placeholder | Trybuild source | lihaaf source | Status |
 |---|---|---|---|
-| `$DIR` | `trybuild/src/normalize.rs:185, 247, 460` | `lihaaf/src/normalize.rs:79` | identity |
+| `$DIR` | `trybuild/src/normalize.rs:185, 247, 460` (and the package-relative form of `RelativeToDir`) | `lihaaf/src/normalize.rs:79` | trybuild's package-relative and `$DIR/<dir>/` forms are rewritten to `$DIR/` in the staged snapshot (see above) |
 | `$WORKSPACE` | `trybuild/src/normalize.rs:261, 464` | `lihaaf/src/normalize.rs:80` | identity |
 | `$RUST` | `trybuild/src/normalize.rs:284, 289, 299` | `lihaaf/src/normalize.rs:81` | identity (Trybuild has three branches for different rustup layouts; all converge on `$RUST`) |
 | `$CARGO` | `trybuild/src/normalize.rs:317` | `lihaaf/src/normalize.rs:83` | resolved via the compat-mode normalization flag above |

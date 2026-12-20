@@ -560,6 +560,86 @@ fn compat_fixtures_compile_where_they_live() {
     assert!(blessed.contains("E0308"), "{blessed}");
 }
 
+/// trybuild names a fixture's directory on span lines relative to the
+/// package (`tests/ui/foo.rs`, what trybuild writes today) or, in
+/// snapshots older trybuild versions wrote, as `$DIR/tests/ui/foo.rs` or
+/// `$DIR/foo.rs`, and accepts all three. lihaaf names it `$DIR`, so a
+/// snapshot trybuild accepts must compare equal whichever form it uses:
+/// each fixture's snapshot here is lihaaf's own output rewritten into one
+/// of the forms, and every one matches. Compat used to compare the
+/// relative form as written, so every snapshot trybuild wrote recently
+/// was a `SNAPSHOT_DIFF`.
+#[test]
+fn compat_compares_every_trybuild_form_of_the_fixture_path() {
+    if !enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"compatforms\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", "pub struct Marker;\n");
+    write(
+        root,
+        "tests/trybuild.rs",
+        "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+         t.compile_fail(\"tests/ui/*.rs\");\n}\n",
+    );
+    let forms = ["relative", "dir_relative", "dir"];
+    for form in forms {
+        write(
+            root,
+            &format!("tests/ui/{form}.rs"),
+            "fn main() { let _: u8 = compatforms::Marker; }\n",
+        );
+    }
+    write(root, ".gitignore", "target/\n");
+    commit_all(root);
+    let lines: Vec<String> = forms
+        .iter()
+        .map(|form| format!("test tests/ui/{form}.rs [should fail to compile] ... ok"))
+        .collect();
+    let baseline = scripted_baseline(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+
+    // lihaaf's own output for each fixture, as `--bless` stages it.
+    run_compat(root, &["--bless", "--compat-cargo-test-argv", &baseline]);
+    let staged = root.join("target/lihaaf-overlay/target/lihaaf-compat-converted/tests/ui");
+    for form in forms {
+        let lihaaf = fs::read_to_string(staged.join(format!("{form}.stderr"))).unwrap();
+        assert!(lihaaf.contains(&format!("--> $DIR/{form}.rs:")), "{lihaaf}");
+        let recorded = match form {
+            "relative" => lihaaf.replace("$DIR/", "tests/ui/"),
+            "dir_relative" => lihaaf.replace("$DIR/", "$DIR/tests/ui/"),
+            _ => lihaaf,
+        };
+        write(root, &format!("tests/ui/{form}.stderr"), &recorded);
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "trybuild snapshots"]);
+
+    let envelope = run_compat(root, &["--compat-cargo-test-argv", &baseline]);
+    assert_eq!(
+        outcomes(&envelope),
+        owned(&[
+            ("tests/ui/dir.rs", "pass", "OK", "match"),
+            ("tests/ui/dir_relative.rs", "pass", "OK", "match"),
+            ("tests/ui/relative.rs", "pass", "OK", "match"),
+        ]),
+        "{envelope}"
+    );
+    assert_eq!(envelope["results"]["lihaaf"]["exit_code"], 0);
+    assert_eq!(envelope["errors"], serde_json::json!([]), "{envelope}");
+    assert!(
+        fs::read_to_string(root.join("tests/ui/relative.stderr"))
+            .unwrap()
+            .contains("--> tests/ui/relative.rs:"),
+        "the checkout's snapshot is never rewritten"
+    );
+}
+
 /// `--compat-filter` selects fixtures by their path in the checkout, and
 /// every other fixture is excluded with that reason. It used to be
 /// matched against the converted copies' paths, so `tests/b/` selected

@@ -27,6 +27,15 @@
 //! its `.stderr` snapshot when it has one. Two fixtures with one file name
 //! in different directories stay apart, each with its own snapshot.
 //!
+//! The snapshot copy names the fixture's directory as lihaaf does,
+//! `$DIR`. trybuild names it on span lines relative to the package it
+//! runs in (`tests/ui/foo.rs`), or — in snapshots older trybuild versions
+//! wrote, which it still accepts — `$DIR/tests/ui/foo.rs` or `$DIR/foo.rs`;
+//! the first two are rewritten to the third (see
+//! [`name_fixture_dir_as_lihaaf`]), so a snapshot trybuild accepts
+//! compares equal to lihaaf's output of the same diagnostic. Nothing else
+//! in the copy changes.
+//!
 //! The tree lives under the cargo-owned `target/` of the staged overlay
 //! package (the inner session's crate root), so the dirty-worktree rule
 //! (§3.2.3) never fires, the cleanup classifier reports it `ignored`
@@ -356,6 +365,12 @@ fn stage(
             let bytes = file
                 .read_all()
                 .map_err(|e| io(e, "reading a trybuild snapshot", &source_snapshot))?;
+            // trybuild names the fixture's directory relative to the
+            // package it ran in; lihaaf names it `$DIR`.
+            let bytes = match package_relative_dir(source_dir, member_root) {
+                Some(dir) => name_fixture_dir_as_lihaaf(&bytes, &dir),
+                None => bytes,
+            };
             let snapshot_name = staged_snapshot.file_name().unwrap_or_default();
             dir.write_file_new(snapshot_name, &bytes)
                 .map_err(|e| io(e, "staging a trybuild snapshot", &staged_snapshot))?;
@@ -370,6 +385,80 @@ fn stage(
         dir_identity: dir.identity(),
         source_dir_identity: source_dir_handle.identity(),
     })
+}
+
+/// The fixture directory `dir` relative to the package at `member_root`,
+/// `/`-separated (`tests/ui`; empty for the package directory itself), or
+/// `None` when `dir` lies outside it or a component is not Unicode.
+/// trybuild runs in that package, and its snapshots name the fixture's
+/// directory this way.
+fn package_relative_dir(dir: &Path, member_root: &Path) -> Option<String> {
+    let relative = dir.strip_prefix(member_root).ok()?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// `snapshot`, a trybuild snapshot of a fixture in the directory `dir`
+/// (relative to the package trybuild runs in, `/`-separated, empty for
+/// the package directory), with that directory named as lihaaf names it:
+/// `$DIR`.
+///
+/// trybuild accepts a snapshot written by any of its normalizations, and
+/// on a `-->` / `:::` line they name the fixture's directory three ways:
+/// relative to the package (`tests/ui/foo.rs`, what trybuild writes
+/// today), `$DIR/tests/ui/foo.rs`, and `$DIR/foo.rs`. lihaaf compiles each
+/// fixture where it lives and names that directory `$DIR`, so the first
+/// two become the third, and a snapshot trybuild accepts compares equal to
+/// lihaaf's output of the same diagnostic. Every other line and path is
+/// unchanged; a snapshot that is not UTF-8 is returned as it is (the
+/// comparison reports it).
+pub(crate) fn name_fixture_dir_as_lihaaf(snapshot: &[u8], dir: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(snapshot) else {
+        return snapshot.to_vec();
+    };
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let Some(path) = trimmed
+            .strip_prefix("--> ")
+            .or_else(|| trimmed.strip_prefix("::: "))
+        else {
+            out.push_str(line);
+            continue;
+        };
+        let marker_end = indent + 4;
+        let rest = if dir.is_empty() {
+            // A fixture in the package directory: trybuild's form is the
+            // bare file name, which holds no `/` and is not a placeholder
+            // (`$DIR/...`) or a rustc pseudo-path (`<...>`).
+            let name = path.split(':').next().unwrap_or("");
+            (!name.is_empty() && !name.contains('/') && !name.starts_with(['$', '<']))
+                .then_some(path)
+        } else {
+            path.strip_prefix(dir)
+                .or_else(|| {
+                    path.strip_prefix("$DIR/")
+                        .and_then(|after| after.strip_prefix(dir))
+                })
+                .and_then(|after| after.strip_prefix('/'))
+        };
+        match rest {
+            Some(rest) => {
+                out.push_str(&line[..marker_end]);
+                out.push_str("$DIR/");
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out.into_bytes()
 }
 
 #[cfg(test)]
@@ -577,6 +666,111 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(outside.path().join("sentinel")).unwrap(),
             "precious"
+        );
+    }
+
+    /// Every form in which trybuild names the fixture's directory on a
+    /// span line becomes lihaaf's `$DIR`; other paths, other lines, and the
+    /// rest of each line stay as written.
+    #[test]
+    fn trybuild_names_of_the_fixture_directory_become_dir() {
+        let snapshot = "error[E0308]: mismatched types\n \
+                        --> tests/ui/foo.rs:3:5\n  |\n\
+                        3 |     let _: u8 = \"x\";\n  |\n\
+                        note: defined here\n   \
+                        ::: tests/ui/helper.rs:1:1\n  \
+                        --> $DIR/tests/ui/foo.rs:4:1\n  \
+                        --> $DIR/foo.rs:5:1\n  \
+                        --> tests/uix/foo.rs:6:1\n  \
+                        --> src/lib.rs:7:1\n  \
+                        --> $WORKSPACE/tests/ui/other.rs:8:1\n\
+                        note: tests/ui/foo.rs is mentioned in prose\r\n  \
+                        --> tests/ui/foo.rs:9:1\r\n";
+        let named =
+            String::from_utf8(name_fixture_dir_as_lihaaf(snapshot.as_bytes(), "tests/ui")).unwrap();
+        assert_eq!(
+            named,
+            "error[E0308]: mismatched types\n \
+             --> $DIR/foo.rs:3:5\n  |\n\
+             3 |     let _: u8 = \"x\";\n  |\n\
+             note: defined here\n   \
+             ::: $DIR/helper.rs:1:1\n  \
+             --> $DIR/foo.rs:4:1\n  \
+             --> $DIR/foo.rs:5:1\n  \
+             --> tests/uix/foo.rs:6:1\n  \
+             --> src/lib.rs:7:1\n  \
+             --> $WORKSPACE/tests/ui/other.rs:8:1\n\
+             note: tests/ui/foo.rs is mentioned in prose\r\n  \
+             --> $DIR/foo.rs:9:1\r\n"
+        );
+    }
+
+    /// A fixture in the package directory itself: trybuild names it by its
+    /// file name alone, which becomes `$DIR/<name>`; placeholders and rustc
+    /// pseudo-paths are not file names in that directory.
+    #[test]
+    fn a_fixture_in_the_package_directory_is_named_by_its_file_name() {
+        let snapshot = " --> foo.rs:1:1\n --> $DIR/foo.rs:2:1\n --> <anon>:3:1\n \
+                        --> src/lib.rs:4:1\n";
+        assert_eq!(
+            String::from_utf8(name_fixture_dir_as_lihaaf(snapshot.as_bytes(), "")).unwrap(),
+            " --> $DIR/foo.rs:1:1\n --> $DIR/foo.rs:2:1\n --> <anon>:3:1\n --> src/lib.rs:4:1\n"
+        );
+    }
+
+    /// A snapshot that is not UTF-8 is staged unchanged, for the comparison
+    /// to report.
+    #[test]
+    fn a_snapshot_that_is_not_utf8_is_unchanged() {
+        let bytes = b" --> tests/ui/foo.rs:1:1\n\xff\n";
+        assert_eq!(
+            name_fixture_dir_as_lihaaf(bytes, "tests/ui"),
+            bytes.to_vec()
+        );
+    }
+
+    /// The fixture's directory is named relative to the package trybuild
+    /// runs in, and not at all when it lies outside.
+    #[test]
+    fn the_fixture_directory_is_relative_to_the_package() {
+        let root = Path::new("/w/member");
+        assert_eq!(
+            package_relative_dir(Path::new("/w/member/tests/ui"), root).as_deref(),
+            Some("tests/ui")
+        );
+        assert_eq!(
+            package_relative_dir(Path::new("/w/member"), root).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            package_relative_dir(Path::new("/w/other/tests"), root),
+            None
+        );
+    }
+
+    /// Staging rewrites the copy, never the adopter's snapshot.
+    #[test]
+    fn the_staged_snapshot_names_the_fixture_directory_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "tests/ui/foo.rs", "fn main() {}\n");
+        let recorded = "error: e\n --> tests/ui/foo.rs:1:1\n";
+        write(&root, "tests/ui/foo.stderr", recorded);
+
+        let fixtures = [discovered(
+            &root,
+            "tests/ui/foo.rs",
+            FixtureKind::CompileFail,
+        )];
+        convert_fixtures(&root, &fixtures, &[], &CleanupGuard::new(false)).unwrap();
+        let staged = converted_fixtures_root(&root).join("tests/ui/foo.stderr");
+        assert_eq!(
+            std::fs::read_to_string(staged).unwrap(),
+            "error: e\n --> $DIR/foo.rs:1:1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tests/ui/foo.stderr")).unwrap(),
+            recorded
         );
     }
 }

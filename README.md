@@ -256,7 +256,7 @@ Compat mode runs both halves of the comparison:
    cargo lihaaf --compat --compat-root . --compat-report compat-report.json --bless
    diff -r tests/ui target/lihaaf-overlay/target/lihaaf-compat-converted/tests/ui
    ```
-   A blessed fixture still counts as a `snapshot_mismatch` when trybuild passed it, so blessing cannot turn a difference into a match, and the next run stages fresh copies of your snapshots.
+   A blessed fixture still counts as a `snapshot_mismatch` when trybuild passed it, so blessing cannot turn a difference into a match, and the next run stages fresh copies of your snapshots. The staged copies name each fixture's directory `$DIR`, as lihaaf's own snapshots do, where trybuild's name it relative to the package (`tests/ui/foo.rs`), so `diff -r` also shows that rename; the comparison treats the two as the same.
 
 See `docs/compatibility-plan.md` for the full compat-mode design.
 

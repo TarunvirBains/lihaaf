@@ -465,6 +465,16 @@ existing setup.
   fixture the run does not compile — unsupported, or not selected by the
   filter — is listed in the report's `excluded_fixtures` with the reason
   (that list was always empty).
+- **Compat compares trybuild's names for a fixture's directory as
+  lihaaf's `$DIR`.** trybuild writes a fixture's span lines relative to
+  the package it runs in (`--> tests/ui/foo.rs:3:5`), and accepts the
+  older `$DIR/tests/ui/foo.rs` and `$DIR/foo.rs` forms too; lihaaf names
+  the fixture's directory `$DIR`, so every compile_fail fixture whose
+  snapshot recent trybuild wrote was a `SNAPSHOT_DIFF`. The staged copy
+  of each snapshot now names that directory `$DIR` whichever form trybuild
+  recorded, and nothing else in it changes; the checkout's snapshots are
+  never rewritten. `diff -r` between the checkout's snapshots and the
+  staged copies therefore shows that rename as well.
 - **Compat discovery finds the fixtures trybuild runs, by trybuild's
   rules.** A relative registered path is resolved against the package root
   only (discovery also looked beside the test file, naming files trybuild
