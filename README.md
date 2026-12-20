@@ -182,6 +182,7 @@ Setting the `--use-symlink` flag replaces this copy operation with a symbolic li
 
 - **Disk/Performance Trade-off:** Saves approximately 30 MB of disk space per test session and shaves off a few hundred milliseconds of overhead.
 - **Safety Requirement:** When enabled, the caller guarantees that **no concurrent Cargo activity** (e.g. background IDE compilation, automatic `cargo check` on save, concurrent CI jobs, or manual builds in other terminals) will modify or rebuild items in the `target/` directory.
+- **What stays protected:** only the managed dylib becomes a link to Cargo's file; the other libraries fixtures load are still hard links (or copies) in the fixture dependency directory, and lihaaf still refuses links planted at its own directories. The freshness check compares the dylib's bytes before each fixture either way.
 
 > [!WARNING]
 > If Cargo modifies the dylib in `target/` while the test loop is actively running, the symbolic link will resolve to a half-compiled or missing library, causing link errors or undefined behavior in parallel worker threads. Do not use `--use-symlink` in environments with active file watchers or concurrent build processes.
@@ -413,6 +414,10 @@ a JSON diagnostic but is not one, is `MALFORMED_DIAGNOSTIC`.
   lihaaf` subcommand. There is no `#[test]` integration;
   the `cargo test` scheduler would compromise lihaaf's parallelism,
   OOM containment, and drift detection.
+- **A sandbox.** lihaaf runs your build scripts, proc macros, and the
+  compiler with your permissions. It keeps its own files and directories
+  safe from planted links and races, but it does not confine what those
+  programs do; run it only on code you would build.
 - **Coverage / multi-target / IDE / watch.** Those are deferred on
   purpose. Each cut has a concrete reason and a future-trigger or
   explicit "never" classification.
@@ -480,24 +485,30 @@ felt easiest to keep stable and debuggable in day-to-day use:
 - **File copy primitive**: `std::fs::copy` for the managed dylib, hard
   links for the other libraries in the fixture dependency directory. It's
   plain and predictable: POSIX semantics on Linux/macOS, `CopyFileW` on
-  Windows. Copy-on-write clones (reflinks) are not used.
+  Windows. Copy-on-write clones (reflinks) are not used. A hard link
+  keeps the session's file when Cargo replaces its own (Cargo writes a
+  new file); it is the same file, so a program that modified a library in
+  place would change the session's too — Cargo does not.
 
 - **Per-platform RSS sampling**:
   - Linux: `/proc/<pid>/statm` (2nd field × `sysconf(_SC_PAGESIZE)`).
     Verified against rustc child processes on `rustc 1.95.0` on Linux
     6.x x86_64.
   - macOS: `libc::proc_pidinfo(PROC_PIDTASKINFO)` — same semantics as
-    the Linux path. Runaway workers correctly surface as
-    `MEMORY_EXHAUSTED`.
+    the Linux path. It compiles, but no test runs it (see "Platform
+    support").
   - Windows: `OpenProcess` + `GetProcessMemoryInfo` (via `windows-sys`).
-    Runaway workers correctly surface as `MEMORY_EXHAUSTED`.
+    It compiles, but no test runs it.
 
 - **Sampling interval**: 100 ms. Short enough to catch a
   runaway monomorphization before the OS OOMkiller fires; long enough
-  that the sampler thread stays out of the worker's way.
+  that the sampler thread stays out of the worker's way. A spike shorter
+  than the interval can go unseen, so `per_fixture_memory_mb` bounds
+  sustained use rather than every peak; a compiler the OS kills first
+  is `WORKER_CRASHED`.
 
 - **Termination signal pair**: SIGTERM, then SIGKILL after a 2-second
-  grace.
+  grace (on Unix; elsewhere the process is killed at once).
 
 - **Diff algorithm**: hand-rolled Myers diff (Eugene W. Myers,
   1986). Worst-case O((N+M)·D) where D is the edit-script length; for
