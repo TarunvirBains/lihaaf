@@ -250,6 +250,7 @@ Compat mode runs both halves of the comparison:
      --compat-root <PATH-TO-CRATE-CHECKOUT> \
      --compat-report compat-report.json
    ```
+   Give the report a path of its own. Compat mode regenerates `target/lihaaf-overlay/` on every run and replaces whatever is at the report's path when the comparison ends, so a fixture, snapshot, or manifest inside `target/lihaaf-overlay/`, or a `--compat-report` naming one of the checkout's fixtures, their snapshots (also one trybuild has yet to write), its manifests or `Cargo.lock`, or one of compat mode's own files, stops the run with exit 64 before anything is written.
 2. **Handle workspace members:** If the target crate is a member of a virtual Cargo workspace, you must specify the workspace root as the root, and select the package via the `-p` / `--package` flag:
    ```bash
    cargo lihaaf \

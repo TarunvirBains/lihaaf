@@ -26,6 +26,7 @@ pub(crate) mod cli;
 pub(crate) mod discovery;
 pub(crate) mod fixture_convert;
 pub(crate) mod gate;
+pub(crate) mod inputs;
 pub(crate) mod join;
 pub(crate) mod overlay;
 pub(crate) mod report;
@@ -43,14 +44,18 @@ use crate::error::Error;
 ///
 /// 1. Install the panic hook + construct the cleanup guard.
 /// 2. Resolve the upstream `Cargo.toml` path (`--compat-manifest`
-///    overrides `--compat-root/Cargo.toml`).
-/// 3. Materialize the staged overlay at
+///    overrides `--compat-root/Cargo.toml`), and take the run locks.
+/// 3. Run the syn AST discovery walk over the upstream `tests/*.rs`
+///    files (§3.2.1), which reads only the checkout, and check what it
+///    found against what the run writes (`compat::inputs::check`): no
+///    fixture, snapshot, manifest, or lockfile may lie in the staged
+///    overlay, nor may the report replace one of them or one of compat
+///    mode's own files. Nothing is written before this check.
+/// 4. Materialize the staged overlay at
 ///    `<member_root>/target/lihaaf-overlay/Cargo.toml` with a synthetic
 ///    `[package.metadata.lihaaf]` table; the builder closure reads
 ///    `[package].name` from the parsed manifest in a single pass.
 ///    Track the overlay path with the cleanup classifier.
-/// 4. Run the syn AST discovery walk over the upstream `tests/*.rs`
-///    files (§3.2.1).
 /// 5. Build the conversion manifest: every recognized fixture is run or
 ///    excluded with a reason (unsupported, or not selected by
 ///    `--compat-filter`, which matches the fixture's path in the
@@ -141,6 +146,39 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         eprintln!("lihaaf: warning: {warning}");
     }
 
+    // Discovery walks `<member_root>/tests/*.rs`. The
+    // workspace root has no `tests/` of its own in the virtual-
+    // workspace shape, so anchoring on `compat_root` (= workspace_root)
+    // would find zero fixtures. Anchor on `member_root` per the dual-root
+    // routing table.
+    // Registered paths resolve against the member root, where `cargo test`
+    // runs trybuild; fixtures are named relative to the compat root, like
+    // every other path in the report. It reads only the checkout, so it
+    // runs before anything is written: what it finds is checked against
+    // what the run writes.
+    let discovery_output =
+        discovery::discover_in(&member_root, &compat_root, &args.compat_trybuild_macro)?;
+    // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
+    // (per the dual-root routing). Cargo writes `Cargo.lock` at the
+    // workspace root; the baseline `cargo test` invocation must run
+    // from the workspace root for cargo to discover the lockfile +
+    // workspace state. `compat_root` aliases `workspace_root` here.
+    let baseline_sidecar = compat_root
+        .join("target")
+        .join("lihaaf-compat-baseline.json");
+    let mut own_files = vec![("the baseline sidecar", baseline_sidecar.clone())];
+    for root in lock_roots(&dual_root) {
+        own_files.push(("a compat run lock", root.join("target").join(RUN_LOCK)));
+    }
+    // No input may be where the run writes, removes, or regenerates: the
+    // staged overlay, the sidecar, the report.
+    inputs::check(
+        &dual_root,
+        &discovery_output.fixtures,
+        &compat_report,
+        &own_files,
+    )?;
+
     let guard = cleanup::CleanupGuard::new(args.inner_cli.keep_output);
 
     // The synthetic `[package.metadata.lihaaf]` block embedded in the
@@ -190,17 +228,6 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     // `<member-subdir>/target/lihaaf-overlay/Cargo.toml` for a member.
     guard.track(overlay_plan.sibling_manifest.clone(), &member_root);
 
-    // Discovery walks `<member_root>/tests/*.rs`. The
-    // workspace root has no `tests/` of its own in the virtual-
-    // workspace shape, so anchoring on `compat_root` (= workspace_root)
-    // would find zero fixtures. Anchor on `member_root` per the dual-root
-    // routing table.
-    // Registered paths resolve against the member root, where `cargo test`
-    // runs trybuild; fixtures are named relative to the compat root, like
-    // every other path in the report.
-    let discovery_output =
-        discovery::discover_in(&member_root, &compat_root, &args.compat_trybuild_macro)?;
-
     // The conversion manifest: which recognized fixtures run (selected by
     // `--compat-filter`, supported), staged under the overlay's `target/`.
     let converted = fixture_convert::convert_fixtures(
@@ -210,14 +237,6 @@ pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
         &guard,
     )?;
 
-    // Baseline sidecar + baseline cargo cwd anchor on `workspace_root`
-    // (per the dual-root routing). Cargo writes `Cargo.lock` at the
-    // workspace root; the baseline `cargo test` invocation must run
-    // from the workspace root for cargo to discover the lockfile +
-    // workspace state. `compat_root` aliases `workspace_root` here.
-    let baseline_sidecar = compat_root
-        .join("target")
-        .join("lihaaf-compat-baseline.json");
     // Every recognized fixture's result is searched for in the baseline's
     // output by the paths trybuild prints for it, from the same manifest
     // the inner session runs.
@@ -534,11 +553,7 @@ fn canonical_dir(dir: &Path, what: &str) -> Result<PathBuf, Error> {
 fn acquire_run_locks(
     dual_root: &overlay::DualRoot,
 ) -> Result<Vec<crate::lock::SessionLock>, Error> {
-    let mut roots = vec![&dual_root.workspace_root];
-    if dual_root.member_root != dual_root.workspace_root {
-        roots.push(&dual_root.member_root);
-    }
-    roots
+    lock_roots(dual_root)
         .into_iter()
         .map(|root| {
             let target = root.join("target");
@@ -563,6 +578,16 @@ fn acquire_run_locks(
 
 /// The compat run lock's file name, in `<root>/target/`.
 const RUN_LOCK: &str = ".lihaaf-compat.lock";
+
+/// The roots whose `target/` holds a run lock (see [`acquire_run_locks`]):
+/// the workspace root, then the member root when it is another directory.
+fn lock_roots(dual_root: &overlay::DualRoot) -> Vec<&PathBuf> {
+    let mut roots = vec![&dual_root.workspace_root];
+    if dual_root.member_root != dual_root.workspace_root {
+        roots.push(&dual_root.member_root);
+    }
+    roots
+}
 
 fn basename_fallback(compat_root: &Path) -> String {
     compat_root

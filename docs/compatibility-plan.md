@@ -75,7 +75,7 @@ cargo lihaaf --compat \
 Required options when `--compat` is set:
 
 - `--compat-root <dir>` — target crate checkout path
-- `--compat-report <path>` — §3.3 envelope output path
+- `--compat-report <path>` — §3.3 envelope output path, which the run replaces when the comparison ends. It must be a path of its own: one naming a recognized fixture, a fixture's snapshot (also one trybuild has yet to write), the package or workspace manifest, a `Cargo.lock`, the baseline sidecar, or a compat run lock, or lying inside `target/lihaaf-overlay/`, stops the run with exit 64 before anything is written. Paths are compared where they are (through symbolic links and `..`, by directory identity where the platform reports one), and file names ignoring letter case.
 
 Optional options when `--compat` is set:
 
@@ -118,7 +118,7 @@ No compat-prefixed flag in §3.1 collides with any pass-through flag above; the 
 
 For each crate in compat mode, do one deterministic transform pass:
 
-- Discover Trybuild fixture invocations in crate test code (§3.2.1): one entry per fixture file trybuild runs, with its kind and the paths trybuild prints for it.
+- Discover Trybuild fixture invocations in crate test code (§3.2.1): one entry per fixture file trybuild runs, with its kind and the paths trybuild prints for it. Discovery reads only the checkout and runs before compat writes anything: a recognized fixture, its snapshot, or a manifest inside `target/lihaaf-overlay/` — which the run regenerates, converted fixtures included — stops the run with exit 64, as does a `--compat-report` that would replace an input (§3.1).
 - Build the conversion manifest: every recognized fixture is either run or excluded with a reason — unsupported (§3.2.1), or not selected by `--compat-filter`. The manifest is the one list the driver hands to the inner session, joins with the baseline, and reports.
 - Run each fixture where it lives: the inner session is given exactly the manifest's run fixtures and compiles each from its own path (its directory resolved), so its `mod` declarations, `include!` / `include_str!` files, and `#[path]` modules resolve as they do under trybuild, and `$DIR` in its normalized output is that directory.
 - Stage the snapshots: each run fixture's `.stderr` snapshot (when it has one) is copied, beside a copy of the fixture, to `<member>/target/lihaaf-overlay/target/lihaaf-compat-converted/<report path>`. The comparison reads that copy and `--bless` writes it; the checkout's `.stderr` files are never written. The staged tree is recreated on every run. Snapshot vocabulary alignment is handled by a compat-mode normalizer flag (§3.2.2); no separate translation pass is needed.

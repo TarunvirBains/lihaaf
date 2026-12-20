@@ -479,7 +479,15 @@ existing setup.
 - **Compat mode refuses what it used to overwrite or guess at.** A symbolic
   link at `target/lihaaf-overlay` stops the run, and a generated path git
   cannot classify inside a repository is kept and reported (`cleanup_kept`)
-  instead of removed.
+  instead of removed. A recognized trybuild fixture, its snapshot, or a
+  manifest inside `target/lihaaf-overlay/`, which compat mode regenerates,
+  and a `--compat-report` naming a fixture, a fixture's snapshot (also one
+  trybuild has yet to write), the package or workspace manifest, a
+  `Cargo.lock`, the baseline sidecar, or a compat run lock, or lying in
+  `target/lihaaf-overlay/`, now stop the run with exit 64 before anything
+  is written; the overlay used to delete such a fixture, and the report
+  replaced such a file when the comparison ended. Discovery now runs
+  before the overlay is staged.
 - **Compat compiles each trybuild fixture where it lives.** Conversion used
   to copy every fixture into one `compile_pass/` or `compile_fail/`
   directory by file name: a fixture's relative `mod` and `include!` inputs

@@ -255,6 +255,173 @@ fn compat_exits_nonzero_when_it_writes_no_envelope() {
     );
 }
 
+/// Run `cargo lihaaf --compat` on `root`, writing the report to `report`,
+/// with `extra` arguments; the process's output.
+fn compat_output(root: &Path, report: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["lihaaf", "--compat", "--compat-root"])
+        .arg(root)
+        .arg("--compat-report")
+        .arg(report)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// Every file under `dir` but its `target/` directory, with its bytes.
+fn checkout_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path != dir.join("target") {
+                    pending.push(path);
+                }
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// A checkout whose trybuild test registers `registered` (each a pass
+/// fixture written with a body) and the compile_fail fixture
+/// `tests/ui/x.rs` with a snapshot.
+fn checkout_registering(root: &Path, registered: &[&str]) {
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"compatowned\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "Cargo.lock", "# the lockfile\n");
+    write(root, "src/lib.rs", "pub struct Marker;\n");
+    let passes: String = registered
+        .iter()
+        .map(|path| format!("    t.pass(\"{path}\");\n"))
+        .collect();
+    write(
+        root,
+        "tests/trybuild.rs",
+        &format!(
+            "#[test]\nfn ui() {{\n    let t = trybuild::TestCases::new();\n{passes}    \
+             t.compile_fail(\"tests/ui/*.rs\");\n}}\n"
+        ),
+    );
+    for path in registered {
+        write(root, path, "fn main() {}\n");
+    }
+    write(
+        root,
+        "tests/ui/x.rs",
+        "fn main() { let _: u8 = compatowned::Marker; }\n",
+    );
+    write(root, "tests/ui/x.stderr", "error[E0308]: recorded\n");
+}
+
+/// A trybuild fixture inside the staged overlay — among the converted
+/// fixtures, or anywhere else compat mode regenerates — used to be
+/// deleted when the run staged the overlay and cleared the converted
+/// tree. The run stops before it writes anything, naming each fixture,
+/// and every file stays.
+#[cfg(unix)]
+#[test]
+fn compat_refuses_fixtures_inside_the_staged_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inside = [
+        "target/lihaaf-overlay/target/lihaaf-compat-converted/kept.rs",
+        "target/lihaaf-overlay/tests/also.rs",
+    ];
+    checkout_registering(root, &inside);
+    let before: Vec<Vec<u8>> = inside
+        .iter()
+        .map(|path| fs::read(root.join(path)).unwrap())
+        .collect();
+    let output = compat_output(
+        root,
+        &root.join("target/compat-report.json"),
+        &["--compat-cargo-test-argv", r#"["true"]"#],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(
+        stderr.contains("compat mode would overwrite or remove inputs of the comparison"),
+        "{stderr}"
+    );
+    for path in inside {
+        assert!(
+            stderr.contains(&format!("the trybuild fixture {path}")),
+            "{path}: {stderr}"
+        );
+    }
+    let after: Vec<Vec<u8>> = inside
+        .iter()
+        .map(|path| fs::read(root.join(path)).unwrap())
+        .collect();
+    assert_eq!(after, before);
+    assert!(!root.join("target/lihaaf-overlay/Cargo.toml").exists());
+    assert!(!root.join("target/compat-report.json").exists());
+}
+
+/// `--compat-report` naming a fixture, a snapshot (one that exists, or
+/// one trybuild would write), a manifest, the lockfile, or compat mode's
+/// own sidecar used to be replaced by the report when the comparison
+/// ended. The run stops before it writes anything, and the checkout keeps
+/// its bytes.
+#[cfg(unix)]
+#[test]
+fn compat_refuses_a_report_that_would_replace_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    checkout_registering(root, &["tests/pass/ok.rs"]);
+    write(root, "target/lihaaf-compat-baseline.json", "{}\n");
+    let before = checkout_files(root);
+    for (report, names) in [
+        (
+            "tests/ui/x.stderr",
+            "names the snapshot of the trybuild fixture tests/ui/x.rs",
+        ),
+        (
+            "tests/pass/ok.stderr",
+            "names the snapshot of the trybuild fixture tests/pass/ok.rs",
+        ),
+        ("tests/ui/x.rs", "names the trybuild fixture tests/ui/x.rs"),
+        ("Cargo.toml", "names the package manifest"),
+        ("Cargo.lock", "names the lockfile"),
+        (
+            "target/lihaaf-compat-baseline.json",
+            "names the baseline sidecar",
+        ),
+    ] {
+        let output = compat_output(
+            root,
+            &root.join(report),
+            &["--compat-cargo-test-argv", r#"["true"]"#],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(64), "{report}: {stderr}");
+        assert!(stderr.contains(names), "{report}: {stderr}");
+        assert_eq!(checkout_files(root), before, "{report}");
+        assert_eq!(
+            fs::read_to_string(root.join("target/lihaaf-compat-baseline.json")).unwrap(),
+            "{}\n",
+            "{report}"
+        );
+        assert!(
+            !root.join("target/lihaaf-overlay").exists(),
+            "{report}: nothing was staged"
+        );
+    }
+}
+
 /// The installed rustup toolchain, other than the one `rustc` resolves
 /// to outside any toolchain file, that a `rust-toolchain.toml` can pin: its
 /// channel name and the release line its `rustc` reports. `None` when
