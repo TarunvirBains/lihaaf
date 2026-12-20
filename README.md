@@ -244,6 +244,8 @@ cargo lihaaf --bless
 
 `cargo lihaaf --compat` is a migration and validation workflow for proc-macro crates that already have a [trybuild](https://github.com/dtolnay/trybuild) fixture corpus.
 
+**Compat mode is experimental.** It, its report schema, and its gate and pilot tooling are outside lihaaf's stability guarantees (see [Stability](#stability)) until it is declared stable, and every compat run starts with `lihaaf: warning: compat mode is experimental` on stderr. Known open compat items are tracked in the issue tracker.
+
 ### What it does
 
 Compat mode runs both halves of the comparison:
@@ -606,6 +608,13 @@ The covered surface is:
   `VersionSelection`) and the `cli`, `config`, `exit`, and `verdict`
   modules. Items marked `#[doc(hidden)]` (compat-mode plumbing) are not
   covered.
+
+Compat mode is experimental and outside this surface until it is declared
+stable: `--compat` and the flags that only compat mode reads, the
+`compat-report.json` schema and what it records, compat-mode messages and
+exit statuses, and the compat gate and pilot tooling (the
+`lihaaf-compat-gate` workflow, `compat/templates/`, and the scripts that
+check them) may change in any release, a patch release included.
 
 Releases within a minor series may add flags, configuration keys, verdicts,
 exit codes, enum variants, struct fields, and fields of enum variants. The

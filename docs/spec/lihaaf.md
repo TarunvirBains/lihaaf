@@ -2720,6 +2720,14 @@ the break in the changelog. Within a minor series lihaaf commits to:
 A minor-version bump may remove or change any of the above; the changelog
 entry for that release lists each such change with upgrade guidance.
 
+Compat mode (`cargo lihaaf --compat`, see `docs/compatibility-plan.md`) is
+experimental and outside these commitments until it is declared stable:
+`--compat` and the flags only compat mode reads, its report schema and
+contents, its messages and exit statuses, and its gate and pilot tooling
+may change in any release. Every compat run starts with the line
+`lihaaf: warning: compat mode is experimental` on stderr, outside the
+report.
+
 ---
 
 ## 9. Validation strategy

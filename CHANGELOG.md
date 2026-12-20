@@ -1191,6 +1191,14 @@ existing setup.
 
 ### Changed
 
+- **Compat mode is experimental.** `cargo lihaaf --compat`, its report
+  schema, and its gate and pilot tooling are outside lihaaf's stability
+  guarantees until compat mode is declared stable, so any release may change
+  them; the README, the specification, the compatibility plan, and
+  `--help` say so. Every compat run starts with the stderr line
+  `lihaaf: warning: compat mode is experimental` (printed under `--quiet`
+  too, outside the report, whose bytes do not change). Known open compat
+  items are tracked in the issue tracker.
 - **Configuration errors end with a fix that validates when followed.**
   Errors for `extern_crates`, named-suite `fixture_dirs`, a
   `build_targets` suite without `dev_deps`, and fixture directories now

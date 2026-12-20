@@ -37,6 +37,9 @@ use std::time::Instant;
 
 use crate::error::Error;
 
+/// The line every compat run starts with on stderr.
+const EXPERIMENTAL_WARNING: &str = "lihaaf: warning: compat mode is experimental";
+
 /// Top-level compat-mode entry. Called from `cargo-lihaaf.rs` when
 /// `cli.compat` is true.
 ///
@@ -104,6 +107,11 @@ use crate::error::Error;
 /// not through the Rust API.
 pub fn run(args: cli::CompatArgs) -> Result<(), Error> {
     let started = Instant::now();
+    // Every compat run says so first, even under `--quiet` like every
+    // `lihaaf: warning:` line: compat mode, its report, and its gate and
+    // pilot tooling are outside lihaaf's stability guarantees. stderr
+    // only, so the report's bytes do not change.
+    eprintln!("{EXPERIMENTAL_WARNING}");
     cleanup::install_panic_hook();
 
     let compat_report = args.compat_report.clone();

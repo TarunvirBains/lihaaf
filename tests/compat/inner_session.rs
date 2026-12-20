@@ -215,6 +215,42 @@ fn compat_with_nothing_to_compare_writes_an_unscoreable_envelope() {
     );
 }
 
+/// Compat mode is experimental, and every compat run says so first, on
+/// stderr — under `--quiet` too — while the report it writes carries no
+/// trace of it: its bytes stay what they were.
+#[cfg(unix)]
+#[test]
+fn every_compat_run_starts_by_warning_that_compat_mode_is_experimental() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"compatwarns\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write(root, "src/lib.rs", "\n");
+    let report = root.join("target/compat-report.json");
+    for extra in [&[][..], &["--quiet"]] {
+        let mut args = vec!["--compat-cargo-test-argv", r#"["true"]"#];
+        args.extend_from_slice(extra);
+        let output = compat_output(root, &report, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert_eq!(
+            stderr.lines().next(),
+            Some("lihaaf: warning: compat mode is experimental"),
+            "{extra:?}: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("compat mode is experimental").count(),
+            1,
+            "{extra:?}: {stderr}"
+        );
+        let written = fs::read_to_string(&report).unwrap();
+        assert!(!written.contains("experimental"), "{extra:?}: {written}");
+    }
+}
+
 /// The outer process exits 0 exactly when it wrote the envelope: a run
 /// that cannot write it exits non-zero, so a consumer that checks the
 /// exit status never reads a report some earlier run left at the path.

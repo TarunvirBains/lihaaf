@@ -1,5 +1,12 @@
 # Compatibility Plan: Trybuild-derived Real-World Validation
 
+**Status: experimental.** Compat mode (`cargo lihaaf --compat`), the §3.3 report
+schema, and the gate and pilot tooling this plan describes are outside lihaaf's
+stability guarantees until compat mode is declared stable: any release may
+change them. Every compat run prints `lihaaf: warning: compat mode is
+experimental` on stderr first; the report itself does not change. Known open
+compat items are tracked in the issue tracker.
+
 Goal: build confidence before release by proving lihaaf in the same fixture ecosystems that already validate against trybuild.
 
 This plan starts with deterministic, repeatable checks and grows into a CI matrix.

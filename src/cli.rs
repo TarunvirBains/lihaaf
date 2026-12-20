@@ -154,13 +154,17 @@ struct Args {
     #[arg(long)]
     bless: bool,
 
-    /// Switch the binary into compat mode.
+    /// Switch the binary into compat mode (experimental).
     ///
     /// Compat mode is a migration and validation workflow for proc-macro crates
     /// that already use trybuild. It executes the existing trybuild suite via
     /// `cargo test` as a baseline, statically discovers fixtures via AST analysis,
     /// runs them under a staged lihaaf overlay, and aggregates outcomes into a
     /// byte-deterministic comparison report.
+    ///
+    /// Compat mode is experimental: it, its report schema, and its gate and pilot
+    /// tooling are outside lihaaf's stability guarantees until it is declared
+    /// stable, and every compat run starts with a warning saying so.
     ///
     /// This allows verifying diagnostic output and behavior parity across toolchains
     /// prior to committing to a full migration.
