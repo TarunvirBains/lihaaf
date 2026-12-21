@@ -1093,10 +1093,12 @@ impl ManagedDir {
     /// it, only when it is lihaaf's own: its marker is read through the
     /// opened directory, its entries are removed relative to that handle
     /// (a symbolic link inside it as a link, so nothing outside it is
-    /// touched), the marker last, and then the directory itself — while it
-    /// is still the one that was opened. A removal that stops part-way
-    /// leaves the marker in place, so the next removal finishes it. A
-    /// missing entry is not an error.
+    /// touched), the marker last (a name that spells the marker's in
+    /// another letter case counts as the marker, which it is on a
+    /// filesystem that folds case; see [`RemovalOrder`]), and then the
+    /// directory itself — while it is still the one that was opened. A
+    /// removal that stops part-way leaves the marker in place, so the next
+    /// removal finishes it. A missing entry is not an error.
     ///
     /// # Errors
     ///
@@ -1104,18 +1106,27 @@ impl ManagedDir {
     /// at `name`: nothing is removed. [`OwnedDirError::Io`] for the first
     /// I/O error otherwise; entries removed before it stay removed.
     pub(crate) fn remove_owned_dir(&self, name: &OsStr) -> Result<(), OwnedDirError> {
+        self.remove_owned_dir_with(name, |dir, entry| dir.remove_tree(entry))
+    }
+
+    /// [`Self::remove_owned_dir`] with the removal of each entry of the
+    /// directory supplied — called in the order of [`removal_order`] — so
+    /// tests can see that order, make a step fail, or act as a filesystem
+    /// that folds letter case does.
+    fn remove_owned_dir_with(
+        &self,
+        name: &OsStr,
+        mut remove: impl FnMut(&ManagedDir, &OsStr) -> io::Result<()>,
+    ) -> Result<(), OwnedDirError> {
         let owned = match self.ownership(name)? {
             Ownership::Absent => return Ok(()),
             Ownership::NotOwned(entry) => return Err(OwnedDirError::NotOwned(entry)),
             Ownership::Owned(owned) => owned,
         };
-        let marker = OsStr::new(OWNERSHIP_MARKER);
-        for entry in owned.child_names()? {
-            if entry != marker {
-                owned.remove_tree(&entry)?;
-            }
+        let order = removal_order(owned.child_names()?);
+        for entry in order.entries.iter().chain(&order.marker) {
+            remove(&owned, entry)?;
         }
-        owned.remove_file(marker)?;
         self.remove_emptied(name, &owned)?;
         Ok(())
     }
@@ -1408,6 +1419,33 @@ impl std::fmt::Display for OwnedDirError {
             Self::Io(error) => write!(f, "{error}"),
         }
     }
+}
+
+/// The entries of a directory of lihaaf's, in the order its removal
+/// ([`ManagedDir::remove_owned_dir`]) takes them.
+#[derive(Debug, PartialEq, Eq)]
+struct RemovalOrder {
+    /// Every entry but the marker, in the order listed.
+    entries: Vec<OsString>,
+    /// Every name that spells [`OWNERSHIP_MARKER`] in another letter case,
+    /// in the order listed, then the marker's own name. On a filesystem
+    /// that folds case such a name is the marker itself (the listing
+    /// shows the name in the case it was created in), so none of them goes
+    /// before an entry of `entries`. The marker's own name is last even
+    /// when the listing does not show it; removing it then finds nothing.
+    marker: Vec<OsString>,
+}
+
+/// Sort `names`, the entries of a directory of lihaaf's, for its removal
+/// (see [`RemovalOrder`]).
+fn removal_order(names: Vec<OsString>) -> RemovalOrder {
+    let own = OsStr::new(OWNERSHIP_MARKER);
+    let (mut marker, entries): (Vec<OsString>, Vec<OsString>) = names
+        .into_iter()
+        .filter(|name| name != own)
+        .partition(|name| name.eq_ignore_ascii_case(own));
+    marker.push(own.to_os_string());
+    RemovalOrder { entries, marker }
 }
 
 /// `prefix` followed by 16 random hex digits (see [`temp_name`]).
@@ -2475,6 +2513,131 @@ mod tests {
         ));
         root.remove_owned_dir(OsStr::new("owned")).unwrap();
         assert!(!tmp.path().join("owned").exists());
+    }
+
+    /// A name that spells the marker's in another letter case is the marker
+    /// on a filesystem that folds case, so a removal takes it after every
+    /// other entry, with the other spellings; the marker's own name comes
+    /// last, also when the listing spells it otherwise.
+    #[test]
+    fn removal_order_puts_every_spelling_of_the_marker_after_every_other_entry() {
+        let names =
+            |names: &[&str]| -> Vec<OsString> { names.iter().map(OsString::from).collect() };
+        assert_eq!(
+            removal_order(names(&[
+                ".LIHAAF-OWNED",
+                "a",
+                OWNERSHIP_MARKER,
+                "b",
+                ".Lihaaf-Owned",
+                ".lihaaf-owned-not",
+            ])),
+            RemovalOrder {
+                entries: names(&["a", "b", ".lihaaf-owned-not"]),
+                marker: names(&[".LIHAAF-OWNED", ".Lihaaf-Owned", OWNERSHIP_MARKER]),
+            }
+        );
+        // As a filesystem that folds case lists the marker it created in
+        // another case.
+        assert_eq!(
+            removal_order(names(&["a", ".LIHAAF-OWNED"])),
+            RemovalOrder {
+                entries: names(&["a"]),
+                marker: names(&[".LIHAAF-OWNED", OWNERSHIP_MARKER]),
+            }
+        );
+        assert_eq!(
+            removal_order(Vec::new()),
+            RemovalOrder {
+                entries: Vec::new(),
+                marker: names(&[OWNERSHIP_MARKER]),
+            }
+        );
+    }
+
+    /// Removes the entry `entry` of `dir` as a filesystem that folds letter
+    /// case does: a name that spells the marker's in another case is the
+    /// marker, so removing it removes the marker too.
+    fn remove_folding_case(dir: &ManagedDir, entry: &OsStr) -> io::Result<()> {
+        dir.remove_tree(entry)?;
+        if entry.eq_ignore_ascii_case(OWNERSHIP_MARKER) {
+            dir.remove_tree(OsStr::new(OWNERSHIP_MARKER))?;
+        }
+        Ok(())
+    }
+
+    /// On a filesystem that folds case (simulated), the marker may be
+    /// listed in another case. A removal still takes it after every other
+    /// entry, so one that fails on any other entry leaves the directory
+    /// lihaaf's — every spelling of the marker in place — and the next
+    /// removal finishes it.
+    #[test]
+    fn a_removal_takes_the_marker_last_in_every_letter_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        let owned = root.create_owned_dir(OsStr::new("owned")).unwrap();
+        // Spellings of the marker among enough other entries that no
+        // listing order puts them after all of those by chance.
+        let others: Vec<String> = (0..12).map(|n| format!("entry-{n}")).collect();
+        for (n, name) in others.iter().enumerate() {
+            owned.write_file_new(OsStr::new(name), b"").unwrap();
+            if n == 3 {
+                owned
+                    .write_file_new(OsStr::new(".LIHAAF-OWNED"), b"")
+                    .unwrap();
+            }
+            if n == 7 {
+                owned
+                    .write_file_new(OsStr::new(".Lihaaf-Owned"), b"")
+                    .unwrap();
+            }
+        }
+        drop(owned);
+
+        let is_marker = |name: &OsStr| name.eq_ignore_ascii_case(OWNERSHIP_MARKER);
+        // A failure on whichever other entry comes first.
+        let mut failed_on = None;
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            if !is_marker(entry) && failed_on.is_none() {
+                failed_on = Some(entry.to_os_string());
+                return Err(io::Error::other("cannot remove it"));
+            }
+            remove_folding_case(dir, entry)
+        });
+        assert!(matches!(failed, Err(OwnedDirError::Io(_))), "{failed:?}");
+        assert!(failed_on.is_some());
+        assert!(matches!(
+            root.ownership(OsStr::new("owned")).unwrap(),
+            Ownership::Owned(_)
+        ));
+        for spelling in [".LIHAAF-OWNED", ".Lihaaf-Owned"] {
+            assert!(
+                tmp.path().join("owned").join(spelling).exists(),
+                "{spelling}"
+            );
+        }
+
+        let mut seen = Vec::new();
+        root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            seen.push(entry.to_os_string());
+            remove_folding_case(dir, entry)
+        })
+        .unwrap();
+        assert!(!tmp.path().join("owned").exists());
+        let first_marker = seen
+            .iter()
+            .position(|name| is_marker(name))
+            .expect("the marker is removed");
+        assert!(
+            seen[..first_marker].iter().all(|name| !is_marker(name))
+                && seen[first_marker..].iter().all(|name| is_marker(name)),
+            "{seen:?}"
+        );
+        assert_eq!(first_marker, others.len(), "{seen:?}");
+        assert_eq!(
+            seen.last().map(OsString::as_os_str),
+            Some(OsStr::new(OWNERSHIP_MARKER))
+        );
     }
 
     /// `ensure_owned_dir` creates lihaaf's directory once and opens it
