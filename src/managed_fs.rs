@@ -1012,17 +1012,25 @@ impl ManagedDir {
 
     /// Create the directory `name` in this directory as lihaaf's own: a new
     /// directory holding the ownership marker, made complete under a
-    /// temporary name and then renamed to `name` without replacing
-    /// anything there. Nobody ever sees it at `name` without its marker — a
-    /// concurrent session that finds it finds lihaaf's directory.
+    /// temporary name and then renamed to `name`. Nobody ever sees it at
+    /// `name` without its marker — a concurrent session that finds it finds
+    /// lihaaf's directory.
+    ///
+    /// The rename refuses a taken name in one step where the platform and
+    /// the filesystem have an exclusive rename (Linux's `RENAME_NOREPLACE`,
+    /// Apple's `RENAME_EXCL`). Elsewhere — a filesystem without one, such as
+    /// NFS, and other platforms — the name is looked up first, and an empty
+    /// directory that another program creates at `name` between the lookup
+    /// and the rename is replaced (on Unix, nothing else can be; see
+    /// `unix::rename_after_lookup`). lihaaf keeps that fallback rather than
+    /// refuse to run on such filesystems: no file can be lost through it,
+    /// and two lihaaf sessions never replace each other's directories.
     ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::AlreadyExists`] when `name` exists (on a filesystem
-    /// without exclusive renames, an empty directory that appears at
-    /// `name` at the same moment can be replaced instead — nothing in one
-    /// is lost); the I/O error of the step that failed otherwise. The
-    /// temporary directory is removed either way.
+    /// [`io::ErrorKind::AlreadyExists`] when `name` exists; the I/O error
+    /// of the step that failed otherwise. The temporary directory is
+    /// removed either way.
     pub(crate) fn create_owned_dir(&self, name: &OsStr) -> io::Result<OwnedDir> {
         check_name(name)?;
         let (temp_name, temp) = self.create_unique_dir(TEMP_PREFIX)?;
@@ -1275,7 +1283,9 @@ impl ManagedDir {
     }
 
     /// Rename this directory's entry `from` to `to` only if nothing is at
-    /// `to` (see [`Self::create_owned_dir`] for the one exception).
+    /// `to` (see [`Self::create_owned_dir`] for the one exception, an empty
+    /// directory that appears at `to` on a filesystem without exclusive
+    /// renames).
     fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -2014,9 +2024,10 @@ mod unix {
 
     /// Rename the entry `from` of `dir` to `to` only when nothing is at
     /// `to`: in one exclusive rename where the platform and the filesystem
-    /// have one, otherwise after a lookup. A plain rename replaces an empty
-    /// directory, so one that appears at `to` between the lookup and the
-    /// rename is replaced only while it is empty: nothing in one is lost.
+    /// have one (Linux's `RENAME_NOREPLACE`, Apple's `RENAME_EXCL`), and
+    /// otherwise as [`rename_after_lookup`] does — which can replace an
+    /// empty directory that another program creates at `to` at the same
+    /// moment.
     pub(super) fn rename_new(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
         match rename_exclusive(dir, from, to) {
             Some(renamed) => renamed,
@@ -2024,11 +2035,31 @@ mod unix {
         }
     }
 
-    /// [`rename_new`] for a filesystem without exclusive renames.
+    /// [`rename_new`] for a filesystem or platform without exclusive
+    /// renames: `to` is looked up, and `from` renamed to it when nothing is
+    /// there. Between the two steps another program can create an entry at
+    /// `to`. If that entry is a file, a symbolic link, or a directory that
+    /// holds anything, the rename fails and replaces nothing; if it is an
+    /// empty directory — the only entry a rename can replace with a
+    /// directory — the rename replaces it, and nothing is lost. A directory
+    /// lihaaf creates holds its marker from the start and is never empty,
+    /// so lihaaf sessions never replace one another's this way.
     pub(super) fn rename_after_lookup(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        rename_after_lookup_with(dir, from, to, || {})
+    }
+
+    /// [`rename_after_lookup`] with `between` run between the lookup and
+    /// the rename, so tests can stand in for another program there.
+    pub(super) fn rename_after_lookup_with(
+        dir: &OwnedFd,
+        from: &OsStr,
+        to: &OsStr,
+        between: impl FnOnce(),
+    ) -> io::Result<()> {
         if entry_kind(dir, to)?.is_some() {
             return Err(name_taken());
         }
+        between();
         match rustix::fs::renameat(dir, from, dir, to) {
             Ok(()) => Ok(()),
             Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR | Errno::ISDIR) => Err(name_taken()),
@@ -2265,7 +2296,8 @@ mod portable {
     }
 
     /// See the Unix implementation; here the lookup always precedes the
-    /// rename.
+    /// rename, and what the rename does with an entry that appears at `to`
+    /// in between is the platform's (see `std::fs::rename`).
     pub(super) fn rename_new(dir: &Path, from: &OsStr, to: &OsStr) -> io::Result<()> {
         let destination = dir.join(to);
         let taken = || {
@@ -3086,6 +3118,62 @@ mod tests {
         unix::rename_after_lookup(&root.fd, OsStr::new("from"), OsStr::new("to")).unwrap();
         assert!(tmp.path().join("to").is_dir());
         assert!(tmp.path().join("empty-dir").is_dir());
+    }
+
+    /// On a filesystem without exclusive renames, the name is looked up
+    /// before the rename, and another program can create an entry there in
+    /// between (simulated). As documented, the rename then refuses a file,
+    /// a symbolic link, or a directory that holds anything, each left as it
+    /// was, and replaces only an empty directory.
+    #[cfg(unix)]
+    #[test]
+    fn the_rename_without_an_exclusive_flag_replaces_only_an_empty_directory_that_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        // lihaaf's directory as `create_owned_dir` renames it: never empty.
+        let from = tmp.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join(OWNERSHIP_MARKER), OWNERSHIP_MARKER_CONTENTS).unwrap();
+        let refused = |name: &str, appear: &dyn Fn(&Path)| {
+            let to = tmp.path().join(name);
+            let error = unix::rename_after_lookup_with(
+                &root.fd,
+                OsStr::new("from"),
+                OsStr::new(name),
+                || appear(&to),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{name}");
+        };
+        refused("file", &|path| std::fs::write(path, b"theirs").unwrap());
+        refused("link", &|path| {
+            std::os::unix::fs::symlink(tmp.path().join("gone"), path).unwrap()
+        });
+        refused("full-dir", &|path| {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("theirs"), b"theirs").unwrap();
+        });
+        assert_eq!(std::fs::read(tmp.path().join("file")).unwrap(), b"theirs");
+        assert!(
+            tmp.path()
+                .join("link")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(names(&tmp.path().join("full-dir")), ["theirs"]);
+        assert_eq!(names(&from), [OWNERSHIP_MARKER]);
+
+        let to = tmp.path().join("empty-dir");
+        unix::rename_after_lookup_with(
+            &root.fd,
+            OsStr::new("from"),
+            OsStr::new("empty-dir"),
+            || std::fs::create_dir(&to).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(names(&to), [OWNERSHIP_MARKER]);
+        assert!(!from.exists());
     }
 
     /// A file is removed as itself; a directory never is.
