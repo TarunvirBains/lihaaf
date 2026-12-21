@@ -231,9 +231,10 @@ pub enum Outcome {
 
     /// `cargo metadata --no-deps` failed. lihaaf runs it before the first
     /// build, to find the package's workspace and the target directory
-    /// Cargo uses, and after a suite build, to read the dependency
-    /// declarations it resolves `extern_crates` / `dev_deps` entries
-    /// against. Shares `DYLIB_BUILD_FAILED` with
+    /// Cargo uses, and the packages outside the workspace its path
+    /// dependencies name (and theirs, in turn), and after a suite build, to
+    /// read the dependency declarations it resolves `extern_crates` /
+    /// `dev_deps` entries against. Shares `DYLIB_BUILD_FAILED` with
     /// [`Outcome::DylibBuildFailed`]: Cargo could not describe the build,
     /// and no fixture ran.
     #[non_exhaustive]
@@ -242,6 +243,11 @@ pub enum Outcome {
         invocation: String,
         /// Captured stderr verbatim.
         stderr: String,
+        /// What lihaaf ran it to read, and so cannot read now, as the
+        /// message names it: the package's workspace and dependency
+        /// declarations, or the path dependencies of a package that a path
+        /// dependency names.
+        reading: String,
     },
 
     /// cargo succeeded but no `compiler-artifact` message named the
@@ -583,13 +589,15 @@ impl fmt::Display for Outcome {
                     "lihaaf: dylib build failed.\n  invocation: {invocation}\n  cargo stderr:\n{stderr}"
                 )
             }
-            Self::CargoMetadataFailed { invocation, stderr } => {
+            Self::CargoMetadataFailed {
+                invocation,
+                stderr,
+                reading,
+            } => {
                 write!(
                     f,
-                    "lihaaf: `cargo metadata` failed, so lihaaf cannot read the package's \
-                     workspace (where Cargo builds it) or the dependency declarations it resolves \
-                     extern_crates / dev_deps entries against.\n  invocation: {invocation}\n  \
-                     cargo stderr:\n{stderr}"
+                    "lihaaf: `cargo metadata` failed, so lihaaf cannot read {reading}.\n  \
+                     invocation: {invocation}\n  cargo stderr:\n{stderr}"
                 )
             }
             Self::DylibNotFound {

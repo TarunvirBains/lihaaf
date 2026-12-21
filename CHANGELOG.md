@@ -250,8 +250,9 @@ existing setup.
 - **`cargo metadata` failures are reported as such.** Reading the dependency
   declarations (`cargo metadata --no-deps`, run when a suite requests crates
   beyond the dylib) can fail; the session now ends with
-  `Outcome::CargoMetadataFailed`, whose message names `cargo metadata`, its
-  invocation, and its stderr. It shares exit code 65 (`DYLIB_BUILD_FAILED`).
+  `Outcome::CargoMetadataFailed`, whose message names `cargo metadata`, what
+  lihaaf ran it to read, its invocation, and its stderr. It shares exit code
+  65 (`DYLIB_BUILD_FAILED`).
 - **Unresolvable `extern_crates` / `dev_deps` entries are `CONFIG_INVALID`.**
   0.2 skipped an entry with no library in the suite's build graph, leaving
   fixtures to fail on an unresolved crate whose errors `--bless` could record.
@@ -541,14 +542,21 @@ existing setup.
   which removes every suite's build directory, and the dependency
   directories each run recreates could delete fixtures, snapshots, and
   helpers the run did not select. The check now also covers every member
-  of the workspace (a dylib package elsewhere in it included), every path
-  dependency the dylib and configuration packages declare, and in compat
-  mode every trybuild fixture discovery found, also those `--compat-filter`
-  or an unsupported shape leaves out: each could lie in a build directory
-  `--no-cache` removed — a separate dylib member under
-  `target/lihaaf-build/`, a path dependency in a target directory outside
-  the workspace, a filtered-out fixture with the checkout's target
-  directory given. A name of lihaaf's in any letter case is lihaaf's
+  of the workspace (a dylib package elsewhere in it included), every
+  package outside it that a path dependency names — a member's, or in
+  turn such a package's, in any dependency table and for any platform —
+  and in compat mode every trybuild fixture discovery found, also those
+  `--compat-filter` or an unsupported shape leaves out: each could lie in
+  a build directory `--no-cache` removed — a separate dylib member under
+  `target/lihaaf-build/`, a path dependency (or a path dependency of one)
+  in a target directory outside the workspace, a filtered-out fixture
+  with the checkout's target directory given. lihaaf reads each such
+  package with `cargo metadata --no-deps` on its manifest, never the full
+  resolve graph, so no network is needed; a package Cargo cannot load on
+  its own (one inside another workspace's directory that the workspace
+  neither lists nor excludes, say) now stops the session with exit 65,
+  and a path dependency's manifest lihaaf cannot inspect with exit 64,
+  each naming the package. A name of lihaaf's in any letter case is lihaaf's
   (`target/LIHAAF-BUILD` is the directory `--no-cache` removes on a
   filesystem that folds case, and its fixtures were deleted), and lihaaf's
   directories are opened by the names it removes, not only found by a

@@ -509,6 +509,131 @@ fn packages_inside_a_managed_directory_stop_the_session() {
     }
 }
 
+/// A checkout holding the configuration package `app/` (its own
+/// workspace) and the package `helper/`, which is no member of it: `app`
+/// depends on `helper` by path, and `helper` declares `helper_deps`, the
+/// body of its manifest after `[package]`. lihaaf's target directory is
+/// `cache/`, beside them.
+fn write_checkout_with_helper(checkout: &Path, helper_deps: &str) {
+    write(
+        checkout,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nhelper = { path = \"../helper\" }\n\n\
+         [workspace]\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"app\"\n\
+         extern_crates = [\"app\"]\nfixture_dirs = [\"fixtures\"]\n",
+    );
+    write(checkout, "app/src/lib.rs", "pub use helper::Marker;\n");
+    write(
+        checkout,
+        "app/fixtures/ok.rs",
+        "fn main() { let _ = app::Marker; }",
+    );
+    write(
+        checkout,
+        "helper/Cargo.toml",
+        &format!(
+            "[package]\nname = \"helper\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             {helper_deps}"
+        ),
+    );
+    write(checkout, "helper/src/lib.rs", "pub use leaf::Marker;\n");
+}
+
+/// A path package with a sentinel file: `Marker`, and `notes.txt`.
+fn write_leaf(root: &Path, dir: &str, name: &str) {
+    write(
+        root,
+        &format!("{dir}/Cargo.toml"),
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"),
+    );
+    write(root, &format!("{dir}/src/lib.rs"), "pub struct Marker;\n");
+    write(root, &format!("{dir}/notes.txt"), "keep me");
+}
+
+/// A path dependency of a path dependency is an input too. `app` depends
+/// on `helper`, which is no workspace member, and `helper` on `leaf`
+/// inside the build directory of the target directory: only the path
+/// dependencies the dylib and configuration packages declare themselves
+/// were checked, so `--no-cache` removed `leaf`'s sources with the build
+/// directory. Every table counts — `[dependencies]`, `[dev-dependencies]`,
+/// `[build-dependencies]`, and a platform's, one Cargo never builds here
+/// included: Cargo reads each of them, and every one is the adopter's
+/// source. The session stops naming each package, and every file stays.
+#[test]
+fn transitive_path_dependencies_inside_a_managed_directory_stop_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path();
+    let target = checkout.join("cache");
+    write_checkout_with_helper(
+        checkout,
+        "[dependencies]\nleaf = { path = \"../cache/lihaaf-build/leaf\" }\n\n\
+         [dev-dependencies]\ndev-leaf = { path = \"../cache/lihaaf-build/dev-leaf\" }\n\n\
+         [build-dependencies]\nbuild-leaf = { path = \"../cache/lihaaf/build-leaf\" }\n\n\
+         [target.'cfg(any())'.dependencies]\n\
+         never-leaf = { path = \"../cache/lihaaf-build-other/never-leaf\" }\n",
+    );
+    let leaves = [
+        ("lihaaf-build/leaf", "leaf"),
+        ("lihaaf-build/dev-leaf", "dev-leaf"),
+        ("lihaaf/build-leaf", "build-leaf"),
+        ("lihaaf-build-other/never-leaf", "never-leaf"),
+    ];
+    for (leaf_dir, name) in leaves {
+        write_leaf(&target, leaf_dir, name);
+    }
+    let refused: Vec<String> = leaves
+        .iter()
+        .map(|(_, name)| format!("the directory of `{name}`, a path dependency of `helper`: "))
+        .collect();
+    let refused: Vec<&str> = refused.iter().map(String::as_str).collect();
+    let before = leaves.map(|(leaf_dir, _)| contents(&target.join(leaf_dir)));
+    for args in [&["--no-cache"][..], &[]] {
+        assert_inputs_refused(
+            &run_lihaaf_in(&checkout.join("app"), &target, args),
+            &refused,
+        );
+        assert_eq!(
+            leaves.map(|(leaf_dir, _)| contents(&target.join(leaf_dir))),
+            before,
+            "{args:?}"
+        );
+    }
+}
+
+/// What the walk over path dependencies leaves alone: a chain of path
+/// packages outside lihaaf's directories — one of them in the target
+/// directory, and one depending back on the package that reached it (a
+/// cycle Cargo accepts for a dev-dependency) — runs under `--no-cache`,
+/// and every file stays.
+#[test]
+fn transitive_path_dependencies_outside_lihaafs_directories_run() {
+    if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path();
+    let target = checkout.join("cache");
+    write_checkout_with_helper(
+        checkout,
+        "[dependencies]\nleaf = { path = \"../cache/vendored/leaf\" }\n",
+    );
+    write_leaf(&target, "vendored/leaf", "leaf");
+    write(
+        &target,
+        "vendored/leaf/Cargo.toml",
+        "[package]\nname = \"leaf\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dev-dependencies]\nhelper = { path = \"../../../helper\" }\n",
+    );
+    let before = contents(&target.join("vendored/leaf"));
+    let output = run_lihaaf_in(&checkout.join("app"), &target, &["--no-cache"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    assert_eq!(contents(&target.join("vendored/leaf")), before);
+}
+
 /// A temporary directory on a filesystem that folds letter case, when one
 /// is at hand (see the module docs); `None` otherwise.
 fn case_folding_tempdir() -> Option<tempfile::TempDir> {

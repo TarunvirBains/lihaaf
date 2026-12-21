@@ -357,11 +357,12 @@ Constraints (validated before anything is built):
   (`--no-cache` every suite's), in any letter case. Every suite's
   directories are checked — selected or not, whatever `--filter` keeps,
   holding fixtures, only helper modules, or nothing — and so are the
-  package's own directory, every member of its workspace, and every path
-  dependency the dylib and configuration packages declare, by where they
-  are rather than how they are spelled; a fixture directory lihaaf cannot
-  inspect is an error. Compat mode adds every trybuild fixture it
-  discovers, those its filter leaves out too.
+  package's own directory, every member of its workspace, and every
+  package outside it that a path dependency names (a member's, or in turn
+  such a package's, in any dependency table), by where they are rather
+  than how they are spelled; a fixture directory or path dependency
+  lihaaf cannot inspect is an error. Compat mode adds every trybuild
+  fixture it discovers, those its filter leaves out too.
 - `dylib_crate` is not per-suite — one consumer crate per session.
 - `features` does not inherit (a named suite that omits `features`
   gets `[]`, not the default suite's features).
@@ -412,8 +413,10 @@ error runs no fixture and prints no summary.
 lihaaf runs it before the first build, to find the target directory Cargo
 uses for the package (`CARGO_TARGET_DIR`, `build.target-dir`, or the
 workspace root's `target/`, where lihaaf's `target/lihaaf*` directories
-live), and after each suite build, to read dependency declarations. The
-message names the failing invocation and Cargo's stderr; no fixture runs.
+live) and to read the packages outside the workspace that path
+dependencies name, and after each suite build, to read dependency
+declarations. The message says what lihaaf was reading, and names the
+failing invocation and Cargo's stderr; no fixture runs.
 
 `CONFIG_INVALID` also stops a run that would test less than the
 configuration says: a `fixture_dirs` entry that does not exist (only the

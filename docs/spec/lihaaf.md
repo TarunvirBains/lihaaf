@@ -496,7 +496,12 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   the directory of each selected fixture and of its snapshot, the
   configuration package's directory, the package directory of every
   member of its workspace (the dylib package among them), the directory
-  of every path dependency the dylib and configuration packages declare,
+  of every package outside the workspace that a path dependency names —
+  a member's, or in turn such a package's, in any dependency table
+  (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, and
+  their `[target.<platform>.*]` forms), optional or not, each read with
+  `cargo metadata --no-deps` on its manifest (one run per workspace
+  reached, never the full resolve graph, so no network is needed) —
   and in compat mode every trybuild fixture discovery found — those
   `--compat-filter` or an unsupported shape leaves out of the run too —
   and the checkout's package directories. The check runs under the
@@ -514,7 +519,14 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   removed as a link). A missing fixture directory of a suite the run does
   not select is no input; one lihaaf cannot inspect (a directory on its
   way cannot be searched) is an error rather than a directory that is not
-  there.
+  there. So is a path dependency's manifest lihaaf cannot inspect, and a
+  package Cargo cannot load on its own — one inside another workspace's
+  directory that the workspace neither lists nor excludes, say, which a
+  build reaching it as a dependency still accepts — stops the session
+  with `DYLIB_BUILD_FAILED`, Cargo's message saying how to fix the
+  layout: what lihaaf cannot read could name packages inside its
+  directories. A path dependency whose manifest is missing names nothing
+  further.
 - A `.stderr` entry in a fixture directory is not a regular file (a
   symbolic link, a directory, a FIFO): lihaaf reads and blesses only
   regular snapshot files, so a link could not redirect a comparison or a
@@ -765,8 +777,9 @@ target directory, so a run that would select no fixture stops first.
    for the configuration package (a `cargo metadata --no-deps` run in
    the package's own directory finds it), whatever directory lihaaf was
    started in (see Section 4.2). Before the first build, lihaaf runs
-   `cargo metadata --no-deps` for the configuration package there and
-   builds under the `target_directory` Cargo
+   `cargo metadata --no-deps` for the configuration package there (and
+   for each other workspace holding a package that path dependencies
+   name, Section 3.4) and builds under the `target_directory` Cargo
    reports (`CARGO_TARGET_DIR`, `build.target-dir`, or the workspace
    root's `target/`); every `target/` path in this specification is
    relative to that directory. A failure stops the session with
@@ -2888,7 +2901,7 @@ outcome.
 | Outcome | Meaning |
 |---|---|
 | `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid, or the run would test less than configured: a fixture directory that does not exist, a snapshot without its fixture, an empty suite, or a `--filter` that matches nothing (Section 3.4). |
-| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or a `cargo metadata --no-deps` run failed: the one before the first build that finds the package's workspace and target directory (Section 4.1), or the one that reads the suite's dependency declarations (Section 5.3). lihaaf prints which of the two kinds failed, the cargo invocation, and the captured stderr verbatim. |
+| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or a `cargo metadata --no-deps` run failed: the one before the first build that finds the package's workspace and target directory (Section 4.1), one that reads a package outside the workspace that a path dependency names (Section 3.4), or the one that reads the suite's dependency declarations (Section 5.3). lihaaf prints what it was reading, the cargo invocation, and the captured stderr verbatim. |
 | `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
 | `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |
 | `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, could not link the fixture or write its output, could not link one copy of a crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence (runs already active finish), and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |

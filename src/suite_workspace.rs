@@ -2180,6 +2180,7 @@ mod tests {
             root: tmp.path().to_path_buf(),
             members: Default::default(),
             target_directory: tmp.path().join("target"),
+            path_packages: Vec::new(),
         };
         let err = synthesize_workspace(
             "core",
@@ -2240,6 +2241,7 @@ mod tests {
             root: root.join("metadata"),
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: root.join("target"),
+            path_packages: Vec::new(),
         };
         let err = synthesize_workspace(
             "core",
@@ -2272,6 +2274,7 @@ mod tests {
             root: tmp.path().join("metadata"),
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
+            path_packages: Vec::new(),
         };
         let out = synthesize_workspace(
             "core",
@@ -2307,6 +2310,7 @@ mod tests {
             root: tmp.path().join("metadata"),
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
+            path_packages: Vec::new(),
         };
         let err = synthesize_workspace(
             "core",
@@ -2436,6 +2440,7 @@ target_only = "1"
             root: tmp.path().to_path_buf(),
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
+            path_packages: Vec::new(),
         };
         let synthesize = |entries: &[&str]| {
             synthesize_workspace(

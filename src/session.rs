@@ -416,7 +416,6 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
         selected: &discovered,
         crate_root: &crate_root,
         workspace: &workspace,
-        declarations: &base_declarations,
         protected: &protected,
     })?;
     let managed_names: Vec<String> = std::iter::once("lihaaf".to_string())
@@ -1761,10 +1760,9 @@ struct RunInputSources<'a> {
     selected: &'a [(&'a Suite, Vec<discovery::Fixture>)],
     /// The configuration package's directory.
     crate_root: &'a Path,
-    /// The workspace Cargo reports for the configuration package.
+    /// The workspace Cargo reports for the configuration package, with
+    /// the packages outside it that path dependencies name.
     workspace: &'a declarations::WorkspaceLayout,
-    /// The declarations of the dylib and configuration packages.
-    declarations: &'a declarations::Declarations,
     /// The caller's further inputs (see [`SessionInputs::protected`]).
     protected: &'a [(String, PathBuf)],
 }
@@ -1777,11 +1775,12 @@ struct RunInputSources<'a> {
 /// its snapshot (in compat mode, the checkout's sources and the staged
 /// snapshots), the configuration package's directory, the package
 /// directory of every member of its workspace (the dylib package among
-/// them), the directory of every path dependency the dylib and
-/// configuration packages declare, and the caller's further inputs (for
-/// a file, its directory). Every one of them is read by the run: a
-/// package lihaaf builds, or a fixture or snapshot it compiles, compares,
-/// or writes.
+/// them), the directory of every package outside the workspace that a
+/// path dependency names — a member's, or in turn such a package's, in
+/// any dependency table (see [`declarations::PathPackage`]) — and the
+/// caller's further inputs (for a file, its directory). Every one of them
+/// is the adopter's: a package lihaaf builds or Cargo reads with it, or a
+/// fixture or snapshot it compiles, compares, or writes.
 ///
 /// # Errors
 ///
@@ -1858,19 +1857,8 @@ fn run_inputs(sources: &RunInputSources<'_>) -> Result<Vec<Input>, Error> {
             ));
         }
     }
-    for package in sources.declarations.packages() {
-        for dep in &package.dependencies {
-            if let Some(path) = &dep.path {
-                packages.push((
-                    format!(
-                        "the directory of `{}`, a path dependency of `{}`",
-                        dep.key(),
-                        package.name
-                    ),
-                    path.clone(),
-                ));
-            }
-        }
+    for package in &sources.workspace.path_packages {
+        packages.push((format!("the directory of {package}"), package.dir.clone()));
     }
     for (what, path) in packages {
         if let Some(located) = locate(&path, &what)? {
@@ -3092,18 +3080,17 @@ mod tests {
             root: PathBuf::from("/nonexistent/w"),
             members: std::collections::BTreeMap::new(),
             target_directory: PathBuf::from("/nonexistent/w/target"),
+            path_packages: Vec::new(),
         }
     }
 
     /// The inputs of a run with these fixture directories and fixtures,
-    /// configuration package directory, workspace, declarations, and
-    /// further inputs.
+    /// configuration package directory, workspace, and further inputs.
     fn inputs_of(
         fixture_dirs: &[(&Suite, Vec<discovery::ConfiguredDir>)],
         selected: &[(&Suite, Vec<discovery::Fixture>)],
         crate_root: &Path,
         workspace: &declarations::WorkspaceLayout,
-        declarations: &declarations::Declarations,
         protected: &[(String, PathBuf)],
     ) -> Result<Vec<Input>, Error> {
         run_inputs(&RunInputSources {
@@ -3111,7 +3098,6 @@ mod tests {
             selected,
             crate_root,
             workspace,
-            declarations,
             protected,
         })
     }
@@ -3152,15 +3138,7 @@ mod tests {
         let check = |anchor: PathBuf| {
             let selected = vec![(&suite, vec![fixture(anchor)])];
             check_managed_overlap(
-                &inputs_of(
-                    &[],
-                    &selected,
-                    tmp.path(),
-                    &no_workspace(),
-                    &declarations::Declarations::default(),
-                    &[],
-                )
-                .unwrap(),
+                &inputs_of(&[], &selected, tmp.path(), &no_workspace(), &[]).unwrap(),
                 &target_root,
                 &default_names(),
             )
@@ -3210,15 +3188,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let selected = vec![(&default, discovery::collect(&default, root).unwrap())];
-        let inputs = inputs_of(
-            &fixture_dirs,
-            &selected,
-            root,
-            &no_workspace(),
-            &declarations::Declarations::default(),
-            &[],
-        )
-        .unwrap();
+        let inputs = inputs_of(&fixture_dirs, &selected, root, &no_workspace(), &[]).unwrap();
         let mut whats: Vec<&str> = inputs.iter().map(|input| input.what.as_str()).collect();
         whats.sort_unstable();
         assert_eq!(
@@ -3234,18 +3204,31 @@ mod tests {
 
     /// The packages a run builds are inputs too: every member of the
     /// workspace (the dylib package among them, wherever it lives), every
-    /// path dependency the dylib and configuration packages declare, and
-    /// the caller's further inputs — a file counting as its directory. A
-    /// member or path dependency inside `lihaaf-build/` used to go
-    /// unchecked, and `--no-cache` removed it.
+    /// package outside it that a path dependency names — a member's, or in
+    /// turn such a package's — and the caller's further inputs, a file
+    /// counting as its directory. A member or path dependency inside
+    /// `lihaaf-build/` used to go unchecked, and `--no-cache` removed it;
+    /// so did a path dependency of a path dependency. A path package whose
+    /// directory is missing is no input.
     #[test]
     fn the_inputs_of_a_run_cover_workspace_members_path_dependencies_and_given_inputs() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        for dir in ["member", "leaf", "elsewhere/cases", "missing-parent"] {
+        for dir in [
+            "member",
+            "leaf",
+            "deeper",
+            "elsewhere/cases",
+            "missing-parent",
+        ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("elsewhere/cases/filtered.rs"), "").unwrap();
+        let path_package = |dir: &str, key: &str, declarer: &str| declarations::PathPackage {
+            dir: root.join(dir),
+            key: key.into(),
+            declarer: declarer.into(),
+        };
         let workspace = declarations::WorkspaceLayout {
             root: root.to_path_buf(),
             members: std::collections::BTreeMap::from([
@@ -3253,24 +3236,11 @@ mod tests {
                 ("dylib-pkg".to_string(), root.join("member/Cargo.toml")),
             ]),
             target_directory: root.join("target"),
-        };
-        let declarations = declarations::Declarations {
-            dylib: Some(declarations::PackageDeclarations {
-                name: "dylib-pkg".into(),
-                dependencies: vec![declarations::DeclaredDependency {
-                    package: "leaf".into(),
-                    rename: Some("alias".into()),
-                    kind: declarations::DependencyKind::Normal,
-                    target: None,
-                    optional: false,
-                    req: declarations::Requirement::Any,
-                    source: None,
-                    path: Some(root.join("leaf")),
-                }],
-                ..Default::default()
-            }),
-            metadata: None,
-            staged: None,
+            path_packages: vec![
+                path_package("leaf", "alias", "dylib-pkg"),
+                path_package("deeper", "deeper", "leaf"),
+                path_package("gone", "gone", "leaf"),
+            ],
         };
         let protected = [
             (
@@ -3279,15 +3249,7 @@ mod tests {
             ),
             ("nothing".to_string(), root.join("missing-parent/gone.rs")),
         ];
-        let inputs = inputs_of(
-            &[],
-            &[],
-            &root.join("member"),
-            &workspace,
-            &declarations,
-            &protected,
-        )
-        .unwrap();
+        let inputs = inputs_of(&[], &[], &root.join("member"), &workspace, &protected).unwrap();
         let located: Vec<(&str, PathBuf)> = inputs
             .iter()
             .map(|input| (input.what.as_str(), input.located.canonical().to_path_buf()))
@@ -3304,6 +3266,10 @@ mod tests {
                 (
                     "the directory of `alias`, a path dependency of `dylib-pkg`",
                     canonical("leaf")
+                ),
+                (
+                    "the directory of `deeper`, a path dependency of `leaf`",
+                    canonical("deeper")
                 ),
                 (
                     "the trybuild fixture filtered.rs",

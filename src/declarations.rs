@@ -26,6 +26,11 @@
 //! asks Cargo for the full resolve graph: that requires the sources of
 //! every dependency, dev-dependencies included, which an offline build
 //! that never compiles them does not have.
+//!
+//! Runs of the same kind, one per workspace reached, find the packages
+//! outside the workspace that path dependencies name, transitively
+//! ([`PathPackage`]): the session keeps every one of them out of the
+//! directories it removes and recreates.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -471,6 +476,46 @@ pub(crate) struct WorkspaceLayout {
     /// The target directory Cargo uses for the workspace: `CARGO_TARGET_DIR`,
     /// `build.target-dir`, or `<root>/target`.
     pub(crate) target_directory: PathBuf,
+    /// Every package outside the members that a path dependency names,
+    /// transitively (see [`PathPackage`]), each once, in the order they
+    /// were reached.
+    pub(crate) path_packages: Vec<PathPackage>,
+}
+
+/// A package that a path dependency names and that is no member of the
+/// workspace: one a member declares, or — in turn — one such a package
+/// declares, in any dependency table (`[dependencies]`,
+/// `[dev-dependencies]`, `[build-dependencies]`, and their
+/// `[target.<platform>.*]` forms), optional or not.
+///
+/// Cargo resolves every member's dependencies, and every path package's
+/// `[dependencies]` and `[build-dependencies]`, so a build anywhere in
+/// the workspace loads those packages and compiles the ones it needs. A
+/// non-member's `[dev-dependencies]` are never built, but they are the
+/// adopter's sources too, and `--no-cache` would delete one in lihaaf's
+/// directories just the same. The session keeps every such directory out
+/// of the directories lihaaf removes and recreates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PathPackage {
+    /// The directory the path dependency names, absolute, as Cargo
+    /// reports it.
+    pub(crate) dir: PathBuf,
+    /// The key of the declaration that reached the package first.
+    pub(crate) key: String,
+    /// The package declaring it.
+    pub(crate) declarer: String,
+}
+
+impl std::fmt::Display for PathPackage {
+    /// The declaration that names the package: `` `leaf`, a path
+    /// dependency of `helper` ``.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}`, a path dependency of `{}`",
+            self.key, self.declarer
+        )
+    }
 }
 
 impl WorkspaceLayout {
@@ -512,30 +557,207 @@ impl WorkspaceLayout {
 }
 
 /// The [`WorkspaceLayout`] of `manifest`'s workspace alone, for tests
-/// without a dylib crate (sessions use [`read_workspace`]), from one
-/// `cargo metadata --no-deps` run (which reads no dependency sources and
-/// works offline).
+/// without a dylib crate (sessions use [`read_workspace`]), from
+/// `cargo metadata --no-deps` runs (which read no dependency sources and
+/// work offline): the workspace's, and one for each workspace of
+/// [`path_packages`] not read yet.
 ///
 /// # Errors
 ///
 /// As [`read_workspace`]: [`Outcome::CargoMetadataFailed`] when Cargo cannot load
 /// the workspace (the suite build would fail too), [`Error::JsonParse`]
-/// when its output does not parse.
+/// when its output does not parse, and the errors of [`path_packages`].
 #[cfg(test)]
 pub(crate) fn workspace_layout(
     manifest: &Path,
     toolchain: &Toolchain,
 ) -> Result<WorkspaceLayout, Error> {
     let metadata = run_cargo_metadata(manifest, toolchain)?;
-    Ok(WorkspaceLayout {
-        root: metadata.workspace_root,
-        target_directory: metadata.target_directory,
+    let mut layout = layout_of(&metadata);
+    layout.path_packages = path_packages(&metadata.packages, toolchain)?;
+    Ok(layout)
+}
+
+/// The [`WorkspaceLayout`] `metadata` reports, before its
+/// [`WorkspaceLayout::path_packages`] are walked (they are empty).
+fn layout_of(metadata: &Metadata) -> WorkspaceLayout {
+    WorkspaceLayout {
+        root: metadata.workspace_root.clone(),
+        target_directory: metadata.target_directory.clone(),
         members: metadata
             .packages
-            .into_iter()
-            .map(|package| (package.name, package.manifest_path))
+            .iter()
+            .map(|package| (package.name.clone(), package.manifest_path.clone()))
             .collect(),
-    })
+        path_packages: Vec::new(),
+    }
+}
+
+/// What the walk over path dependencies reads of one package (see
+/// [`path_packages`]): its name, and each path dependency it declares.
+struct PathDeclarer {
+    /// The package name.
+    name: String,
+    /// Each path dependency, `(key, directory)`, in the order Cargo lists
+    /// them.
+    paths: Vec<(String, PathBuf)>,
+}
+
+impl PathDeclarer {
+    /// `package`'s path dependencies, every table and platform.
+    fn of(package: &MetadataPackage) -> Self {
+        Self {
+            name: package.name.clone(),
+            paths: package
+                .dependencies
+                .iter()
+                .filter_map(|dep| {
+                    let key = dep.rename.as_ref().unwrap_or(&dep.name);
+                    dep.path.as_ref().map(|dir| (key.clone(), dir.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// The packages its path dependencies name, as this package reaches
+    /// them.
+    fn reached(&self) -> impl Iterator<Item = PathPackage> + '_ {
+        self.paths.iter().map(|(key, dir)| PathPackage {
+            dir: dir.clone(),
+            key: key.clone(),
+            declarer: self.name.clone(),
+        })
+    }
+}
+
+/// Every package outside the workspace that a path dependency names,
+/// from `members` — every member of the workspace, as one `cargo metadata
+/// --no-deps` run reported them — outward: the packages their path
+/// dependencies name, then the packages those packages' path dependencies
+/// name, and so on (see [`PathPackage`]). Each package appears once, under
+/// the first declaration that reached it.
+///
+/// lihaaf reads a package's declarations the way it reads the
+/// workspace's: `cargo metadata --no-deps` on the package's manifest,
+/// which resolves `{ workspace = true }` against the package's own
+/// workspace and needs neither the network nor any registry or git
+/// source — never the full resolve graph. One run reports every member of
+/// that package's workspace, so another package of a workspace already
+/// read costs no further run. A package is read at most once, by its
+/// manifest's canonical path, so the walk ends however packages refer to
+/// each other (a dev-dependency back on the package that reached it, two
+/// packages naming a third), after at most one run per package it finds.
+///
+/// A path dependency whose manifest is not there (nor, perhaps, its
+/// directory) is listed all the same, once, and nothing is read through
+/// it: no package there can name others, and Cargo, if it needs one,
+/// reports the missing manifest itself. Whether the directory exists is
+/// the caller's to check.
+///
+/// # Errors
+///
+/// [`Error::Io`] when a path dependency's manifest cannot be inspected (a
+/// directory on its way may not be searched, say), and
+/// [`Outcome::CargoMetadataFailed`] when Cargo cannot load a package's
+/// manifest — for instance one inside another workspace's directory that
+/// the workspace neither lists nor excludes, which Cargo says how to fix:
+/// what lihaaf cannot read could name packages inside the directories it
+/// removes and recreates, so neither is skipped. [`Outcome::ConfigInvalid`]
+/// when the manifest a path dependency names is no package's (a virtual
+/// workspace manifest, which no build can depend on), and
+/// [`Error::JsonParse`] when Cargo's output does not parse.
+fn path_packages(
+    members: &[MetadataPackage],
+    toolchain: &Toolchain,
+) -> Result<Vec<PathPackage>, Error> {
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|e| {
+            Error::io(
+                e,
+                "resolving a manifest `cargo metadata` reports",
+                Some(path.to_path_buf()),
+            )
+        })
+    };
+    let absent = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    // Every package read so far, by its manifest's canonical path.
+    let mut read: BTreeMap<PathBuf, PathDeclarer> = BTreeMap::new();
+    // The manifests reached so far: the members', then every package
+    // found. A member's path dependencies are already pending.
+    let mut reached: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut pending: std::collections::VecDeque<PathPackage> = std::collections::VecDeque::new();
+    for member in members {
+        reached.insert(resolve(&member.manifest_path)?);
+        pending.extend(PathDeclarer::of(member).reached());
+    }
+    let mut found = Vec::new();
+    while let Some(package) = pending.pop_front() {
+        let manifest = package.dir.join("Cargo.toml");
+        let key = match std::fs::canonicalize(&manifest) {
+            Ok(key) => key,
+            // Nothing there to read: listed once, as Cargo spells it (no
+            // canonical path of an existing manifest can be that).
+            Err(error) if absent(&error) => {
+                if reached.insert(manifest) {
+                    found.push(package);
+                }
+                continue;
+            }
+            Err(error) => {
+                return Err(Error::io(
+                    error,
+                    format!(
+                        "inspecting the manifest of {package} (lihaaf checks every input of a run \
+                         before it removes or recreates its own directories)"
+                    ),
+                    Some(manifest),
+                ));
+            }
+        };
+        if !reached.insert(key.clone()) {
+            continue;
+        }
+        if !read.contains_key(&key) {
+            let reading = format!(
+                "the path dependencies of {package} (lihaaf checks every input of a run — the \
+                 packages path dependencies name, and the ones their own path dependencies name \
+                 — before it removes or recreates its own directories)"
+            );
+            let metadata = cargo_metadata(
+                toolchain.cargo_command(),
+                &toolchain.cargo,
+                &manifest,
+                &reading,
+            )?;
+            for listed in &metadata.packages {
+                read.entry(resolve(&listed.manifest_path)?)
+                    .or_insert_with(|| PathDeclarer::of(listed));
+            }
+            if !read.contains_key(&key) {
+                return Err(crate::error::ConfigDiagnostic::new(
+                    format!(
+                        "{package}, names {}, whose manifest declares no package (Cargo lists \
+                         none for it: a virtual workspace manifest, say).",
+                        package.dir.display()
+                    ),
+                    "lihaaf reads the path dependencies of every package a path dependency \
+                     names before it removes or recreates its own directories, and Cargo cannot \
+                     build a dependency on a manifest that is no package's either.",
+                    "point the dependency at the directory of a package.",
+                )
+                .into_error());
+            }
+        }
+        // Read above, if it was not already.
+        pending.extend(read[&key].reached());
+        found.push(package);
+    }
+    Ok(found)
 }
 
 /// One package of `cargo metadata`'s output. Every field lihaaf reads is
@@ -645,7 +867,10 @@ fn declarations_of(package: MetadataPackage, context: &str) -> Result<PackageDec
 
 /// The workspace of `metadata_manifest` as Cargo reports it, and the
 /// declarations of its dylib package and of the configuration package —
-/// from one `cargo metadata --no-deps` run, before anything is built.
+/// from one `cargo metadata --no-deps` run, before anything is built —
+/// with the packages outside the workspace its path dependencies name
+/// ([`WorkspaceLayout::path_packages`], read by further runs: see
+/// [`path_packages`]).
 ///
 /// `dylib_crate` must name a member of that workspace (see
 /// [`WorkspaceLayout::require_member`]), so its declarations are always
@@ -663,24 +888,18 @@ fn declarations_of(package: MetadataPackage, context: &str) -> Result<PackageDec
 /// invocation and its stderr when it fails, [`Error::JsonParse`] when its
 /// output does not parse, holds a declaration lihaaf cannot read, or lists
 /// no package (or several) for the configuration manifest, [`Error::Io`]
-/// when a manifest path cannot be resolved, and [`Outcome::ConfigInvalid`]
-/// when `dylib_crate` names no member.
+/// when a manifest path cannot be resolved, [`Outcome::ConfigInvalid`]
+/// when `dylib_crate` names no member, and the errors of
+/// [`path_packages`].
 pub(crate) fn read_workspace(
     metadata_manifest: &Path,
     dylib_crate: &str,
     toolchain: &Toolchain,
 ) -> Result<(WorkspaceLayout, Declarations), Error> {
     let metadata = run_cargo_metadata(metadata_manifest, toolchain)?;
-    let layout = WorkspaceLayout {
-        root: metadata.workspace_root,
-        target_directory: metadata.target_directory,
-        members: metadata
-            .packages
-            .iter()
-            .map(|package| (package.name.clone(), package.manifest_path.clone()))
-            .collect(),
-    };
+    let mut layout = layout_of(&metadata);
     layout.require_member(dylib_crate)?;
+    layout.path_packages = path_packages(&metadata.packages, toolchain)?;
     let resolve = |path: &Path| {
         std::fs::canonicalize(path).map_err(|e| {
             Error::io(
@@ -801,20 +1020,33 @@ pub(crate) fn load_staged(
 pub(crate) fn workspace_root(manifest: &Path, package_dir: &Path) -> Result<PathBuf, Error> {
     let (rustc, cargo) = crate::toolchain::programs_from_env()?;
     let cmd = crate::toolchain::cargo_command_in(&cargo, &rustc, package_dir);
-    Ok(cargo_metadata(cmd, &cargo, manifest)?.workspace_root)
+    Ok(cargo_metadata(cmd, &cargo, manifest, WORKSPACE_READING)?.workspace_root)
 }
 
+/// What lihaaf reads with `cargo metadata` of the configuration package's
+/// workspace, or of a staged suite workspace — and so cannot read when the
+/// run fails (see [`Outcome::CargoMetadataFailed`]).
+const WORKSPACE_READING: &str = "the package's workspace (where Cargo builds it) or the dependency \
+                                 declarations it resolves extern_crates / dev_deps entries against";
+
 fn run_cargo_metadata(manifest: &Path, toolchain: &Toolchain) -> Result<Metadata, Error> {
-    cargo_metadata(toolchain.cargo_command(), &toolchain.cargo, manifest)
+    cargo_metadata(
+        toolchain.cargo_command(),
+        &toolchain.cargo,
+        manifest,
+        WORKSPACE_READING,
+    )
 }
 
 /// Run `cargo metadata --format-version 1 --no-deps --manifest-path
 /// <manifest>` as `cmd` (the Cargo program `cargo`, in its directory, with
-/// its environment) and parse what lihaaf reads of it.
+/// its environment) and parse what lihaaf reads of it. `reading` says what
+/// lihaaf runs it to read, for the error when it fails.
 fn cargo_metadata(
     mut cmd: std::process::Command,
     cargo: &std::ffi::OsStr,
     manifest: &Path,
+    reading: &str,
 ) -> Result<Metadata, Error> {
     cmd.arg("metadata")
         .arg("--format-version")
@@ -831,6 +1063,7 @@ fn cargo_metadata(
         return Err(Error::Session(Outcome::CargoMetadataFailed {
             invocation,
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            reading: reading.to_string(),
         }));
     }
     let mut metadata: Metadata =
@@ -888,6 +1121,7 @@ mod tests {
                 ),
             ]),
             target_directory: PathBuf::from("/w/target"),
+            path_packages: Vec::new(),
         };
         layout.require_member("consumer").unwrap();
         layout.require_member("consumer-macros").unwrap();
@@ -1302,6 +1536,305 @@ versioned = { path = "versioned", version = "0.1" }
                 );
             }
             other => panic!("expected CargoMetadataFailed, got {other:?}"),
+        }
+    }
+
+    /// Write each `(relative path, contents)` of `files` under `root`, with
+    /// an empty `src/lib.rs` beside every package manifest.
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            if text.contains("[package]") {
+                let lib = path.with_file_name("src/lib.rs");
+                std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+                std::fs::write(lib, "").unwrap();
+            }
+        }
+    }
+
+    /// A package manifest named `name`, `rest` appended.
+    fn manifest(name: &str, rest: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n{rest}")
+    }
+
+    /// The packages outside the workspace that path dependencies name are
+    /// found from every member outward, in every table and for every
+    /// platform — a rename, a build-dependency, a dev-dependency, one for
+    /// another platform, an optional one — each once: a dev-dependency back
+    /// on a package already reached (a cycle) and two packages naming one
+    /// package (a diamond) end the walk instead of repeating it. A member
+    /// reached by a path is no path package. A path whose manifest is not
+    /// there is listed once, however many declarations name it, and
+    /// nothing is read through it. Cargo runs once for the workspace and
+    /// once for each other workspace reached: `b` and `c` share one.
+    #[cfg(unix)]
+    #[test]
+    fn path_packages_are_walked_once_through_cycles_and_diamonds() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Canonical, so the paths Cargo reports start with it.
+        let root = &tmp.path().canonicalize().unwrap();
+        let app = manifest(
+            "app",
+            "[dependencies]\na = { path = \"../a\" }\n\n\
+             [dev-dependencies]\ninner = { path = \"inner\" }\n\n[workspace]\n",
+        );
+        let inner = manifest("inner", "[dependencies]\ne = { path = \"../../e\" }\n");
+        let a = manifest(
+            "a",
+            "[dependencies]\nbee = { package = \"b\", path = \"../w2/b\" }\n\n\
+             [build-dependencies]\nc = { path = \"../w2/c\" }\n\n\
+             [target.'cfg(windows)'.dependencies]\ngone = { path = \"../gone\" }\n",
+        );
+        let b = manifest(
+            "b",
+            "[target.'cfg(any())'.dependencies]\nd = { path = \"../../d\" }\n",
+        );
+        let c = manifest("c", "[dev-dependencies]\nd = { path = \"../../d\" }\n");
+        let d = manifest(
+            "d",
+            "[dependencies]\nbare = { path = \"../bare\", optional = true }\n\n\
+             [dev-dependencies]\na = { path = \"../a\" }\n",
+        );
+        let e = manifest("e", "[dependencies]\nagain = { path = \"../gone\" }\n");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                ("app/inner/Cargo.toml", &inner),
+                ("a/Cargo.toml", &a),
+                ("w2/Cargo.toml", "[workspace]\nmembers = [\"b\", \"c\"]\n"),
+                ("w2/b/Cargo.toml", &b),
+                ("w2/c/Cargo.toml", &c),
+                ("d/Cargo.toml", &d),
+                ("e/Cargo.toml", &e),
+            ],
+        );
+        std::fs::create_dir(root.join("bare")).unwrap();
+        // A Cargo that logs every run beside itself.
+        let cargo = root.join("bin/cargo");
+        std::fs::create_dir_all(cargo.parent().unwrap()).unwrap();
+        crate::util::test_support::write_executable(
+            &cargo,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/runs.log\"\n\
+             exec cargo \"$@\"\n",
+        );
+        let toolchain = Toolchain {
+            cargo: cargo.clone().into_os_string(),
+            ..Toolchain::for_tests()
+        };
+
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        let found = path_packages(&metadata.packages, &toolchain).unwrap();
+        let mut reached: Vec<(String, &str)> = found
+            .iter()
+            .map(|package| {
+                let dir = package.dir.strip_prefix(root).unwrap();
+                (dir.display().to_string(), package.key.as_str())
+            })
+            .collect();
+        reached.sort();
+        assert_eq!(
+            reached,
+            [
+                ("a".to_string(), "a"),
+                ("bare".to_string(), "bare"),
+                ("d".to_string(), "d"),
+                ("e".to_string(), "e"),
+                ("gone".to_string(), "gone"),
+                ("w2/b".to_string(), "bee"),
+                ("w2/c".to_string(), "c"),
+            ],
+            "{found:?}"
+        );
+        let declarer = |key: &str| {
+            found
+                .iter()
+                .find(|package| package.key == key)
+                .map(|package| package.declarer.as_str())
+        };
+        assert_eq!(declarer("a"), Some("app"));
+        assert_eq!(declarer("e"), Some("inner"));
+        assert_eq!(declarer("bee"), Some("a"));
+        assert_eq!(declarer("bare"), Some("d"));
+        assert_eq!(declarer("gone"), Some("a"), "listed once: {found:?}");
+        assert!(
+            matches!(declarer("d"), Some("b" | "c")),
+            "the first of the two packages naming it: {found:?}"
+        );
+        let runs = std::fs::read_to_string(root.join("bin/runs.log")).unwrap();
+        let manifests: Vec<String> = runs
+            .lines()
+            .map(|line| {
+                assert!(line.starts_with("metadata "), "{line}");
+                let manifest = line.rsplit_once(' ').unwrap().1;
+                Path::new(manifest)
+                    .strip_prefix(root)
+                    .unwrap()
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            manifests,
+            [
+                "app/Cargo.toml",
+                "a/Cargo.toml",
+                "e/Cargo.toml",
+                "w2/b/Cargo.toml",
+                "d/Cargo.toml",
+            ],
+            "one run per workspace, each package read once"
+        );
+    }
+
+    /// A path package Cargo cannot load stops the walk, rather than being
+    /// skipped with whatever it names: here one inside another workspace's
+    /// directory that the workspace neither lists nor excludes, which the
+    /// suite build would read without complaint. The error says what lihaaf
+    /// was reading and why, and the invocation names the package's
+    /// manifest; Cargo's message says how to fix the layout.
+    #[test]
+    fn a_path_package_cargo_cannot_load_stops_the_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().canonicalize().unwrap();
+        let app = manifest(
+            "app",
+            "[dependencies]\nhelper = { path = \"../ws/helper\" }\n",
+        );
+        let member = manifest("member", "");
+        let helper = manifest("helper", "");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                ("ws/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n"),
+                ("ws/member/Cargo.toml", &member),
+                ("ws/helper/Cargo.toml", &helper),
+            ],
+        );
+        let toolchain = Toolchain::for_tests();
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        let outcome = match path_packages(&metadata.packages, &toolchain) {
+            Err(Error::Session(outcome)) => outcome,
+            other => panic!("expected CargoMetadataFailed, got {other:?}"),
+        };
+        let Outcome::CargoMetadataFailed {
+            invocation,
+            reading,
+            ..
+        } = &outcome
+        else {
+            panic!("expected CargoMetadataFailed, got {outcome:?}");
+        };
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::DylibBuildFailed);
+        assert!(
+            reading.starts_with(
+                "the path dependencies of `helper`, a path dependency of `app` (lihaaf checks \
+                 every input of a run"
+            ),
+            "{reading}"
+        );
+        assert!(
+            invocation.ends_with(&crate::command_line::quote(
+                root.join("ws/helper/Cargo.toml").as_os_str()
+            )),
+            "{invocation}"
+        );
+        let rendered = outcome.to_string();
+        assert!(
+            rendered.starts_with(&format!(
+                "lihaaf: `cargo metadata` failed, so lihaaf cannot read {reading}.\n"
+            )),
+            "{rendered}"
+        );
+    }
+
+    /// A path dependency whose manifest lihaaf cannot inspect — a
+    /// directory on its way it may not search — is an error naming it, not
+    /// a package without dependencies: it could name packages inside the
+    /// directories lihaaf removes.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_package_that_cannot_be_inspected_stops_the_walk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().canonicalize().unwrap();
+        let app = manifest(
+            "app",
+            "[dependencies]\nhelper = { path = \"../locked/helper\" }\n",
+        );
+        let helper = manifest("helper", "");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                ("locked/helper/Cargo.toml", &helper),
+            ],
+        );
+        let toolchain = Toolchain::for_tests();
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        let locked = root.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let searchable = std::fs::read_dir(&locked).is_ok();
+        let result = path_packages(&metadata.packages, &toolchain);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if searchable {
+            // Permission bits do not stop this user (root): nothing to check.
+            return;
+        }
+        match result {
+            Err(Error::Io { context, path, .. }) => {
+                assert!(
+                    context.starts_with(
+                        "inspecting the manifest of `helper`, a path dependency of `app`"
+                    ),
+                    "{context}"
+                );
+                assert_eq!(path, Some(root.join("locked/helper/Cargo.toml")));
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+    }
+
+    /// A path dependency on a manifest that declares no package — a
+    /// virtual workspace manifest, which Cargo lists no package for — is
+    /// `CONFIG_INVALID` naming the dependency, not a package without
+    /// dependencies (no build can depend on it either).
+    #[test]
+    fn a_path_dependency_on_no_package_is_config_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().canonicalize().unwrap();
+        let app = manifest("app", "[dependencies]\nv = { path = \"../virtual\" }\n");
+        let member = manifest("member", "");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                (
+                    "virtual/Cargo.toml",
+                    "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+                ),
+                ("virtual/member/Cargo.toml", &member),
+            ],
+        );
+        let toolchain = Toolchain::for_tests();
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        match path_packages(&metadata.packages, &toolchain) {
+            Err(Error::Session(Outcome::ConfigInvalid { message })) => {
+                crate::error::assert_config_diagnostic(&message);
+                assert!(
+                    message.starts_with(&format!(
+                        "`v`, a path dependency of `app`, names {}, whose manifest declares no \
+                         package",
+                        root.join("virtual").display()
+                    )),
+                    "{message}"
+                );
+            }
+            other => panic!("expected CONFIG_INVALID, got {other:?}"),
         }
     }
 
