@@ -1147,7 +1147,8 @@ pub(crate) fn load_staged(
         (Some(dylib), Some(collector)) => Ok(StagedDeclarations { dylib, collector }),
         (dylib, _) => Err(Error::JsonParse {
             context: format!(
-                "cargo metadata --format-version 1 --no-deps --manifest-path {root_manifest:?}"
+                "cargo metadata --color never --format-version 1 --no-deps --manifest-path \
+                 {root_manifest:?}"
             ),
             message: format!(
                 "the staged suite workspace lists no package named `{}`",
@@ -1198,8 +1199,8 @@ fn run_cargo_metadata(manifest: &Path, toolchain: &Toolchain) -> Result<Metadata
     )
 }
 
-/// Run `cargo metadata --format-version 1 --no-deps --manifest-path
-/// <manifest>` as `cmd` (the Cargo program `cargo`, in its directory, with
+/// Run `cargo metadata --color never --format-version 1 --no-deps
+/// --manifest-path <manifest>` as `cmd` (the Cargo program `cargo`, in its directory, with
 /// its environment) and parse what lihaaf reads of it. `reading` says what
 /// lihaaf runs it to read, for the error when it fails.
 fn cargo_metadata(
@@ -1208,7 +1209,11 @@ fn cargo_metadata(
     manifest: &Path,
     reading: &str,
 ) -> Result<Metadata, Error> {
+    // Uncolored whatever the environment asks for (`CARGO_TERM_COLOR`):
+    // lihaaf quotes Cargo's error inside its own messages.
     cmd.arg("metadata")
+        .arg("--color")
+        .arg("never")
         .arg("--format-version")
         .arg("1")
         .arg("--no-deps")
@@ -1689,7 +1694,7 @@ versioned = { path = "versioned", version = "0.1" }
                 assert!(rendered.contains("invocation: cd "), "{rendered}");
                 assert!(
                     rendered.contains(&format!(
-                        " && RUSTC=rustc cargo metadata --format-version 1 --no-deps \
+                        " && RUSTC=rustc cargo metadata --color never --format-version 1 --no-deps \
                          --manifest-path {}",
                         crate::command_line::quote(manifest.as_os_str())
                     )),
@@ -2015,6 +2020,7 @@ versioned = { path = "versioned", version = "0.1" }
         );
         assert_eq!(walk.warnings.len(), 1, "{:?}", walk.warnings);
         let warning = &walk.warnings[0];
+        assert!(!warning.contains('\u{1b}'), "{warning:?}");
         assert!(
             warning.starts_with(
                 "`cargo metadata` could not read `helper`, a path dependency of `app` (error: "
