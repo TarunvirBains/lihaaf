@@ -3651,7 +3651,11 @@ fn mirror_upstream_into_overlay(
         // "present upstream" so their staged counterparts aren't removed.
         upstream_names.insert(name.to_string());
 
-        if MIRROR_EXCLUDED_TOP_LEVEL.contains(&name) {
+        // The marker in any letter case: on a filesystem that folds case,
+        // that name is the overlay's own marker.
+        if MIRROR_EXCLUDED_TOP_LEVEL.contains(&name)
+            || name.eq_ignore_ascii_case(crate::managed_fs::OWNERSHIP_MARKER)
+        {
             // CASE 14a (target/) and the Cargo.toml / Cargo.lock /
             // .git exclusions: do not mirror. The
             // CASE 14b stale-cleanup pass (below) handles the must-
@@ -3695,7 +3699,10 @@ fn mirror_upstream_into_overlay(
         // Keep the overlay's generated Cargo.toml (post-condition
         // CASE 15 below asserts type), the disposable target/, and the
         // marker that makes the overlay lihaaf's.
-        if name == "Cargo.toml" || name == "target" || name == crate::managed_fs::OWNERSHIP_MARKER {
+        if name == "Cargo.toml"
+            || name == "target"
+            || name.eq_ignore_ascii_case(crate::managed_fs::OWNERSHIP_MARKER)
+        {
             continue;
         }
 
@@ -7053,6 +7060,36 @@ demo = { path = "." }
             "CASE 12: reintroduced wrong-target src/ must be re-created with correct target (CASE 3 reconcile)"
         );
         drop(tmp);
+    }
+
+    /// An upstream entry named like the overlay's ownership marker, in any
+    /// letter case, is never mirrored: on a filesystem that folds case it
+    /// would replace the marker, and the overlay would no longer be
+    /// lihaaf's. The marker itself survives every pass.
+    #[cfg(unix)]
+    #[test]
+    fn an_upstream_entry_named_like_the_marker_is_never_mirrored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upstream_dir = tmp.path().join("upstream");
+        std::fs::create_dir_all(upstream_dir.join("src")).unwrap();
+        for name in [".lihaaf-owned", ".LIHAAF-OWNED"] {
+            std::fs::write(upstream_dir.join(name), "upstream bytes\n").unwrap();
+        }
+        let overlay = owned_dir(tmp.path(), "staged-overlay");
+        let staged = tmp.path().join("staged-overlay");
+        std::fs::write(staged.join("Cargo.toml"), "[package]\nname = \"stub\"\n").unwrap();
+        for _ in 0..2 {
+            mirror_upstream_into_overlay(&upstream_dir, &overlay).expect("mirror");
+            assert!(staged.join("src").symlink_metadata().unwrap().is_symlink());
+            assert!(
+                staged.join(".LIHAAF-OWNED").symlink_metadata().is_err(),
+                "not mirrored"
+            );
+            assert_eq!(
+                std::fs::read(staged.join(crate::managed_fs::OWNERSHIP_MARKER)).unwrap(),
+                crate::managed_fs::OWNERSHIP_MARKER_CONTENTS
+            );
+        }
     }
 
     /// copy-fallback exact-sync — removed-upstream files

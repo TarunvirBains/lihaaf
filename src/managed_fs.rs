@@ -1301,11 +1301,12 @@ impl OwnedDir {
     ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::InvalidInput`] for the marker itself, which only
-    /// [`ManagedDir::remove_owned_dir`] removes (last); the first I/O
-    /// error of the removal otherwise.
+    /// [`io::ErrorKind::InvalidInput`] for the marker itself — named in any
+    /// letter case, which on a filesystem that folds case is the marker —
+    /// which only [`ManagedDir::remove_owned_dir`] removes (last); the
+    /// first I/O error of the removal otherwise.
     pub(crate) fn remove_entry(&self, name: &OsStr) -> io::Result<()> {
-        if name == OWNERSHIP_MARKER {
+        if name.eq_ignore_ascii_case(OWNERSHIP_MARKER) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -2578,10 +2579,12 @@ mod tests {
         std::fs::write(tmp.path().join("owned/stale/nested/file"), b"").unwrap();
         owned.remove_entry(OsStr::new("stale")).unwrap();
         assert!(!tmp.path().join("owned/stale").exists());
-        let error = owned
-            .remove_entry(OsStr::new(OWNERSHIP_MARKER))
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        // In another letter case too: on a filesystem that folds case,
+        // that name is the marker.
+        for marker in [OWNERSHIP_MARKER, ".LIHAAF-OWNED", ".Lihaaf-Owned"] {
+            let error = owned.remove_entry(OsStr::new(marker)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{marker}");
+        }
         assert!(matches!(
             root.ownership(OsStr::new("owned")).unwrap(),
             Ownership::Owned(_)
