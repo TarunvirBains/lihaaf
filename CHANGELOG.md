@@ -579,11 +579,16 @@ existing setup.
   package's manifest is read and checked on its own, with path
   dependencies relative to its own directory. lihaaf reads each such
   package with `cargo metadata --no-deps` on its manifest, never the full
-  resolve graph, so no network is needed; a package Cargo cannot load on
-  its own (one inside another workspace's directory that the workspace
-  neither lists nor excludes, say) now stops the session with exit 65,
-  and a path dependency's manifest lihaaf cannot inspect with exit 64,
-  each naming the package. A name of lihaaf's in any letter case is lihaaf's
+  resolve graph, so no network is needed. A package Cargo cannot load on
+  its own — a sparse checkout of its workspace, whose `members` names a
+  directory that is not there, or one inside another workspace's
+  directory that the workspace neither lists nor excludes, both of which
+  a dependent build accepts — does not stop the session: lihaaf reads the
+  path dependencies its own manifest declares and prints a
+  `lihaaf: warning:` line naming the package and what it could not read
+  (dependencies inherited with `workspace = true`). A path dependency's
+  manifest lihaaf cannot inspect stops the session with exit 64, naming
+  the package. A name of lihaaf's in any letter case is lihaaf's
   (`target/LIHAAF-BUILD` is the directory `--no-cache` removes on a
   filesystem that folds case, and its fixtures were deleted), and lihaaf's
   directories are opened by the names it removes, not only found by a

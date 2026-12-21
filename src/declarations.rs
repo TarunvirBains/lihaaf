@@ -480,6 +480,10 @@ pub(crate) struct WorkspaceLayout {
     /// transitively (see [`PathPackage`]), each package directory once, in
     /// the order they were reached.
     pub(crate) path_packages: Vec<PathPackage>,
+    /// One warning per path package `cargo metadata` could not read, which
+    /// lihaaf read from its own manifest instead (see [`path_packages`]);
+    /// the session prints each as a `lihaaf: warning:` line.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// A package that a path dependency names and that is no member of the
@@ -574,7 +578,9 @@ pub(crate) fn workspace_layout(
 ) -> Result<WorkspaceLayout, Error> {
     let metadata = run_cargo_metadata(manifest, toolchain)?;
     let mut layout = layout_of(&metadata);
-    layout.path_packages = path_packages(&metadata.packages, toolchain)?;
+    let walk = path_packages(&metadata.packages, toolchain)?;
+    layout.path_packages = walk.packages;
+    layout.warnings = walk.warnings;
     Ok(layout)
 }
 
@@ -590,7 +596,102 @@ fn layout_of(metadata: &Metadata) -> WorkspaceLayout {
             .map(|package| (package.name.clone(), package.manifest_path.clone()))
             .collect(),
         path_packages: Vec::new(),
+        warnings: Vec::new(),
     }
+}
+
+/// What [`path_packages`] found: the packages, and a warning for each one
+/// `cargo metadata` could not read.
+#[derive(Debug)]
+struct PathWalk {
+    packages: Vec<PathPackage>,
+    warnings: Vec<String>,
+}
+
+/// `relative` joined to `base` as Cargo resolves a path dependency
+/// against the directory of the manifest declaring it: lexically, `.`
+/// dropped and `..` removing the component before it (an absolute
+/// `relative` stands for itself). `cargo metadata` reports path
+/// dependencies this way.
+fn join_like_cargo(base: &Path, relative: &Path) -> PathBuf {
+    let mut joined = PathBuf::new();
+    for component in base.join(relative).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                joined.pop();
+            }
+            other => joined.push(other.as_os_str()),
+        }
+    }
+    joined
+}
+
+/// The dependency tables of a manifest, Cargo's older underscore
+/// spellings included.
+const DEPENDENCY_TABLES: [&str; 5] = [
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
+
+/// What the walk over path dependencies reads of the package reached as
+/// `reached` from its own manifest, `<reached.dir>/Cargo.toml`, when
+/// `cargo metadata` cannot load it: its name (the key that reached it when
+/// the manifest names none) and each dependency that names a `path`, in
+/// every dependency table and `[target.<platform>.*]` table, resolved
+/// against the package's directory as Cargo resolves it. A dependency the
+/// package inherits from its workspace (`workspace = true`) names its path
+/// only in the workspace's root manifest, which this read does not reach.
+///
+/// # Errors
+///
+/// What kept the manifest from being read or parsed as TOML.
+fn read_own_manifest(reached: &PathPackage) -> Result<PathDeclarer, String> {
+    let manifest = reached.dir.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+    let value: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
+    let name = value
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(&reached.key)
+        .to_string();
+    // The top level, then each `[target.<platform>]` table.
+    let mut scopes: Vec<&toml::Value> = vec![&value];
+    if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
+        scopes.extend(targets.values());
+    }
+    let paths = scopes
+        .into_iter()
+        .flat_map(|scope| {
+            DEPENDENCY_TABLES
+                .iter()
+                .filter_map(move |table| scope.get(*table))
+        })
+        .filter_map(toml::Value::as_table)
+        .flat_map(|table| table.iter())
+        .filter_map(|(key, declaration)| {
+            let path = declaration.get("path")?.as_str()?;
+            Some((key.clone(), join_like_cargo(&reached.dir, Path::new(path))))
+        })
+        .collect();
+    Ok(PathDeclarer { name, paths })
+}
+
+/// The first line of Cargo's error output worth quoting: its first
+/// `error:` line, else its first line that is not blank.
+fn cargo_error_line(stderr: &str) -> &str {
+    let mut lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.clone().next().unwrap_or("no error output");
+    lines
+        .find(|line| line.starts_with("error"))
+        .unwrap_or(first)
 }
 
 /// What the walk over path dependencies reads of one package (see
@@ -659,22 +760,28 @@ impl PathDeclarer {
 /// reports the missing manifest itself. Whether the directory exists is
 /// the caller's to check.
 ///
+/// A package `cargo metadata` cannot load on its own does not stop the
+/// walk: Cargo loads the package's whole workspace to read it, and a
+/// dependent build accepts packages that fails for — one in a sparse
+/// checkout of its workspace, whose `members` names a directory that is not
+/// there, or one inside another workspace's directory that the workspace
+/// neither lists nor excludes. Such a package is listed, its own manifest
+/// is read instead (see [`read_own_manifest`]: the path dependencies it
+/// names itself are walked, those it inherits from its workspace are not),
+/// and a warning says so. What the walk finds is a second safeguard (lihaaf
+/// removes only directories it created; see [`crate::managed_fs`]), so
+/// what it cannot read does not stop the session; a broken manifest the
+/// build needs fails the build with Cargo's own error.
+///
 /// # Errors
 ///
 /// [`Error::Io`] when a path dependency's manifest cannot be inspected (a
-/// directory on its way may not be searched, say), and
-/// [`Outcome::CargoMetadataFailed`] when Cargo cannot load a package's
-/// manifest — for instance one inside another workspace's directory that
-/// the workspace neither lists nor excludes, which Cargo says how to fix:
-/// what lihaaf cannot read could name packages inside the directories it
-/// removes and recreates, so neither is skipped. [`Outcome::ConfigInvalid`]
-/// when the manifest a path dependency names is no package's (a virtual
-/// workspace manifest, which no build can depend on), and
-/// [`Error::JsonParse`] when Cargo's output does not parse.
-fn path_packages(
-    members: &[MetadataPackage],
-    toolchain: &Toolchain,
-) -> Result<Vec<PathPackage>, Error> {
+/// directory on its way may not be searched, say),
+/// [`Outcome::ConfigInvalid`] when the manifest a path dependency names is
+/// no package's (a virtual workspace manifest, which no build can depend
+/// on), [`Error::SubprocessSpawn`] when Cargo cannot be run, and
+/// [`Error::JsonParse`] when its output does not parse.
+fn path_packages(members: &[MetadataPackage], toolchain: &Toolchain) -> Result<PathWalk, Error> {
     // A package's key: the canonical path of its directory, the parent of
     // the manifest Cargo reports for it.
     let package_key = |manifest: &Path| {
@@ -704,6 +811,7 @@ fn path_packages(
         pending.extend(PathDeclarer::of(member).reached());
     }
     let mut found = Vec::new();
+    let mut warnings = Vec::new();
     while let Some(package) = pending.pop_front() {
         let manifest = package.dir.join("Cargo.toml");
         let key = match std::fs::metadata(&manifest)
@@ -740,12 +848,46 @@ fn path_packages(
                  packages path dependencies name, and the ones their own path dependencies name \
                  — before it removes or recreates its own directories)"
             );
-            let metadata = cargo_metadata(
+            let metadata = match cargo_metadata(
                 toolchain.cargo_command(),
                 &toolchain.cargo,
                 &manifest,
                 &reading,
-            )?;
+            ) {
+                Ok(metadata) => metadata,
+                Err(Error::Session(Outcome::CargoMetadataFailed { stderr, .. })) => {
+                    let cargo_says = cargo_error_line(&stderr);
+                    let declarer = match read_own_manifest(&package) {
+                        Ok(declarer) => {
+                            warnings.push(format!(
+                                "`cargo metadata` could not read {package} ({cargo_says}), so \
+                                 lihaaf read the path dependencies its manifest {} declares \
+                                 itself; those it inherits from its workspace (`workspace = \
+                                 true`) are not checked against lihaaf's directories.",
+                                manifest.display()
+                            ));
+                            declarer
+                        }
+                        Err(reason) => {
+                            warnings.push(format!(
+                                "`cargo metadata` could not read {package} ({cargo_says}), and \
+                                 lihaaf could not read its manifest {} either ({reason}): no \
+                                 package it names is checked against lihaaf's directories.",
+                                manifest.display()
+                            ));
+                            PathDeclarer {
+                                name: package.key.clone(),
+                                paths: Vec::new(),
+                            }
+                        }
+                    };
+                    read.insert(key.clone(), declarer);
+                    pending.extend(read[&key].reached());
+                    found.push(package);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for listed in &metadata.packages {
                 read.entry(package_key(&listed.manifest_path)?)
                     .or_insert_with(|| PathDeclarer::of(listed));
@@ -769,7 +911,10 @@ fn path_packages(
         pending.extend(read[&key].reached());
         found.push(package);
     }
-    Ok(found)
+    Ok(PathWalk {
+        packages: found,
+        warnings,
+    })
 }
 
 /// One package of `cargo metadata`'s output. Every field lihaaf reads is
@@ -911,7 +1056,9 @@ pub(crate) fn read_workspace(
     let metadata = run_cargo_metadata(metadata_manifest, toolchain)?;
     let mut layout = layout_of(&metadata);
     layout.require_member(dylib_crate)?;
-    layout.path_packages = path_packages(&metadata.packages, toolchain)?;
+    let walk = path_packages(&metadata.packages, toolchain)?;
+    layout.path_packages = walk.packages;
+    layout.warnings = walk.warnings;
     let resolve = |path: &Path| {
         std::fs::canonicalize(path).map_err(|e| {
             Error::io(
@@ -1134,6 +1281,7 @@ mod tests {
             ]),
             target_directory: PathBuf::from("/w/target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         };
         layout.require_member("consumer").unwrap();
         layout.require_member("consumer-macros").unwrap();
@@ -1638,7 +1786,9 @@ versioned = { path = "versioned", version = "0.1" }
         };
 
         let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
-        let found = path_packages(&metadata.packages, &toolchain).unwrap();
+        let walk = path_packages(&metadata.packages, &toolchain).unwrap();
+        assert!(walk.warnings.is_empty(), "{:?}", walk.warnings);
+        let found = walk.packages;
         let mut reached: Vec<(String, &str)> = found
             .iter()
             .map(|package| {
@@ -1741,7 +1891,9 @@ versioned = { path = "versioned", version = "0.1" }
         .unwrap();
         let toolchain = Toolchain::for_tests();
         let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
-        let found = path_packages(&metadata.packages, &toolchain).unwrap();
+        let walk = path_packages(&metadata.packages, &toolchain).unwrap();
+        assert!(walk.warnings.is_empty(), "{:?}", walk.warnings);
+        let found = walk.packages;
         let reached: Vec<(String, &str, &str)> = found
             .iter()
             .map(|package| {
@@ -1768,14 +1920,35 @@ versioned = { path = "versioned", version = "0.1" }
         assert_eq!(unique.len(), dirs.len(), "each directory once: {reached:?}");
     }
 
-    /// A path package Cargo cannot load stops the walk, rather than being
-    /// skipped with whatever it names: here one inside another workspace's
-    /// directory that the workspace neither lists nor excludes, which the
-    /// suite build would read without complaint. The error says what lihaaf
-    /// was reading and why, and the invocation names the package's
-    /// manifest; Cargo's message says how to fix the layout.
+    /// The packages `walk` found, as `(directory relative to root, key,
+    /// declarer)`.
+    fn found_in(walk: &PathWalk, root: &Path) -> Vec<(String, String, String)> {
+        walk.packages
+            .iter()
+            .map(|package| {
+                (
+                    package
+                        .dir
+                        .strip_prefix(root)
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                    package.key.clone(),
+                    package.declarer.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A path package Cargo cannot load on its own — here one inside another
+    /// workspace's directory that the workspace neither lists nor excludes,
+    /// which a dependent build reads without complaint — does not stop the
+    /// walk (it used to, with exit 65): it is listed, the path dependencies
+    /// its own manifest declares are walked in every table and platform,
+    /// those it inherits from its workspace are not, and one warning names
+    /// the package, Cargo's error, and what was not read.
     #[test]
-    fn a_path_package_cargo_cannot_load_stops_the_walk() {
+    fn a_path_package_cargo_cannot_load_is_read_from_its_own_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let root = &tmp.path().canonicalize().unwrap();
         let app = manifest(
@@ -1783,51 +1956,219 @@ versioned = { path = "versioned", version = "0.1" }
             "[dependencies]\nhelper = { path = \"../ws/helper\" }\n",
         );
         let member = manifest("member", "");
-        let helper = manifest("helper", "");
+        let helper = manifest(
+            "helper",
+            "[dependencies]\nleaf = { path = \"../../leaf\" }\n\
+             inherited = { workspace = true }\n\n\
+             [dev-dependencies]\ndev-leaf = { path = \"./../../dev-leaf\" }\n\n\
+             [target.'cfg(any())'.build-dependencies]\nbuild-leaf = { path = \"/abs/build-leaf\" }\n",
+        );
+        let leaf = manifest("leaf", "");
         write_files(
             root,
             &[
                 ("app/Cargo.toml", &app),
-                ("ws/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n"),
+                (
+                    "ws/Cargo.toml",
+                    "[workspace]\nmembers = [\"member\"]\n\n\
+                     [workspace.dependencies]\ninherited = { path = \"inherited\" }\n",
+                ),
                 ("ws/member/Cargo.toml", &member),
                 ("ws/helper/Cargo.toml", &helper),
+                ("leaf/Cargo.toml", &leaf),
             ],
         );
         let toolchain = Toolchain::for_tests();
         let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
-        let outcome = match path_packages(&metadata.packages, &toolchain) {
-            Err(Error::Session(outcome)) => outcome,
-            other => panic!("expected CargoMetadataFailed, got {other:?}"),
+        let walk = path_packages(&metadata.packages, &toolchain).unwrap();
+        let mut found = found_in(
+            &PathWalk {
+                packages: walk
+                    .packages
+                    .iter()
+                    .filter(|package| package.dir.starts_with(root))
+                    .cloned()
+                    .collect(),
+                warnings: Vec::new(),
+            },
+            root,
+        );
+        found.sort();
+        let owned = |dir: &str, key: &str, declarer: &str| {
+            (dir.to_string(), key.to_string(), declarer.to_string())
         };
-        let Outcome::CargoMetadataFailed {
-            invocation,
-            reading,
-            ..
-        } = &outcome
-        else {
-            panic!("expected CargoMetadataFailed, got {outcome:?}");
-        };
-        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::DylibBuildFailed);
+        assert_eq!(
+            found,
+            [
+                owned("dev-leaf", "dev-leaf", "helper"),
+                owned("leaf", "leaf", "helper"),
+                owned("ws/helper", "helper", "app"),
+            ]
+        );
         assert!(
-            reading.starts_with(
-                "the path dependencies of `helper`, a path dependency of `app` (lihaaf checks \
-                 every input of a run"
+            walk.packages
+                .iter()
+                .any(|package| package.dir == Path::new("/abs/build-leaf")),
+            "{:?}",
+            walk.packages
+        );
+        assert_eq!(walk.warnings.len(), 1, "{:?}", walk.warnings);
+        let warning = &walk.warnings[0];
+        assert!(
+            warning.starts_with(
+                "`cargo metadata` could not read `helper`, a path dependency of `app` (error: "
             ),
-            "{reading}"
+            "{warning}"
         );
         assert!(
-            invocation.ends_with(&crate::command_line::quote(
-                root.join("ws/helper/Cargo.toml").as_os_str()
+            warning.contains(&format!(
+                "lihaaf read the path dependencies its manifest {} declares itself; those it \
+                 inherits from its workspace (`workspace = true`) are not checked",
+                root.join("ws/helper/Cargo.toml").display()
             )),
-            "{invocation}"
+            "{warning}"
         );
-        let rendered = outcome.to_string();
+    }
+
+    /// A sparse checkout of a path package's workspace — its `members`
+    /// names a directory that is not there — makes `cargo metadata` of the
+    /// package fail, though a dependent build loads it, taking inherited
+    /// values from the workspace root alone. The walk goes on with a
+    /// warning; the package's own path dependencies are read.
+    #[test]
+    fn a_sparse_checkout_of_a_path_packages_workspace_does_not_stop_the_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().canonicalize().unwrap();
+        let app = manifest(
+            "app",
+            "[dependencies]\nhelper = { path = \"../ws/helper\" }\n\n[workspace]\n",
+        );
+        let helper = manifest(
+            "helper",
+            "[dependencies]\nleaf = { path = \"../../leaf\" }\n",
+        );
+        let leaf = manifest("leaf", "");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                (
+                    "ws/Cargo.toml",
+                    "[workspace]\nmembers = [\"helper\", \"not-checked-out\"]\n",
+                ),
+                ("ws/helper/Cargo.toml", &helper),
+                ("leaf/Cargo.toml", &leaf),
+            ],
+        );
+        let toolchain = Toolchain::for_tests();
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        let walk = path_packages(&metadata.packages, &toolchain).unwrap();
+        let mut found = found_in(&walk, root);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("leaf".to_string(), "leaf".to_string(), "helper".to_string()),
+                (
+                    "ws/helper".to_string(),
+                    "helper".to_string(),
+                    "app".to_string()
+                ),
+            ]
+        );
+        assert_eq!(walk.warnings.len(), 1, "{:?}", walk.warnings);
         assert!(
-            rendered.starts_with(&format!(
-                "lihaaf: `cargo metadata` failed, so lihaaf cannot read {reading}.\n"
-            )),
-            "{rendered}"
+            walk.warnings[0].contains("not-checked-out"),
+            "Cargo's error names the missing member: {}",
+            walk.warnings[0]
         );
+    }
+
+    /// A path package neither Cargo nor lihaaf can read — its manifest is
+    /// not TOML — is listed with a warning saying so, and nothing is read
+    /// through it; the walk goes on.
+    #[test]
+    fn a_path_package_whose_manifest_cannot_be_read_is_listed_with_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().canonicalize().unwrap();
+        // No `[workspace]` of its own: a workspace root's `cargo metadata`
+        // would load `broken` with its members, and fail first.
+        let app = manifest(
+            "app",
+            "[dependencies]\nbroken = { path = \"../broken\" }\n\
+             leaf = { path = \"../leaf\" }\n",
+        );
+        let leaf = manifest("leaf", "");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                ("broken/Cargo.toml", "[package\nname = "),
+                ("leaf/Cargo.toml", &leaf),
+            ],
+        );
+        let toolchain = Toolchain::for_tests();
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        let walk = path_packages(&metadata.packages, &toolchain).unwrap();
+        let mut found = found_in(&walk, root);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (
+                    "broken".to_string(),
+                    "broken".to_string(),
+                    "app".to_string()
+                ),
+                ("leaf".to_string(), "leaf".to_string(), "app".to_string()),
+            ]
+        );
+        assert_eq!(walk.warnings.len(), 1, "{:?}", walk.warnings);
+        assert!(
+            walk.warnings[0].contains(&format!(
+                "and lihaaf could not read its manifest {} either (",
+                root.join("broken/Cargo.toml").display()
+            )) && walk.warnings[0]
+                .ends_with("): no package it names is checked against lihaaf's directories."),
+            "{}",
+            walk.warnings[0]
+        );
+    }
+
+    /// Path dependencies join their declaring manifest's directory as Cargo
+    /// joins them: lexically, `..` removing the component before it, and an
+    /// absolute path standing for itself.
+    #[test]
+    fn path_dependencies_join_their_directory_as_cargo_joins_them() {
+        let base = Path::new("/w/ws/helper");
+        for (relative, joined) in [
+            ("../../leaf", "/w/leaf"),
+            ("./../x/./y", "/w/ws/x/y"),
+            ("sub", "/w/ws/helper/sub"),
+            ("/abs/elsewhere", "/abs/elsewhere"),
+            ("../../../../../up", "/up"),
+        ] {
+            assert_eq!(
+                join_like_cargo(base, Path::new(relative)),
+                Path::new(joined),
+                "{relative}"
+            );
+        }
+    }
+
+    /// The line of Cargo's output a warning quotes: its first `error:` line,
+    /// else its first line that is not blank.
+    #[test]
+    fn the_quoted_cargo_line_is_its_first_error() {
+        assert_eq!(
+            cargo_error_line("warning: x\n\nerror: failed to load\n  caused by: y\n"),
+            "error: failed to load"
+        );
+        assert_eq!(
+            cargo_error_line("\n  something odd\nmore\n"),
+            "something odd"
+        );
+        assert_eq!(cargo_error_line(""), "no error output");
     }
 
     /// A path dependency whose manifest lihaaf cannot inspect — a

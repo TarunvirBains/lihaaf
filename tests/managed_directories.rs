@@ -856,6 +856,78 @@ fn a_package_whose_manifest_links_to_another_is_an_input_by_its_directory() {
     }
 }
 
+/// A path dependency in another workspace that Cargo cannot load on its
+/// own — a sparse checkout of it, whose `[workspace] members` names a
+/// member that is not there — still builds as a dependency, which takes
+/// its inherited values from the workspace root alone. The walk over path
+/// dependencies used to stop the session with exit 65 on that `cargo
+/// metadata` failure; it now reads the package's own manifest instead,
+/// warns naming the package, and the session runs.
+#[test]
+fn a_path_dependency_cargo_cannot_load_on_its_own_warns_and_runs() {
+    if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path();
+    write(
+        checkout,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nhelper = { path = \"../ws/helper\" }\n\n\
+         [workspace]\n\n\
+         [package.metadata.lihaaf]\ndylib_crate = \"app\"\n\
+         extern_crates = [\"app\"]\nfixture_dirs = [\"fixtures\"]\n",
+    );
+    write(checkout, "app/src/lib.rs", "pub use helper::Marker;\n");
+    write(
+        checkout,
+        "app/fixtures/ok.rs",
+        "fn main() { let _ = app::Marker; }",
+    );
+    write(
+        checkout,
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"helper\", \"not-checked-out\"]\nresolver = \"2\"\n\n\
+         [workspace.package]\nversion = \"0.1.0\"\n\n\
+         [workspace.dependencies]\nleaf = { path = \"../leaf\" }\n",
+    );
+    write(
+        checkout,
+        "ws/helper/Cargo.toml",
+        "[package]\nname = \"helper\"\nversion.workspace = true\nedition = \"2021\"\n\n\
+         [dependencies]\nleaf = { workspace = true }\n",
+    );
+    write(checkout, "ws/helper/src/lib.rs", "pub use leaf::Marker;\n");
+    write_leaf(checkout, "leaf", "leaf");
+    let before = contents(checkout);
+    let output = run_lihaaf_in(&checkout.join("app"), &checkout.join("cache"), &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "lihaaf: warning: `cargo metadata` could not read `helper`, a path dependency of \
+             `app`"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("could not read `helper`").count(),
+        1,
+        "one warning: {stderr}"
+    );
+    let after: Vec<_> = contents(checkout)
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with("cache/") && !path.ends_with("Cargo.lock"))
+        .collect();
+    let before: Vec<_> = before
+        .into_iter()
+        .filter(|(path, _)| !path.ends_with("Cargo.lock"))
+        .collect();
+    assert_eq!(after, before);
+}
+
 /// A temporary directory on a filesystem that folds letter case, when one
 /// is at hand (see the module docs); `None` otherwise.
 fn case_folding_tempdir() -> Option<tempfile::TempDir> {

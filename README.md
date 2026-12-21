@@ -420,10 +420,14 @@ error runs no fixture and prints no summary.
 lihaaf runs it before the first build, to find the target directory Cargo
 uses for the package (`CARGO_TARGET_DIR`, `build.target-dir`, or the
 workspace root's `target/`, where lihaaf's `target/lihaaf*` directories
-live) and to read the packages outside the workspace that path
-dependencies name, and after each suite build, to read dependency
-declarations. The message says what lihaaf was reading, and names the
-failing invocation and Cargo's stderr; no fixture runs.
+live), and after each suite build, to read dependency declarations. The
+message says what lihaaf was reading, and names the failing invocation
+and Cargo's stderr; no fixture runs. lihaaf also runs it to read the
+packages outside the workspace that path dependencies name; one Cargo
+cannot read on its own (a sparse checkout of its workspace, say, whose
+`members` names a directory that is not there) does not stop the run:
+lihaaf reads the path dependencies its own manifest declares instead and
+prints a `lihaaf: warning:` line naming the package.
 
 `CONFIG_INVALID` also stops a run that would test less than the
 configuration says: a `fixture_dirs` entry that does not exist (only the

@@ -2183,6 +2183,7 @@ mod tests {
             members: Default::default(),
             target_directory: tmp.path().join("target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         };
         let err = synthesize_workspace(
             "core",
@@ -2244,6 +2245,7 @@ mod tests {
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: root.join("target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         };
         let err = synthesize_workspace(
             "core",
@@ -2278,6 +2280,7 @@ mod tests {
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         };
         let synthesize = || {
             synthesize_workspace(
@@ -2329,6 +2332,7 @@ mod tests {
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         };
         let err = synthesize_workspace(
             "core",
@@ -2459,6 +2463,7 @@ target_only = "1"
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         };
         let synthesize = |entries: &[&str]| {
             synthesize_workspace(

@@ -525,13 +525,20 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   Section 4.8). A missing fixture directory of a suite the run does
   not select is no input; one lihaaf cannot inspect (a directory on its
   way cannot be searched) is an error rather than a directory that is not
-  there. So is a path dependency's manifest lihaaf cannot inspect, and a
-  package Cargo cannot load on its own — one inside another workspace's
-  directory that the workspace neither lists nor excludes, say, which a
-  build reaching it as a dependency still accepts — stops the session
-  with `DYLIB_BUILD_FAILED`, Cargo's message saying how to fix the
-  layout: what lihaaf cannot read could name packages inside its
-  directories. A path dependency whose manifest is missing names nothing
+  there, and so is a path dependency's manifest lihaaf cannot inspect. A
+  package `cargo metadata` cannot load on its own — Cargo loads its whole
+  workspace to read it, and a build reaching it as a dependency accepts
+  packages that fails for: one in a sparse checkout of its workspace,
+  whose `members` names a directory that is not there, or one inside
+  another workspace's directory that the workspace neither lists nor
+  excludes — does not stop the session. It is an input like any other,
+  lihaaf reads the path dependencies its own manifest declares (in every
+  dependency table and `[target.<platform>.*]` table, joined to its
+  directory as Cargo joins them) and walks on from them, and a
+  `lihaaf: warning:` line names the package, Cargo's error, and that the
+  dependencies it inherits from its workspace (`workspace = true`) — or,
+  for a manifest lihaaf cannot parse either, all it names — go
+  unchecked. A path dependency whose manifest is missing names nothing
   further.
 - A `.stderr` entry in a fixture directory is not a regular file (a
   symbolic link, a directory, a FIFO): lihaaf reads and blesses only
@@ -788,8 +795,10 @@ target directory, so a run that would select no fixture stops first.
    name, Section 3.4) and builds under the `target_directory` Cargo
    reports (`CARGO_TARGET_DIR`, `build.target-dir`, or the workspace
    root's `target/`); every `target/` path in this specification is
-   relative to that directory. A failure stops the session with
-   `DYLIB_BUILD_FAILED` (exit 65) before any build. `--list` stops
+   relative to that directory. A failure for the configuration package
+   stops the session with `DYLIB_BUILD_FAILED` (exit 65) before any
+   build; one for a path dependency's package is a warning, and lihaaf
+   reads that package's own manifest instead (Section 3.4). `--list` stops
    after fixture discovery (stage 6), before any of this: it runs no
    Cargo or compiler command.
 3. **Suite Cargo build** — build the consumer crate as a release-mode

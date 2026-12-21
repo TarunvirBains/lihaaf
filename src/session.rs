@@ -392,6 +392,12 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     // same `cargo metadata` run.
     let (workspace, base_declarations) =
         declarations::read_workspace(&manifest_path, &config.dylib_crate, &toolchain)?;
+    // Printed even under `--quiet`, like every `lihaaf: warning:` line: a
+    // path package `cargo metadata` could not read was read from its own
+    // manifest instead.
+    for warning in &workspace.warnings {
+        eprintln!("lihaaf: warning: {warning}");
+    }
     let workspace_target = workspace.target_directory.clone();
 
     // The target directory is the root of everything lihaaf manages: it
@@ -3209,6 +3215,7 @@ mod tests {
             members: std::collections::BTreeMap::new(),
             target_directory: PathBuf::from("/nonexistent/w/target"),
             path_packages: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -3369,6 +3376,7 @@ mod tests {
                 path_package("deeper", "deeper", "leaf"),
                 path_package("gone", "gone", "leaf"),
             ],
+            warnings: Vec::new(),
         };
         let protected = [
             (
