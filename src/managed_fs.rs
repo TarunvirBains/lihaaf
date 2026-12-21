@@ -2787,30 +2787,47 @@ mod tests {
         Ok(())
     }
 
+    /// Whether names in `dir` that differ only in letter case are one name,
+    /// as on a filesystem that folds case (the default on macOS and
+    /// Windows): found by creating a file there and looking for it under
+    /// its name in capitals, then removing it. `dir` is left as it was.
+    fn folds_letter_case(dir: &Path) -> bool {
+        let probe = dir.join("case-probe");
+        std::fs::write(&probe, b"").unwrap();
+        let folds = dir.join("CASE-PROBE").symlink_metadata().is_ok();
+        std::fs::remove_file(&probe).unwrap();
+        folds
+    }
+
     /// On a filesystem that folds case (simulated), the marker may be
     /// listed in another case. A removal still takes it after every other
     /// entry, so one that fails on any other entry leaves the directory
     /// lihaaf's — every spelling of the marker in place — and the next
     /// removal finishes it.
+    ///
+    /// Another spelling of the marker's name is an entry of its own only
+    /// where names are case-sensitive. Where the filesystem folds case it
+    /// would be the marker itself — writing it would collide with the
+    /// marker, or truncate it — so none is written: the marker is the only
+    /// spelling listed, and the order of its removal is still checked.
     #[test]
     fn a_removal_takes_the_marker_last_in_every_letter_case() {
         let tmp = tempfile::tempdir().unwrap();
         let root = ManagedDir::open_root(tmp.path()).unwrap();
         let owned = root.create_owned_dir(OsStr::new("owned")).unwrap();
-        // Spellings of the marker among enough other entries that no
-        // listing order puts them after all of those by chance.
+        // Spellings of the marker, each written after the entry whose number
+        // is given, among enough other entries that no listing order puts
+        // them after all of those by chance.
+        let spellings: Vec<(usize, &str)> = if folds_letter_case(owned.path()) {
+            Vec::new()
+        } else {
+            vec![(3, ".LIHAAF-OWNED"), (7, ".Lihaaf-Owned")]
+        };
         let others: Vec<String> = (0..12).map(|n| format!("entry-{n}")).collect();
         for (n, name) in others.iter().enumerate() {
             owned.write_file_new(OsStr::new(name), b"").unwrap();
-            if n == 3 {
-                owned
-                    .write_file_new(OsStr::new(".LIHAAF-OWNED"), b"")
-                    .unwrap();
-            }
-            if n == 7 {
-                owned
-                    .write_file_new(OsStr::new(".Lihaaf-Owned"), b"")
-                    .unwrap();
+            for (_, spelling) in spellings.iter().filter(|(after, _)| *after == n) {
+                owned.write_file_new(OsStr::new(spelling), b"").unwrap();
             }
         }
         drop(owned);
@@ -2831,12 +2848,13 @@ mod tests {
             root.ownership(OsStr::new("owned")).unwrap(),
             Ownership::Owned(_)
         ));
-        for spelling in [".LIHAAF-OWNED", ".Lihaaf-Owned"] {
+        for (_, spelling) in &spellings {
             assert!(
                 tmp.path().join("owned").join(spelling).exists(),
                 "{spelling}"
             );
         }
+        assert_marked(&tmp.path().join("owned"));
 
         let mut seen = Vec::new();
         root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
@@ -2914,13 +2932,22 @@ mod tests {
         assert!(!tmp.path().join("owned").exists());
 
         // On a filesystem that folds case (simulated), the marker went with
-        // its other spelling; the step for its own name fails.
+        // its other spelling; the step for its own name fails. Where the
+        // filesystem folds case, that spelling would be the marker itself,
+        // and writing it would truncate the marker: none is written, and
+        // the step for the marker's own name takes it and then fails.
         let tmp = tempfile::tempdir().unwrap();
         let root = ManagedDir::open_root(tmp.path()).unwrap();
         owned_with_an_entry(&root);
-        std::fs::write(tmp.path().join("owned/.LIHAAF-OWNED"), b"").unwrap();
+        let folds = folds_letter_case(&tmp.path().join("owned"));
+        if !folds {
+            std::fs::write(tmp.path().join("owned/.LIHAAF-OWNED"), b"").unwrap();
+        }
         let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
             if entry == own {
+                if folds {
+                    dir.remove_tree(entry)?;
+                }
                 return Err(io::Error::other("cannot remove the marker"));
             }
             remove_folding_case(dir, entry)
