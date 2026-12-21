@@ -1133,11 +1133,14 @@ take the file name of the target-side build fixtures need. Where the
 filesystem cannot hard-link (another device, no hard-link support, the
 link-count limit), the file is copied instead and the session warns
 once; any other link failure stops the session. Each library file is
-opened once as a regular file before it is placed: a hard link is
-checked to be that very file (a file replaced between the check and the
-link is caught, and the link removed), and a copy is read from the open
-file into a new file, which is removed again when the copy fails — a
-failed copy never leaves a partial library behind. Nothing of Cargo's own
+opened once as a regular file before it is placed: on Unix a hard link
+is checked, by device and inode, to be that very file (a file replaced
+between the check and the link is caught, and the link removed), while
+elsewhere, where the platform reports no file identities, the link is
+made from the file's path and checked only to be a regular file; a copy
+is read from the open file into a new file, which is removed again when
+the copy fails — a failed copy never leaves a partial library behind.
+Nothing of Cargo's own
 builds of the dylib crate is linked in — neither the dylib build itself
 nor a build of the dylib package for a proc macro that depends on it —
 and neither is the staged workspace's dev-dependency collector. The

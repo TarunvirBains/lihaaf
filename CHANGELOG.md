@@ -1062,7 +1062,8 @@ existing setup.
   partial library behind, and the managed dylib was copied in after the other
   libraries, so a library whose name differed from it only in letter case
   could take its place on a case-insensitive filesystem. Each file is now
-  opened once as a regular file; a hard link is checked to be that very file,
+  opened once as a regular file; a hard link is checked, on Unix, to be that
+  very file (elsewhere, without file identities, only to be a regular file),
   a copy is read from the open file and removed again if it fails, and the
   managed dylib is placed first. The freshness check also reads the managed
   copy through one open file and reports a copy replaced by another file —

@@ -550,10 +550,14 @@ felt easiest to keep stable and debuggable in day-to-day use:
   across with `std::io::copy`, and gives the copy the source's
   permissions; a copy that fails is removed rather than left half
   written. The other libraries in the fixture dependency directory are
-  hard links, each checked to be the very file lihaaf opened; where the
-  filesystem cannot link one (another device, no hard-link support, the
-  link-count limit), it gets the same copy, and lihaaf warns once per
-  suite. lihaaf does not ask for copy-on-write clones (reflinks). A hard
+  hard links. On Unix each is checked, by device and inode, to be the
+  very file lihaaf opened, so a file replaced between the open and the
+  link is caught; elsewhere lihaaf has no file identities to compare, and
+  a link is made from the file's path and checked only to be a regular
+  file. Where the filesystem cannot link one (another device, no
+  hard-link support, the link-count limit), it gets the same copy, and
+  lihaaf warns once per suite. lihaaf does not ask for copy-on-write
+  clones (reflinks). A hard
   link keeps the session's file when Cargo replaces its own (Cargo writes
   a new file); it is the same file, so a program that modified a library
   in place would change the session's too — Cargo does not.

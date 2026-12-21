@@ -1153,7 +1153,8 @@ impl DependencyArtifacts {
     /// macro needs at load time (see [`LibraryArtifact::fixture_files`]) —
     /// and nothing of Cargo's own builds of the dylib crate. Every file is
     /// opened once as a regular file and placed from that handle: a link
-    /// is checked to be that very file, a copy is read from the handle,
+    /// is checked to be that very file (on Unix, by device and inode;
+    /// elsewhere only to be a regular file), a copy is read from the handle,
     /// and a copy that fails is removed. A name in the directory is never
     /// overwritten, and because the managed dylib is placed first, a
     /// library whose file name the filesystem treats as the managed

@@ -600,10 +600,12 @@ impl ManagedDir {
     }
 
     /// Place `source` at `name` in this directory, never replacing an
-    /// entry: as a hard link, verified to be `source`'s very file (a
-    /// source replaced between its opening and the link is caught, and the
-    /// link removed), or — when [`link_unsupported`] says the filesystem
-    /// cannot link it there — as a copy read from `source`'s open handle
+    /// entry: as a hard link — on Unix verified, by device and inode, to be
+    /// `source`'s very file (a source replaced between its opening and the
+    /// link is caught, and the link removed); elsewhere, without file
+    /// identities, made from `source`'s path and checked only to be a
+    /// regular file — or, when [`link_unsupported`] says the filesystem
+    /// cannot link it there, as a copy read from `source`'s open handle
     /// into a new file, which is removed again when the copy fails.
     ///
     /// # Errors
