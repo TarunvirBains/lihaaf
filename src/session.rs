@@ -15,11 +15,15 @@
 //!    workspace, as Cargo reports it, whatever directory lihaaf was
 //!    started in — and toolchain capture there
 //!    (`crate::toolchain::capture_in`). Every Cargo and compiler run of
-//!    the session starts in that directory. Then, under the session lock
-//!    and before anything is removed or recreated, no input of the run —
-//!    every suite's fixture directories, selected or not, the selected
-//!    fixtures' directories and snapshot homes, the package's directory —
-//!    may lie inside lihaaf's directories in the target directory.
+//!    the session starts in that directory. Then, before anything is
+//!    removed or recreated (and again under the session lock), no input of
+//!    the run — every suite's fixture directories, selected or not, the
+//!    selected fixtures' directories and snapshot homes, the package's
+//!    directory — may lie inside lihaaf's directories in the target
+//!    directory, and nothing lihaaf did not create (see
+//!    [`crate::managed_fs::OwnedDir`]) may sit at the name of one of them:
+//!    `lihaaf/` is checked before the session lock it holds, the others
+//!    under it.
 //! 4. Checks, for every selected suite before any build: the staged
 //!    suite workspace → [`crate::suite_workspace::prepare`] and the
 //!    normalization root.
