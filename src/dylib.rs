@@ -29,10 +29,14 @@
 //!   the explicit `--target` likewise overrides an adopter's
 //!   `build.target`. See [`BuildLayout`].
 //!
-//! - **File copy primitive**: `std::fs::copy` for the managed dylib. POSIX semantics
-//!   on Linux/macOS, `CopyFileW` on Windows. The cost (a few hundred ms
-//!   on a warm cache) is acceptable; copy-on-write clones (reflinks) are
-//!   not used.
+//! - **File copy primitive**: the managed dylib is copied between open
+//!   handles: Cargo's file, opened once as a regular file, is streamed
+//!   with `std::io::copy` into a file created exclusively in the fixture
+//!   dependency directory, which then takes the source's permissions; a
+//!   failed copy is removed (see
+//!   [`crate::managed_fs::ManagedDir::copy_new`]). The cost (a few
+//!   hundred ms on a warm cache) is acceptable; lihaaf does not ask for
+//!   copy-on-write clones (reflinks).
 //!
 //! - **Fixture dependency directory**: fixtures never see Cargo's own
 //!   directories. Each suite gets one lihaaf-owned directory,

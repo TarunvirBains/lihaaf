@@ -532,13 +532,20 @@ felt easiest to keep stable and debuggable in day-to-day use:
   prints a warning naming the fixtures; a run with it names the differing
   ones as possibly recorded without it.
 
-- **File copy primitive**: `std::fs::copy` for the managed dylib, hard
-  links for the other libraries in the fixture dependency directory. It's
-  plain and predictable: POSIX semantics on Linux/macOS, `CopyFileW` on
-  Windows. Copy-on-write clones (reflinks) are not used. A hard link
-  keeps the session's file when Cargo replaces its own (Cargo writes a
-  new file); it is the same file, so a program that modified a library in
-  place would change the session's too — Cargo does not.
+- **File copy primitive**: the managed dylib is copied between open
+  handles. lihaaf opens Cargo's file once, as a regular file (a symbolic
+  link at its name is refused), creates the destination exclusively (the
+  name must be free, and a link at it is not followed), streams the bytes
+  across with `std::io::copy`, and gives the copy the source's
+  permissions; a copy that fails is removed rather than left half
+  written. The other libraries in the fixture dependency directory are
+  hard links, each checked to be the very file lihaaf opened; where the
+  filesystem cannot link one (another device, no hard-link support, the
+  link-count limit), it gets the same copy, and lihaaf warns once per
+  suite. lihaaf does not ask for copy-on-write clones (reflinks). A hard
+  link keeps the session's file when Cargo replaces its own (Cargo writes
+  a new file); it is the same file, so a program that modified a library
+  in place would change the session's too — Cargo does not.
 
 - **Per-platform RSS sampling**:
   - Linux: `/proc/<pid>/statm` (2nd field × `sysconf(_SC_PAGESIZE)`).
