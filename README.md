@@ -171,7 +171,7 @@ laptop).
 | `-j <n>` / `--jobs <n>` | Override worker parallelism. The harness still applies the RAM cap on top. |
 | `--suite <NAME>` | Limit the run to the named suite(s) (repeatable). Without `--suite`, every defined suite runs in declared metadata order. See "Multi-suite". |
 | `--list` | Print the fixtures that would run and exit, without building the dylib. Composable with `--filter`; for CI sharding. |
-| `--no-cache` | Force a fresh build: remove every suite's manifest, build directory (`target/lihaaf-build[-<suite>]`), and fixture dependency directory (`target/lihaaf/deps[-<suite>]`) first — each directory only if lihaaf created it (see "Directories lihaaf manages"). |
+| `--no-cache` | Force a fresh build: remove every suite's manifest, build directory (`target/lihaaf-build[-<suite>]`), and fixture dependency directory (`target/lihaaf/deps[-<suite>]`) first — each directory, with everything in it, only if it holds lihaaf's `.lihaaf-owned` file (see "Directories lihaaf manages"). |
 | `--manifest-path <path>` | Override the consumer `Cargo.toml` location. |
 | `--quiet` / `-q` | Suppress per-fixture progress; only show non-OK verdicts (`BLESSED` included), warnings, and the summary. |
 | `--verbose` / `-v` | Print each fixture's `rustc` command — one line you can paste into a POSIX shell to rerun it — + captured stderr. |
@@ -202,9 +202,17 @@ You can use the `--filter` flag to select a subset of fixtures to run by path su
 
 lihaaf writes only in its own directories: `target/lihaaf/`, `target/lihaaf-build[-<suite>]/`, the session's `target/lihaaf-session-<random>/`, the `.stderr` snapshots beside your fixtures, and in compat mode the staged overlay. A `target` directory that is itself a symbolic link (to another disk, say) works as before.
 
-Every directory lihaaf creates holds a `.lihaaf-owned` file containing the line `lihaaf created this directory and may delete it, with everything in it.`, and lihaaf writes into a directory, or deletes one with its contents, only while it holds that file. Anything else at the name of one of its directories — a directory without the file (yours, say), a symbolic link at `target/lihaaf` or `target/lihaaf-build`, a file — stops the run with exit code 64 naming the entry, before anything is written into it or deleted; nothing in it or behind it changes, with `--no-cache` too. Remove or rename the entry and run again.
+lihaaf writes a `.lihaaf-owned` file, containing the line `lihaaf created this directory and may delete it, with everything in it.`, into each directory it keeps between runs or removes on its own: `target/lihaaf/` with its `cargo-probe/` and `deps[-<suite>]/`, each `target/lihaaf-build[-<suite>]/` with the staged suite workspace in it, each session directory with each fixture's work directory in it, and in compat mode the staged overlay and the staged fixture tree. The directories inside those, lihaaf's and Cargo's, hold no such file of their own: they go with the directory that holds them.
 
-**Upgrading from an earlier release:** releases before 0.3.0 wrote no `.lihaaf-owned` file, so the first run stops at the directories they left. Delete `target/lihaaf/` and `target/lihaaf-build*/` (and, in a checkout compat mode ran in, `target/lihaaf-overlay/`) once. A CI cache that restores `target/` from an earlier run brings them back; change its key once.
+**What lihaaf guarantees.** It never deletes a directory with its contents, and never writes into one, at one of its names unless that directory holds the `.lihaaf-owned` file; it refuses instead. Anything else at such a name — a directory without the file (yours, say), a symbolic link at `target/lihaaf` or `target/lihaaf-build`, a file — stops the run with exit code 64 naming the entry, before anything is written into it or deleted; nothing in it or behind it changes, with `--no-cache` too. Remove or rename the entry and run again.
+
+**What it does not guarantee.** A directory that holds the file is lihaaf's, the way the target directory is Cargo's to `cargo clean`: lihaaf deletes it with everything in it, including files and directories you or another program put there after lihaaf created it. lihaaf does not track where the contents of its directories came from. The file guards against accidents, not against a program that writes it into a directory of its own, or that renames or replaces directories while lihaaf runs. lihaaf also stops a run when one of your fixture directories, packages, or path dependencies lies inside its directories, but that check is a best-effort second safeguard: it covers what it can read, and when Cargo cannot load a path dependency (one in a sparse checkout of its workspace, say) lihaaf warns and reads that package's own manifest, so the path dependencies it inherits with `workspace = true` go unchecked. Keep your own files out of `target/lihaaf*`.
+
+lihaaf creates each of these directories complete, with its `.lihaaf-owned` file, under a temporary name and renames it into place. Where the filesystem has an exclusive rename (Linux's `RENAME_NOREPLACE`, macOS's `RENAME_EXCL`), a taken name is refused. On a filesystem without one (NFS, for example) and on other platforms, lihaaf checks that the name is free and then renames, so an entry that another program creates at the name in between can be replaced; on Unix only an empty directory can be.
+
+A deletion removes everything else in the directory first, then the `.lihaaf-owned` file, then the directory. If it fails before the file's turn, the file is still there; if it fails after, lihaaf puts the file back; either way the directory stays lihaaf's, and deleting it again finishes the job. When lihaaf cannot put the file back, the error says so, and the directory must then be deleted by hand. A run killed between the file's removal and the directory's leaves an empty directory without the file: a later run that reaches it stops, saying that it is empty and that an interrupted deletion leaves one; delete it by hand.
+
+**Upgrading from an earlier release:** releases before 0.3.0 wrote no `.lihaaf-owned` file, so the first run stops at the directories they left. Delete `target/lihaaf/` and `target/lihaaf-build*/` (and, in a checkout compat mode ran in, `target/lihaaf-overlay/`) once. A CI cache that restores `target/` from an earlier run brings them back: change its key, and any restore-key prefix that still matches the old caches, once.
 
 ## Symlink execution and safety (`--use-symlink`)
 
@@ -367,9 +375,10 @@ Constraints (validated before anything is built):
   `Cargo.toml` is a link to another package's), by where they are rather
   than how they are spelled; a fixture directory or path dependency
   lihaaf cannot inspect is an error. Compat mode adds every trybuild
-  fixture it discovers, those its filter leaves out too. This check is
-  the second safeguard: lihaaf removes only directories it created (see
-  "Directories lihaaf manages").
+  fixture it discovers, those its filter leaves out too. This check is a
+  best-effort second safeguard: lihaaf removes only directories that hold
+  its `.lihaaf-owned` file, each with everything in it, and the check
+  covers only what it can read (see "Directories lihaaf manages").
 - `dylib_crate` is not per-suite — one consumer crate per session.
 - `features` does not inherit (a named suite that omits `features`
   gets `[]`, not the default suite's features).

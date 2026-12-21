@@ -960,7 +960,8 @@ pub(crate) fn not_owned(entries: &[crate::managed_fs::NotOwned]) -> Error {
     )
     .note(
         "a CI cache that restores the target directory from a run of an earlier lihaaf brings \
-         such directories back; change the cache key once.",
+         such directories back; change the cache key, and any restore-key prefix that still \
+         matches the old caches, once.",
     )
     .into_error()
 }

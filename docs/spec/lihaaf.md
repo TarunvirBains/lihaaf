@@ -508,9 +508,10 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   Cargo builds it: two directories whose `Cargo.toml` is one file (one a
   symbolic link to the other) are two packages, each read, with path
   dependencies relative to its own directory, and each an input. lihaaf
-  removes and writes into only directories it created (Section 4.8); this
-  check is the second safeguard, for an input inside one of them, which
-  would go with it. It runs before lihaaf creates or removes anything,
+  removes and writes into only directories that hold its marker (Section
+  4.8), each with everything in it; this check is a best-effort second
+  safeguard against an input inside one of them, and covers what it can
+  read (below). It runs before lihaaf creates or removes anything,
   and again under the session lock, and compares
   where directories are rather than how they are spelled: by canonical
   path, a name of lihaaf's in any letter case counting as lihaaf's
@@ -1333,7 +1334,7 @@ inside it by name from that open directory, without following a symbolic
 link.
 
 **Ownership marker.** Every directory lihaaf keeps between runs or
-removes with its contents — `target/lihaaf/` and its `cargo-probe/` and
+removes on its own — `target/lihaaf/` and its `cargo-probe/` and
 `deps[-<suite>]/`, each `target/lihaaf-build[-<suite>]/` and the staged
 suite workspace in it, each session temp dir and each fixture's work
 directory in it, and in compat mode the staged overlay and the staged
@@ -1344,17 +1345,61 @@ line
 lihaaf created this directory and may delete it, with everything in it.
 ```
 
-lihaaf writes the marker into a new directory before the directory
-appears at its name (it is created under a temporary name and renamed
-into place without replacing anything), so a directory of lihaaf's is
-never seen without it, also by a session running at the same time. lihaaf
-writes into such a directory, and removes one with its contents, only
-when the directory — opened without following a link — holds the marker
-as a regular file with exactly that line; on a filesystem that folds
-letter case, the check is on whichever directory the name opens. A
-removal deletes everything but the marker first, then the marker, then
-the directory, so a removal that stops part-way leaves a directory that
-is still lihaaf's.
+The directories inside those — lihaaf's own, such as a session's
+per-suite directories and a fixture's `attempt-<n>/`, and whatever Cargo,
+rustc, or anything else creates there — hold no marker of their own: they
+belong to the marked directory that holds them and are removed with it.
+
+**The contract.** lihaaf never removes a directory with its contents,
+and never writes into one, at one of its names unless that directory
+holds the marker as a regular file with exactly that line, read through
+the directory as opened without following a link (on a filesystem that
+folds letter case, the check is on whichever directory the name opens);
+it refuses instead (below). That is all the marker establishes: whose a
+directory is, not where its contents came from. A marked directory is
+lihaaf's the way a target directory is Cargo's to `cargo clean`:
+everything inside it is removed with it, including files and directories
+someone placed there after lihaaf created it, and lihaaf does not record
+or check where the entries of its directories came from. The marker
+guards against accidents — a directory of the adopter's, or one an
+earlier release left, at one of lihaaf's names — not against a program
+that writes the marker into a directory of its own, or that renames or
+replaces directories at lihaaf's names while lihaaf works on them.
+
+**Creation.** lihaaf writes the marker into a new directory before the
+directory appears at its name: the directory is created under a temporary
+name, the marker written and flushed to the device, and the directory
+renamed into place, so a directory of lihaaf's is never seen without its
+marker, also by a session running at the same time. Where the platform
+and the filesystem have an exclusive rename (Linux's `RENAME_NOREPLACE`,
+macOS's `RENAME_EXCL`), the rename fails when anything is at the name. On
+a filesystem without one (NFS, for example) and on other platforms,
+lihaaf looks the name up first and then renames, so an entry that
+another program creates at the name between the two steps can be
+replaced. On Unix only an empty directory can be — renaming a directory
+never replaces a file, a symbolic link, or a directory that holds
+anything — and since a directory of lihaaf's is never empty, two lihaaf
+sessions never replace each other's; on other platforms it is up to the
+platform's rename. lihaaf keeps this fallback rather than refuse to run
+on such filesystems.
+
+**Removal.** A removal deletes every entry but the marker first (a name
+that spells the marker's in another letter case counts as the marker,
+which it is on a filesystem that folds case), then the marker, then the
+directory, after checking that the name still names the directory lihaaf
+opened. That check and the removal of the directory are two steps, so an
+empty directory swapped in at the name between them would be removed
+instead; nothing in it is lost. A removal that fails before the marker's
+turn leaves the marker in place; one that fails after it puts the marker
+back. Either way the directory stays lihaaf's, and the next removal
+finishes it. When the marker can be neither found nor written back, the
+error says so as well, since lihaaf refuses the directory from then on,
+and, while the directory is still at its name, that it must be deleted by
+hand. A removal interrupted between the marker's
+removal and the directory's (the process killed) leaves an empty
+directory without the marker; a later session that reaches it refuses it
+like any directory without the marker, describing it as empty and as
+what an interrupted removal leaves, to be deleted by hand.
 
 - Anything else at the name of one of lihaaf's directories — a directory
   without the marker (or whose marker is a link, a directory, or other
@@ -1363,20 +1408,23 @@ is still lihaaf's.
   writes into or removes any of them, naming every such entry at
   `target/lihaaf`, at `target/lihaaf-build[-<suite>]` for every configured
   suite, and at `target/lihaaf/{cargo-probe,deps[-<suite>]}`, and saying
-  that lihaaf did not create it; nothing in it or behind it changes.
-  `--no-cache` is no exception. `target/lihaaf/` is checked before the
-  session lock inside it is taken; the other names under the lock, where no
-  other session is halfway through removing one of its own directories.
-  Remove or rename the entry (keeping what you need from it) and run again;
-  lihaaf then creates its own directory there.
+  that it is not marked as lihaaf's own; nothing in it or behind it
+  changes. `--no-cache` is no exception. `target/lihaaf/` is checked
+  before the session lock inside it is taken; the other names under the
+  lock, where no other session is halfway through removing one of its own
+  directories. Remove or rename the entry (keeping what you need from it)
+  and run again; lihaaf then creates its own directory there.
 - **Upgrading.** Releases before 0.3.0 wrote no marker, so the directories
   one of them left — `target/lihaaf/`, `target/lihaaf-build*/`, and compat
   mode's `target/lihaaf-overlay/` — stop the first run of 0.3.0 this way:
   delete them once by hand. A CI cache that restores the target directory
-  from an earlier run restores them too; change the cache key once.
+  from an earlier run restores them too: change the cache key, and any
+  restore-key prefix that still matches the old caches, once.
 - The inputs of a run (Section 3.4) are still checked first: an input
   inside one of lihaaf's names is refused as such, whoever created the
-  directory, since removing that directory would remove the input.
+  directory, since removing that directory would remove the input. That
+  check is a best-effort second safeguard, not the contract: it covers
+  what it can read, and Section 3.4 says what it cannot.
 - The session lock file is created without following a link at its name
   and is never truncated; a link there is refused.
 - Removal of a managed directory deletes its entries one by one, relative
@@ -2622,9 +2670,9 @@ every suite in the configuration (not only the selected ones), the
 manifest (`target/lihaaf/manifest[-<suite>].json`), the lihaaf build
 directory (`target/lihaaf-build[-<suite>]`, which holds Cargo's
 incremental state for the suite), and the fixture dependency directory
-(`target/lihaaf/deps[-<suite>]`). Each directory is removed only as one
-lihaaf created (Section 4.8); anything else at its name stops the
-session first.
+(`target/lihaaf/deps[-<suite>]`). Each directory is removed, with
+everything in it, only when it holds lihaaf's marker (Section 4.8);
+anything else at its name stops the session first.
 
 #### `-p <package>`, `--package <package>` (compat mode only)
 

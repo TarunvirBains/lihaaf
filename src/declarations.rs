@@ -768,10 +768,11 @@ impl PathDeclarer {
 /// neither lists nor excludes. Such a package is listed, its own manifest
 /// is read instead (see [`read_own_manifest`]: the path dependencies it
 /// names itself are walked, those it inherits from its workspace are not),
-/// and a warning says so. What the walk finds is a second safeguard (lihaaf
-/// removes only directories it created; see [`crate::managed_fs`]), so
-/// what it cannot read does not stop the session; a broken manifest the
-/// build needs fails the build with Cargo's own error.
+/// and a warning says so. What the walk finds is a best-effort second
+/// safeguard (lihaaf removes only directories that hold its marker, each
+/// with everything in it; see [`crate::managed_fs`]), so what it cannot
+/// read does not stop the session; a broken manifest the build needs fails
+/// the build with Cargo's own error.
 ///
 /// # Errors
 ///

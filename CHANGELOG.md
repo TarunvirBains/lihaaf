@@ -519,30 +519,46 @@ existing setup.
   `target/lihaaf-build[-<suite>]`, or `target/lihaaf/.session.lock` now stops
   the session with exit code 64 naming the entry; remove it and run again. A
   target directory that is itself a link is unaffected.
-- **lihaaf writes into and removes only directories it created.** Every
-  directory lihaaf keeps between runs or removes with its contents —
+- **lihaaf writes into and removes only directories that hold its marker.**
+  Every directory lihaaf keeps between runs or removes on its own —
   `target/lihaaf/` with its `cargo-probe/` and `deps[-<suite>]/`,
   `target/lihaaf-build[-<suite>]/` and a staged suite's workspace in it, the
   session temp dir and each fixture's work directory, and in compat mode the
   staged overlay and the staged fixture tree — now holds a `.lihaaf-owned`
-  file with one fixed line, written before the directory appears at its name.
-  lihaaf writes into such a directory, or removes it with its contents, only
+  file with one fixed line, written before the directory appears at its name;
+  the directories inside them hold none and go with them. lihaaf writes into
+  a directory at one of those names, or removes one with its contents, only
   while that file is there as a regular file with exactly that line, read
   from the directory as opened (on a filesystem that folds letter case,
   whichever directory the name opens). Anything else at one of those names —
   a directory without the file, a symbolic link, a file — stops the session
-  with `CONFIG_INVALID` (exit 64), naming every such entry and saying that
-  lihaaf did not create it, before anything is written into it or removed;
-  nothing in it or behind it changes. `--no-cache` used to delete such a
-  directory with everything in it, and removed a link at one of those names
-  as a link; it refuses both now. Whether an adopter's files survive no
-  longer depends on
-  lihaaf finding every input of a run: the check of those inputs stays as a
-  second safeguard. Upgrade notes: releases before 0.3.0 wrote no marker, so
-  the first run stops at the directories they left — delete `target/lihaaf/`
-  and `target/lihaaf-build*/` (and `target/lihaaf-overlay/` in a checkout
-  compat mode ran in) once by hand. A CI cache that restores `target/` from an
-  earlier run restores them too; change its key once.
+  with `CONFIG_INVALID` (exit 64), naming every such entry as not marked as
+  lihaaf's own, before anything is written into it or removed; nothing in it
+  or behind it changes. `--no-cache` used to delete such a directory with
+  everything in it, and removed a link at one of those names as a link; it
+  refuses both now. The file says whose a directory is, not where its
+  contents came from: a directory that holds it is lihaaf's to remove with
+  everything in it, as a target directory is Cargo's to `cargo clean`,
+  including files placed in it later, and it guards against accidents, not
+  against a program that writes it into a directory of its own or swaps
+  directories while lihaaf runs. The check that no input of a run lies inside
+  lihaaf's directories (next entry) stays as a best-effort second safeguard.
+  A removal takes the file after every other entry (whatever the letter case
+  of its name) and puts it back when a step after that fails, or says that it
+  could not, and that the directory must then be deleted by hand; a removal
+  killed between the file and the directory leaves an empty directory without
+  the file, which the next run refuses, saying that it is empty and that an
+  interrupted removal leaves one. Where the filesystem has no exclusive rename (NFS, for
+  example) or the platform is not Linux or macOS, lihaaf looks a name up
+  before it renames a new directory there, and an entry another program
+  creates at the name in between can be replaced (on Unix, only an empty
+  directory can be). Upgrade notes: releases
+  before 0.3.0 wrote no marker, so the first run stops at the directories
+  they left — delete `target/lihaaf/` and `target/lihaaf-build*/` (and
+  `target/lihaaf-overlay/` in a checkout compat mode ran in) once by hand. A
+  CI cache that restores `target/` from an earlier run restores them too:
+  change its key, and any restore-key prefix that still matches the old
+  caches, once.
 - **Stricter fixture ownership.** These configurations are now
   `CONFIG_INVALID` (exit 64), each naming the offending entry: an empty
   `compile_fail_marker`, or one containing `/` or `\` (it matched every or no

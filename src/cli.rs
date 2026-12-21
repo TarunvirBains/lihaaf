@@ -265,7 +265,8 @@ struct Args {
     /// lihaaf build directory (`target/lihaaf-build[-<suite>]`), and
     /// fixture dependency directory (`target/lihaaf/deps[-<suite>]`) — for
     /// every suite in the configuration, not only the selected ones. A
-    /// directory is removed only when lihaaf created it.
+    /// directory is removed, with everything in it, only when it holds
+    /// lihaaf's `.lihaaf-owned` marker.
     #[arg(long)]
     no_cache: bool,
 

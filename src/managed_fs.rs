@@ -30,9 +30,9 @@
 //! ## Ownership
 //!
 //! lihaaf removes a directory with its contents, and keeps writing into
-//! one across runs, only when it created that directory: an [`OwnedDir`],
-//! one holding the ownership marker [`OWNERSHIP_MARKER`] as a regular file
-//! with exactly [`OWNERSHIP_MARKER_CONTENTS`]. The marker is written into a
+//! one across runs, only when the directory holds lihaaf's marker: an
+//! [`OwnedDir`], one holding [`OWNERSHIP_MARKER`] as a regular file with
+//! exactly [`OWNERSHIP_MARKER_CONTENTS`]. The marker is written into a
 //! directory before the directory appears at its name
 //! ([`ManagedDir::create_owned_dir`]), so no lihaaf directory is ever seen
 //! without it, and it is checked on the opened directory itself
@@ -40,8 +40,18 @@
 //! the check is on whichever directory the name opens. Anything else at a
 //! name where lihaaf expects a directory of its own — a directory without
 //! the marker, a symbolic link, a file — is never removed, followed, or
-//! written into ([`NotOwned`]). Safety thus rests on what lihaaf wrote, not
-//! on knowing every input of a run.
+//! written into ([`NotOwned`]).
+//!
+//! That is all the marker establishes: whose a directory is, not where its
+//! contents came from. A directory holding it is lihaaf's to remove with
+//! everything in it, as a target directory is Cargo's to `cargo clean`,
+//! including entries placed in it after lihaaf created it. The marker
+//! guards against accidents — a directory of the user's, or one an earlier
+//! release left, at one of lihaaf's names — not against a program that
+//! writes the marker into a directory of its own, or that renames or
+//! replaces directories while lihaaf works on them. The session's check
+//! that no input of a run lies inside lihaaf's directories is a second,
+//! best-effort safeguard: it covers the inputs it can read.
 //!
 //! Paths handed to subprocesses (Cargo's `--target-dir`, rustc's `-o`) are
 //! checked the same way before the subprocess starts, but the subprocess
@@ -1019,12 +1029,13 @@ impl ManagedDir {
     /// The rename refuses a taken name in one step where the platform and
     /// the filesystem have an exclusive rename (Linux's `RENAME_NOREPLACE`,
     /// Apple's `RENAME_EXCL`). Elsewhere — a filesystem without one, such as
-    /// NFS, and other platforms — the name is looked up first, and an empty
-    /// directory that another program creates at `name` between the lookup
-    /// and the rename is replaced (on Unix, nothing else can be; see
-    /// `unix::rename_after_lookup`). lihaaf keeps that fallback rather than
-    /// refuse to run on such filesystems: no file can be lost through it,
-    /// and two lihaaf sessions never replace each other's directories.
+    /// NFS, and other platforms — the name is looked up first, and an entry
+    /// that another program creates at `name` between the lookup and the
+    /// rename can be replaced: on Unix only an empty directory can be (see
+    /// `unix::rename_after_lookup`), and on other platforms it is up to the
+    /// platform's rename. lihaaf keeps that fallback rather than refuse to
+    /// run on such filesystems: on Unix no file can be lost through it, and
+    /// two lihaaf sessions never replace each other's directories.
     ///
     /// # Errors
     ///
@@ -1351,14 +1362,14 @@ impl ManagedDir {
     }
 }
 
-/// A directory lihaaf created: one holding the ownership marker,
+/// A directory of lihaaf's: one holding the ownership marker,
 /// [`OWNERSHIP_MARKER`], as a regular file with exactly
 /// [`OWNERSHIP_MARKER_CONTENTS`] (see the module docs).
 ///
-/// Every directory lihaaf keeps between runs or removes with its contents
-/// is one, so a directory of the adopter's that sits at one of lihaaf's
-/// names — or one an older release created without a marker — is never
-/// changed. Only [`ManagedDir::create_owned_dir`],
+/// Every directory lihaaf keeps between runs or removes on its own is one
+/// (the directories inside it are not, and go with it), so a directory of
+/// the adopter's that sits at one of lihaaf's names — or one an older
+/// release created without a marker — is never changed. Only [`ManagedDir::create_owned_dir`],
 /// [`ManagedDir::create_unique_owned_dir`], [`ManagedDir::ensure_owned_dir`],
 /// and [`ManagedDir::ownership`] make one: the marker was written before
 /// the directory appeared at its name, or read through its open handle. It
