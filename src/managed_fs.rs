@@ -1096,15 +1096,24 @@ impl ManagedDir {
     /// touched), the marker last (a name that spells the marker's in
     /// another letter case counts as the marker, which it is on a
     /// filesystem that folds case; see [`RemovalOrder`]), and then the
-    /// directory itself — while it is still the one that was opened. A
-    /// removal that stops part-way leaves the marker in place, so the next
-    /// removal finishes it. A missing entry is not an error.
+    /// directory itself, while `name` still names the directory that was
+    /// opened (see [`Self::remove_emptied`] for what that check cannot
+    /// rule out). Everything in the directory goes, whoever put it there:
+    /// the marker says whose the directory is, not where its entries came
+    /// from. A missing entry is not an error.
+    ///
+    /// A removal that fails before it reaches the marker leaves the marker
+    /// in place; one that fails after that puts the marker back. Either
+    /// way the directory stays lihaaf's and the next removal finishes it,
+    /// unless the marker cannot be put back, which the error then says.
     ///
     /// # Errors
     ///
     /// [`OwnedDirError::NotOwned`] when an entry lihaaf did not create is
     /// at `name`: nothing is removed. [`OwnedDirError::Io`] for the first
-    /// I/O error otherwise; entries removed before it stay removed.
+    /// I/O error otherwise; entries removed before it stay removed. Its
+    /// kind is the kind of that error, also when it says that the marker
+    /// could not be put back ([`MarkerNotRestored`]).
     pub(crate) fn remove_owned_dir(&self, name: &OsStr) -> Result<(), OwnedDirError> {
         self.remove_owned_dir_with(name, |dir, entry| dir.remove_tree(entry))
     }
@@ -1124,17 +1133,28 @@ impl ManagedDir {
             Ownership::Owned(owned) => owned,
         };
         let order = removal_order(owned.child_names()?);
-        for entry in order.entries.iter().chain(&order.marker) {
+        // The marker is untouched until every other entry is gone, so a
+        // failure here leaves the directory lihaaf's as it is.
+        for entry in &order.entries {
             remove(&owned, entry)?;
         }
-        self.remove_emptied(name, &owned)?;
-        Ok(())
+        // From the first spelling of the marker's name on, the marker may
+        // be gone, and every failure puts it back: without it the directory
+        // would be refused by every later run.
+        order
+            .marker
+            .iter()
+            .try_for_each(|entry| remove(&owned, entry))
+            .and_then(|()| self.remove_emptied(name, &owned))
+            .map_err(|error| OwnedDirError::Io(self.restore_marker(name, &owned, error)))
     }
 
-    /// Remove the directory `name`, the one `emptied` opened and emptied:
-    /// only while it is still that directory (one swapped in at the name
-    /// meanwhile is not lihaaf's to remove). When the directory cannot be
-    /// removed, its marker is written again, so it stays lihaaf's.
+    /// Remove the directory `name`, the one `emptied` opened and emptied,
+    /// only while `name` still names it: a directory swapped in at the
+    /// name meanwhile is not lihaaf's to remove. The check and the removal
+    /// are two steps, so an empty directory swapped in between them would
+    /// be removed instead; nothing in one is lost, since a directory that
+    /// holds anything cannot be removed this way.
     fn remove_emptied(&self, name: &OsStr, emptied: &OwnedDir) -> io::Result<()> {
         let replaced = || {
             io::Error::other(format!(
@@ -1151,15 +1171,58 @@ impl ManagedDir {
             Some(_) => return Err(replaced()),
         }
         #[cfg(unix)]
-        let removed = unix::remove_empty_dir(&self.fd, name);
-        #[cfg(not(unix))]
-        let removed = portable::remove_empty_dir(&self.path.join(name));
-        if removed.is_err() {
-            // The step that failed is the error to report; without the
-            // marker the directory would no longer be lihaaf's to remove.
-            let _restore: io::Result<()> = emptied.write_marker();
+        {
+            unix::remove_empty_dir(&self.fd, name)
         }
-        removed
+        #[cfg(not(unix))]
+        {
+            portable::remove_empty_dir(&self.path.join(name))
+        }
+    }
+
+    /// `error`, a failure of the removal of `owned` — the directory `name`
+    /// of this directory — at a point where the removal may have taken the
+    /// marker away, once the marker is back: it is written again when it is
+    /// missing, so the directory stays lihaaf's and the next removal
+    /// finishes it. A marker that can be neither found nor written again
+    /// makes the error a [`MarkerNotRestored`], which says so and how to
+    /// clear the directory, with the kind of `error`.
+    fn restore_marker(&self, name: &OsStr, owned: &OwnedDir, error: io::Error) -> io::Error {
+        let restore = match owned.write_marker() {
+            Ok(()) => return error,
+            // Something is at the marker's name: the marker itself when the
+            // step that failed came before the marker was removed.
+            Err(written) if written.kind() == io::ErrorKind::AlreadyExists => {
+                match owned.marker_problem() {
+                    Ok(None) => return error,
+                    Ok(Some(found)) => io::Error::other(
+                        NotOwned {
+                            path: owned.path().to_path_buf(),
+                            found,
+                        }
+                        .to_string(),
+                    ),
+                    Err(read) => read,
+                }
+            }
+            Err(written) => written,
+        };
+        // Whether `name` still names the directory, so the error can tell
+        // the user to delete what is there. A lookup that fails counts as
+        // no: the error then points at nothing to delete.
+        let at_name = matches!(
+            self.open_existing_dir(name),
+            Ok(Some(dir)) if dir.identity == owned.identity
+        );
+        io::Error::new(
+            error.kind(),
+            MarkerNotRestored {
+                path: owned.path().to_path_buf(),
+                at_name,
+                error,
+                restore,
+            },
+        )
     }
 
     /// Why this directory is not lihaaf's own, by its marker: `None` when
@@ -1420,6 +1483,53 @@ impl std::fmt::Display for OwnedDirError {
         }
     }
 }
+
+/// A removal of a directory of lihaaf's that failed after it may have
+/// taken the directory's marker away, and that could not put the marker
+/// back. Without its marker the directory is refused by every later run,
+/// so the message says how to clear it. [`ManagedDir::remove_owned_dir`]
+/// returns it as the payload of an I/O error of the removal's kind.
+#[derive(Debug)]
+struct MarkerNotRestored {
+    /// The directory, as lihaaf named it.
+    path: PathBuf,
+    /// Whether that name still names the directory.
+    at_name: bool,
+    /// Why the removal failed.
+    error: io::Error,
+    /// Why the marker could not be put back.
+    restore: io::Error,
+}
+
+impl std::fmt::Display for MarkerNotRestored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            path,
+            at_name,
+            error,
+            restore,
+        } = self;
+        let path = path.display();
+        if *at_name {
+            write!(
+                f,
+                "{error}; and lihaaf could not put its `{OWNERSHIP_MARKER}` marker back into \
+                 `{path}` ({restore}), so it now refuses that directory as one it did not \
+                 create: delete the directory by hand (anything left in it is what lihaaf was \
+                 removing) and run again"
+            )
+        } else {
+            write!(
+                f,
+                "{error}; and lihaaf could not put its `{OWNERSHIP_MARKER}` marker back into \
+                 the directory it was removing, which is no longer at `{path}` ({restore})"
+            )
+        }
+    }
+}
+
+/// Its message includes both underlying errors, so it names no source.
+impl std::error::Error for MarkerNotRestored {}
 
 /// The entries of a directory of lihaaf's, in the order its removal
 /// ([`ManagedDir::remove_owned_dir`]) takes them.
@@ -2638,6 +2748,176 @@ mod tests {
             seen.last().map(OsString::as_os_str),
             Some(OsStr::new(OWNERSHIP_MARKER))
         );
+    }
+
+    /// A directory `owned` of lihaaf's under `root`, holding `entry`.
+    fn owned_with_an_entry(root: &ManagedDir) {
+        root.create_owned_dir(OsStr::new("owned"))
+            .unwrap()
+            .write_file_new(OsStr::new("entry"), b"")
+            .unwrap();
+    }
+
+    /// The marker of the directory at `path` is lihaaf's, exactly.
+    fn assert_marked(path: &Path) {
+        assert_eq!(
+            std::fs::read(path.join(OWNERSHIP_MARKER)).unwrap(),
+            OWNERSHIP_MARKER_CONTENTS,
+            "{}",
+            path.display()
+        );
+    }
+
+    /// A removal that fails after taking the marker away puts the marker
+    /// back, whichever step failed, so the directory stays lihaaf's and the
+    /// next removal finishes it: the directory that cannot be removed
+    /// (something was written into it meanwhile), a step after a spelling
+    /// of the marker that was the marker (on a filesystem that folds case),
+    /// and a directory moved away from its name — whose marker goes back
+    /// into it wherever it is, while what took its name is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_fails_after_taking_the_marker_puts_it_back() {
+        let own = OsStr::new(OWNERSHIP_MARKER);
+
+        // The directory gains an entry once the marker is gone.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        owned_with_an_entry(&root);
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            dir.remove_tree(entry)?;
+            if entry == own {
+                dir.write_file_new(OsStr::new("late"), b"")?;
+            }
+            Ok(())
+        });
+        match failed {
+            Err(OwnedDirError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}")
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert_marked(&tmp.path().join("owned"));
+        assert!(tmp.path().join("owned/late").exists());
+        root.remove_owned_dir(OsStr::new("owned")).unwrap();
+        assert!(!tmp.path().join("owned").exists());
+
+        // On a filesystem that folds case (simulated), the marker went with
+        // its other spelling; the step for its own name fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        owned_with_an_entry(&root);
+        std::fs::write(tmp.path().join("owned/.LIHAAF-OWNED"), b"").unwrap();
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            if entry == own {
+                return Err(io::Error::other("cannot remove the marker"));
+            }
+            remove_folding_case(dir, entry)
+        });
+        match failed {
+            Err(OwnedDirError::Io(error)) => {
+                assert_eq!(error.to_string(), "cannot remove the marker")
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert_marked(&tmp.path().join("owned"));
+        assert!(matches!(
+            root.ownership(OsStr::new("owned")).unwrap(),
+            Ownership::Owned(_)
+        ));
+
+        // The directory is moved away, and another takes its name, once the
+        // marker is gone.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        owned_with_an_entry(&root);
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            dir.remove_tree(entry)?;
+            if entry == own {
+                std::fs::rename(tmp.path().join("owned"), tmp.path().join("moved"))?;
+                std::fs::create_dir(tmp.path().join("owned"))?;
+            }
+            Ok(())
+        });
+        match failed {
+            Err(OwnedDirError::Io(error)) => {
+                assert!(error.to_string().contains("was replaced"), "{error}")
+            }
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert_marked(&tmp.path().join("moved"));
+        assert_eq!(names(&tmp.path().join("owned")), Vec::<OsString>::new());
+    }
+
+    /// When the marker can be neither found nor written back, the error of
+    /// the removal says so, as well as what failed. When the directory is
+    /// still at its name, the error says lihaaf now refuses it and that it
+    /// must be deleted by hand; when something else took the name, it does
+    /// not point at that.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_put_back_is_part_of_the_error() {
+        let own = OsStr::new(OWNERSHIP_MARKER);
+        // Once the marker is gone, a directory takes its name — so the
+        // directory cannot be removed, and no marker can be written there.
+        let block_the_marker = |dir: &ManagedDir| -> io::Result<()> {
+            dir.create_dir_new(own)?
+                .write_file_new(OsStr::new("inside"), b"")
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        owned_with_an_entry(&root);
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            dir.remove_tree(entry)?;
+            if entry == own {
+                block_the_marker(dir)?;
+            }
+            Ok(())
+        });
+        let error = match failed {
+            Err(OwnedDirError::Io(error)) => error,
+            other => panic!("expected an I/O error, got {other:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty, "{error}");
+        let message = error.to_string();
+        let path = tmp.path().join("owned");
+        for expected in [
+            "irectory not empty".to_string(),
+            format!("could not put its `{OWNERSHIP_MARKER}` marker back"),
+            format!("`{}`", path.display()),
+            "is not a regular file".to_string(),
+            "delete the directory by hand".to_string(),
+        ] {
+            assert!(message.contains(&expected), "{expected:?} in: {message}");
+        }
+        assert!(matches!(
+            root.ownership(OsStr::new("owned")).unwrap(),
+            Ownership::NotOwned(_)
+        ));
+
+        // The directory moved away and another took its name.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        owned_with_an_entry(&root);
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            dir.remove_tree(entry)?;
+            if entry == own {
+                block_the_marker(dir)?;
+                std::fs::rename(tmp.path().join("owned"), tmp.path().join("moved"))?;
+                std::fs::create_dir(tmp.path().join("owned"))?;
+            }
+            Ok(())
+        });
+        let message = match failed {
+            Err(OwnedDirError::Io(error)) => error.to_string(),
+            other => panic!("expected an I/O error, got {other:?}"),
+        };
+        for expected in ["was replaced", "could not put its", "no longer at"] {
+            assert!(message.contains(expected), "{expected:?} in: {message}");
+        }
+        assert!(!message.contains("by hand"), "{message}");
+        assert_eq!(names(&tmp.path().join("owned")), Vec::<OsString>::new());
     }
 
     /// `ensure_owned_dir` creates lihaaf's directory once and opens it
