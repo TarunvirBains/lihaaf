@@ -1395,7 +1395,9 @@ back. Either way the directory stays lihaaf's, and the next removal
 finishes it. When the marker can be neither found nor written back, the
 error says so as well, since lihaaf refuses the directory from then on,
 and, while the directory is still at its name, that it must be deleted by
-hand. A removal interrupted between the marker's
+hand; when looking the name up fails, so that lihaaf cannot tell whether
+the directory is still there, the error says that it could not verify
+that instead. A removal interrupted between the marker's
 removal and the directory's (the process killed) leaves an empty
 directory without the marker; a later session that reaches it refuses it
 like any directory without the marker, describing it as empty and as

@@ -1212,8 +1212,10 @@ impl ManagedDir {
     /// marker away, once the marker is back: it is written again when it is
     /// missing, so the directory stays lihaaf's and the next removal
     /// finishes it. A marker that can be neither found nor written again
-    /// makes the error a [`MarkerNotRestored`], which says so and how to
-    /// clear the directory, with the kind of `error`.
+    /// makes the error a [`MarkerNotRestored`], which says so, how to clear
+    /// the directory where it is still at its name, and that it could not
+    /// tell where the directory is when the lookup of its name fails, with
+    /// the kind of `error`.
     fn restore_marker(&self, name: &OsStr, owned: &OwnedDir, error: io::Error) -> io::Error {
         let restore = match owned.write_marker() {
             Ok(()) => return error,
@@ -1235,17 +1237,15 @@ impl ManagedDir {
             Err(written) => written,
         };
         // Whether `name` still names the directory, so the error can tell
-        // the user to delete what is there. A lookup that fails counts as
-        // no: the error then points at nothing to delete.
-        let at_name = matches!(
-            self.open_existing_dir(name),
-            Ok(Some(dir)) if dir.identity == owned.identity
-        );
+        // the user to delete what is there. A lookup that fails says
+        // neither that the directory is there nor that it is gone, and the
+        // error then says that it could not tell.
+        let whereabouts = Whereabouts::of(self.open_existing_dir(name), owned.identity);
         io::Error::new(
             error.kind(),
             MarkerNotRestored {
                 path: owned.path().to_path_buf(),
-                at_name,
+                whereabouts,
                 error,
                 restore,
             },
@@ -1528,17 +1528,52 @@ impl std::fmt::Display for OwnedDirError {
     }
 }
 
+/// Where the directory a removal was working on is, as far as a lookup of
+/// the name it had can tell (see [`Whereabouts::of`]).
+#[derive(Debug)]
+enum Whereabouts {
+    /// The name names the directory.
+    AtName,
+    /// The name no longer names the directory: nothing is there, or
+    /// another entry is.
+    NotAtName,
+    /// The lookup failed, so whether the directory is still at the name is
+    /// not known; the error says why.
+    Unverified(io::Error),
+}
+
+impl Whereabouts {
+    /// Where the directory whose identity was `identity` is, given
+    /// `lookup`, the result of opening the directory now at the name it
+    /// had ([`ManagedDir::open_existing_dir`]): the directory is at the
+    /// name when the one there has its identity (where the platform reports
+    /// no identities, any directory there counts), and not at it when
+    /// nothing, another kind of entry, or another directory is, or the
+    /// lookup finds the name missing. Any other failure of the lookup says
+    /// nothing about where the directory is.
+    fn of(lookup: io::Result<Option<ManagedDir>>, identity: Option<FileIdentity>) -> Self {
+        match lookup {
+            Ok(Some(dir)) if dir.identity == identity => Self::AtName,
+            Ok(_) => Self::NotAtName,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::NotAtName,
+            Err(error) => Self::Unverified(error),
+        }
+    }
+}
+
 /// A removal of a directory of lihaaf's that failed after it may have
 /// taken the directory's marker away, and that could not put the marker
 /// back. Without its marker the directory is refused by every later run,
-/// so the message says how to clear it. [`ManagedDir::remove_owned_dir`]
-/// returns it as the payload of an I/O error of the removal's kind.
+/// so the message says how to clear it where the directory is still at its
+/// name, and says so where that could not be told.
+/// [`ManagedDir::remove_owned_dir`] returns it as the payload of an I/O
+/// error of the removal's kind.
 #[derive(Debug)]
 struct MarkerNotRestored {
     /// The directory, as lihaaf named it.
     path: PathBuf,
     /// Whether that name still names the directory.
-    at_name: bool,
+    whereabouts: Whereabouts,
     /// Why the removal failed.
     error: io::Error,
     /// Why the marker could not be put back.
@@ -1549,30 +1584,36 @@ impl std::fmt::Display for MarkerNotRestored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             path,
-            at_name,
+            whereabouts,
             error,
             restore,
         } = self;
         let path = path.display();
-        if *at_name {
-            write!(
+        match whereabouts {
+            Whereabouts::AtName => write!(
                 f,
                 "{error}; and lihaaf could not put its `{OWNERSHIP_MARKER}` marker back into \
                  `{path}` ({restore}), so it now refuses that directory as one it did not \
                  create: delete the directory by hand (anything left in it is what lihaaf was \
                  removing) and run again"
-            )
-        } else {
-            write!(
+            ),
+            Whereabouts::NotAtName => write!(
                 f,
                 "{error}; and lihaaf could not put its `{OWNERSHIP_MARKER}` marker back into \
                  the directory it was removing, which is no longer at `{path}` ({restore})"
-            )
+            ),
+            Whereabouts::Unverified(lookup) => write!(
+                f,
+                "{error}; and lihaaf could not put its `{OWNERSHIP_MARKER}` marker back into \
+                 the directory it was removing ({restore}), and could not verify whether that \
+                 directory is still at `{path}` ({lookup}): if it is, lihaaf refuses it as one \
+                 without its marker until it is deleted"
+            ),
         }
     }
 }
 
-/// Its message includes both underlying errors, so it names no source.
+/// Its message includes the underlying errors, so it names no source.
 impl std::error::Error for MarkerNotRestored {}
 
 /// The entries of a directory of lihaaf's, in the order its removal
@@ -2988,6 +3029,189 @@ mod tests {
         }
         assert!(!message.contains("by hand"), "{message}");
         assert_eq!(names(&tmp.path().join("owned")), Vec::<OsString>::new());
+    }
+
+    /// Where a directory is is told from the lookup of the name it had: at
+    /// the name when the directory found there has its identity (where the
+    /// platform reports one); not at it when nothing, a file, another
+    /// directory, or a missing name is found; and not known when the lookup
+    /// fails any other way.
+    #[test]
+    fn whereabouts_follow_the_lookup_of_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        let owned = root.create_owned_dir(OsStr::new("owned")).unwrap();
+        std::fs::create_dir(tmp.path().join("other")).unwrap();
+        std::fs::write(tmp.path().join("file"), b"").unwrap();
+        let whereabouts =
+            |lookup: io::Result<Option<ManagedDir>>| Whereabouts::of(lookup, owned.identity());
+        let lookup = |name: &str| root.open_existing_dir(OsStr::new(name));
+
+        assert!(matches!(whereabouts(lookup("owned")), Whereabouts::AtName));
+        for name in ["absent", "file"] {
+            assert!(
+                matches!(whereabouts(lookup(name)), Whereabouts::NotAtName),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            whereabouts(Err(io::ErrorKind::NotFound.into())),
+            Whereabouts::NotAtName
+        ));
+        // Only a platform that reports identities tells two directories
+        // apart.
+        if owned.identity().is_some() {
+            assert!(matches!(
+                whereabouts(lookup("other")),
+                Whereabouts::NotAtName
+            ));
+        }
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+            match whereabouts(Err(kind.into())) {
+                Whereabouts::Unverified(error) => assert_eq!(error.kind(), kind),
+                other => panic!("{kind:?}: expected the lookup's error, got {other:?}"),
+            }
+        }
+    }
+
+    /// The error of a marker that cannot be put back says where the
+    /// directory is, as far as that could be told: still at its name, with
+    /// how to clear it; no longer there; or not verified, which claims
+    /// neither that it is there nor that it is gone.
+    #[test]
+    fn a_marker_that_cannot_be_put_back_says_where_the_directory_is() {
+        let message = |whereabouts| {
+            MarkerNotRestored {
+                path: PathBuf::from("/w/target/lihaaf"),
+                whereabouts,
+                error: io::Error::other("cannot remove it"),
+                restore: io::Error::other("cannot write it"),
+            }
+            .to_string()
+        };
+        let common = [
+            "cannot remove it".to_string(),
+            format!("could not put its `{OWNERSHIP_MARKER}` marker back"),
+            "cannot write it".to_string(),
+            "`/w/target/lihaaf`".to_string(),
+        ];
+
+        let at_name = message(Whereabouts::AtName);
+        for expected in common.iter().map(String::as_str).chain([
+            "refuses that directory",
+            "delete the directory by hand",
+            "run again",
+        ]) {
+            assert!(at_name.contains(expected), "{expected:?} in: {at_name}");
+        }
+        for unexpected in ["no longer at", "verify"] {
+            assert!(
+                !at_name.contains(unexpected),
+                "{unexpected:?} in: {at_name}"
+            );
+        }
+
+        let not_at_name = message(Whereabouts::NotAtName);
+        for expected in common
+            .iter()
+            .map(String::as_str)
+            .chain(["is no longer at `/w/target/lihaaf`"])
+        {
+            assert!(
+                not_at_name.contains(expected),
+                "{expected:?} in: {not_at_name}"
+            );
+        }
+        for unexpected in ["by hand", "verify"] {
+            assert!(
+                !not_at_name.contains(unexpected),
+                "{unexpected:?} in: {not_at_name}"
+            );
+        }
+
+        let unverified = message(Whereabouts::Unverified(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot look it up",
+        )));
+        for expected in common.iter().map(String::as_str).chain([
+            "could not verify whether that directory is still at `/w/target/lihaaf`",
+            "cannot look it up",
+            "if it is, lihaaf refuses it",
+        ]) {
+            assert!(
+                unverified.contains(expected),
+                "{expected:?} in: {unverified}"
+            );
+        }
+        for unexpected in ["no longer at", "by hand"] {
+            assert!(
+                !unverified.contains(unexpected),
+                "{unexpected:?} in: {unverified}"
+            );
+        }
+    }
+
+    /// When the marker cannot be put back and the lookup of the directory's
+    /// name fails, the error says that it could not verify where the
+    /// directory is: neither that it is gone nor that it is there to be
+    /// deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_put_back_says_when_the_directory_cannot_be_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid` reads no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Permission bits do not stop root, so the lookup cannot be
+            // made to fail this way.
+            return;
+        }
+        let own = OsStr::new(OWNERSHIP_MARKER);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        owned_with_an_entry(&root);
+        // Once the marker is gone, a directory takes its name, so no marker
+        // can be written back, and the directory that holds lihaaf's can no
+        // longer be searched, so the lookup of its name fails.
+        let failed = root.remove_owned_dir_with(OsStr::new("owned"), |dir, entry| {
+            dir.remove_tree(entry)?;
+            if entry == own {
+                dir.create_dir_new(own)?
+                    .write_file_new(OsStr::new("inside"), b"")?;
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        });
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = match failed {
+            Err(OwnedDirError::Io(error)) => error,
+            other => panic!("expected an I/O error, got {other:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let message = error.to_string();
+        let path = tmp.path().join("owned");
+        for expected in [
+            format!("could not put its `{OWNERSHIP_MARKER}` marker back"),
+            format!(
+                "could not verify whether that directory is still at `{}`",
+                path.display()
+            ),
+            "ermission denied".to_string(),
+        ] {
+            assert!(message.contains(&expected), "{expected:?} in: {message}");
+        }
+        for unexpected in ["no longer at", "by hand"] {
+            assert!(
+                !message.contains(unexpected),
+                "{unexpected:?} in: {message}"
+            );
+        }
+        // Nothing was changed but the marker's place: the directory is
+        // still there, refused as one without its marker.
+        assert!(matches!(
+            root.ownership(OsStr::new("owned")).unwrap(),
+            Ownership::NotOwned(_)
+        ));
     }
 
     /// An empty directory without the marker — what a removal interrupted
