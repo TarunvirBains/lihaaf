@@ -812,6 +812,50 @@ fn transitive_path_dependencies_outside_lihaafs_directories_run() {
     assert_eq!(contents(&target.join("vendored/leaf")), before);
 }
 
+/// A package directory is an input however its manifest gets there. Here
+/// `mirror`, a path dependency of `helper` in lihaaf's own build directory
+/// (one an earlier run created), has a `Cargo.toml` that is a symbolic
+/// link to `helper`'s: Cargo builds it from `mirror/` (its sources, and
+/// path dependencies relative to it), but the walk over path dependencies
+/// took it for `helper`, already read, so `--no-cache` deleted `mirror/`
+/// with the build directory. The session stops naming it, and its files
+/// stay.
+#[test]
+fn a_package_whose_manifest_links_to_another_is_an_input_by_its_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path();
+    let target = checkout.join("cache");
+    write_checkout_with_helper(
+        checkout,
+        "[target.'cfg(any())'.dependencies]\n\
+         mirror = { path = \"../cache/lihaaf-build/mirror\", package = \"helper\" }\n",
+    );
+    mark(&target.join("lihaaf-build"));
+    write(
+        &target,
+        "lihaaf-build/mirror/src/lib.rs",
+        "pub struct Mirrored;\n",
+    );
+    write(&target, "lihaaf-build/mirror/notes.txt", "keep me");
+    std::os::unix::fs::symlink(
+        "../../../helper/Cargo.toml",
+        target.join("lihaaf-build/mirror/Cargo.toml"),
+    )
+    .unwrap();
+    let before = contents(&target.join("lihaaf-build/mirror"));
+    for args in [&["--no-cache"][..], &[]] {
+        assert_inputs_refused(
+            &run_lihaaf_in(&checkout.join("app"), &target, args),
+            &["the directory of `mirror`, a path dependency of `helper`: "],
+        );
+        assert_eq!(
+            contents(&target.join("lihaaf-build/mirror")),
+            before,
+            "{args:?}"
+        );
+    }
+}
+
 /// A temporary directory on a filesystem that folds letter case, when one
 /// is at hand (see the module docs); `None` otherwise.
 fn case_folding_tempdir() -> Option<tempfile::TempDir> {

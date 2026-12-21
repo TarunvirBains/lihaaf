@@ -477,8 +477,8 @@ pub(crate) struct WorkspaceLayout {
     /// `build.target-dir`, or `<root>/target`.
     pub(crate) target_directory: PathBuf,
     /// Every package outside the members that a path dependency names,
-    /// transitively (see [`PathPackage`]), each once, in the order they
-    /// were reached.
+    /// transitively (see [`PathPackage`]), each package directory once, in
+    /// the order they were reached.
     pub(crate) path_packages: Vec<PathPackage>,
 }
 
@@ -634,8 +634,8 @@ impl PathDeclarer {
 /// from `members` — every member of the workspace, as one `cargo metadata
 /// --no-deps` run reported them — outward: the packages their path
 /// dependencies name, then the packages those packages' path dependencies
-/// name, and so on (see [`PathPackage`]). Each package appears once, under
-/// the first declaration that reached it.
+/// name, and so on (see [`PathPackage`]). Each package directory appears
+/// once, under the first declaration that reached it.
 ///
 /// lihaaf reads a package's declarations the way it reads the
 /// workspace's: `cargo metadata --no-deps` on the package's manifest,
@@ -644,9 +644,14 @@ impl PathDeclarer {
 /// source — never the full resolve graph. One run reports every member of
 /// that package's workspace, so another package of a workspace already
 /// read costs no further run. A package is read at most once, by its
-/// manifest's canonical path, so the walk ends however packages refer to
+/// directory's canonical path, so the walk ends however packages refer to
 /// each other (a dev-dependency back on the package that reached it, two
 /// packages naming a third), after at most one run per package it finds.
+/// The directory, not the manifest file, is the package: Cargo builds a
+/// package from the directory a path dependency names, sources and
+/// relative paths included, so two directories whose `Cargo.toml` is one
+/// file (one a symbolic link to the other) are two packages, each read and
+/// listed.
 ///
 /// A path dependency whose manifest is not there (nor, perhaps, its
 /// directory) is listed all the same, once, and nothing is read through
@@ -670,12 +675,15 @@ fn path_packages(
     members: &[MetadataPackage],
     toolchain: &Toolchain,
 ) -> Result<Vec<PathPackage>, Error> {
-    let resolve = |path: &Path| {
-        std::fs::canonicalize(path).map_err(|e| {
+    // A package's key: the canonical path of its directory, the parent of
+    // the manifest Cargo reports for it.
+    let package_key = |manifest: &Path| {
+        let dir = manifest.parent().unwrap_or(manifest);
+        std::fs::canonicalize(dir).map_err(|e| {
             Error::io(
                 e,
-                "resolving a manifest `cargo metadata` reports",
-                Some(path.to_path_buf()),
+                "resolving the directory of a manifest `cargo metadata` reports",
+                Some(dir.to_path_buf()),
             )
         })
     };
@@ -685,25 +693,29 @@ fn path_packages(
             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
         )
     };
-    // Every package read so far, by its manifest's canonical path.
+    // Every package read so far, by its directory's canonical path.
     let mut read: BTreeMap<PathBuf, PathDeclarer> = BTreeMap::new();
-    // The manifests reached so far: the members', then every package
-    // found. A member's path dependencies are already pending.
+    // The package directories reached so far: the members', then every
+    // package found. A member's path dependencies are already pending.
     let mut reached: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut pending: std::collections::VecDeque<PathPackage> = std::collections::VecDeque::new();
     for member in members {
-        reached.insert(resolve(&member.manifest_path)?);
+        reached.insert(package_key(&member.manifest_path)?);
         pending.extend(PathDeclarer::of(member).reached());
     }
     let mut found = Vec::new();
     while let Some(package) = pending.pop_front() {
         let manifest = package.dir.join("Cargo.toml");
-        let key = match std::fs::canonicalize(&manifest) {
+        let key = match std::fs::metadata(&manifest)
+            .and_then(|_| std::fs::canonicalize(&package.dir))
+        {
             Ok(key) => key,
-            // Nothing there to read: listed once, as Cargo spells it (no
-            // canonical path of an existing manifest can be that).
+            // Nothing there to read: listed once, under its directory as it
+            // exists or as Cargo spells it.
             Err(error) if absent(&error) => {
-                if reached.insert(manifest) {
+                let key =
+                    std::fs::canonicalize(&package.dir).unwrap_or_else(|_| package.dir.clone());
+                if reached.insert(key) {
                     found.push(package);
                 }
                 continue;
@@ -735,7 +747,7 @@ fn path_packages(
                 &reading,
             )?;
             for listed in &metadata.packages {
-                read.entry(resolve(&listed.manifest_path)?)
+                read.entry(package_key(&listed.manifest_path)?)
                     .or_insert_with(|| PathDeclarer::of(listed));
             }
             if !read.contains_key(&key) {
@@ -1687,6 +1699,73 @@ versioned = { path = "versioned", version = "0.1" }
             ],
             "one run per workspace, each package read once"
         );
+    }
+
+    /// A package is its directory: `other/mirror`, whose `Cargo.toml` is a
+    /// symbolic link to `helper`'s, is a package of its own — Cargo builds
+    /// it from `other/mirror` and resolves its relative paths there — so it
+    /// is listed and read although its manifest is a file already read,
+    /// and its `../leaf` is `other/leaf`, not `helper`'s `leaf`. (The walk
+    /// used to skip it as `helper`, already reached.)
+    #[cfg(unix)]
+    #[test]
+    fn a_package_whose_manifest_links_to_another_is_read_from_its_own_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().canonicalize().unwrap();
+        let app = manifest(
+            "app",
+            "[dependencies]\nhelper = { path = \"../helper\" }\n\n[workspace]\n",
+        );
+        let helper = manifest(
+            "helper",
+            "[dependencies]\nleaf = { path = \"../leaf\" }\n\n\
+             [target.'cfg(any())'.dependencies]\n\
+             mirror = { path = \"../other/mirror\", package = \"helper\" }\n",
+        );
+        let leaf = manifest("leaf", "");
+        write_files(
+            root,
+            &[
+                ("app/Cargo.toml", &app),
+                ("helper/Cargo.toml", &helper),
+                ("leaf/Cargo.toml", &leaf),
+                ("other/leaf/Cargo.toml", &leaf),
+            ],
+        );
+        std::fs::create_dir_all(root.join("other/mirror/src")).unwrap();
+        std::fs::write(root.join("other/mirror/src/lib.rs"), "").unwrap();
+        std::os::unix::fs::symlink(
+            "../../helper/Cargo.toml",
+            root.join("other/mirror/Cargo.toml"),
+        )
+        .unwrap();
+        let toolchain = Toolchain::for_tests();
+        let metadata = run_cargo_metadata(&root.join("app/Cargo.toml"), &toolchain).unwrap();
+        let found = path_packages(&metadata.packages, &toolchain).unwrap();
+        let reached: Vec<(String, &str, &str)> = found
+            .iter()
+            .map(|package| {
+                let dir = package.dir.strip_prefix(root).unwrap();
+                (
+                    dir.display().to_string(),
+                    package.key.as_str(),
+                    package.declarer.as_str(),
+                )
+            })
+            .collect();
+        for expected in [
+            ("helper".to_string(), "helper", "app"),
+            ("leaf".to_string(), "leaf", "helper"),
+            ("other/mirror".to_string(), "mirror", "helper"),
+            ("other/leaf".to_string(), "leaf", "helper"),
+        ] {
+            assert!(reached.contains(&expected), "{expected:?}: {reached:?}");
+        }
+        let dirs: Vec<&String> = reached.iter().map(|(dir, _, _)| dir).collect();
+        let mut unique = dirs.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), dirs.len(), "each directory once: {reached:?}");
     }
 
     /// A path package Cargo cannot load stops the walk, rather than being

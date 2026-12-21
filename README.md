@@ -362,11 +362,14 @@ Constraints (validated before anything is built):
   directories are checked — selected or not, whatever `--filter` keeps,
   holding fixtures, only helper modules, or nothing — and so are the
   package's own directory, every member of its workspace, and every
-  package outside it that a path dependency names (a member's, or in turn
-  such a package's, in any dependency table), by where they are rather
+  package directory outside it that a path dependency names (a member's,
+  or in turn such a package's, in any dependency table — also one whose
+  `Cargo.toml` is a link to another package's), by where they are rather
   than how they are spelled; a fixture directory or path dependency
   lihaaf cannot inspect is an error. Compat mode adds every trybuild
-  fixture it discovers, those its filter leaves out too.
+  fixture it discovers, those its filter leaves out too. This check is
+  the second safeguard: lihaaf removes only directories it created (see
+  "Directories lihaaf manages").
 - `dylib_crate` is not per-suite — one consumer crate per session.
 - `features` does not inherit (a named suite that omits `features`
   gets `[]`, not the default suite's features).

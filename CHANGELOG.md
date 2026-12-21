@@ -574,7 +574,10 @@ existing setup.
   a build directory `--no-cache` removed — a separate dylib member under
   `target/lihaaf-build/`, a path dependency (or a path dependency of one)
   in a target directory outside the workspace, a filtered-out fixture
-  with the checkout's target directory given. lihaaf reads each such
+  with the checkout's target directory given. A package is its directory,
+  as Cargo builds it: one whose `Cargo.toml` is a symbolic link to another
+  package's manifest is read and checked on its own, with path
+  dependencies relative to its own directory. lihaaf reads each such
   package with `cargo metadata --no-deps` on its manifest, never the full
   resolve graph, so no network is needed; a package Cargo cannot load on
   its own (one inside another workspace's directory that the workspace

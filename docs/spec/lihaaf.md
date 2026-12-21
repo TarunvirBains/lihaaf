@@ -504,11 +504,14 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   reached, never the full resolve graph, so no network is needed) —
   and in compat mode every trybuild fixture discovery found — those
   `--compat-filter` or an unsupported shape leaves out of the run too —
-  and the checkout's package directories. lihaaf removes and writes into
-  only directories it created (Section 4.8); this check is the second
-  safeguard, for an input inside one of them, which would go with it. It
-  runs before lihaaf creates or removes anything, and again under the
-  session lock, and compares
+  and the checkout's package directories. A package is its directory, as
+  Cargo builds it: two directories whose `Cargo.toml` is one file (one a
+  symbolic link to the other) are two packages, each read, with path
+  dependencies relative to its own directory, and each an input. lihaaf
+  removes and writes into only directories it created (Section 4.8); this
+  check is the second safeguard, for an input inside one of them, which
+  would go with it. It runs before lihaaf creates or removes anything,
+  and again under the session lock, and compares
   where directories are rather than how they are spelled: by canonical
   path, a name of lihaaf's in any letter case counting as lihaaf's
   (lihaaf cannot tell whether the target directory's filesystem folds
