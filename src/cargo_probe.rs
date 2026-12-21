@@ -52,6 +52,10 @@ use crate::toolchain::{self, RustcIdentity, Toolchain};
 /// The probe package's name.
 const PROBE_PACKAGE: &str = "lihaaf-cargo-probe";
 
+/// The name of the probe package's directory in the target directory's
+/// `lihaaf/` directory.
+pub(crate) const PROBE_DIR_NAME: &str = "cargo-probe";
+
 /// The `cargo:rustc-env` key carrying the hex-encoded
 /// `CARGO_ENCODED_RUSTFLAGS` the probe's build script saw.
 const RUSTFLAGS_KEY: &str = "LIHAAF_PROBE_RUSTFLAGS";
@@ -205,7 +209,9 @@ struct Attempt {
 /// script reported. `lihaaf_dir` is the target directory's `lihaaf/`
 /// directory; the probe directory, its files, and its `target/` directory
 /// are opened through it without following a symbolic link, so a link
-/// planted there cannot redirect the writes.
+/// planted there cannot redirect the writes, and the probe directory is
+/// written into only as lihaaf's own (it holds lihaaf's marker; see
+/// [`crate::managed_fs::OwnedDir`]).
 ///
 /// The probe is built for the host target with lihaaf's build directory
 /// layout, so Cargo resolves the flags exactly as for a suite build. A
@@ -232,14 +238,16 @@ struct Attempt {
 /// script), or a build's invocation and what is wrong when its report is
 /// malformed (a value that is not hex, a missing value, flags that are not
 /// Unicode, several reports); [`Error::SubprocessSpawn`] when Cargo cannot
-/// be run; [`Error::Io`] when the probe cannot be written.
+/// be run; [`Error::Io`] when the probe cannot be written; and
+/// [`Outcome::ConfigInvalid`] when something lihaaf did not create is at
+/// the probe directory's name.
 pub(crate) fn probe(toolchain: &Toolchain, lihaaf_dir: &ManagedDir) -> Result<CargoProbe, Error> {
-    let probe_name = OsStr::new("cargo-probe");
-    let probe = lihaaf_dir.ensure_dir(probe_name).map_err(|e| {
-        Error::io(
+    let probe_name = OsStr::new(PROBE_DIR_NAME);
+    let probe = lihaaf_dir.ensure_owned_dir(probe_name).map_err(|e| {
+        Error::owned_dir(
             e,
             "opening the probe directory",
-            Some(lihaaf_dir.path().join(probe_name)),
+            lihaaf_dir.path().join(probe_name),
         )
     })?;
     for (name, contents) in [

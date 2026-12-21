@@ -62,8 +62,10 @@
 //!    ignored; when git cannot answer (it is missing, or fails), the path
 //!    is `Kept` with the reason, never removed on a guess. A removal opens
 //!    `target_root` and every directory below it without following a
-//!    symbolic link, so it cannot reach outside the root; a path it cannot
-//!    reach that way is `Kept` with the reason too.
+//!    symbolic link, so it cannot reach outside the root, and removes a
+//!    directory only when lihaaf created it (it holds lihaaf's marker); a
+//!    path it cannot reach that way, or a directory lihaaf did not create,
+//!    is `Kept` with the reason too.
 //! 4. **`--keep-output` overrides `Cleaned`, never `Ignored` /
 //!    `Committed`.** A flag designed for local debugging does not
 //!    override the user's explicit `.gitignore` or `git add` choice.
@@ -601,15 +603,16 @@ enum Removal {
 /// Remove the generated `entry.path` without leaving `entry.target_root`:
 /// the root is opened (a symbolic link on the way to it is the adopter's
 /// choice), every directory below it is opened without following a
-/// symbolic link, and the last entry is removed as itself — a symbolic
-/// link as a link, a directory with its contents but nothing a link
-/// inside it points at (see [`crate::managed_fs::ManagedDir::remove`]).
+/// symbolic link, and the last entry is removed as itself — a file, or a
+/// symbolic link as a link; a directory only when lihaaf created it (it
+/// holds lihaaf's marker), with its contents but nothing a link inside it
+/// points at (see [`crate::managed_fs::ManagedDir::remove_owned_dir`]).
 ///
 /// # Errors
 ///
 /// [`Error::Io`] when the removal itself fails; a path that is not inside
-/// the root, or not reachable inside it without following a link, is
-/// [`Removal::Refused`] instead.
+/// the root, not reachable inside it without following a link, or a
+/// directory lihaaf did not create, is [`Removal::Refused`] instead.
 fn remove_generated(entry: &PendingPath) -> Result<Removal, Error> {
     use crate::managed_fs::ManagedDir;
 
@@ -663,7 +666,20 @@ fn remove_generated(entry: &PendingPath) -> Result<Removal, Error> {
             }
         };
     }
-    dir.remove(name).map_err(io)?;
+    match dir.entry_kind(name).map_err(io)? {
+        None => {}
+        Some(crate::managed_fs::EntryKind::Directory) => match dir.remove_owned_dir(name) {
+            Ok(()) => {}
+            Err(crate::managed_fs::OwnedDirError::NotOwned(entry)) => {
+                return Ok(Removal::Refused(format!(
+                    "{entry}, so lihaaf, which removes only directories it created, did not \
+                     remove it"
+                )));
+            }
+            Err(crate::managed_fs::OwnedDirError::Io(e)) => return Err(io(e)),
+        },
+        Some(_) => dir.remove_file(name).map_err(io)?,
+    }
     Ok(Removal::Removed)
 }
 
@@ -802,10 +818,15 @@ mod tests {
         assert!(target.join("inside.txt").exists(), "target must survive");
     }
 
-    /// A generated directory tree is removed recursively.
+    /// A generated directory tree — one lihaaf created, holding its marker
+    /// — is removed recursively.
     #[test]
     fn remove_directory_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        crate::managed_fs::ManagedDir::open_root(tmp.path())
+            .unwrap()
+            .create_owned_dir(std::ffi::OsStr::new("dir"))
+            .unwrap();
         let nested = tmp.path().join("dir").join("nested");
         std::fs::create_dir_all(&nested).expect("create nested dir");
         std::fs::write(nested.join("file.txt"), b"data").expect("write nested file");
@@ -813,6 +834,29 @@ mod tests {
         let dir = tmp.path().join("dir");
         assert!(removed(&pending(tmp.path(), &dir)));
         assert!(!dir.exists(), "directory tree must be gone after cleanup");
+    }
+
+    /// A directory at a generated path that lihaaf did not create — it holds
+    /// no marker — is kept with the reason, and every file in it stays.
+    #[test]
+    fn a_directory_lihaaf_did_not_create_is_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/file.txt"), b"precious").unwrap();
+        match remove_generated(&pending(tmp.path(), &dir)) {
+            Ok(Removal::Refused(reason)) => {
+                assert!(
+                    reason.contains("removes only directories it created"),
+                    "{reason}"
+                )
+            }
+            _ => panic!("a directory without the marker must be kept"),
+        }
+        assert_eq!(
+            std::fs::read(dir.join("nested/file.txt")).unwrap(),
+            b"precious"
+        );
     }
 
     /// A directory on the way to the path replaced by a symbolic link —

@@ -519,6 +519,30 @@ existing setup.
   `target/lihaaf-build[-<suite>]`, or `target/lihaaf/.session.lock` now stops
   the session with exit code 64 naming the entry; remove it and run again. A
   target directory that is itself a link is unaffected.
+- **lihaaf writes into and removes only directories it created.** Every
+  directory lihaaf keeps between runs or removes with its contents —
+  `target/lihaaf/` with its `cargo-probe/` and `deps[-<suite>]/`,
+  `target/lihaaf-build[-<suite>]/` and a staged suite's workspace in it, the
+  session temp dir and each fixture's work directory, and in compat mode the
+  staged overlay and the staged fixture tree — now holds a `.lihaaf-owned`
+  file with one fixed line, written before the directory appears at its name.
+  lihaaf writes into such a directory, or removes it with its contents, only
+  while that file is there as a regular file with exactly that line, read
+  from the directory as opened (on a filesystem that folds letter case,
+  whichever directory the name opens). Anything else at one of those names —
+  a directory without the file, a symbolic link, a file — stops the session
+  with `CONFIG_INVALID` (exit 64), naming every such entry and saying that
+  lihaaf did not create it, before anything is written into it or removed;
+  nothing in it or behind it changes. `--no-cache` used to delete such a
+  directory with everything in it, and removed a link at one of those names
+  as a link; it refuses both now. Whether an adopter's files survive no
+  longer depends on
+  lihaaf finding every input of a run: the check of those inputs stays as a
+  second safeguard. Upgrade notes: releases before 0.3.0 wrote no marker, so
+  the first run stops at the directories they left — delete `target/lihaaf/`
+  and `target/lihaaf-build*/` (and `target/lihaaf-overlay/` in a checkout
+  compat mode ran in) once by hand. A CI cache that restores `target/` from an
+  earlier run restores them too; change its key once.
 - **Stricter fixture ownership.** These configurations are now
   `CONFIG_INVALID` (exit 64), each naming the offending entry: an empty
   `compile_fail_marker`, or one containing `/` or `\` (it matched every or no

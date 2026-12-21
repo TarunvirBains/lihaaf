@@ -171,7 +171,7 @@ laptop).
 | `-j <n>` / `--jobs <n>` | Override worker parallelism. The harness still applies the RAM cap on top. |
 | `--suite <NAME>` | Limit the run to the named suite(s) (repeatable). Without `--suite`, every defined suite runs in declared metadata order. See "Multi-suite". |
 | `--list` | Print the fixtures that would run and exit, without building the dylib. Composable with `--filter`; for CI sharding. |
-| `--no-cache` | Force a fresh build: remove every suite's manifest, build directory (`target/lihaaf-build[-<suite>]`), and fixture dependency directory (`target/lihaaf/deps[-<suite>]`) first. |
+| `--no-cache` | Force a fresh build: remove every suite's manifest, build directory (`target/lihaaf-build[-<suite>]`), and fixture dependency directory (`target/lihaaf/deps[-<suite>]`) first — each directory only if lihaaf created it (see "Directories lihaaf manages"). |
 | `--manifest-path <path>` | Override the consumer `Cargo.toml` location. |
 | `--quiet` / `-q` | Suppress per-fixture progress; only show non-OK verdicts (`BLESSED` included), warnings, and the summary. |
 | `--verbose` / `-v` | Print each fixture's `rustc` command — one line you can paste into a POSIX shell to rerun it — + captured stderr. |
@@ -200,7 +200,11 @@ You can use the `--filter` flag to select a subset of fixtures to run by path su
 
 ## Directories lihaaf manages
 
-lihaaf writes only in its own directories: `target/lihaaf/`, `target/lihaaf-build[-<suite>]/`, the session's `target/lihaaf-session-<random>/`, the `.stderr` snapshots beside your fixtures, and in compat mode the staged overlay. A `target` directory that is itself a symbolic link (to another disk, say) works as before. But lihaaf never follows a link at the name of one of its own directories: a symbolic link at `target/lihaaf` or `target/lihaaf-build`, for example, stops the run with exit code 64 naming the entry, before anything is written or deleted through it. Remove the entry and run again.
+lihaaf writes only in its own directories: `target/lihaaf/`, `target/lihaaf-build[-<suite>]/`, the session's `target/lihaaf-session-<random>/`, the `.stderr` snapshots beside your fixtures, and in compat mode the staged overlay. A `target` directory that is itself a symbolic link (to another disk, say) works as before.
+
+Every directory lihaaf creates holds a `.lihaaf-owned` file containing the line `lihaaf created this directory and may delete it, with everything in it.`, and lihaaf writes into a directory, or deletes one with its contents, only while it holds that file. Anything else at the name of one of its directories — a directory without the file (yours, say), a symbolic link at `target/lihaaf` or `target/lihaaf-build`, a file — stops the run with exit code 64 naming the entry, before anything is written into it or deleted; nothing in it or behind it changes, with `--no-cache` too. Remove or rename the entry and run again.
+
+**Upgrading from an earlier release:** releases before 0.3.0 wrote no `.lihaaf-owned` file, so the first run stops at the directories they left. Delete `target/lihaaf/` and `target/lihaaf-build*/` (and, in a checkout compat mode ran in, `target/lihaaf-overlay/`) once. A CI cache that restores `target/` from an earlier run brings them back; change its key once.
 
 ## Symlink execution and safety (`--use-symlink`)
 

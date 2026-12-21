@@ -203,18 +203,22 @@ impl ConversionManifest {
 ///
 /// The staged tree is removed and recreated through the staged overlay
 /// directory, opened without following links (see
-/// [`crate::compat::overlay::open_staged_overlay`]): a symbolic link at
-/// `target/lihaaf-overlay`, its `target`, or the staged tree is removed
-/// as a link or refused, never followed. Each fixture is read from its
-/// directory as a regular file (never through a link); a snapshot is the
-/// adopter's file, read through links as trybuild reads it but required
-/// to be a regular file (a FIFO is never waited on).
+/// [`crate::compat::overlay::open_staged_overlay`]), and only as lihaaf's
+/// own (it holds lihaaf's marker; see [`crate::managed_fs::OwnedDir`]): a
+/// symbolic link at `target/lihaaf-overlay`, its `target`, or the staged
+/// tree is refused, never followed, and so is a staged tree lihaaf did not
+/// create. Each fixture is read from its directory as a regular file
+/// (never through a link); a snapshot is the adopter's file, read through
+/// links as trybuild reads it but required to be a regular file (a FIFO is
+/// never waited on).
 ///
 /// # Errors
 ///
-/// [`Error::Io`] on the first directory-creation, read, or write failure,
-/// or when two fixtures would be staged at one path (a case-insensitive
-/// filesystem folding two names): the message names both.
+/// [`crate::Outcome::ConfigInvalid`] when lihaaf did not create the staged
+/// overlay or the staged tree found at their names; [`Error::Io`] on the
+/// first directory-creation, read, or write failure, or when two fixtures
+/// would be staged at one path (a case-insensitive filesystem folding two
+/// names): the message names both.
 pub fn convert_fixtures(
     member_root: &Path,
     fixtures: &[DiscoveredFixture],
@@ -236,16 +240,19 @@ pub fn convert_fixtures(
     let converted_name = OsStr::new("lihaaf-compat-converted");
     // The previous run's tree goes: the tree holds exactly this run's
     // fixtures, so a snapshot whose source was deleted or renamed never
-    // reaches the comparison. A tree already absent is a no-op.
-    overlay_target.remove(converted_name).map_err(|e| {
-        io(
-            e,
-            "clearing prior compat-converted tree before re-conversion",
-            &converted_root,
-        )
-    })?;
+    // reaches the comparison. A tree already absent is a no-op; one lihaaf
+    // did not create (it holds no marker) stops the run instead.
+    overlay_target
+        .remove_owned_dir(converted_name)
+        .map_err(|e| {
+            Error::owned_dir(
+                e,
+                "clearing prior compat-converted tree before re-conversion",
+                converted_root.clone(),
+            )
+        })?;
     let converted = overlay_target
-        .create_dir_new(converted_name)
+        .create_owned_dir(converted_name)
         .map_err(|e| io(e, "creating the compat-converted tree", &converted_root))?;
     cleanup.track(converted_root.clone(), member_root);
 
@@ -639,29 +646,51 @@ mod tests {
         assert!(!staged_snapshot.exists());
     }
 
-    /// A symbolic link planted at the staged tree's name is removed as a
-    /// link: the tree is recreated in the overlay, and nothing the link
-    /// points at is touched.
+    /// The staged tree is recreated only as lihaaf's own: a symbolic link
+    /// planted at its name, or a directory there that lihaaf did not
+    /// create, stops the run instead of being followed or removed, and
+    /// nothing in it or behind it is touched.
     #[cfg(unix)]
     #[test]
-    fn a_link_at_the_staged_tree_is_not_followed() {
+    fn a_staged_tree_lihaaf_did_not_create_is_refused() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
         write(root, "tests/ui/ok.rs", "\n");
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("sentinel"), "precious").unwrap();
         let staged_root = converted_fixtures_root(root);
-        std::fs::create_dir_all(staged_root.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(outside.path(), &staged_root).unwrap();
-
         let fixtures = [discovered(root, "tests/ui/ok.rs", FixtureKind::Pass)];
+        // An earlier run's tree is lihaaf's, and is recreated.
         convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)).unwrap();
         assert!(staged_root.join("tests/ui/ok.rs").is_file());
+        convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)).unwrap();
+        assert!(staged_root.join("tests/ui/ok.rs").is_file());
+
+        let refused =
+            |what: &str| match convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)) {
+                Err(Error::Session(crate::Outcome::ConfigInvalid { message })) => {
+                    assert!(
+                        message.contains("lihaaf did not create"),
+                        "{what}: {message}"
+                    )
+                }
+                other => panic!("{what}: expected CONFIG_INVALID, got {other:?}"),
+            };
+        std::fs::remove_dir_all(&staged_root).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &staged_root).unwrap();
+        refused("a link");
         assert!(
-            !std::fs::symlink_metadata(&staged_root)
+            std::fs::symlink_metadata(&staged_root)
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+        std::fs::remove_file(&staged_root).unwrap();
+        write(&staged_root, "kept.rs", "precious");
+        refused("an unmarked directory");
+        assert_eq!(
+            std::fs::read_to_string(staged_root.join("kept.rs")).unwrap(),
+            "precious"
         );
         assert_eq!(
             std::fs::read_to_string(outside.path().join("sentinel")).unwrap(),

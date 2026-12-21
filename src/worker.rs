@@ -749,11 +749,12 @@ fn work_dir_name(position: usize, fx: &Fixture) -> OsString {
 /// an environment failure or its retry is given up.
 ///
 /// The fixture's work directory, [`work_dir_name`] in the suite's work
-/// root, is created exclusively, and each rustc run compiles into a new
+/// root, is created exclusively as lihaaf's own (with its marker; see
+/// [`crate::managed_fs::OwnedDir`]), and each rustc run compiles into a new
 /// attempt directory inside it (`attempt-1`, and `attempt-2` for the retry
 /// after an OOM kill) as [`FIXTURE_OUTPUT`]. Nothing is reused from an
-/// earlier run, and cleanup removes the work directory without following
-/// any link inside it.
+/// earlier run, and cleanup removes the work directory only as lihaaf's
+/// own, without following any link inside it.
 ///
 /// Before rustc runs, the fixture must still be the regular file
 /// discovery found in its directory: one removed since then never reaches
@@ -782,7 +783,7 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
     // Decided once, so the invocation and the reading of its output agree.
     let crate_name = fixture_crate_name(&fx.path);
     let crate_name = crate_name.as_deref();
-    let work_dir = match ctx.work_root.create_dir_new(&work_name) {
+    let work_dir = match ctx.work_root.create_owned_dir(&work_name) {
         Ok(dir) => dir,
         Err(e) => {
             return crash(format!(
@@ -798,7 +799,7 @@ fn run_one(job: &Job, ctx: &WorkerContext, retry: &dyn RetryGate) -> RunCompleti
             return None;
         }
         ctx.work_root
-            .remove(&work_name)
+            .remove_owned_dir(&work_name)
             .err()
             .map(|e| CleanupFailure {
                 path: work_path.clone(),

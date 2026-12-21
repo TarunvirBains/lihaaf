@@ -3149,11 +3149,17 @@ impl DependencyArtifacts {
         let io = |e: std::io::Error, context: &str, path: &Path| {
             Error::io(e, context.to_string(), Some(path.to_path_buf()))
         };
-        lihaaf_dir
-            .remove(dir_name)
-            .map_err(|e| io(e, "removing the fixture dependency directory", &dir_path))?;
+        // The previous run's directory goes only as lihaaf's own: one
+        // lihaaf did not create stops the session, whatever it holds.
+        lihaaf_dir.remove_owned_dir(dir_name).map_err(|e| {
+            Error::owned_dir(
+                e,
+                "removing the fixture dependency directory",
+                dir_path.clone(),
+            )
+        })?;
         let dir = lihaaf_dir
-            .create_dir_new(dir_name)
+            .create_owned_dir(dir_name)
             .map_err(|e| io(e, "creating the fixture dependency directory", &dir_path))?;
 
         // The managed dylib first: its name is then taken in the
@@ -3660,18 +3666,16 @@ pub(crate) fn apply_layout(cmd: &mut Command, layout: &BuildLayout) {
 /// copies (or symlinks) the artifact into the suite's fixture dependency
 /// directory (see [`managed_dylib_path`]).
 ///
+/// `params.target_dir` must be the suite's build directory as lihaaf's own
+/// (the session opens or creates it with its marker first): this function
+/// creates no directory of its own, so it never makes one without the
+/// marker.
+///
 /// # Errors
 ///
 /// [`Outcome::DylibBuildFailed`] when Cargo fails, [`Error::SubprocessSpawn`]
 /// when it cannot be run, and the errors of [`parse_build_output`].
 pub fn build(params: &BuildParams<'_>) -> Result<BuildOutput, Error> {
-    std::fs::create_dir_all(params.target_dir).map_err(|e| {
-        Error::io(
-            e,
-            "creating lihaaf-build target dir",
-            Some(params.target_dir.to_path_buf()),
-        )
-    })?;
     let layout = BuildLayout::new(params.target_dir, &params.toolchain.host);
 
     // Compose the cargo invocation. `cargo rustc` is the subcommand
@@ -4225,12 +4229,16 @@ mod tests {
         );
     }
 
-    /// File names in `dir`.
+    /// File names in `dir`, a fixture dependency directory, but the
+    /// ownership marker every one of them holds (asserted here).
     fn dir_entries(dir: &Path) -> BTreeSet<std::ffi::OsString> {
-        std::fs::read_dir(dir)
+        let marker = std::ffi::OsStr::new(crate::managed_fs::OWNERSHIP_MARKER);
+        let mut names: BTreeSet<std::ffi::OsString> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
-            .collect()
+            .collect();
+        assert!(names.remove(marker), "{} holds no marker", dir.display());
+        names
     }
 
     #[test]
@@ -5758,7 +5766,13 @@ mod tests {
         let (deps, _, _) = mixed_graph(tmp.path());
         let ext = dylib_extensions()[0];
         let dir = tmp.path().join("lihaaf/deps");
-        // A leftover from an earlier session must not survive.
+        // A leftover from an earlier session, in the directory that
+        // session created, must not survive.
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        ManagedDir::open_root(dir.parent().unwrap())
+            .unwrap()
+            .create_owned_dir(std::ffi::OsStr::new("deps"))
+            .unwrap();
         touch(dir.join("libstale-0.rlib"));
         let resolved = deps
             .resolve(

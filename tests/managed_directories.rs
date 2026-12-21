@@ -1,13 +1,14 @@
 //! lihaaf's directories inside the target directory — `lihaaf/`, its
 //! `cargo-probe/` and `deps[-<suite>]/`, `lihaaf-build[-<suite>]/` — are
-//! reached from the target directory without following a symbolic link. A
-//! link planted at one of those names stops the session before anything is
-//! written or removed through it, and nothing outside the target directory
-//! changes.
+//! reached from the target directory without following a symbolic link,
+//! and lihaaf writes into or removes one only when it created it: it holds
+//! lihaaf's `.lihaaf-owned` marker. Anything else at one of those names — a
+//! directory without the marker, a link, a file — stops the session before
+//! anything is written or removed, and nothing in it or behind it changes.
 //!
 //! The checks that stop before any build run without
 //! `LIHAAF_RUN_CARGO_BUILD_TESTS` (they run `cargo metadata` only); the
-//! one that needs the probe build is gated on it.
+//! ones that need a build are gated on it.
 //!
 //! The letter-case checks run in a directory whose filesystem folds case
 //! when one is at hand — the temporary directory on macOS, or the
@@ -25,6 +26,25 @@ fn write(root: &Path, name: &str, contents: &str) {
     let path = root.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
+}
+
+/// The name of the file that makes a directory lihaaf's own.
+const MARKER: &str = ".lihaaf-owned";
+
+/// The marker's contents, which the README and the specification give.
+const MARKER_CONTENTS: &str =
+    "lihaaf created this directory and may delete it, with everything in it.\n";
+
+/// Make `dir` (created when missing) a directory lihaaf created, as one
+/// left by an earlier run is.
+fn mark(dir: &Path) {
+    write(dir, MARKER, MARKER_CONTENTS);
+}
+
+/// Whether `dir` holds lihaaf's marker, exactly.
+fn is_marked(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(MARKER)).is_ok_and(|contents| contents == MARKER_CONTENTS)
+        && !dir.join(MARKER).symlink_metadata().unwrap().is_symlink()
 }
 
 /// A consumer crate with one passing fixture.
@@ -376,8 +396,9 @@ fn inputs_outside_lihaafs_directories_run() {
     assert!(root.join("target/fixtures-outside/also_ok.rs").is_file());
 }
 
-/// `target/lihaaf/cargo-probe` as a link: the probe package used to be
-/// written, and built, behind it.
+/// `target/lihaaf/cargo-probe` as a link, in a `target/lihaaf` an earlier
+/// run created: the probe package used to be written, and built, behind
+/// it.
 #[test]
 fn a_linked_probe_directory_stops_the_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -385,20 +406,18 @@ fn a_linked_probe_directory_stops_the_session() {
     write_consumer(root);
     let outside = outside_tree();
     let before = tree(outside.path());
-    fs::create_dir_all(root.join("target/lihaaf")).unwrap();
+    mark(&root.join("target/lihaaf"));
     std::os::unix::fs::symlink(outside.path(), root.join("target/lihaaf/cargo-probe")).unwrap();
 
     assert_refused(&run_lihaaf(root, &[]), "target/lihaaf/cargo-probe");
     assert_eq!(tree(outside.path()), before);
 }
 
-/// `target/lihaaf-build` as a link: Cargo used to build behind it.
-/// `--no-cache` removes the link itself and leaves its target alone.
+/// `target/lihaaf-build` as a link: Cargo used to build behind it, and
+/// `--no-cache` removed the link. lihaaf created neither, so it refuses
+/// the link either way, and the link and its target stay as they were.
 #[test]
-fn a_linked_build_directory_is_refused_or_removed_as_a_link() {
-    if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
-        return;
-    }
+fn a_linked_build_directory_is_refused_with_or_without_no_cache() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_consumer(root);
@@ -408,15 +427,174 @@ fn a_linked_build_directory_is_refused_or_removed_as_a_link() {
     let link = root.join("target/lihaaf-build");
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
 
-    assert_refused(&run_lihaaf(root, &[]), "target/lihaaf-build");
-    assert_eq!(tree(outside.path()), before);
+    for args in [&["--no-cache"][..], &[]] {
+        assert_refused(&run_lihaaf(root, args), "target/lihaaf-build");
+        assert_eq!(tree(outside.path()), before, "{args:?}");
+        assert!(
+            link.symlink_metadata().unwrap().is_symlink(),
+            "{args:?}: the link stays"
+        );
+    }
+}
 
+/// The session stopped with `CONFIG_INVALID` naming `entry` as something
+/// lihaaf did not create, before anything was built.
+fn assert_not_lihaafs(output: &Output, entry: &Path) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(64), "{stderr}");
+    assert!(stderr.contains("lihaaf did not create"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("`{}`", entry.display())),
+        "{}: {stderr}",
+        entry.display()
+    );
+    assert!(stderr.contains("\nWhy this matters: "), "{stderr}");
+    assert!(stderr.contains("\nFix: remove or rename"), "{stderr}");
+    assert!(!stderr.contains("dylib in "), "nothing is built: {stderr}");
+}
+
+/// A directory of the adopter's at each name lihaaf removes or writes into
+/// — `target/lihaaf`, the build directory of the suite that runs and of one
+/// that does not, and inside a `target/lihaaf` an earlier run created, the
+/// probe package and the fixture dependency directory — is not lihaaf's:
+/// it holds no marker. `--no-cache` used to delete each with its contents,
+/// and a run wrote into it. Now the session stops naming it, with or
+/// without `--no-cache`, and every file in it stays.
+#[test]
+fn a_directory_lihaaf_did_not_create_at_one_of_its_names_stops_the_session() {
+    for name in [
+        "lihaaf",
+        "lihaaf-build",
+        "lihaaf-build-fast",
+        "lihaaf/cargo-probe",
+        "lihaaf/deps",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_consumer_with(
+            root,
+            &[],
+            "\n[[package.metadata.lihaaf.suite]]\nname = \"fast\"\n\
+             fixture_dirs = [\"fast-cases\"]\n",
+        );
+        write(root, "fast-cases/fast.rs", "fn main() {}\n");
+        if name.starts_with("lihaaf/") {
+            mark(&root.join("target/lihaaf"));
+        }
+        let entry = root.join("target").join(name);
+        write(&entry, "precious.txt", "keep me");
+        write(&entry, "nested/precious.rs", "keep me too");
+        let before = contents(&entry);
+        for args in [
+            &["--suite", "default", "--no-cache"][..],
+            &["--suite", "default"],
+        ] {
+            assert_not_lihaafs(&run_lihaaf(root, args), &entry);
+            assert_eq!(contents(&entry), before, "{name} {args:?}");
+            assert!(!entry.join(MARKER).exists(), "{name} {args:?}");
+        }
+    }
+}
+
+/// A marker that is not lihaaf's — a link to a real marker elsewhere, a
+/// directory of that name, or a file holding other bytes — does not make a
+/// directory lihaaf's: `--no-cache` refuses to remove it, and its files
+/// stay.
+#[test]
+fn a_marker_lihaaf_did_not_write_does_not_make_a_directory_lihaafs() {
+    /// Puts something other than lihaaf's marker at the marker's name in
+    /// a directory.
+    type Plant<'a> = &'a dyn Fn(&Path);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    mark(elsewhere.path());
+    let plant: [(&str, Plant<'_>); 3] = [
+        ("a link", &|dir: &Path| {
+            std::os::unix::fs::symlink(elsewhere.path().join(MARKER), dir.join(MARKER)).unwrap();
+        }),
+        ("a directory", &|dir: &Path| {
+            fs::create_dir_all(dir.join(MARKER)).unwrap();
+        }),
+        ("other bytes", &|dir: &Path| {
+            write(dir, MARKER, "lihaaf created this directory\n");
+        }),
+    ];
+    for (what, plant) in plant {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_consumer(root);
+        let build = root.join("target/lihaaf-build");
+        write(&build, "precious.txt", "keep me");
+        plant(&build);
+        let before = contents(&build);
+        assert_not_lihaafs(&run_lihaaf(root, &["--no-cache"]), &build);
+        assert_eq!(contents(&build), before, "{what}");
+    }
+}
+
+/// Directories left by a lihaaf release that wrote no marker —
+/// `target/lihaaf/` with its manifest and fixture dependency directory,
+/// and `target/lihaaf-build/` — stop the session naming both in one
+/// message, which says to delete them once; nothing in them changes.
+#[test]
+fn directories_an_older_lihaaf_left_stop_the_session_with_the_upgrade_advice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer(root);
+    write(
+        root,
+        "target/lihaaf/manifest.json",
+        "{\"lihaaf_version\":\"0.2.0\"}",
+    );
+    write(root, "target/lihaaf/deps/libconsumer.so", "an old copy");
+    write(
+        root,
+        "target/lihaaf-build/release/libconsumer.so",
+        "an old build",
+    );
+    let before = contents(&root.join("target"));
+    for args in [&["--no-cache"][..], &[]] {
+        let output = run_lihaaf(root, args);
+        assert_not_lihaafs(&output, &root.join("target/lihaaf"));
+        assert_not_lihaafs(&output, &root.join("target/lihaaf-build"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("lihaaf releases before 0.3.0 wrote no marker"),
+            "{stderr}"
+        );
+        assert_eq!(contents(&root.join("target")), before, "{args:?}");
+    }
+}
+
+/// What lihaaf creates carries its marker, so the next run — `--no-cache`
+/// included — accepts it, and `--no-cache` removes what an earlier run
+/// left in lihaaf's own build directory.
+#[test]
+fn the_directories_lihaaf_creates_are_its_own_on_the_next_run() {
+    if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_consumer(root);
+    let output = run_lihaaf(root, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for owned in [
+        "lihaaf",
+        "lihaaf/cargo-probe",
+        "lihaaf/deps",
+        "lihaaf-build",
+    ] {
+        assert!(is_marked(&root.join("target").join(owned)), "{owned}");
+    }
+    write(root, "target/lihaaf-build/left-behind.txt", "stale");
     let output = run_lihaaf(root, &["--no-cache"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("1 ok, 0 failed"), "{stderr}");
-    assert_eq!(tree(outside.path()), before);
-    assert!(!link.symlink_metadata().unwrap().is_symlink());
+    assert!(!root.join("target/lihaaf-build/left-behind.txt").exists());
+    assert!(is_marked(&root.join("target/lihaaf-build")));
 }
 
 /// The packages a run builds are inputs of it: a workspace member — here

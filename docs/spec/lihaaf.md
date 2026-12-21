@@ -504,8 +504,11 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   reached, never the full resolve graph, so no network is needed) —
   and in compat mode every trybuild fixture discovery found — those
   `--compat-filter` or an unsupported shape leaves out of the run too —
-  and the checkout's package directories. The check runs under the
-  session lock, before anything is removed or recreated, and compares
+  and the checkout's package directories. lihaaf removes and writes into
+  only directories it created (Section 4.8); this check is the second
+  safeguard, for an input inside one of them, which would go with it. It
+  runs before lihaaf creates or removes anything, and again under the
+  session lock, and compares
   where directories are rather than how they are spelled: by canonical
   path, a name of lihaaf's in any letter case counting as lihaaf's
   (lihaaf cannot tell whether the target directory's filesystem folds
@@ -515,8 +518,8 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   they exist — each name lihaaf removes or recreates opened as lihaaf
   spells it — so a mount or another letter case on a filesystem that
   folds case is the same directory. A symbolic link at
-  one of lihaaf's names is no directory of lihaaf's (it is refused, or
-  removed as a link). A missing fixture directory of a suite the run does
+  one of lihaaf's names is no directory of lihaaf's (it is refused; see
+  Section 4.8). A missing fixture directory of a suite the run does
   not select is no input; one lihaaf cannot inspect (a directory on its
   way cannot be searched) is an error rather than a directory that is not
   there. So is a path dependency's manifest lihaaf cannot inspect, and a
@@ -1047,7 +1050,8 @@ lockfile is the adopter's), and a `dylib_crate` other than the
 configuration package is found among its members. The temp workspace is
 `target/lihaaf-build-<suite>/lihaaf-suite-workspace/`: it is removed and
 recreated, and every staged file written, through the suite's build
-directory without following a symbolic link (Section 4.8). Paths written
+directory without following a symbolic link, and removed only as a
+directory lihaaf created (Section 4.8). Paths written
 into the staged manifests must be valid UTF-8 — Cargo reads manifest
 paths as UTF-8 strings — so a project or path dependency at a path that
 is not is `CONFIG_INVALID` rather than written lossily. lihaaf does not force `--offline`, `--frozen`, or `--locked`;
@@ -1311,14 +1315,53 @@ target directory is the root: lihaaf opens it once — a symbolic link on
 the way to it, such as a `target` that points to another disk, is the
 adopter's choice and is followed — and reaches every directory it manages
 inside it by name from that open directory, without following a symbolic
-link:
+link.
 
-- A symbolic link, or any other non-directory, at the name of a
-  directory lihaaf manages (`target/lihaaf`, `target/lihaaf/cargo-probe`,
-  `target/lihaaf-build`, ...) stops the session with an I/O error (exit
-  64) naming it, before anything is written or removed through it. Remove
-  the entry and run again. `--no-cache` removes such a link as a link,
-  never its target.
+**Ownership marker.** Every directory lihaaf keeps between runs or
+removes with its contents — `target/lihaaf/` and its `cargo-probe/` and
+`deps[-<suite>]/`, each `target/lihaaf-build[-<suite>]/` and the staged
+suite workspace in it, each session temp dir and each fixture's work
+directory in it, and in compat mode the staged overlay and the staged
+fixture tree — holds the file `.lihaaf-owned`, containing exactly the
+line
+
+```text
+lihaaf created this directory and may delete it, with everything in it.
+```
+
+lihaaf writes the marker into a new directory before the directory
+appears at its name (it is created under a temporary name and renamed
+into place without replacing anything), so a directory of lihaaf's is
+never seen without it, also by a session running at the same time. lihaaf
+writes into such a directory, and removes one with its contents, only
+when the directory — opened without following a link — holds the marker
+as a regular file with exactly that line; on a filesystem that folds
+letter case, the check is on whichever directory the name opens. A
+removal deletes everything but the marker first, then the marker, then
+the directory, so a removal that stops part-way leaves a directory that
+is still lihaaf's.
+
+- Anything else at the name of one of lihaaf's directories — a directory
+  without the marker (or whose marker is a link, a directory, or other
+  bytes), a symbolic link, a file — is never written into, followed, or
+  removed: the session stops with `CONFIG_INVALID` (exit 64) before it
+  writes into or removes any of them, naming every such entry at
+  `target/lihaaf`, at `target/lihaaf-build[-<suite>]` for every configured
+  suite, and at `target/lihaaf/{cargo-probe,deps[-<suite>]}`, and saying
+  that lihaaf did not create it; nothing in it or behind it changes.
+  `--no-cache` is no exception. `target/lihaaf/` is checked before the
+  session lock inside it is taken; the other names under the lock, where no
+  other session is halfway through removing one of its own directories.
+  Remove or rename the entry (keeping what you need from it) and run again;
+  lihaaf then creates its own directory there.
+- **Upgrading.** Releases before 0.3.0 wrote no marker, so the directories
+  one of them left — `target/lihaaf/`, `target/lihaaf-build*/`, and compat
+  mode's `target/lihaaf-overlay/` — stop the first run of 0.3.0 this way:
+  delete them once by hand. A CI cache that restores the target directory
+  from an earlier run restores them too; change the cache key once.
+- The inputs of a run (Section 3.4) are still checked first: an input
+  inside one of lihaaf's names is refused as such, whoever created the
+  directory, since removing that directory would remove the input.
 - The session lock file is created without following a link at its name
   and is never truncated; a link there is refused.
 - Removal of a managed directory deletes its entries one by one, relative
@@ -1735,8 +1778,10 @@ footprint as the trybuild model lihaaf exists to avoid. The verdict
 printed to stdout (and captured in any future `--report` output) is
 the persistent output. The binary is throwaway.
 
-Cleanup removes the work directory entry by entry relative to its open
-parent, without following any symbolic link inside it.
+Cleanup removes the work directory — created with lihaaf's ownership
+marker, and removed only while it holds it (Section 4.8) — entry by entry
+relative to its open parent, without following any symbolic link inside
+it.
 
 **Cleanup-failure policy.** When the per-fixture removal returns an
 error (permission denied, filesystem error, foreign
@@ -2562,7 +2607,9 @@ every suite in the configuration (not only the selected ones), the
 manifest (`target/lihaaf/manifest[-<suite>].json`), the lihaaf build
 directory (`target/lihaaf-build[-<suite>]`, which holds Cargo's
 incremental state for the suite), and the fixture dependency directory
-(`target/lihaaf/deps[-<suite>]`).
+(`target/lihaaf/deps[-<suite>]`). Each directory is removed only as one
+lihaaf created (Section 4.8); anything else at its name stops the
+session first.
 
 #### `-p <package>`, `--package <package>` (compat mode only)
 

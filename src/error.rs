@@ -770,6 +770,21 @@ impl Error {
         }
     }
 
+    /// The error for `error`, a failure to open, create, or remove one of
+    /// lihaaf's own directories at `path`: `CONFIG_INVALID` naming an
+    /// entry lihaaf did not create there (see [`not_owned`]), an
+    /// [`Error::Io`] with `context` otherwise.
+    pub(crate) fn owned_dir(
+        error: crate::managed_fs::OwnedDirError,
+        context: impl Into<String>,
+        path: PathBuf,
+    ) -> Self {
+        match error {
+            crate::managed_fs::OwnedDirError::NotOwned(entry) => not_owned(&[entry]),
+            crate::managed_fs::OwnedDirError::Io(source) => Self::io(source, context, Some(path)),
+        }
+    }
+
     /// Convenience constructor for [`Error::OverlayMirrorFailed`].
     ///
     /// `stage` is a short human-readable label naming which step failed
@@ -904,6 +919,45 @@ impl ConfigDiagnostic {
             message: self.message(),
         })
     }
+}
+
+/// The `CONFIG_INVALID` error for `entries`, each something lihaaf did not
+/// create at the name of one of its directories (see
+/// [`crate::managed_fs::OwnedDir`]): the run stops before anything in or
+/// behind them is written or removed, and the message says how to clear
+/// them, also for the directories a release that wrote no marker left.
+pub(crate) fn not_owned(entries: &[crate::managed_fs::NotOwned]) -> Error {
+    let (heading, names) = if entries.len() == 1 {
+        ("this entry", "the name of one of its directories")
+    } else {
+        ("these entries", "the names of its directories")
+    };
+    ConfigDiagnostic::new(
+        format!(
+            "lihaaf did not create {heading}, at {names}:\n{}",
+            entries
+                .iter()
+                .map(|entry| format!("  - {entry}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        format!(
+            "lihaaf writes into, and removes, only directories it created, each holding the \
+             `{marker}` file it wrote; an entry it did not create may hold your files, which \
+             `--no-cache` or the next run would delete or overwrite, so lihaaf leaves it as it \
+             is.",
+            marker = crate::managed_fs::OWNERSHIP_MARKER
+        ),
+        "remove or rename each entry (keeping what you need from it), and lihaaf creates its own \
+         directory there. lihaaf releases before 0.3.0 wrote no marker: delete the directories \
+         one of them left — `target/lihaaf/` and `target/lihaaf-build*/`, and compat mode's \
+         `target/lihaaf-overlay/` — once by hand.",
+    )
+    .note(
+        "a CI cache that restores the target directory from a run of an earlier lihaaf brings \
+         such directories back; change the cache key once.",
+    )
+    .into_error()
 }
 
 /// Assert that `message` keeps the configuration diagnostic contract

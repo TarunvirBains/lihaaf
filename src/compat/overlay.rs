@@ -3384,18 +3384,20 @@ fn apply_self_patch_policy(
 /// (see [`staged_overlay_dir`]), creating it when it does not exist:
 /// `<upstream_dir>/target` is opened as the root — Cargo's `target/`, which
 /// may be the adopter's symbolic link to another disk — and
-/// `lihaaf-overlay` inside it is opened without following a link. A
-/// symbolic link or a file at `lihaaf-overlay` is refused, so neither the
-/// overlay manifest, the mirror, nor its stale-entry cleanup can reach a
-/// directory outside it.
+/// `lihaaf-overlay` inside it is opened without following a link, as
+/// lihaaf's own directory (one holding its marker; see
+/// [`crate::managed_fs::OwnedDir`]). Anything lihaaf did not create at
+/// `lihaaf-overlay` — a directory without the marker, a symbolic link, a
+/// file — is refused, so neither the overlay manifest, the mirror, nor its
+/// stale-entry cleanup can touch a directory that is not lihaaf's.
 ///
 /// # Errors
 ///
-/// [`Error::Io`] naming the directory that could not be created or
-/// opened.
+/// [`crate::Outcome::ConfigInvalid`] for an entry lihaaf did not create;
+/// [`Error::Io`] naming the directory that could not be created or opened.
 pub(crate) fn open_staged_overlay(
     upstream_dir: &Path,
-) -> Result<crate::managed_fs::ManagedDir, Error> {
+) -> Result<crate::managed_fs::OwnedDir, Error> {
     let target = upstream_dir.join("target");
     std::fs::create_dir_all(&target).map_err(|e| {
         Error::io(
@@ -3405,15 +3407,17 @@ pub(crate) fn open_staged_overlay(
         )
     })?;
     let name = std::ffi::OsStr::new("lihaaf-overlay");
+    let io = |e| {
+        Error::io(
+            e,
+            "opening the staged overlay directory",
+            Some(target.join(name)),
+        )
+    };
     crate::managed_fs::ManagedDir::open_root(&target)
-        .and_then(|target| target.ensure_dir(name))
-        .map_err(|e| {
-            Error::io(
-                e,
-                "opening the staged overlay directory",
-                Some(target.join(name)),
-            )
-        })
+        .map_err(io)?
+        .ensure_owned_dir(name)
+        .map_err(|e| Error::owned_dir(e, "opening the staged overlay directory", target.join(name)))
 }
 
 /// A path written into the overlay manifest, exactly as the operating
@@ -3464,7 +3468,7 @@ pub(crate) fn staged_overlay_dir(upstream_dir: &Path) -> PathBuf {
 /// Top-level upstream entries that the staged package-root mirror MUST
 /// NOT touch.
 ///
-/// Each entry falls into one of two categories. The mirror loop reads
+/// Each entry falls into one of three categories. The mirror loop reads
 /// this list to decide whether an upstream top-level entry should be
 /// mirrored; the stale-cleanup pass uses it to decide whether a name
 /// it sees in the staged overlay dir is a known excluded entry.
@@ -3480,10 +3484,21 @@ pub(crate) fn staged_overlay_dir(upstream_dir: &Path) -> PathBuf {
 ///   generated manifest (the post-condition assertion guards type);
 ///   `Cargo.lock` would interfere with cargo's fresh-resolve
 ///   semantics; `.git` is irrelevant to build-script execution.
+/// - **lihaaf's own** (the ownership marker,
+///   [`crate::managed_fs::OWNERSHIP_MARKER`]): what makes the staged
+///   overlay a directory lihaaf may reconcile at all; an upstream entry of
+///   that name is never mirrored over it, and the stale-cleanup pass keeps
+///   it.
 ///
 /// See [`crate::compat::overlay::mirror_upstream_into_overlay`] for
 /// the full rule table.
-const MIRROR_EXCLUDED_TOP_LEVEL: &[&str] = &["target", ".git", "Cargo.toml", "Cargo.lock"];
+const MIRROR_EXCLUDED_TOP_LEVEL: &[&str] = &[
+    "target",
+    ".git",
+    "Cargo.toml",
+    "Cargo.lock",
+    crate::managed_fs::OWNERSHIP_MARKER,
+];
 
 /// Top-level upstream entries that, if found in the staged overlay
 /// dir, the stale-cleanup pass MUST remove (CASE 14b in the rerun-state
@@ -3583,7 +3598,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// CASE 15 post-condition assertion.
 fn mirror_upstream_into_overlay(
     upstream_dir: &Path,
-    overlay: &crate::managed_fs::ManagedDir,
+    overlay: &crate::managed_fs::OwnedDir,
 ) -> Result<(), Error> {
     use crate::managed_fs::EntryKind;
 
@@ -3678,8 +3693,9 @@ fn mirror_upstream_into_overlay(
         };
 
         // Keep the overlay's generated Cargo.toml (post-condition
-        // CASE 15 below asserts type) and the disposable target/.
-        if name == "Cargo.toml" || name == "target" {
+        // CASE 15 below asserts type), the disposable target/, and the
+        // marker that makes the overlay lihaaf's.
+        if name == "Cargo.toml" || name == "target" || name == crate::managed_fs::OWNERSHIP_MARKER {
             continue;
         }
 
@@ -3692,7 +3708,7 @@ fn mirror_upstream_into_overlay(
         } else {
             continue;
         };
-        overlay.remove(&name_os).map_err(|e| {
+        overlay.remove_entry(&name_os).map_err(|e| {
             Error::overlay_mirror_failed(
                 canonical_upstream.join(name),
                 staged.join(name),
@@ -3740,7 +3756,7 @@ fn mirror_upstream_into_overlay(
 /// directory: a stale entry of any kind is removed as itself.
 fn reconcile_one_entry(
     upstream_path: &Path,
-    overlay: &crate::managed_fs::ManagedDir,
+    overlay: &crate::managed_fs::OwnedDir,
     name: &std::ffi::OsStr,
 ) -> Result<(), Error> {
     use crate::managed_fs::EntryKind;
@@ -3786,7 +3802,7 @@ fn reconcile_one_entry(
         Some(EntryKind::Other) => "stale-other-remove",
     };
     overlay
-        .remove(name)
+        .remove_entry(name)
         .map_err(|e| mirror_err(stale_stage, e))?;
     create_canonical_mirror(upstream_path, overlay, name)
 }
@@ -3801,7 +3817,7 @@ fn reconcile_one_entry(
 /// configuration, container restrictions).
 fn create_canonical_mirror(
     upstream_path: &Path,
-    overlay: &crate::managed_fs::ManagedDir,
+    overlay: &crate::managed_fs::OwnedDir,
     name: &std::ffi::OsStr,
 ) -> Result<(), Error> {
     let staged_path = overlay.path().join(name);
@@ -3845,7 +3861,7 @@ fn create_canonical_mirror(
             // copy fallback runs.
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 overlay
-                    .remove(name)
+                    .remove_entry(name)
                     .map_err(|e| mirror_err("copy-fallback", e))?;
             }
             let mut visited = Vec::new();
@@ -4324,6 +4340,15 @@ fn type_name_of(v: &toml::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new directory `name` in `parent`, created as lihaaf's own, as the
+    /// staged overlay is.
+    fn owned_dir(parent: &Path, name: &str) -> crate::managed_fs::OwnedDir {
+        crate::managed_fs::ManagedDir::open_root(parent)
+            .unwrap()
+            .create_owned_dir(std::ffi::OsStr::new(name))
+            .unwrap()
+    }
 
     /// A path written into the overlay manifest keeps every byte: on Unix
     /// a backslash is a file-name character, and rewriting it to `/` named
@@ -6886,7 +6911,7 @@ demo = { path = "." }
 
         // Staged overlay dir: pre-populate with a stale tree.
         let staged_overlay_dir = tmp.path().join("staged-overlay");
-        std::fs::create_dir(&staged_overlay_dir).expect("creating staged-overlay/");
+        let overlay = owned_dir(tmp.path(), "staged-overlay");
         // Required for CASE 15 post-condition assertion.
         std::fs::write(
             staged_overlay_dir.join("Cargo.toml"),
@@ -6923,11 +6948,14 @@ demo = { path = "." }
         .expect("seed stale include as file");
 
         // Run mirror.
-        mirror_upstream_into_overlay(
-            &upstream_dir,
-            &crate::managed_fs::ManagedDir::open_root(&staged_overlay_dir).unwrap(),
-        )
-        .expect("mirror must reconcile stale state");
+        mirror_upstream_into_overlay(&upstream_dir, &overlay)
+            .expect("mirror must reconcile stale state");
+        // The stale-entry pass keeps the marker that makes the overlay
+        // lihaaf's: it has no upstream counterpart, but it is no orphan.
+        assert_eq!(
+            std::fs::read(staged_overlay_dir.join(crate::managed_fs::OWNERSHIP_MARKER)).unwrap(),
+            crate::managed_fs::OWNERSHIP_MARKER_CONTENTS
+        );
 
         // CASE 3: `src` must now be a symlink → upstream/src.
         let src_meta = std::fs::symlink_metadata(staged_overlay_dir.join("src"))
@@ -7001,11 +7029,7 @@ demo = { path = "." }
         std::os::unix::fs::symlink(unrelated2.path(), staged_overlay_dir.join("src"))
             .expect("seed second wrong-target src");
 
-        mirror_upstream_into_overlay(
-            &upstream_dir,
-            &crate::managed_fs::ManagedDir::open_root(&staged_overlay_dir).unwrap(),
-        )
-        .expect("second mirror must succeed");
+        mirror_upstream_into_overlay(&upstream_dir, &overlay).expect("second mirror must succeed");
 
         let inc_ino_after = std::fs::symlink_metadata(staged_overlay_dir.join("include"))
             .unwrap()
@@ -7047,8 +7071,7 @@ demo = { path = "." }
         std::fs::write(upstream_src.join("b.rs"), "// upstream b.rs\n").expect("write b.rs");
 
         let staged_root = tmp.path().join("staged");
-        std::fs::create_dir(&staged_root).unwrap();
-        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
+        let staged = owned_dir(tmp.path(), "staged");
         let staged_src = staged_root.join("staged-src");
         let name = std::ffi::OsStr::new("staged-src");
         // First copy: both files land in staged.
@@ -7062,7 +7085,7 @@ demo = { path = "." }
 
         // Second run: the reconcile step removes the stale real directory,
         // then the copy recreates it from scratch — exact sync.
-        staged.remove(name).unwrap();
+        staged.remove_entry(name).unwrap();
         copy_fallback_into(&upstream_src, &staged, name, &mut Vec::new())
             .expect("second copy must succeed");
         assert!(
@@ -9286,7 +9309,7 @@ demo = { path = "." }
 
         // Pre-seed staged dir with a regular file for the symlink entry
         // and a Cargo.toml (required by CASE 15 post-condition).
-        std::fs::create_dir(&staged_dir).unwrap();
+        let staged = owned_dir(tmp.path(), "staged");
         std::fs::write(staged_dir.join("linked.txt"), "pre-staged").unwrap();
         std::fs::write(
             staged_dir.join("Cargo.toml"),
@@ -9295,10 +9318,7 @@ demo = { path = "." }
         .unwrap();
 
         // Run the mirror.
-        let result = mirror_upstream_into_overlay(
-            &upstream_dir,
-            &crate::managed_fs::ManagedDir::open_root(&staged_dir).unwrap(),
-        );
+        let result = mirror_upstream_into_overlay(&upstream_dir, &staged);
         assert!(result.is_ok(), "mirror should succeed: {result:?}");
 
         // The symlink entry should NOT have been removed as an orphan
@@ -9401,8 +9421,7 @@ demo = { path = "." }
         std::os::unix::fs::symlink(&real_file, &symlink_path).unwrap();
 
         let staged_root = tmp.path().join("staged");
-        std::fs::create_dir(&staged_root).unwrap();
-        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
+        let staged = owned_dir(tmp.path(), "staged");
         let staged_dst = staged_root.join("staged_link.txt");
 
         match create_canonical_mirror(

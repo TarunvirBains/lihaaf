@@ -164,9 +164,10 @@ fn a_linked_overlay_directory_is_refused() {
     assert_eq!(snapshot_tree(outside.path()), before);
 }
 
-/// A stale symbolic link in the overlay — with no upstream counterpart —
-/// is removed as a link; the directory it points at keeps its files. (It
-/// used to be skipped as an "escaping" entry and left in place.)
+/// A stale symbolic link in the overlay an earlier run staged — with no
+/// upstream counterpart — is removed as a link; the directory it points at
+/// keeps its files. (It used to be skipped as an "escaping" entry and left
+/// in place.)
 #[cfg(unix)]
 #[test]
 fn a_stale_link_in_the_overlay_is_removed_as_a_link() {
@@ -177,13 +178,42 @@ fn a_stale_link_in_the_overlay_is_removed_as_a_link() {
     std::fs::write(outside.path().join("precious.txt"), "precious").unwrap();
     let before = snapshot_tree(outside.path());
     let overlay = tmp.path().join("target/lihaaf-overlay");
-    std::fs::create_dir_all(&overlay).unwrap();
+    materialize_overlay(&manifest).expect("first materialize");
     std::os::unix::fs::symlink(outside.path(), overlay.join("stale")).unwrap();
 
     materialize_overlay(&manifest).expect("materialize");
     assert!(overlay.join("stale").symlink_metadata().is_err());
     assert_eq!(snapshot_tree(outside.path()), before);
     assert!(overlay.join("src").symlink_metadata().unwrap().is_symlink());
+    // The marker that makes the overlay lihaaf's is no stale entry.
+    assert!(overlay.join(".lihaaf-owned").is_file());
+}
+
+/// A `target/lihaaf-overlay` that lihaaf did not create — one an older
+/// release staged without a marker, or a directory of the adopter's — is
+/// refused: its stale-entry pass used to delete every entry upstream does
+/// not have. Nothing in it changes.
+#[cfg(unix)]
+#[test]
+fn an_overlay_directory_lihaaf_did_not_create_is_refused() {
+    let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    let overlay = tmp.path().join("target/lihaaf-overlay");
+    std::fs::create_dir_all(overlay.join("notes")).unwrap();
+    std::fs::write(overlay.join("notes/precious.txt"), "precious").unwrap();
+    std::fs::write(overlay.join("Cargo.toml"), "precious").unwrap();
+    let before = snapshot_tree(&overlay);
+
+    let error = materialize_overlay(&manifest).expect_err("an unmarked overlay is refused");
+    match &error {
+        lihaaf::Error::Session(lihaaf::Outcome::ConfigInvalid { message, .. }) => {
+            assert!(message.contains("lihaaf did not create"), "{message}");
+            assert!(message.contains("lihaaf-overlay"), "{message}");
+        }
+        other => panic!("expected CONFIG_INVALID, got {other:?}"),
+    }
+    assert_eq!(snapshot_tree(&overlay), before);
 }
 
 #[test]

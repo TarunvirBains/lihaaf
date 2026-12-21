@@ -411,12 +411,18 @@ fn keep_output_converts_cleaned_to_kept() {
     );
 }
 
-/// **Directory trees are recursively cleaned.**
+/// The file that makes a directory one lihaaf created, and its contents,
+/// as the README and the specification give them.
+const MARKER: &str = ".lihaaf-owned";
+const MARKER_CONTENTS: &[u8] =
+    b"lihaaf created this directory and may delete it, with everything in it.\n";
+
+/// **Directory trees lihaaf created are recursively cleaned.**
 ///
 /// Fixture conversion produces `target/lihaaf-compat-converted/` as a
-/// directory of converted fixture trees. Removal via
-/// `std::fs::remove_dir_all` is the contract the cleanup module
-/// promises.
+/// directory of converted fixture trees, holding lihaaf's ownership
+/// marker. Removing such a tree with everything in it is the contract the
+/// cleanup module promises.
 ///
 /// To force the `Cleaned` classification (not the `Ignored` shortcut
 /// that `<root>/target/` triggers), the test places the tree under
@@ -433,6 +439,7 @@ fn directory_tree_is_recursively_cleaned() {
     git_init(root);
 
     let tree_root = root.join("lihaaf-compat-staging");
+    write_artifact(&tree_root.join(MARKER), MARKER_CONTENTS);
     write_artifact(&tree_root.join("nested").join("a.rs"), b"// a\n");
     write_artifact(&tree_root.join("nested").join("b.rs"), b"// b\n");
     write_artifact(&tree_root.join("c.rs"), b"// c\n");
@@ -446,6 +453,40 @@ fn directory_tree_is_recursively_cleaned() {
         !tree_root.exists(),
         "directory tree must be recursively removed; survived at {}",
         tree_root.display()
+    );
+}
+
+/// **A directory lihaaf did not create is kept, with the reason.**
+///
+/// A tracked path that is a directory without lihaaf's marker is not
+/// lihaaf's to remove, whatever git says about it: it is reported `Kept`
+/// with an explanation, and every file in it stays.
+#[test]
+fn a_directory_lihaaf_did_not_create_is_kept_with_the_reason() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    git_init(root);
+
+    let tree_root = root.join("lihaaf-compat-staging");
+    write_artifact(&tree_root.join("nested").join("a.rs"), b"// a\n");
+
+    let guard = CleanupGuard::new(/*keep_output=*/ false);
+    guard.track(tree_root.clone(), root);
+
+    let results = guard.finalize().expect("finalize must succeed");
+    assert_eq!(class_of(&results, &tree_root), GeneratedPathClass::Kept);
+    let reason = results
+        .iter()
+        .find(|entry| entry.path == tree_root)
+        .and_then(|entry| entry.kept_because.as_deref())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("removes only directories it created"),
+        "{reason}"
+    );
+    assert_eq!(
+        std::fs::read(tree_root.join("nested").join("a.rs")).unwrap(),
+        b"// a\n"
     );
 }
 

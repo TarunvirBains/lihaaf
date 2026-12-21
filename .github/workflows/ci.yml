@@ -37,8 +37,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          # The self-test steps below run lihaaf in `target/`, and lihaaf
+          # stops at a `target/lihaaf*` directory it did not mark as its
+          # own. The `marked` segment keeps caches saved by runs of a
+          # lihaaf that wrote no `.lihaaf-owned` marker from coming back.
+          key: ${{ runner.os }}-cargo-marked-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-marked-
 
       - name: Check formatting
         run: cargo fmt --all -- --check

@@ -231,9 +231,9 @@ struct SynthesisContext {
     /// the staged dylib.
     dylib_manifest: PathBuf,
     workspace_dir: PathBuf,
-    /// The staged workspace directory, opened: every file of the staged
-    /// workspace is written through it.
-    workspace: ManagedDir,
+    /// The staged workspace directory, opened as lihaaf's own: every file
+    /// of the staged workspace is written through it.
+    workspace: crate::managed_fs::OwnedDir,
     /// `[workspace.dependencies]` as the workspace root declares it,
     /// never modified: each entry is rewritten from it once.
     original_workspace_dependencies: toml::value::Table,
@@ -273,11 +273,13 @@ fn synthesize_workspace(
         .collect::<Result<BTreeSet<_>, _>>()?;
     let workspace_name = std::ffi::OsStr::new("lihaaf-suite-workspace");
     let workspace_dir = build_dir.path().join(workspace_name);
+    // The previous run's staged workspace goes only as lihaaf's own: one
+    // lihaaf did not create stops the session, whatever it holds.
     build_dir
-        .remove(workspace_name)
-        .map_err(|e| Error::io(e, "removing suite workspace", Some(workspace_dir.clone())))?;
+        .remove_owned_dir(workspace_name)
+        .map_err(|e| Error::owned_dir(e, "removing suite workspace", workspace_dir.clone()))?;
     let staged = build_dir
-        .create_dir_new(workspace_name)
+        .create_owned_dir(workspace_name)
         .map_err(|e| Error::io(e, "creating suite workspace", Some(workspace_dir.clone())))?;
 
     let copied_lockfile = copy_workspace_lockfile(workspace, &staged)?;
@@ -2256,42 +2258,58 @@ mod tests {
         assert!(message.contains("is not valid UTF-8"), "{message}");
     }
 
-    /// The staged workspace directory is lihaaf's: whatever sits at its
-    /// name — here a link to another directory — is removed as an entry,
-    /// and nothing behind a link is touched.
+    /// The staged workspace directory is recreated only as lihaaf's own:
+    /// a directory lihaaf created there (with its marker) is replaced,
+    /// while anything else at its name — a link to another directory, a
+    /// directory without the marker — stops the session, and nothing in it
+    /// or behind it is touched.
     #[cfg(unix)]
     #[test]
-    fn a_linked_staged_workspace_is_replaced_without_following_the_link() {
+    fn a_staged_workspace_lihaaf_did_not_create_is_refused() {
         let tmp = TempDir::new().expect("tempdir");
         let manifest = package_with_path_dev_dependency(tmp.path());
         let outside = TempDir::new().expect("tempdir");
         write(&outside.path().join("Cargo.toml"), "precious");
         let build_dir = tmp.path().join("build");
         std::fs::create_dir_all(&build_dir).unwrap();
-        std::os::unix::fs::symlink(outside.path(), build_dir.join("lihaaf-suite-workspace"))
-            .unwrap();
+        let staged = build_dir.join("lihaaf-suite-workspace");
         let layout = WorkspaceLayout {
             root: tmp.path().join("metadata"),
             members: [("core".to_string(), manifest.clone())].into(),
             target_directory: tmp.path().join("target"),
             path_packages: Vec::new(),
         };
-        let out = synthesize_workspace(
-            "core",
-            &suite(&["helper"]),
-            &manifest,
-            &ManagedDir::open_root(&build_dir).unwrap(),
-            &layout,
-            &dev_declarations("core", &[("helper", None)]),
-        )
-        .expect("synthesis succeeds");
+        let synthesize = || {
+            synthesize_workspace(
+                "core",
+                &suite(&["helper"]),
+                &manifest,
+                &ManagedDir::open_root(&build_dir).unwrap(),
+                &layout,
+                &dev_declarations("core", &[("helper", None)]),
+            )
+        };
+
+        // lihaaf's own staged workspace from an earlier run is replaced.
+        synthesize().expect("synthesis succeeds");
+        write(&staged.join("left-behind.txt"), "stale");
+        let out = synthesize().expect("synthesis succeeds again");
         assert!(out.root_manifest.starts_with(&build_dir));
-        assert!(
-            !build_dir
-                .join("lihaaf-suite-workspace")
-                .symlink_metadata()
-                .unwrap()
-                .is_symlink()
+        assert!(!staged.join("left-behind.txt").exists());
+
+        // Anything else at its name is refused, and stays as it was.
+        std::fs::remove_dir_all(&staged).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &staged).unwrap();
+        let message = config_invalid_message(synthesize().expect_err("a link is refused"));
+        assert!(message.contains("lihaaf did not create"), "{message}");
+        assert!(staged.symlink_metadata().unwrap().is_symlink());
+        std::fs::remove_file(&staged).unwrap();
+        write(&staged.join("Cargo.toml"), "precious");
+        let message = config_invalid_message(synthesize().expect_err("an unmarked dir is refused"));
+        assert!(message.contains("lihaaf did not create"), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(staged.join("Cargo.toml")).unwrap(),
+            "precious"
         );
         assert_eq!(
             std::fs::read_to_string(outside.path().join("Cargo.toml")).unwrap(),

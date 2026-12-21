@@ -264,7 +264,8 @@ struct Args {
     /// configured suite's manifest (`target/lihaaf/manifest[-<suite>].json`),
     /// lihaaf build directory (`target/lihaaf-build[-<suite>]`), and
     /// fixture dependency directory (`target/lihaaf/deps[-<suite>]`) — for
-    /// every suite in the configuration, not only the selected ones.
+    /// every suite in the configuration, not only the selected ones. A
+    /// directory is removed only when lihaaf created it.
     #[arg(long)]
     no_cache: bool,
 

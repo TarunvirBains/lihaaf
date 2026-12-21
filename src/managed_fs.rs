@@ -27,6 +27,22 @@
 //! afterwards. Elsewhere the same checks run on paths, so a link swapped
 //! in between a check and the operation that follows it is not detected.
 //!
+//! ## Ownership
+//!
+//! lihaaf removes a directory with its contents, and keeps writing into
+//! one across runs, only when it created that directory: an [`OwnedDir`],
+//! one holding the ownership marker [`OWNERSHIP_MARKER`] as a regular file
+//! with exactly [`OWNERSHIP_MARKER_CONTENTS`]. The marker is written into a
+//! directory before the directory appears at its name
+//! ([`ManagedDir::create_owned_dir`]), so no lihaaf directory is ever seen
+//! without it, and it is checked on the opened directory itself
+//! ([`ManagedDir::ownership`]), so on a filesystem that folds letter case
+//! the check is on whichever directory the name opens. Anything else at a
+//! name where lihaaf expects a directory of its own — a directory without
+//! the marker, a symbolic link, a file — is never removed, followed, or
+//! written into ([`NotOwned`]). Safety thus rests on what lihaaf wrote, not
+//! on knowing every input of a run.
+//!
 //! Paths handed to subprocesses (Cargo's `--target-dir`, rustc's `-o`) are
 //! checked the same way before the subprocess starts, but the subprocess
 //! itself opens them by path: lihaaf trusts the compilers and build
@@ -48,6 +64,16 @@ const TEMP_ATTEMPTS: usize = 16;
 /// `.stderr` entries) never mistakes a leftover temporary for a fixture
 /// or a snapshot.
 const TEMP_PREFIX: &str = ".lihaaf-tmp-";
+
+/// The name of the file that marks a directory as one lihaaf created (see
+/// [`OwnedDir`]). Hidden and without an extension, so fixture discovery
+/// and the crate locators of Cargo and rustc pass it by.
+pub(crate) const OWNERSHIP_MARKER: &str = ".lihaaf-owned";
+
+/// The ownership marker's contents: one fixed line naming no release, so a
+/// directory one release created is a later release's too.
+pub(crate) const OWNERSHIP_MARKER_CONTENTS: &[u8] =
+    b"lihaaf created this directory and may delete it, with everything in it.\n";
 
 /// A file's identity: its device and inode numbers. Two paths with one
 /// identity name the same file; a path whose identity changed was
@@ -483,10 +509,12 @@ impl ManagedDir {
         #[cfg(not(unix))]
         {
             Ok(
-                (portable::entry_kind(&path)? == Some(EntryKind::Directory)).then(|| ManagedDir {
-                    path,
-                    identity: None,
-                }),
+                (portable::entry_kind(&path)? == Some(EntryKind::Directory)).then_some(
+                    ManagedDir {
+                        path,
+                        identity: None,
+                    },
+                ),
             )
         }
     }
@@ -650,7 +678,7 @@ impl ManagedDir {
             (result, _) => {
                 // The entry at `name` is not the opened source: whatever
                 // was linked goes again, and the mismatch is the error.
-                let _cleanup: io::Result<()> = self.remove(name);
+                let _cleanup: io::Result<()> = self.remove_file(name);
                 Err(PlaceError::Io(result.err().unwrap_or_else(|| {
                     io::Error::other(format!(
                         "`{}` was replaced while lihaaf linked it",
@@ -689,7 +717,7 @@ impl ManagedDir {
         if copied.is_err() {
             // A partly written copy must not stay behind under the
             // library's name.
-            let _cleanup: io::Result<()> = self.remove(name);
+            let _cleanup: io::Result<()> = self.remove_file(name);
         }
         copied
     }
@@ -896,14 +924,9 @@ impl ManagedDir {
     ///
     /// The I/O error of the creation, or [`io::ErrorKind::AlreadyExists`]
     /// when every random name tried was taken.
-    pub(crate) fn create_unique_dir(&self, prefix: &str) -> io::Result<(OsString, ManagedDir)> {
+    fn create_unique_dir(&self, prefix: &str) -> io::Result<(OsString, ManagedDir)> {
         for _ in 0..TEMP_ATTEMPTS {
-            let random = temp_name();
-            let suffix = random.to_string_lossy();
-            let name = OsString::from(format!(
-                "{prefix}{}",
-                suffix.trim_start_matches(TEMP_PREFIX)
-            ));
+            let name = unique_name(prefix);
             match self.create_dir_new(&name) {
                 Ok(dir) => return Ok((name, dir)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -913,16 +936,291 @@ impl ManagedDir {
         Err(no_temp_name())
     }
 
-    /// Remove the entry `name` from this directory, whatever it is. A
-    /// directory is removed with its contents, entry by entry relative to
-    /// its own open handle; a symbolic link is removed as a link, and
-    /// nothing it points at is touched — also when the link sits inside a
-    /// directory being removed. A missing entry is not an error.
+    /// Remove the entry `name` of this directory when it is not a
+    /// directory: a file, or a symbolic link — removed as a link, so
+    /// nothing it points at is touched. A missing entry is not an error.
+    /// A directory is never removed this way (see
+    /// [`Self::remove_owned_dir`]).
     ///
     /// # Errors
     ///
-    /// The first I/O error; entries removed before it stay removed.
-    pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
+    /// [`io::ErrorKind::IsADirectory`] when `name` is a real directory; the
+    /// I/O error of the lookup or the removal otherwise.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        check_name(name)?;
+        if self.entry_kind(name)? == Some(EntryKind::Directory) {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!(
+                    "`{}` is a directory, where lihaaf removes only a file or a link",
+                    self.path.join(name).display()
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            unix::remove_non_directory(&self.fd, name)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::remove_non_directory(&self.path.join(name))
+        }
+    }
+
+    /// What is at `name` in this directory by lihaaf's ownership rule (see
+    /// the module docs): nothing, a directory lihaaf created — opened, its
+    /// marker read through the open handle — or an entry lihaaf did not
+    /// create. Nothing is followed, created, or changed.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the lookup, of opening the directory, or of reading
+    /// its marker (one lihaaf may not read, say): lihaaf cannot tell whose
+    /// the directory is. An entry that changes kind while it is looked at
+    /// is an error too.
+    pub(crate) fn ownership(&self, name: &OsStr) -> io::Result<Ownership> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        let not_owned = |found| Ok(Ownership::NotOwned(NotOwned { path, found }));
+        match self.entry_kind(name)? {
+            None => return Ok(Ownership::Absent),
+            Some(EntryKind::Symlink) => return not_owned(Found::Symlink),
+            Some(EntryKind::File | EntryKind::Other) => return not_owned(Found::NotADirectory),
+            Some(EntryKind::Directory) => {}
+        }
+        let Some(dir) = self.open_existing_dir(name)? else {
+            return Err(io::Error::other(format!(
+                "`{}` changed while lihaaf looked at it",
+                self.path.join(name).display()
+            )));
+        };
+        match dir.marker_problem()? {
+            None => Ok(Ownership::Owned(OwnedDir { dir })),
+            Some(found) => not_owned(found),
+        }
+    }
+
+    /// Create the directory `name` in this directory as lihaaf's own: a new
+    /// directory holding the ownership marker, made complete under a
+    /// temporary name and then renamed to `name` without replacing
+    /// anything there. Nobody ever sees it at `name` without its marker — a
+    /// concurrent session that finds it finds lihaaf's directory.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] when `name` exists (on a filesystem
+    /// without exclusive renames, an empty directory that appears at
+    /// `name` at the same moment can be replaced instead — nothing in one
+    /// is lost); the I/O error of the step that failed otherwise. The
+    /// temporary directory is removed either way.
+    pub(crate) fn create_owned_dir(&self, name: &OsStr) -> io::Result<OwnedDir> {
+        check_name(name)?;
+        let (temp_name, temp) = self.create_unique_dir(TEMP_PREFIX)?;
+        let published = temp
+            .write_marker()
+            .and_then(|()| self.rename_new(&temp_name, name));
+        if let Err(error) = published {
+            // The temporary directory holds the marker at most; neither
+            // step of its removal needs to recurse.
+            temp.discard_empty(self, &temp_name);
+            return Err(error);
+        }
+        // The handle is the renamed directory's: a rename moves the entry,
+        // not the directory.
+        Ok(OwnedDir {
+            dir: ManagedDir {
+                path: self.path.join(name),
+                #[cfg(unix)]
+                fd: temp.fd,
+                identity: temp.identity,
+            },
+        })
+    }
+
+    /// Create a directory of lihaaf's own (see [`Self::create_owned_dir`])
+    /// named `prefix` followed by random hex digits; returns its name and
+    /// the directory.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create_owned_dir`], and
+    /// [`io::ErrorKind::AlreadyExists`] when every random name tried was
+    /// taken.
+    pub(crate) fn create_unique_owned_dir(&self, prefix: &str) -> io::Result<(OsString, OwnedDir)> {
+        for _ in 0..TEMP_ATTEMPTS {
+            let name = unique_name(prefix);
+            match self.create_owned_dir(&name) {
+                Ok(dir) => return Ok((name, dir)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(no_temp_name())
+    }
+
+    /// Open the directory `name` in this directory as lihaaf's own,
+    /// creating it (see [`Self::create_owned_dir`]) when nothing is there.
+    ///
+    /// # Errors
+    ///
+    /// [`OwnedDirError::NotOwned`] when an entry lihaaf did not create is
+    /// at `name` — nothing in it is touched; [`OwnedDirError::Io`] for the
+    /// I/O error of the lookup or the creation.
+    pub(crate) fn ensure_owned_dir(&self, name: &OsStr) -> Result<OwnedDir, OwnedDirError> {
+        // Another session can create the directory between the lookup and
+        // the creation; it is complete when it appears, so looking again
+        // finds it. A name that keeps appearing and vanishing is an error.
+        for _ in 0..TEMP_ATTEMPTS {
+            match self.ownership(name)? {
+                Ownership::Owned(dir) => return Ok(dir),
+                Ownership::NotOwned(entry) => return Err(OwnedDirError::NotOwned(entry)),
+                Ownership::Absent => match self.create_owned_dir(name) {
+                    Ok(dir) => return Ok(dir),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(OwnedDirError::Io(error)),
+                },
+            }
+        }
+        Err(OwnedDirError::Io(io::Error::other(format!(
+            "`{}` kept appearing and disappearing while lihaaf opened it",
+            self.path.join(name).display()
+        ))))
+    }
+
+    /// Remove the directory `name` of this directory, with everything in
+    /// it, only when it is lihaaf's own: its marker is read through the
+    /// opened directory, its entries are removed relative to that handle
+    /// (a symbolic link inside it as a link, so nothing outside it is
+    /// touched), the marker last, and then the directory itself — while it
+    /// is still the one that was opened. A removal that stops part-way
+    /// leaves the marker in place, so the next removal finishes it. A
+    /// missing entry is not an error.
+    ///
+    /// # Errors
+    ///
+    /// [`OwnedDirError::NotOwned`] when an entry lihaaf did not create is
+    /// at `name`: nothing is removed. [`OwnedDirError::Io`] for the first
+    /// I/O error otherwise; entries removed before it stay removed.
+    pub(crate) fn remove_owned_dir(&self, name: &OsStr) -> Result<(), OwnedDirError> {
+        let owned = match self.ownership(name)? {
+            Ownership::Absent => return Ok(()),
+            Ownership::NotOwned(entry) => return Err(OwnedDirError::NotOwned(entry)),
+            Ownership::Owned(owned) => owned,
+        };
+        let marker = OsStr::new(OWNERSHIP_MARKER);
+        for entry in owned.child_names()? {
+            if entry != marker {
+                owned.remove_tree(&entry)?;
+            }
+        }
+        owned.remove_file(marker)?;
+        self.remove_emptied(name, &owned)?;
+        Ok(())
+    }
+
+    /// Remove the directory `name`, the one `emptied` opened and emptied:
+    /// only while it is still that directory (one swapped in at the name
+    /// meanwhile is not lihaaf's to remove). When the directory cannot be
+    /// removed, its marker is written again, so it stays lihaaf's.
+    fn remove_emptied(&self, name: &OsStr, emptied: &OwnedDir) -> io::Result<()> {
+        let replaced = || {
+            io::Error::other(format!(
+                "`{}` was replaced while lihaaf removed it",
+                self.path.join(name).display()
+            ))
+        };
+        match self.entry_kind(name)? {
+            None => return Ok(()),
+            Some(EntryKind::Directory) => match self.open_existing_dir(name)? {
+                Some(dir) if dir.identity == emptied.identity => {}
+                _ => return Err(replaced()),
+            },
+            Some(_) => return Err(replaced()),
+        }
+        #[cfg(unix)]
+        let removed = unix::remove_empty_dir(&self.fd, name);
+        #[cfg(not(unix))]
+        let removed = portable::remove_empty_dir(&self.path.join(name));
+        if removed.is_err() {
+            // The step that failed is the error to report; without the
+            // marker the directory would no longer be lihaaf's to remove.
+            let _restore: io::Result<()> = emptied.write_marker();
+        }
+        removed
+    }
+
+    /// Why this directory is not lihaaf's own, by its marker: `None` when
+    /// it holds the marker, as a regular file with exactly
+    /// [`OWNERSHIP_MARKER_CONTENTS`].
+    fn marker_problem(&self) -> io::Result<Option<Found>> {
+        let name = OsStr::new(OWNERSHIP_MARKER);
+        match self.entry_kind(name)? {
+            None => return Ok(Some(Found::Unmarked)),
+            Some(EntryKind::File) => {}
+            Some(_) => return Ok(Some(Found::MarkerNotAFile)),
+        }
+        #[cfg(unix)]
+        let contents = unix::read_marker(&self.fd, name, &self.path.join(name));
+        #[cfg(not(unix))]
+        let contents = portable::read_marker(&self.path.join(name));
+        match contents {
+            Ok(contents) if contents == OWNERSHIP_MARKER_CONTENTS => Ok(None),
+            Ok(_) => Ok(Some(Found::MarkerMismatch)),
+            // Replaced by something other than a regular file since the
+            // lookup.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                Ok(Some(Found::MarkerNotAFile))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(Found::Unmarked)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Write the ownership marker into this directory, created exclusively
+    /// and flushed to the device.
+    fn write_marker(&self) -> io::Result<()> {
+        let name = OsStr::new(OWNERSHIP_MARKER);
+        #[cfg(unix)]
+        let file = unix::create_new(&self.fd, name)?;
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        write_and_sync(file, OWNERSHIP_MARKER_CONTENTS)
+    }
+
+    /// Rename this directory's entry `from` to `to` only if nothing is at
+    /// `to` (see [`Self::create_owned_dir`] for the one exception).
+    fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            unix::rename_new(&self.fd, from, to)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::rename_new(&self.path, from, to)
+        }
+    }
+
+    /// Remove this directory — `name` in `parent` — when it holds nothing
+    /// but the marker, best effort: the temporary directory of a creation
+    /// that failed.
+    fn discard_empty(&self, parent: &ManagedDir, name: &OsStr) {
+        let _marker: io::Result<()> = self.remove_file(OsStr::new(OWNERSHIP_MARKER));
+        #[cfg(unix)]
+        let _dir: io::Result<()> = unix::remove_empty_dir(&parent.fd, name);
+        #[cfg(not(unix))]
+        let _dir: io::Result<()> = portable::remove_empty_dir(&parent.path.join(name));
+    }
+
+    /// Remove the entry `name` of this directory, whatever it is: a
+    /// directory with its contents, entry by entry relative to its own
+    /// open handle; a symbolic link as a link, and nothing it points at —
+    /// also when the link sits inside a directory being removed. A missing
+    /// entry is not an error. Only lihaaf's own directories reach this
+    /// (see [`OwnedDir::remove_entry`] and [`Self::remove_owned_dir`]).
+    fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
         check_name(name)?;
         #[cfg(unix)]
         {
@@ -957,6 +1255,166 @@ impl ManagedDir {
             portable::write_file_atomic(&self.path, name, contents)
         }
     }
+}
+
+/// A directory lihaaf created: one holding the ownership marker,
+/// [`OWNERSHIP_MARKER`], as a regular file with exactly
+/// [`OWNERSHIP_MARKER_CONTENTS`] (see the module docs).
+///
+/// Every directory lihaaf keeps between runs or removes with its contents
+/// is one, so a directory of the adopter's that sits at one of lihaaf's
+/// names — or one an older release created without a marker — is never
+/// changed. Only [`ManagedDir::create_owned_dir`],
+/// [`ManagedDir::create_unique_owned_dir`], [`ManagedDir::ensure_owned_dir`],
+/// and [`ManagedDir::ownership`] make one: the marker was written before
+/// the directory appeared at its name, or read through its open handle. It
+/// is a [`ManagedDir`] in every other respect.
+pub(crate) struct OwnedDir {
+    dir: ManagedDir,
+}
+
+impl std::ops::Deref for OwnedDir {
+    type Target = ManagedDir;
+
+    fn deref(&self) -> &ManagedDir {
+        &self.dir
+    }
+}
+
+impl std::fmt::Debug for OwnedDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedDir")
+            .field("path", &self.dir.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnedDir {
+    /// Remove the entry `name` of this directory, whatever it is — a
+    /// directory with everything in it, entry by entry relative to its own
+    /// handle; a symbolic link as a link — since everything in a directory
+    /// lihaaf created is lihaaf's to reconcile (compat mode's staged
+    /// overlay replaces stale entries this way). A missing entry is not an
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] for the marker itself, which only
+    /// [`ManagedDir::remove_owned_dir`] removes (last); the first I/O
+    /// error of the removal otherwise.
+    pub(crate) fn remove_entry(&self, name: &OsStr) -> io::Result<()> {
+        if name == OWNERSHIP_MARKER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "`{}` is lihaaf's ownership marker, removed only with its directory",
+                    self.dir.path.join(name).display()
+                ),
+            ));
+        }
+        self.dir.remove_tree(name)
+    }
+}
+
+/// What [`ManagedDir::ownership`] found at a name.
+#[derive(Debug)]
+pub(crate) enum Ownership {
+    /// Nothing.
+    Absent,
+    /// A directory lihaaf created, opened.
+    Owned(OwnedDir),
+    /// An entry lihaaf did not create.
+    NotOwned(NotOwned),
+}
+
+/// An entry lihaaf did not create, at a name where it would open, create,
+/// or remove a directory of its own. lihaaf leaves it as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotOwned {
+    /// The entry's path.
+    pub(crate) path: PathBuf,
+    /// What is there.
+    pub(crate) found: Found,
+}
+
+/// What a [`NotOwned`] entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// A directory without the ownership marker.
+    Unmarked,
+    /// A directory whose marker entry is not a regular file (a symbolic
+    /// link, a directory, a FIFO).
+    MarkerNotAFile,
+    /// A directory whose marker file holds other bytes.
+    MarkerMismatch,
+    /// A symbolic link (on Windows, also a junction).
+    Symlink,
+    /// A file, FIFO, socket, or device.
+    NotADirectory,
+}
+
+impl std::fmt::Display for NotOwned {
+    /// The entry and what it is: `` `/w/target/lihaaf` is a directory
+    /// without lihaaf's `.lihaaf-owned` marker ``.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.display();
+        match self.found {
+            Found::Unmarked => write!(
+                f,
+                "`{path}` is a directory without lihaaf's `{OWNERSHIP_MARKER}` marker"
+            ),
+            Found::MarkerNotAFile => write!(
+                f,
+                "`{path}` is a directory whose `{OWNERSHIP_MARKER}` is not a regular file"
+            ),
+            Found::MarkerMismatch => write!(
+                f,
+                "`{path}` is a directory whose `{OWNERSHIP_MARKER}` is not the marker lihaaf \
+                 writes"
+            ),
+            Found::Symlink => write!(
+                f,
+                "`{path}` is a symbolic link (lihaaf does not follow links inside the \
+                 directories it manages)"
+            ),
+            Found::NotADirectory => write!(f, "`{path}` is a file, not a directory"),
+        }
+    }
+}
+
+/// Why lihaaf did not open, create, or remove a directory of its own.
+#[derive(Debug)]
+pub(crate) enum OwnedDirError {
+    /// An entry lihaaf did not create is at the name; nothing in it, or
+    /// behind it, was touched.
+    NotOwned(NotOwned),
+    /// An I/O error.
+    Io(io::Error),
+}
+
+impl From<io::Error> for OwnedDirError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl std::fmt::Display for OwnedDirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotOwned(entry) => write!(f, "lihaaf did not create it: {entry}"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// `prefix` followed by 16 random hex digits (see [`temp_name`]).
+fn unique_name(prefix: &str) -> OsString {
+    let random = temp_name();
+    let suffix = random.to_string_lossy();
+    OsString::from(format!(
+        "{prefix}{}",
+        suffix.trim_start_matches(TEMP_PREFIX)
+    ))
 }
 
 /// Require `name` to be one normal path component: not empty, not `.` or
@@ -1348,6 +1806,95 @@ mod unix {
         }
     }
 
+    /// Remove the entry `name` of `dir`, which is not a directory, as
+    /// itself: a symbolic link as a link.
+    pub(super) fn remove_non_directory(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Remove the empty directory `name` of `dir`; a directory that is not
+    /// empty is an error, never emptied here.
+    pub(super) fn remove_empty_dir(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+        match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The bytes of the regular file `name` of `dir` (`path` names it in
+    /// the error for anything else), at most one more than the ownership
+    /// marker holds, so a large file is never read whole.
+    pub(super) fn read_marker(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+
+        let limit = super::OWNERSHIP_MARKER_CONTENTS.len() + 1;
+        let mut bytes = Vec::with_capacity(limit);
+        open_regular_at(dir, name, path)?
+            .take(limit as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Rename the entry `from` of `dir` to `to` only when nothing is at
+    /// `to`: in one exclusive rename where the platform and the filesystem
+    /// have one, otherwise after a lookup. A plain rename replaces an empty
+    /// directory, so one that appears at `to` between the lookup and the
+    /// rename is replaced only while it is empty: nothing in one is lost.
+    pub(super) fn rename_new(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        match rename_exclusive(dir, from, to) {
+            Some(renamed) => renamed,
+            None => rename_after_lookup(dir, from, to),
+        }
+    }
+
+    /// [`rename_new`] for a filesystem without exclusive renames.
+    pub(super) fn rename_after_lookup(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        if entry_kind(dir, to)?.is_some() {
+            return Err(name_taken());
+        }
+        match rustix::fs::renameat(dir, from, dir, to) {
+            Ok(()) => Ok(()),
+            Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR | Errno::ISDIR) => Err(name_taken()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The error for a rename onto a name that is taken.
+    fn name_taken() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the name was taken while lihaaf created its directory",
+        )
+    }
+
+    /// [`rename_new`] as one exclusive rename; `None` when the filesystem
+    /// has none.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn rename_exclusive(dir: &OwnedFd, from: &OsStr, to: &OsStr) -> Option<io::Result<()>> {
+        match rustix::fs::renameat_with(dir, from, dir, to, rustix::fs::RenameFlags::NOREPLACE) {
+            Ok(()) => Some(Ok(())),
+            Err(Errno::EXIST) => Some(Err(name_taken())),
+            // A filesystem without the flag. (`ENOTSUP` and `EOPNOTSUPP`
+            // are one value on some platforms.)
+            Err(errno)
+                if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
+                    .contains(&errno) =>
+            {
+                None
+            }
+            Err(error) => Some(Err(error.into())),
+        }
+    }
+
+    /// [`rename_new`] as one exclusive rename: this platform has none.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    fn rename_exclusive(_: &OwnedFd, _: &OsStr, _: &OsStr) -> Option<io::Result<()>> {
+        None
+    }
+
     /// Create a new temporary file in `dir`: exclusively, without
     /// following a symbolic link at the name.
     fn create_temp(dir: &OwnedFd) -> io::Result<(OsString, File)> {
@@ -1506,6 +2053,63 @@ mod portable {
         }
     }
 
+    pub(super) fn remove_non_directory(path: &Path) -> io::Result<()> {
+        let removed = match entry_kind(path)? {
+            None => return Ok(()),
+            // Windows removes a link to a directory as a directory; the
+            // second attempt reports the error when neither applies.
+            Some(super::EntryKind::Symlink) => {
+                std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+            }
+            Some(_) => std::fs::remove_file(path),
+        };
+        match removed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    pub(super) fn remove_empty_dir(path: &Path) -> io::Result<()> {
+        match std::fs::remove_dir(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    pub(super) fn read_marker(path: &Path) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+
+        if entry_kind(path)? != Some(super::EntryKind::File) {
+            return Err(super::not_a_regular_file(path));
+        }
+        let limit = super::OWNERSHIP_MARKER_CONTENTS.len() + 1;
+        let mut bytes = Vec::with_capacity(limit);
+        File::open(path)?
+            .take(limit as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// See the Unix implementation; here the lookup always precedes the
+    /// rename.
+    pub(super) fn rename_new(dir: &Path, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let destination = dir.join(to);
+        let taken = || {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the name was taken while lihaaf created its directory",
+            )
+        };
+        if entry_kind(&destination)?.is_some() {
+            return Err(taken());
+        }
+        match std::fs::rename(dir.join(from), &destination) {
+            // Taken between the lookup and the rename.
+            Err(_) if matches!(entry_kind(&destination), Ok(Some(_))) => Err(taken()),
+            other => other,
+        }
+    }
+
     pub(super) fn write_file_atomic(dir: &Path, name: &OsStr, contents: &[u8]) -> io::Result<()> {
         let (temp, file) = create_temp(dir)?;
         let temp = dir.join(temp);
@@ -1604,24 +2208,26 @@ mod tests {
         assert_eq!(unique.path(), tmp.path().join(&name));
     }
 
-    /// Removal deletes the tree but never what a link inside it, or the
-    /// link at the name itself, points at.
+    /// Removal deletes lihaaf's tree but never what a link inside it
+    /// points at; a link at a name is removed as a link.
     #[cfg(unix)]
     #[test]
     fn removal_does_not_follow_links() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("sentinel"), b"precious").unwrap();
+        let dir = ManagedDir::open_root(tmp.path()).unwrap();
+        dir.create_owned_dir(OsStr::new("tree")).unwrap();
         let tree = tmp.path().join("tree/nested");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::write(tree.join("file"), b"bytes").unwrap();
         std::os::unix::fs::symlink(outside.path(), tree.join("link")).unwrap();
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("top-link")).unwrap();
 
-        let dir = ManagedDir::open_root(tmp.path()).unwrap();
-        dir.remove(OsStr::new("tree")).unwrap();
-        dir.remove(OsStr::new("top-link")).unwrap();
-        dir.remove(OsStr::new("absent")).unwrap();
+        dir.remove_owned_dir(OsStr::new("tree")).unwrap();
+        dir.remove_file(OsStr::new("top-link")).unwrap();
+        dir.remove_owned_dir(OsStr::new("absent")).unwrap();
+        dir.remove_file(OsStr::new("absent")).unwrap();
 
         assert!(!tmp.path().join("tree").exists());
         assert!(tmp.path().join("top-link").symlink_metadata().is_err());
@@ -1632,28 +2238,352 @@ mod tests {
     }
 
     /// The handle keeps naming the directory that was opened: replacing a
-    /// path component afterwards cannot redirect a removal.
+    /// path component afterwards cannot redirect a removal, even to a
+    /// directory that carries the marker too.
     #[cfg(unix)]
     #[test]
     fn operations_stay_in_the_opened_directory_when_its_path_is_replaced() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::fs::create_dir(outside.path().join("victim")).unwrap();
+        ManagedDir::open_root(outside.path())
+            .unwrap()
+            .create_owned_dir(OsStr::new("victim"))
+            .unwrap();
         std::fs::write(outside.path().join("victim/sentinel"), b"precious").unwrap();
         let managed = tmp.path().join("managed");
         std::fs::create_dir(&managed).unwrap();
-        std::fs::create_dir(managed.join("victim")).unwrap();
 
         let dir = ManagedDir::open_root(&managed).unwrap();
+        dir.create_owned_dir(OsStr::new("victim")).unwrap();
         std::fs::rename(&managed, tmp.path().join("moved")).unwrap();
         std::os::unix::fs::symlink(outside.path(), &managed).unwrap();
-        dir.remove(OsStr::new("victim")).unwrap();
+        dir.remove_owned_dir(OsStr::new("victim")).unwrap();
 
         assert!(!tmp.path().join("moved/victim").exists());
         assert_eq!(
             std::fs::read(outside.path().join("victim/sentinel")).unwrap(),
             b"precious"
         );
+    }
+
+    /// Entries of `dir`, sorted.
+    fn names(dir: &Path) -> Vec<OsString> {
+        let mut names: Vec<OsString> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A directory lihaaf creates holds the marker, exactly, from the
+    /// moment it appears; its temporary name is gone; a taken name is
+    /// refused (a file, a link, a directory, lihaaf's or not) and leaves
+    /// nothing behind.
+    #[test]
+    fn owned_directories_hold_the_marker_from_the_moment_they_appear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        let owned = root.create_owned_dir(OsStr::new("owned")).unwrap();
+        assert_eq!(owned.path(), tmp.path().join("owned"));
+        assert_eq!(
+            std::fs::read(tmp.path().join("owned").join(OWNERSHIP_MARKER)).unwrap(),
+            OWNERSHIP_MARKER_CONTENTS
+        );
+        assert_eq!(names(&tmp.path().join("owned")), [OWNERSHIP_MARKER]);
+        // The handle is the directory at its own name.
+        owned.write_file_new(OsStr::new("inside"), b"x").unwrap();
+        assert!(tmp.path().join("owned/inside").is_file());
+
+        std::fs::write(tmp.path().join("a-file"), b"").unwrap();
+        std::fs::create_dir(tmp.path().join("a-dir")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("a-link")).unwrap();
+        for taken in ["owned", "a-file", "a-dir", "a-link"] {
+            if cfg!(not(unix)) && taken == "a-link" {
+                continue;
+            }
+            let error = root.create_owned_dir(OsStr::new(taken)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert!(!tmp.path().join("a-dir").join(OWNERSHIP_MARKER).exists());
+        assert!(!tmp.path().join("gone").exists());
+
+        let (name, unique) = root.create_unique_owned_dir("lihaaf-session-").unwrap();
+        assert!(
+            name.to_string_lossy().starts_with("lihaaf-session-"),
+            "{name:?}"
+        );
+        assert_eq!(unique.path(), tmp.path().join(&name));
+        assert!(matches!(
+            root.ownership(&name).unwrap(),
+            Ownership::Owned(_)
+        ));
+        assert!(
+            temporaries(tmp.path()).is_empty(),
+            "{:?}",
+            names(tmp.path())
+        );
+    }
+
+    /// Whose a directory is, read from the opened directory: the marker
+    /// must be a regular file holding exactly lihaaf's line — not a link to
+    /// one, a directory, a FIFO, another line, or lihaaf's line with more
+    /// after it — and a link or a file at the name is no directory of
+    /// lihaaf's.
+    #[cfg(unix)]
+    #[test]
+    fn ownership_is_read_from_the_marker_of_the_opened_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        root.create_owned_dir(OsStr::new("owned")).unwrap();
+        let real_marker = tmp.path().join("owned").join(OWNERSHIP_MARKER);
+        let seed = |name: &str, marker: &dyn Fn(&Path)| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            marker(&dir.join(OWNERSHIP_MARKER));
+        };
+        seed("unmarked", &|_| {});
+        seed("linked-marker", &|marker| {
+            std::os::unix::fs::symlink(&real_marker, marker).unwrap();
+        });
+        seed("marker-dir", &|marker| std::fs::create_dir(marker).unwrap());
+        seed("marker-fifo", &|marker| {
+            rustix::fs::mkfifoat(rustix::fs::CWD, marker, rustix::fs::Mode::RUSR).unwrap();
+        });
+        seed("other-line", &|marker| {
+            std::fs::write(marker, b"lihaaf created this directory\n").unwrap();
+        });
+        seed("longer", &|marker| {
+            let mut bytes = OWNERSHIP_MARKER_CONTENTS.to_vec();
+            bytes.extend_from_slice(b"and more\n");
+            std::fs::write(marker, bytes).unwrap();
+        });
+        std::os::unix::fs::symlink(tmp.path().join("owned"), tmp.path().join("link")).unwrap();
+        std::fs::write(tmp.path().join("file"), b"").unwrap();
+
+        let found = |name: &str| match root.ownership(OsStr::new(name)).unwrap() {
+            Ownership::NotOwned(entry) => {
+                assert_eq!(entry.path, tmp.path().join(name));
+                Some(entry.found)
+            }
+            Ownership::Owned(dir) => {
+                assert_eq!(dir.path(), tmp.path().join(name));
+                None
+            }
+            Ownership::Absent => panic!("{name} is there"),
+        };
+        assert_eq!(found("owned"), None);
+        assert_eq!(found("unmarked"), Some(Found::Unmarked));
+        assert_eq!(found("linked-marker"), Some(Found::MarkerNotAFile));
+        assert_eq!(found("marker-dir"), Some(Found::MarkerNotAFile));
+        assert_eq!(found("marker-fifo"), Some(Found::MarkerNotAFile));
+        assert_eq!(found("other-line"), Some(Found::MarkerMismatch));
+        assert_eq!(found("longer"), Some(Found::MarkerMismatch));
+        assert_eq!(found("link"), Some(Found::Symlink));
+        assert_eq!(found("file"), Some(Found::NotADirectory));
+        assert!(matches!(
+            root.ownership(OsStr::new("absent")).unwrap(),
+            Ownership::Absent
+        ));
+    }
+
+    /// Only lihaaf's own directories are removed with their contents.
+    /// Anything else at the name — a directory without the marker, a link
+    /// to lihaaf's directory, a file — is refused, and every byte in it or
+    /// behind it stays.
+    #[cfg(unix)]
+    #[test]
+    fn only_lihaafs_own_directories_are_removed_with_their_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        let owned = root.create_owned_dir(OsStr::new("owned")).unwrap();
+        owned
+            .write_file_new(OsStr::new("kept"), b"precious")
+            .unwrap();
+        std::fs::create_dir(tmp.path().join("unmarked")).unwrap();
+        std::fs::write(tmp.path().join("unmarked/sentinel"), b"precious").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("owned"), tmp.path().join("link")).unwrap();
+        std::fs::write(tmp.path().join("file"), b"precious").unwrap();
+
+        for (name, found) in [
+            ("unmarked", Found::Unmarked),
+            ("link", Found::Symlink),
+            ("file", Found::NotADirectory),
+        ] {
+            match root.remove_owned_dir(OsStr::new(name)) {
+                Err(OwnedDirError::NotOwned(entry)) => {
+                    assert_eq!(entry.found, found, "{name}");
+                    assert!(entry.to_string().contains(name), "{entry}");
+                }
+                other => panic!("{name}: expected NotOwned, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            std::fs::read(tmp.path().join("unmarked/sentinel")).unwrap(),
+            b"precious"
+        );
+        assert!(
+            tmp.path()
+                .join("link")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("owned/kept")).unwrap(),
+            b"precious"
+        );
+        assert_eq!(std::fs::read(tmp.path().join("file")).unwrap(), b"precious");
+
+        drop(owned);
+        root.remove_owned_dir(OsStr::new("owned")).unwrap();
+        assert!(!tmp.path().join("owned").exists());
+        root.remove_owned_dir(OsStr::new("owned")).unwrap();
+    }
+
+    /// A removal that stops part-way — an entry that cannot be removed —
+    /// leaves the marker, so the directory is still lihaaf's, and the next
+    /// removal finishes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_stops_part_way_leaves_the_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid` reads no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Permission bits do not stop root, so the removal cannot be
+            // made to fail this way.
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        root.create_owned_dir(OsStr::new("owned")).unwrap();
+        let stuck = tmp.path().join("owned/stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("file"), b"").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = root.remove_owned_dir(OsStr::new("owned"));
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(failed, Err(OwnedDirError::Io(_))), "{failed:?}");
+        assert!(matches!(
+            root.ownership(OsStr::new("owned")).unwrap(),
+            Ownership::Owned(_)
+        ));
+        root.remove_owned_dir(OsStr::new("owned")).unwrap();
+        assert!(!tmp.path().join("owned").exists());
+    }
+
+    /// `ensure_owned_dir` creates lihaaf's directory once and opens it
+    /// afterwards; anything else at the name is refused, never followed.
+    #[cfg(unix)]
+    #[test]
+    fn ensured_directories_are_lihaafs_own_or_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        let first = root.ensure_owned_dir(OsStr::new("owned")).unwrap();
+        let again = root.ensure_owned_dir(OsStr::new("owned")).unwrap();
+        assert!(first.identity().is_some());
+        assert_eq!(first.identity(), again.identity());
+        std::fs::create_dir(tmp.path().join("unmarked")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("link")).unwrap();
+        for (name, found) in [("unmarked", Found::Unmarked), ("link", Found::Symlink)] {
+            match root.ensure_owned_dir(OsStr::new(name)) {
+                Err(OwnedDirError::NotOwned(entry)) => assert_eq!(entry.found, found),
+                other => panic!("{name}: expected NotOwned, got {other:?}"),
+            }
+        }
+        assert_eq!(names(&tmp.path().join("unmarked")), Vec::<OsString>::new());
+        assert_eq!(names(outside.path()), Vec::<OsString>::new());
+    }
+
+    /// Sessions that create one directory at once all get lihaaf's
+    /// directory: none ever sees it without its marker, and one directory
+    /// is all that remains.
+    #[test]
+    fn concurrent_creators_all_get_the_one_marked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let identities: Vec<Option<FileIdentity>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let root = ManagedDir::open_root(tmp.path()).unwrap();
+                        barrier.wait();
+                        root.ensure_owned_dir(OsStr::new("lihaaf"))
+                            .unwrap()
+                            .identity()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert!(identities.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(names(tmp.path()), ["lihaaf"]);
+        assert_eq!(names(&tmp.path().join("lihaaf")), [OWNERSHIP_MARKER]);
+    }
+
+    /// On a filesystem without exclusive renames, the name is looked up
+    /// first: a file, a link, or a directory there is refused, and a free
+    /// name is renamed to.
+    #[cfg(unix)]
+    #[test]
+    fn the_rename_without_an_exclusive_flag_refuses_a_taken_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join("from")).unwrap();
+        std::fs::write(tmp.path().join("file"), b"").unwrap();
+        std::fs::create_dir(tmp.path().join("empty-dir")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("link")).unwrap();
+        for taken in ["file", "empty-dir", "link"] {
+            let error = unix::rename_after_lookup(&root.fd, OsStr::new("from"), OsStr::new(taken))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        unix::rename_after_lookup(&root.fd, OsStr::new("from"), OsStr::new("to")).unwrap();
+        assert!(tmp.path().join("to").is_dir());
+        assert!(tmp.path().join("empty-dir").is_dir());
+    }
+
+    /// A file is removed as itself; a directory never is.
+    #[test]
+    fn remove_file_never_removes_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        std::fs::write(tmp.path().join("dir/kept"), b"").unwrap();
+        std::fs::write(tmp.path().join("file"), b"").unwrap();
+        let error = root.remove_file(OsStr::new("dir")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert!(tmp.path().join("dir/kept").exists());
+        root.remove_file(OsStr::new("file")).unwrap();
+        assert!(!tmp.path().join("file").exists());
+    }
+
+    /// Inside lihaaf's own directory, a stale entry of any kind is removed
+    /// as itself — a tree with everything in it — but the marker is not
+    /// an entry lihaaf removes on its own.
+    #[test]
+    fn an_owned_directory_removes_its_entries_but_not_its_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        let owned = root.create_owned_dir(OsStr::new("owned")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("owned/stale/nested")).unwrap();
+        std::fs::write(tmp.path().join("owned/stale/nested/file"), b"").unwrap();
+        owned.remove_entry(OsStr::new("stale")).unwrap();
+        assert!(!tmp.path().join("owned/stale").exists());
+        let error = owned
+            .remove_entry(OsStr::new(OWNERSHIP_MARKER))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(
+            root.ownership(OsStr::new("owned")).unwrap(),
+            Ownership::Owned(_)
+        ));
     }
 
     /// `write_file_new` publishes only into an empty name: an existing

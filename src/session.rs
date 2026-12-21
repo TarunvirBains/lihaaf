@@ -398,8 +398,32 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     // is opened once (symbolic links on the way to it are the adopter's
     // choice), and lihaaf's directories inside it — `lihaaf/`,
     // `lihaaf-build[-<suite>]/`, the session temp dir — are reached through
-    // that handle without following a link (see `managed_fs`).
-    let (target_root, lihaaf_dir) = open_managed_roots(&workspace_target)?;
+    // that handle without following a link, and written into or removed
+    // only when they hold lihaaf's marker (see `managed_fs`).
+    let target_root = open_target_root(&workspace_target)?;
+    let managed_names: Vec<String> = std::iter::once(LIHAAF_DIR.to_string())
+        .chain(
+            config
+                .suites
+                .iter()
+                .map(|suite| dylib::build_dir_name(&suite.name)),
+        )
+        .collect();
+    let input_sources = RunInputSources {
+        fixture_dirs: &fixture_dirs,
+        selected: &discovered,
+        crate_root: &crate_root,
+        workspace: &workspace,
+        protected: &protected,
+    };
+    // No input of the run may lie inside one of lihaaf's directories,
+    // whoever created it. Checked first: removing a directory lihaaf did
+    // not create (the advice of the ownership checks below) would remove
+    // such an input with it.
+    check_managed_overlap(&run_inputs(&input_sources)?, &target_root, &managed_names)?;
+    // `lihaaf/`, which holds the session lock, must be lihaaf's own before
+    // anything is written into it.
+    let lihaaf_dir = open_lihaaf_dir(&target_root, &config.suites)?;
 
     // Held for the remainder of `run` to serialize concurrent
     // `cargo lihaaf` sessions that share a `CARGO_TARGET_DIR`. Acquire
@@ -408,44 +432,39 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
     // for its `Drop`.
     let _session_lock = lock::SessionLock::acquire(&lihaaf_dir)?;
 
-    // Before anything is removed or recreated, and under the lock, so no
-    // other session changes lihaaf's directories meanwhile: none of them
-    // may hold an input of this run.
-    let inputs = run_inputs(&RunInputSources {
-        fixture_dirs: &fixture_dirs,
-        selected: &discovered,
-        crate_root: &crate_root,
-        workspace: &workspace,
-        protected: &protected,
-    })?;
-    let managed_names: Vec<String> = std::iter::once("lihaaf".to_string())
-        .chain(
-            config
-                .suites
-                .iter()
-                .map(|suite| dylib::build_dir_name(&suite.name)),
-        )
-        .collect();
-    check_managed_overlap(&inputs, &target_root, &managed_names)?;
+    // Again under the lock, before anything is removed or recreated, so no
+    // other session changes lihaaf's directories between this check and
+    // what follows. Then nothing lihaaf did not create may sit at the name
+    // of one of its other directories — checked under the lock, where no
+    // other session is halfway through removing one of its own.
+    check_managed_overlap(&run_inputs(&input_sources)?, &target_root, &managed_names)?;
+    check_ownership(&target_root, &lihaaf_dir, &config.suites)?;
 
     // `--no-cache`: force a fresh dylib build by removing
     // every per-suite manifest, lihaaf-build target dir, and fixture
     // dependency directory BEFORE any build. Removing across all suites
     // (not just the selected ones) keeps `--no-cache` semantics simple:
-    // the user asked for a clean slate, they get a clean slate.
+    // the user asked for a clean slate, they get a clean slate. Each
+    // directory is removed only as lihaaf's own (checked above, and again
+    // as it is removed).
     if cli.no_cache {
         for suite in &config.suites {
-            remove_managed(
-                &lihaaf_dir,
-                &manifest::manifest_file_name(&suite.name),
-                "prior session cache manifest",
-            )?;
-            remove_managed(
+            let manifest_name = manifest::manifest_file_name(&suite.name);
+            lihaaf_dir
+                .remove_file(std::ffi::OsStr::new(&manifest_name))
+                .map_err(|e| {
+                    Error::io(
+                        e,
+                        "removing prior session cache manifest",
+                        Some(lihaaf_dir.path().join(&manifest_name)),
+                    )
+                })?;
+            remove_owned(
                 &target_root,
                 &dylib::build_dir_name(&suite.name),
                 "prior session cache build dir",
             )?;
-            remove_managed(
+            remove_owned(
                 &lihaaf_dir,
                 &dylib::fixture_dependency_dir_name(&suite.name),
                 "prior fixture dependency directory",
@@ -653,19 +672,19 @@ fn finish_session_temp(mut session_temp: SessionTemp, cli: &Cli, cleanup_residue
     }
 }
 
-/// Create the target directory `workspace_target` when it does not exist,
-/// open it as the root of lihaaf's managed directories, and open (or
-/// create) its `lihaaf/` directory through that handle.
+/// The name of lihaaf's directory in the target directory, which holds
+/// the session lock, the manifests, the probe package, and the fixture
+/// dependency directories.
+const LIHAAF_DIR: &str = "lihaaf";
+
+/// Create the target directory `workspace_target` when it does not exist
+/// (it is Cargo's, and the adopter's), and open it as the root of lihaaf's
+/// directories.
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when the target directory cannot be created or opened, or
-/// when `lihaaf` inside it is not a real directory — a symbolic link there
-/// is refused rather than followed, so it cannot carry the session lock,
-/// the manifests, or a recursive removal somewhere else.
-fn open_managed_roots(
-    workspace_target: &Path,
-) -> Result<(crate::managed_fs::ManagedDir, crate::managed_fs::ManagedDir), Error> {
+/// [`Error::Io`] when the target directory cannot be created or opened.
+fn open_target_root(workspace_target: &Path) -> Result<crate::managed_fs::ManagedDir, Error> {
     std::fs::create_dir_all(workspace_target).map_err(|e| {
         Error::io(
             e,
@@ -673,70 +692,177 @@ fn open_managed_roots(
             Some(workspace_target.to_path_buf()),
         )
     })?;
-    let target_root = crate::managed_fs::ManagedDir::open_root(workspace_target).map_err(|e| {
+    crate::managed_fs::ManagedDir::open_root(workspace_target).map_err(|e| {
         Error::io(
             e,
             "opening the target directory",
             Some(workspace_target.to_path_buf()),
         )
-    })?;
-    let lihaaf = std::ffi::OsStr::new("lihaaf");
-    let lihaaf_dir = target_root.ensure_dir(lihaaf).map_err(|e| {
-        Error::io(
-            e,
-            "opening lihaaf's directory in the target directory",
-            Some(workspace_target.join(lihaaf)),
-        )
-    })?;
-    Ok((target_root, lihaaf_dir))
+    })
 }
 
-/// Remove the entry `name` of `dir`, one of lihaaf's managed directories,
-/// without following a link (see [`crate::managed_fs::ManagedDir::remove`]).
-fn remove_managed(
-    dir: &crate::managed_fs::ManagedDir,
-    name: &str,
-    what: &str,
-) -> Result<(), Error> {
-    dir.remove(std::ffi::OsStr::new(name))
-        .map_err(|e| Error::io(e, format!("removing {what}"), Some(dir.path().join(name))))
+/// Open (or create) the target directory's `lihaaf/` directory through
+/// its handle, as lihaaf's own: anything lihaaf did not create there — a
+/// directory without the marker, a symbolic link — is refused rather than
+/// written into or followed, so it cannot carry the session lock, the
+/// manifests, or a removal anywhere. lihaaf never removes `lihaaf/`
+/// itself, so another session can never be seen halfway through removing
+/// it; this runs before the session lock, which lives inside it.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] for an entry lihaaf did not create, also
+/// naming what lihaaf did not create at the build directory names of
+/// `suites` — read without changing anything — so the directories a
+/// release that wrote no marker left are listed at once; [`Error::Io`]
+/// when a directory cannot be inspected, created, or opened.
+fn open_lihaaf_dir(
+    target_root: &crate::managed_fs::ManagedDir,
+    suites: &[Suite],
+) -> Result<crate::managed_fs::OwnedDir, Error> {
+    let name = std::ffi::OsStr::new(LIHAAF_DIR);
+    match target_root.ensure_owned_dir(name) {
+        Ok(dir) => Ok(dir),
+        Err(crate::managed_fs::OwnedDirError::NotOwned(entry)) => {
+            let mut not_owned = vec![entry];
+            for suite in suites {
+                inspect_owned(
+                    target_root,
+                    &dylib::build_dir_name(&suite.name),
+                    &mut not_owned,
+                )?;
+            }
+            Err(crate::error::not_owned(&not_owned))
+        }
+        Err(crate::managed_fs::OwnedDirError::Io(e)) => Err(Error::io(
+            e,
+            "opening lihaaf's directory in the target directory",
+            Some(target_root.path().join(name)),
+        )),
+    }
+}
+
+/// Remove `name` of `dir` — one of lihaaf's own directories — with its
+/// contents (see [`crate::managed_fs::ManagedDir::remove_owned_dir`]).
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] when lihaaf did not create what is at
+/// `name`; [`Error::Io`] naming `what` when the removal fails.
+fn remove_owned(dir: &crate::managed_fs::ManagedDir, name: &str, what: &str) -> Result<(), Error> {
+    dir.remove_owned_dir(std::ffi::OsStr::new(name))
+        .map_err(|e| Error::owned_dir(e, format!("removing {what}"), dir.path().join(name)))
 }
 
 /// Open (or create) the Cargo target directory of `suite` in the target
-/// directory, refusing a symbolic link at its name.
+/// directory, as lihaaf's own: anything lihaaf did not create at its name
+/// is refused, never built into or followed.
 fn suite_build_dir(
     context: &SessionContext<'_>,
     suite: &Suite,
-) -> Result<crate::managed_fs::ManagedDir, Error> {
+) -> Result<crate::managed_fs::OwnedDir, Error> {
     let name = dylib::build_dir_name(&suite.name);
     context
         .target_root
-        .ensure_dir(std::ffi::OsStr::new(&name))
+        .ensure_owned_dir(std::ffi::OsStr::new(&name))
         .map_err(|e| {
-            Error::io(
+            Error::owned_dir(
                 e,
                 "opening a suite's build directory",
-                Some(context.target_root.path().join(&name)),
+                context.target_root.path().join(&name),
             )
         })
 }
 
+/// Refuse a run while anything lihaaf did not create sits at the name of
+/// one of its directories other than `lihaaf/` (which
+/// [`open_lihaaf_dir`] opened as `lihaaf_dir`; see
+/// [`crate::managed_fs::OwnedDir`]): every configured suite's build
+/// directory in `target_root`, and `cargo-probe` and every suite's fixture
+/// dependency directory in `lihaaf_dir`. Every suite counts, selected or
+/// not: `--no-cache` removes every suite's directories. Nothing is changed,
+/// and every such entry is named in one message.
+///
+/// Called under the session lock: another session removes one of these
+/// directories only while it holds the lock, taking the marker last, so a
+/// directory halfway through its removal is never mistaken for one lihaaf
+/// did not create.
+///
+/// # Errors
+///
+/// [`Outcome::ConfigInvalid`] listing every such entry (see
+/// [`crate::error::not_owned`]); [`Error::Io`] when an entry cannot be
+/// inspected.
+fn check_ownership(
+    target_root: &crate::managed_fs::ManagedDir,
+    lihaaf_dir: &crate::managed_fs::ManagedDir,
+    suites: &[Suite],
+) -> Result<(), Error> {
+    let mut not_owned = Vec::new();
+    for suite in suites {
+        inspect_owned(
+            target_root,
+            &dylib::build_dir_name(&suite.name),
+            &mut not_owned,
+        )?;
+    }
+    inspect_owned(lihaaf_dir, cargo_probe::PROBE_DIR_NAME, &mut not_owned)?;
+    for suite in suites {
+        inspect_owned(
+            lihaaf_dir,
+            &dylib::fixture_dependency_dir_name(&suite.name),
+            &mut not_owned,
+        )?;
+    }
+    if not_owned.is_empty() {
+        Ok(())
+    } else {
+        Err(crate::error::not_owned(&not_owned))
+    }
+}
+
+/// Whose the entry `name` of `dir` is, for [`check_ownership`] and
+/// [`open_lihaaf_dir`]: an entry lihaaf did not create is added to
+/// `not_owned`; lihaaf's own directory, or nothing, adds nothing.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the entry cannot be inspected.
+fn inspect_owned(
+    dir: &crate::managed_fs::ManagedDir,
+    name: &str,
+    not_owned: &mut Vec<crate::managed_fs::NotOwned>,
+) -> Result<(), Error> {
+    match dir.ownership(std::ffi::OsStr::new(name)) {
+        Ok(crate::managed_fs::Ownership::Owned(_) | crate::managed_fs::Ownership::Absent) => Ok(()),
+        Ok(crate::managed_fs::Ownership::NotOwned(entry)) => {
+            not_owned.push(entry);
+            Ok(())
+        }
+        Err(e) => Err(Error::io(
+            e,
+            "inspecting one of lihaaf's directories in the target directory",
+            Some(dir.path().join(name)),
+        )),
+    }
+}
+
 /// The session's temporary directory, `<target>/lihaaf-session-<random>`.
 ///
-/// It is created exclusively under a new random name in the target
-/// directory, and holds one directory per suite, `<n>-<suite>` (`n` the
-/// suite's position in the metadata), in which every fixture gets its work
-/// directory (see [`worker::WorkerContext::work_root`]). Unless it is
-/// kept, it is removed when this value drops — on every exit from
-/// [`run`], a panic included — relative to the target directory's open
-/// handle and without following any link inside it.
+/// It is created as lihaaf's own (with the marker) under a new random name
+/// in the target directory, and holds one directory per suite,
+/// `<n>-<suite>` (`n` the suite's position in the metadata), in which every
+/// fixture gets its work directory (see [`worker::WorkerContext::work_root`]).
+/// Unless it is kept, it is removed when this value drops — on every exit
+/// from [`run`], a panic included — relative to the target directory's
+/// open handle and without following any link inside it.
 struct SessionTemp {
     /// The target directory the session directory lives in.
     parent: crate::managed_fs::ManagedDir,
     /// The session directory's name in `parent`.
     name: std::ffi::OsString,
     /// The session directory.
-    dir: crate::managed_fs::ManagedDir,
+    dir: crate::managed_fs::OwnedDir,
     /// Leave the directory in place when this value drops.
     keep: bool,
 }
@@ -753,7 +879,9 @@ impl SessionTemp {
             )
         };
         let parent = target_root.try_clone().map_err(io)?;
-        let (name, dir) = parent.create_unique_dir("lihaaf-session-").map_err(io)?;
+        let (name, dir) = parent
+            .create_unique_owned_dir("lihaaf-session-")
+            .map_err(io)?;
         Ok(Self {
             parent,
             name,
@@ -771,7 +899,7 @@ impl SessionTemp {
     fn remove(mut self) -> Result<(), crate::verdict::CleanupFailure> {
         self.keep = true;
         self.parent
-            .remove(&self.name)
+            .remove_owned_dir(&self.name)
             .map_err(|e| crate::verdict::CleanupFailure {
                 path: self.path().to_path_buf(),
                 message: e.to_string(),
@@ -807,7 +935,7 @@ impl Drop for SessionTemp {
             return;
         }
         // Drop cannot return the error; say what is left behind instead.
-        if let Err(error) = self.parent.remove(&self.name) {
+        if let Err(error) = self.parent.remove_owned_dir(&self.name) {
             eprintln!(
                 "lihaaf: warning: could not remove the session temp dir {}: {error}",
                 self.path().display()
@@ -1002,7 +1130,7 @@ mod session_temp_parent_tests {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("fixture-crate").join("target");
 
-        let (target_root, _) = super::open_managed_roots(&target).unwrap();
+        let target_root = super::open_target_root(&target).unwrap();
         let session_temp = SessionTemp::create(&target_root).unwrap();
 
         assert!(target.is_dir());
@@ -1014,7 +1142,7 @@ mod session_temp_parent_tests {
     #[test]
     fn suite_roots_live_in_the_session_directory_until_it_drops() {
         let tmp = tempfile::tempdir().unwrap();
-        let (target_root, _) = super::open_managed_roots(tmp.path()).unwrap();
+        let target_root = super::open_target_root(tmp.path()).unwrap();
         let session_temp = SessionTemp::create(&target_root).unwrap();
         let root = session_temp.suite_root(1, "spatial").unwrap();
         assert_eq!(root.path(), session_temp.path().join("1-spatial"));
@@ -1052,7 +1180,7 @@ mod session_temp_parent_tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let (target_root, _) = super::open_managed_roots(tmp.path()).unwrap();
+        let target_root = super::open_target_root(tmp.path()).unwrap();
         let cli = crate::cli::parse_from(vec!["cargo-lihaaf".into()]).unwrap();
 
         let session_temp = SessionTemp::create(&target_root).unwrap();
@@ -1089,7 +1217,7 @@ mod session_temp_parent_tests {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("sentinel"), b"precious").unwrap();
-        let (target_root, _) = super::open_managed_roots(tmp.path()).unwrap();
+        let target_root = super::open_target_root(tmp.path()).unwrap();
         let session_temp = SessionTemp::create(&target_root).unwrap();
         std::os::unix::fs::symlink(outside.path(), session_temp.path().join("link")).unwrap();
         drop(session_temp);
@@ -1115,7 +1243,7 @@ struct SessionContext<'a> {
     /// The declarations of the dylib package and the configuration
     /// package, read with the workspace.
     declarations: &'a declarations::Declarations,
-    /// The target directory, opened once (see [`open_managed_roots`]).
+    /// The target directory, opened once (see [`open_target_root`]).
     target_root: &'a crate::managed_fs::ManagedDir,
     /// Its `lihaaf/` directory.
     lihaaf_dir: &'a crate::managed_fs::ManagedDir,
@@ -3362,9 +3490,9 @@ mod tests {
     }
 
     /// A symbolic link at one of lihaaf's names is no directory of lihaaf's:
-    /// a build refuses it and `--no-cache` removes only the link, so what
-    /// it points at — inputs included — is safe. A real directory there is
-    /// lihaaf's.
+    /// the session refuses it (see [`check_ownership`]) and never follows
+    /// it, so what it points at — inputs included — is safe. A real
+    /// directory there may hold inputs.
     #[cfg(unix)]
     #[test]
     fn only_real_directories_at_managed_names_hold_inputs() {
@@ -3395,6 +3523,114 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(message.contains("inside: "), "{message}");
+    }
+
+    /// Everything lihaaf did not create at its names is named in one
+    /// message — every suite's build directory, selected or not, and inside
+    /// lihaaf's own `lihaaf/` its probe package and every suite's fixture
+    /// dependency directory — while lihaaf's own directories, names it does
+    /// not use, and missing ones pass. Nothing is created or changed. A
+    /// `lihaaf/` lihaaf did not create is refused before anything is written
+    /// into it, naming the build directories lihaaf did not create too.
+    #[cfg(unix)]
+    #[test]
+    fn every_entry_lihaaf_did_not_create_at_its_names_is_refused_at_once() {
+        let suites = [
+            suite(DEFAULT_SUITE_NAME, 1024),
+            suite("fast", 1024),
+            suite("slow", 1024),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let target_root = open_target_root(&target).unwrap();
+        let lihaaf = open_lihaaf_dir(&target_root, &suites).unwrap();
+        // Nothing else yet: nothing to refuse.
+        check_ownership(&target_root, &lihaaf, &suites).unwrap();
+        // The same directory, opened again as lihaaf's.
+        assert_eq!(
+            open_lihaaf_dir(&target_root, &suites).unwrap().identity(),
+            lihaaf.identity()
+        );
+
+        target_root
+            .create_owned_dir(std::ffi::OsStr::new("lihaaf-build"))
+            .unwrap();
+        lihaaf
+            .create_owned_dir(std::ffi::OsStr::new("cargo-probe"))
+            .unwrap();
+        std::fs::create_dir_all(target.join("lihaaf-build-fast/cases")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), target.join("lihaaf-build-slow")).unwrap();
+        std::fs::create_dir_all(target.join("lihaaf/deps-fast")).unwrap();
+        std::fs::create_dir_all(target.join("lihaaf-build-unconfigured")).unwrap();
+        std::fs::create_dir_all(target.join("release")).unwrap();
+        let before = std::fs::read_dir(&target).unwrap().count();
+
+        let message = match check_ownership(&target_root, &lihaaf, &suites) {
+            Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
+            other => panic!("expected CONFIG_INVALID, got {other:?}"),
+        };
+        crate::error::assert_config_diagnostic(&message);
+        assert!(
+            message.starts_with(
+                "lihaaf did not create these entries, at the names of its directories:\n"
+            ),
+            "{message}"
+        );
+        let listed: Vec<&str> = message
+            .lines()
+            .filter_map(|line| line.strip_prefix("  - "))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                format!(
+                    "`{}` is a directory without lihaaf's `.lihaaf-owned` marker",
+                    target.join("lihaaf-build-fast").display()
+                ),
+                format!(
+                    "`{}` is a symbolic link (lihaaf does not follow links inside the \
+                     directories it manages)",
+                    target.join("lihaaf-build-slow").display()
+                ),
+                format!(
+                    "`{}` is a directory without lihaaf's `.lihaaf-owned` marker",
+                    target.join("lihaaf/deps-fast").display()
+                ),
+            ],
+            "{message}"
+        );
+        assert!(message.contains("before 0.3.0"), "{message}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), before);
+
+        // A `lihaaf/` lihaaf did not create is refused with the build
+        // directories lihaaf did not create; nothing inside it is looked at,
+        // and nothing is written into it.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("lihaaf/deps")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("lihaaf-build")).unwrap();
+        let root = crate::managed_fs::ManagedDir::open_root(tmp.path()).unwrap();
+        let message = match open_lihaaf_dir(&root, &suites) {
+            Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
+            other => panic!("expected CONFIG_INVALID, got {other:?}"),
+        };
+        assert!(
+            message.starts_with(&format!(
+                "lihaaf did not create these entries, at the names of its directories:\n  - `{}` \
+                 is a directory without lihaaf's `.lihaaf-owned` marker\n  - `{}` is a directory \
+                 without lihaaf's `.lihaaf-owned` marker\nWhy this matters: ",
+                tmp.path().join("lihaaf").display(),
+                tmp.path().join("lihaaf-build").display()
+            )),
+            "{message}"
+        );
+        assert!(!message.contains("lihaaf/deps"), "{message}");
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("lihaaf"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            ["deps"]
+        );
     }
 
     /// lihaaf's directories are found by the names it removes and
