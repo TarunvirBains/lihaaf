@@ -3386,15 +3386,16 @@ fn apply_self_patch_policy(
 /// may be the adopter's symbolic link to another disk — and
 /// `lihaaf-overlay` inside it is opened without following a link, as
 /// lihaaf's own directory (one holding its marker; see
-/// [`crate::managed_fs::OwnedDir`]). Anything lihaaf did not create at
-/// `lihaaf-overlay` — a directory without the marker, a symbolic link, a
-/// file — is refused, so neither the overlay manifest, the mirror, nor its
-/// stale-entry cleanup can touch a directory that is not lihaaf's.
+/// [`crate::managed_fs::OwnedDir`]). Anything else at `lihaaf-overlay` — a
+/// directory without the marker, a symbolic link, a file — is refused, so
+/// neither the overlay manifest, the mirror, nor its stale-entry cleanup
+/// can touch a directory that is not lihaaf's.
 ///
 /// # Errors
 ///
-/// [`crate::Outcome::ConfigInvalid`] for an entry lihaaf did not create;
-/// [`Error::Io`] naming the directory that could not be created or opened.
+/// [`crate::Outcome::ConfigInvalid`] for an entry that is not a directory
+/// holding the marker; [`Error::Io`] naming the directory that could not be
+/// created or opened.
 pub(crate) fn open_staged_overlay(
     upstream_dir: &Path,
 ) -> Result<crate::managed_fs::OwnedDir, Error> {

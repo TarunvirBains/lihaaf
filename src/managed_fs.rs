@@ -75,7 +75,7 @@ const TEMP_ATTEMPTS: usize = 16;
 /// or a snapshot.
 const TEMP_PREFIX: &str = ".lihaaf-tmp-";
 
-/// The name of the file that marks a directory as one lihaaf created (see
+/// The name of the file that marks a directory as lihaaf's own (see
 /// [`OwnedDir`]). Hidden and without an extension, so fixture discovery
 /// and the crate locators of Cargo and rustc pass it by.
 pub(crate) const OWNERSHIP_MARKER: &str = ".lihaaf-owned";
@@ -980,9 +980,9 @@ impl ManagedDir {
     }
 
     /// What is at `name` in this directory by lihaaf's ownership rule (see
-    /// the module docs): nothing, a directory lihaaf created — opened, its
-    /// marker read through the open handle — or anything else ([`Found`]
-    /// says what). Nothing is followed, created, or changed.
+    /// the module docs): nothing, a directory holding lihaaf's marker —
+    /// opened, its marker read through the open handle — or anything else
+    /// ([`Found`] says what). Nothing is followed, created, or changed.
     ///
     /// # Errors
     ///
@@ -1092,9 +1092,9 @@ impl ManagedDir {
     ///
     /// # Errors
     ///
-    /// [`OwnedDirError::NotOwned`] when an entry lihaaf did not create is
-    /// at `name` — nothing in it is touched; [`OwnedDirError::Io`] for the
-    /// I/O error of the lookup or the creation.
+    /// [`OwnedDirError::NotOwned`] when anything but a directory holding
+    /// lihaaf's marker is at `name` — nothing in it is touched;
+    /// [`OwnedDirError::Io`] for the I/O error of the lookup or the creation.
     pub(crate) fn ensure_owned_dir(&self, name: &OsStr) -> Result<OwnedDir, OwnedDirError> {
         // Another session can create the directory between the lookup and
         // the creation; it is complete when it appears, so looking again
@@ -1136,11 +1136,12 @@ impl ManagedDir {
     ///
     /// # Errors
     ///
-    /// [`OwnedDirError::NotOwned`] when an entry lihaaf did not create is
-    /// at `name`: nothing is removed. [`OwnedDirError::Io`] for the first
-    /// I/O error otherwise; entries removed before it stay removed. Its
-    /// kind is the kind of that error, also when it says that the marker
-    /// could not be put back ([`MarkerNotRestored`]).
+    /// [`OwnedDirError::NotOwned`] when anything but a directory holding
+    /// lihaaf's marker is at `name`: nothing is removed.
+    /// [`OwnedDirError::Io`] for the first I/O error otherwise; entries
+    /// removed before it stay removed. Its kind is the kind of that error,
+    /// also when it says that the marker could not be put back
+    /// ([`MarkerNotRestored`]).
     pub(crate) fn remove_owned_dir(&self, name: &OsStr) -> Result<(), OwnedDirError> {
         self.remove_owned_dir_with(name, |dir, entry| dir.remove_tree(entry))
     }
@@ -1398,9 +1399,9 @@ impl OwnedDir {
     /// Remove the entry `name` of this directory, whatever it is — a
     /// directory with everything in it, entry by entry relative to its own
     /// handle; a symbolic link as a link — since everything in a directory
-    /// lihaaf created is lihaaf's to reconcile (compat mode's staged
-    /// overlay replaces stale entries this way). A missing entry is not an
-    /// error.
+    /// that holds lihaaf's marker is lihaaf's to reconcile (compat mode's
+    /// staged overlay replaces stale entries this way). A missing entry is
+    /// not an error.
     ///
     /// # Errors
     ///
@@ -1427,18 +1428,17 @@ impl OwnedDir {
 pub(crate) enum Ownership {
     /// Nothing.
     Absent,
-    /// A directory lihaaf created, opened.
+    /// A directory holding lihaaf's marker, opened.
     Owned(OwnedDir),
-    /// Anything else: an entry lihaaf did not create, or cannot tell it
-    /// did.
+    /// Anything else: an entry that is not a directory holding the marker.
     NotOwned(NotOwned),
 }
 
 /// An entry at a name where lihaaf would open, create, or remove a
 /// directory of its own that is not one: no directory holding lihaaf's
-/// marker, whether lihaaf did not create it or a removal of lihaaf's was
-/// interrupted in it (see [`Found::EmptyUnmarked`]). lihaaf leaves it as it
-/// is.
+/// marker, whether it is someone else's or lihaaf's own with the marker
+/// taken away by a removal that was interrupted (see
+/// [`Found::EmptyUnmarked`]). lihaaf leaves it as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotOwned {
     /// The entry's path.
@@ -1593,8 +1593,8 @@ impl std::fmt::Display for MarkerNotRestored {
             Whereabouts::AtName => write!(
                 f,
                 "{error}; and lihaaf could not put its `{OWNERSHIP_MARKER}` marker back into \
-                 `{path}` ({restore}), so it now refuses that directory as one it did not \
-                 create: delete the directory by hand (anything left in it is what lihaaf was \
+                 `{path}` ({restore}), so it now refuses that directory as one without its \
+                 marker: delete the directory by hand (anything left in it is what lihaaf was \
                  removing) and run again"
             ),
             Whereabouts::NotAtName => write!(

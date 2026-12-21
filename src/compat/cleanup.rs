@@ -818,8 +818,8 @@ mod tests {
         assert!(target.join("inside.txt").exists(), "target must survive");
     }
 
-    /// A generated directory tree — one lihaaf created, holding its marker
-    /// — is removed recursively.
+    /// A generated directory tree holding lihaaf's marker is removed
+    /// recursively.
     #[test]
     fn remove_directory_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -836,10 +836,10 @@ mod tests {
         assert!(!dir.exists(), "directory tree must be gone after cleanup");
     }
 
-    /// A directory at a generated path that lihaaf did not create — it holds
-    /// no marker — is kept with the reason, and every file in it stays.
+    /// A directory at a generated path that holds no marker is kept with the
+    /// reason, and every file in it stays.
     #[test]
-    fn a_directory_lihaaf_did_not_create_is_kept() {
+    fn a_directory_without_the_marker_is_kept() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("dir");
         std::fs::create_dir_all(dir.join("nested")).unwrap();

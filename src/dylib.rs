@@ -3151,7 +3151,7 @@ impl DependencyArtifacts {
             Error::io(e, context.to_string(), Some(path.to_path_buf()))
         };
         // The previous run's directory goes only as lihaaf's own: one
-        // lihaaf did not create stops the session, whatever it holds.
+        // without lihaaf's marker stops the session, whatever it holds.
         lihaaf_dir.remove_owned_dir(dir_name).map_err(|e| {
             Error::owned_dir(
                 e,

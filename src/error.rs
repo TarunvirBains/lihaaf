@@ -772,8 +772,8 @@ impl Error {
 
     /// The error for `error`, a failure to open, create, or remove one of
     /// lihaaf's own directories at `path`: `CONFIG_INVALID` naming an
-    /// entry lihaaf did not create there (see [`not_owned`]), an
-    /// [`Error::Io`] with `context` otherwise.
+    /// entry there that is not a directory holding lihaaf's marker (see
+    /// [`not_owned`]), an [`Error::Io`] with `context` otherwise.
     pub(crate) fn owned_dir(
         error: crate::managed_fs::OwnedDirError,
         context: impl Into<String>,
@@ -948,9 +948,9 @@ pub(crate) fn not_owned(entries: &[crate::managed_fs::NotOwned]) -> Error {
         format!(
             "lihaaf writes into a directory at one of its names, or removes one with everything \
              in it, only while the directory holds the `{marker}` file lihaaf writes into the \
-             directories it creates; without it, the entry may be one lihaaf did not create, \
-             holding your files, which `--no-cache` or the next run would delete or overwrite, so \
-             lihaaf leaves it as it is.",
+             directories it creates; without it, the entry may be one of yours, holding your \
+             files, which `--no-cache` or the next run would delete or overwrite, so lihaaf \
+             leaves it as it is.",
             marker = crate::managed_fs::OWNERSHIP_MARKER
         ),
         "remove or rename each entry (keeping what you need from it), and lihaaf creates its own \

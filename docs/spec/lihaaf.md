@@ -1064,7 +1064,7 @@ configuration package is found among its members. The temp workspace is
 `target/lihaaf-build-<suite>/lihaaf-suite-workspace/`: it is removed and
 recreated, and every staged file written, through the suite's build
 directory without following a symbolic link, and removed only as a
-directory lihaaf created (Section 4.8). Paths written
+directory holding lihaaf's marker (Section 4.8). Paths written
 into the staged manifests must be valid UTF-8 — Cargo reads manifest
 paths as UTF-8 strings — so a project or path dependency at a path that
 is not is `CONFIG_INVALID` rather than written lossily. lihaaf does not force `--offline`, `--frozen`, or `--locked`;

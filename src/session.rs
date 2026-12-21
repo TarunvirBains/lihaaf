@@ -20,7 +20,7 @@
 //!    the run — every suite's fixture directories, selected or not, the
 //!    selected fixtures' directories and snapshot homes, the package's
 //!    directory — may lie inside lihaaf's directories in the target
-//!    directory, and nothing lihaaf did not create (see
+//!    directory, and nothing but a directory holding lihaaf's marker (see
 //!    [`crate::managed_fs::OwnedDir`]) may sit at the name of one of them:
 //!    `lihaaf/` is checked before the session lock it holds, the others
 //!    under it.
@@ -427,9 +427,9 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
         protected: &protected,
     };
     // No input of the run may lie inside one of lihaaf's directories,
-    // whoever created it. Checked first: removing a directory lihaaf did
-    // not create (the advice of the ownership checks below) would remove
-    // such an input with it.
+    // whoever created it. Checked first: removing a directory without
+    // lihaaf's marker (the advice of the ownership checks below) would
+    // remove such an input with it.
     check_managed_overlap(&run_inputs(&input_sources)?, &target_root, &managed_names)?;
     // `lihaaf/`, which holds the session lock, must be lihaaf's own before
     // anything is written into it.
@@ -444,9 +444,10 @@ pub(crate) fn run_with(cli: Cli, inputs: SessionInputs) -> Result<Report, Error>
 
     // Again under the lock, before anything is removed or recreated, so no
     // other session changes lihaaf's directories between this check and
-    // what follows. Then nothing lihaaf did not create may sit at the name
-    // of one of its other directories — checked under the lock, where no
-    // other session is halfway through removing one of its own.
+    // what follows. Then nothing but a directory holding lihaaf's marker
+    // may sit at the name of one of its other directories — checked under
+    // the lock, where no other session is halfway through removing one of
+    // its own.
     check_managed_overlap(&run_inputs(&input_sources)?, &target_root, &managed_names)?;
     check_ownership(&target_root, &lihaaf_dir, &config.suites)?;
 
@@ -712,17 +713,17 @@ fn open_target_root(workspace_target: &Path) -> Result<crate::managed_fs::Manage
 }
 
 /// Open (or create) the target directory's `lihaaf/` directory through
-/// its handle, as lihaaf's own: anything lihaaf did not create there — a
-/// directory without the marker, a symbolic link — is refused rather than
-/// written into or followed, so it cannot carry the session lock, the
-/// manifests, or a removal anywhere. lihaaf never removes `lihaaf/`
-/// itself, so another session can never be seen halfway through removing
-/// it; this runs before the session lock, which lives inside it.
+/// its handle, as lihaaf's own: anything else there — a directory without
+/// the marker, a symbolic link — is refused rather than written into or
+/// followed, so it cannot carry the session lock, the manifests, or a
+/// removal anywhere. lihaaf never removes `lihaaf/` itself, so another
+/// session can never be seen halfway through removing it; this runs before
+/// the session lock, which lives inside it.
 ///
 /// # Errors
 ///
-/// [`Outcome::ConfigInvalid`] for an entry lihaaf did not create, also
-/// naming what lihaaf did not create at the build directory names of
+/// [`Outcome::ConfigInvalid`] for an entry that is not a directory holding
+/// the marker, also naming every such entry at the build directory names of
 /// `suites` — read without changing anything — so the directories a
 /// release that wrote no marker left are listed at once; [`Error::Io`]
 /// when a directory cannot be inspected, created, or opened.
@@ -757,16 +758,17 @@ fn open_lihaaf_dir(
 ///
 /// # Errors
 ///
-/// [`Outcome::ConfigInvalid`] when lihaaf did not create what is at
-/// `name`; [`Error::Io`] naming `what` when the removal fails.
+/// [`Outcome::ConfigInvalid`] when what is at `name` is not a directory
+/// holding lihaaf's marker; [`Error::Io`] naming `what` when the removal
+/// fails.
 fn remove_owned(dir: &crate::managed_fs::ManagedDir, name: &str, what: &str) -> Result<(), Error> {
     dir.remove_owned_dir(std::ffi::OsStr::new(name))
         .map_err(|e| Error::owned_dir(e, format!("removing {what}"), dir.path().join(name)))
 }
 
 /// Open (or create) the Cargo target directory of `suite` in the target
-/// directory, as lihaaf's own: anything lihaaf did not create at its name
-/// is refused, never built into or followed.
+/// directory, as lihaaf's own: anything but a directory holding the marker
+/// at its name is refused, never built into or followed.
 fn suite_build_dir(
     context: &SessionContext<'_>,
     suite: &Suite,
@@ -784,8 +786,8 @@ fn suite_build_dir(
         })
 }
 
-/// Refuse a run while anything lihaaf did not create sits at the name of
-/// one of its directories other than `lihaaf/` (which
+/// Refuse a run while anything but a directory holding lihaaf's marker sits
+/// at the name of one of its directories other than `lihaaf/` (which
 /// [`open_lihaaf_dir`] opened as `lihaaf_dir`; see
 /// [`crate::managed_fs::OwnedDir`]): every configured suite's build
 /// directory in `target_root`, and `cargo-probe` and every suite's fixture
@@ -795,8 +797,8 @@ fn suite_build_dir(
 ///
 /// Called under the session lock: another session removes one of these
 /// directories only while it holds the lock, taking the marker last, so a
-/// directory halfway through its removal is never mistaken for one lihaaf
-/// did not create.
+/// directory halfway through its removal still holds its marker and is
+/// never mistaken for one without it.
 ///
 /// # Errors
 ///
@@ -832,8 +834,9 @@ fn check_ownership(
 }
 
 /// Whose the entry `name` of `dir` is, for [`check_ownership`] and
-/// [`open_lihaaf_dir`]: an entry lihaaf did not create is added to
-/// `not_owned`; lihaaf's own directory, or nothing, adds nothing.
+/// [`open_lihaaf_dir`]: an entry that is not a directory holding lihaaf's
+/// marker is added to `not_owned`; lihaaf's own directory, or nothing, adds
+/// nothing.
 ///
 /// # Errors
 ///
@@ -3537,16 +3540,17 @@ mod tests {
         assert!(message.contains("inside: "), "{message}");
     }
 
-    /// Everything lihaaf did not create at its names is named in one
-    /// message — every suite's build directory, selected or not, and inside
-    /// lihaaf's own `lihaaf/` its probe package and every suite's fixture
-    /// dependency directory — while lihaaf's own directories, names it does
-    /// not use, and missing ones pass. Nothing is created or changed. A
-    /// `lihaaf/` lihaaf did not create is refused before anything is written
-    /// into it, naming the build directories lihaaf did not create too.
+    /// Everything at its names that is not a directory holding lihaaf's
+    /// marker is named in one message — every suite's build directory,
+    /// selected or not, and inside lihaaf's own `lihaaf/` its probe package
+    /// and every suite's fixture dependency directory — while lihaaf's own
+    /// directories, names it does not use, and missing ones pass. Nothing is
+    /// created or changed. A `lihaaf/` without the marker is refused before
+    /// anything is written into it, naming the build directories without
+    /// the marker too.
     #[cfg(unix)]
     #[test]
-    fn every_entry_lihaaf_did_not_create_at_its_names_is_refused_at_once() {
+    fn every_entry_not_marked_as_lihaafs_own_at_its_names_is_refused_at_once() {
         let suites = [
             suite(DEFAULT_SUITE_NAME, 1024),
             suite("fast", 1024),
@@ -3618,9 +3622,9 @@ mod tests {
         assert!(message.contains("before 0.3.0"), "{message}");
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), before);
 
-        // A `lihaaf/` lihaaf did not create is refused with the build
-        // directories lihaaf did not create; nothing inside it is looked at,
-        // and nothing is written into it.
+        // A `lihaaf/` without the marker is refused with the build
+        // directories without it; nothing inside it is looked at, and
+        // nothing is written into it.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("lihaaf/deps")).unwrap();
         std::fs::create_dir_all(tmp.path().join("lihaaf-build/debug")).unwrap();

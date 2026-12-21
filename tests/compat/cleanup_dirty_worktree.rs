@@ -411,13 +411,13 @@ fn keep_output_converts_cleaned_to_kept() {
     );
 }
 
-/// The file that makes a directory one lihaaf created, and its contents,
-/// as the README and the specification give them.
+/// The file that makes a directory lihaaf's own, and its contents, as the
+/// README and the specification give them.
 const MARKER: &str = ".lihaaf-owned";
 const MARKER_CONTENTS: &[u8] =
     b"lihaaf created this directory and may delete it, with everything in it.\n";
 
-/// **Directory trees lihaaf created are recursively cleaned.**
+/// **Directory trees holding lihaaf's marker are recursively cleaned.**
 ///
 /// Fixture conversion produces `target/lihaaf-compat-converted/` as a
 /// directory of converted fixture trees, holding lihaaf's ownership
@@ -456,13 +456,13 @@ fn directory_tree_is_recursively_cleaned() {
     );
 }
 
-/// **A directory lihaaf did not create is kept, with the reason.**
+/// **A directory without lihaaf's marker is kept, with the reason.**
 ///
 /// A tracked path that is a directory without lihaaf's marker is not
 /// lihaaf's to remove, whatever git says about it: it is reported `Kept`
 /// with an explanation, and every file in it stays.
 #[test]
-fn a_directory_lihaaf_did_not_create_is_kept_with_the_reason() {
+fn a_directory_without_the_marker_is_kept_with_the_reason() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     git_init(root);

@@ -206,19 +206,19 @@ impl ConversionManifest {
 /// [`crate::compat::overlay::open_staged_overlay`]), and only as lihaaf's
 /// own (it holds lihaaf's marker; see [`crate::managed_fs::OwnedDir`]): a
 /// symbolic link at `target/lihaaf-overlay`, its `target`, or the staged
-/// tree is refused, never followed, and so is a staged tree lihaaf did not
-/// create. Each fixture is read from its directory as a regular file
+/// tree is refused, never followed, and so is a staged tree without the
+/// marker. Each fixture is read from its directory as a regular file
 /// (never through a link); a snapshot is the adopter's file, read through
 /// links as trybuild reads it but required to be a regular file (a FIFO is
 /// never waited on).
 ///
 /// # Errors
 ///
-/// [`crate::Outcome::ConfigInvalid`] when lihaaf did not create the staged
-/// overlay or the staged tree found at their names; [`Error::Io`] on the
-/// first directory-creation, read, or write failure, or when two fixtures
-/// would be staged at one path (a case-insensitive filesystem folding two
-/// names): the message names both.
+/// [`crate::Outcome::ConfigInvalid`] when what is found at the name of the
+/// staged overlay or of the staged tree is not a directory holding lihaaf's
+/// marker; [`Error::Io`] on the first directory-creation, read, or write
+/// failure, or when two fixtures would be staged at one path (a
+/// case-insensitive filesystem folding two names): the message names both.
 pub fn convert_fixtures(
     member_root: &Path,
     fixtures: &[DiscoveredFixture],
@@ -240,8 +240,8 @@ pub fn convert_fixtures(
     let converted_name = OsStr::new("lihaaf-compat-converted");
     // The previous run's tree goes: the tree holds exactly this run's
     // fixtures, so a snapshot whose source was deleted or renamed never
-    // reaches the comparison. A tree already absent is a no-op; one lihaaf
-    // did not create (it holds no marker) stops the run instead.
+    // reaches the comparison. A tree already absent is a no-op; one that
+    // holds no marker stops the run instead.
     overlay_target
         .remove_owned_dir(converted_name)
         .map_err(|e| {
@@ -647,12 +647,12 @@ mod tests {
     }
 
     /// The staged tree is recreated only as lihaaf's own: a symbolic link
-    /// planted at its name, or a directory there that lihaaf did not
-    /// create, stops the run instead of being followed or removed, and
-    /// nothing in it or behind it is touched.
+    /// planted at its name, or a directory there that holds no marker,
+    /// stops the run instead of being followed or removed, and nothing in
+    /// it or behind it is touched.
     #[cfg(unix)]
     #[test]
-    fn a_staged_tree_lihaaf_did_not_create_is_refused() {
+    fn a_staged_tree_without_the_marker_is_refused() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
         write(root, "tests/ui/ok.rs", "\n");
@@ -670,7 +670,7 @@ mod tests {
             |what: &str| match convert_fixtures(root, &fixtures, &[], &CleanupGuard::new(false)) {
                 Err(Error::Session(crate::Outcome::ConfigInvalid { message })) => {
                     assert!(
-                        message.contains("lihaaf did not create"),
+                        message.contains("not marked as lihaaf's own"),
                         "{what}: {message}"
                     )
                 }

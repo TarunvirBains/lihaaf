@@ -239,8 +239,8 @@ struct Attempt {
 /// malformed (a value that is not hex, a missing value, flags that are not
 /// Unicode, several reports); [`Error::SubprocessSpawn`] when Cargo cannot
 /// be run; [`Error::Io`] when the probe cannot be written; and
-/// [`Outcome::ConfigInvalid`] when something lihaaf did not create is at
-/// the probe directory's name.
+/// [`Outcome::ConfigInvalid`] when anything but a directory holding
+/// lihaaf's marker is at the probe directory's name.
 pub(crate) fn probe(toolchain: &Toolchain, lihaaf_dir: &ManagedDir) -> Result<CargoProbe, Error> {
     let probe_name = OsStr::new(PROBE_DIR_NAME);
     let probe = lihaaf_dir.ensure_owned_dir(probe_name).map_err(|e| {

@@ -1,8 +1,8 @@
 //! lihaaf's directories inside the target directory — `lihaaf/`, its
 //! `cargo-probe/` and `deps[-<suite>]/`, `lihaaf-build[-<suite>]/` — are
 //! reached from the target directory without following a symbolic link,
-//! and lihaaf writes into or removes one only when it created it: it holds
-//! lihaaf's `.lihaaf-owned` marker. Anything else at one of those names — a
+//! and lihaaf writes into or removes one only when it holds lihaaf's
+//! `.lihaaf-owned` marker. Anything else at one of those names — a
 //! directory without the marker, a link, a file — stops the session before
 //! anything is written or removed, and nothing in it or behind it changes.
 //!
@@ -35,8 +35,8 @@ const MARKER: &str = ".lihaaf-owned";
 const MARKER_CONTENTS: &str =
     "lihaaf created this directory and may delete it, with everything in it.\n";
 
-/// Make `dir` (created when missing) a directory lihaaf created, as one
-/// left by an earlier run is.
+/// Make `dir` (created when missing) a directory holding lihaaf's marker,
+/// as one left by an earlier run does.
 fn mark(dir: &Path) {
     write(dir, MARKER, MARKER_CONTENTS);
 }
@@ -414,8 +414,9 @@ fn a_linked_probe_directory_stops_the_session() {
 }
 
 /// `target/lihaaf-build` as a link: Cargo used to build behind it, and
-/// `--no-cache` removed the link. lihaaf created neither, so it refuses
-/// the link either way, and the link and its target stay as they were.
+/// `--no-cache` removed the link. A link is no directory holding lihaaf's
+/// marker, so lihaaf refuses it either way, and the link and its target
+/// stay as they were.
 #[test]
 fn a_linked_build_directory_is_refused_with_or_without_no_cache() {
     let dir = tempfile::tempdir().unwrap();
@@ -437,12 +438,12 @@ fn a_linked_build_directory_is_refused_with_or_without_no_cache() {
     }
 }
 
-/// The session stopped with `CONFIG_INVALID` naming `entry` as something
-/// lihaaf did not create, before anything was built.
+/// The session stopped with `CONFIG_INVALID` naming `entry` as not marked
+/// as lihaaf's own, before anything was built.
 fn assert_not_lihaafs(output: &Output, entry: &Path) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(64), "{stderr}");
-    assert!(stderr.contains("lihaaf did not create"), "{stderr}");
+    assert!(stderr.contains("not marked as lihaaf's own"), "{stderr}");
     assert!(
         stderr.contains(&format!("`{}`", entry.display())),
         "{}: {stderr}",
@@ -461,7 +462,7 @@ fn assert_not_lihaafs(output: &Output, entry: &Path) {
 /// and a run wrote into it. Now the session stops naming it, with or
 /// without `--no-cache`, and every file in it stays.
 #[test]
-fn a_directory_lihaaf_did_not_create_at_one_of_its_names_stops_the_session() {
+fn a_directory_without_the_marker_at_one_of_its_names_stops_the_session() {
     for name in [
         "lihaaf",
         "lihaaf-build",

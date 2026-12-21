@@ -189,13 +189,13 @@ fn a_stale_link_in_the_overlay_is_removed_as_a_link() {
     assert!(overlay.join(".lihaaf-owned").is_file());
 }
 
-/// A `target/lihaaf-overlay` that lihaaf did not create — one an older
-/// release staged without a marker, or a directory of the adopter's — is
-/// refused: its stale-entry pass used to delete every entry upstream does
-/// not have. Nothing in it changes.
+/// A `target/lihaaf-overlay` without lihaaf's marker — one an older
+/// release staged, or a directory of the adopter's — is refused: its
+/// stale-entry pass used to delete every entry upstream does not have.
+/// Nothing in it changes.
 #[cfg(unix)]
 #[test]
-fn an_overlay_directory_lihaaf_did_not_create_is_refused() {
+fn an_overlay_directory_without_the_marker_is_refused() {
     let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
     std::fs::create_dir_all(tmp.path().join("src")).unwrap();
     std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
@@ -208,7 +208,7 @@ fn an_overlay_directory_lihaaf_did_not_create_is_refused() {
     let error = materialize_overlay(&manifest).expect_err("an unmarked overlay is refused");
     match &error {
         lihaaf::Error::Session(lihaaf::Outcome::ConfigInvalid { message, .. }) => {
-            assert!(message.contains("lihaaf did not create"), "{message}");
+            assert!(message.contains("not marked as lihaaf's own"), "{message}");
             assert!(message.contains("lihaaf-overlay"), "{message}");
         }
         other => panic!("expected CONFIG_INVALID, got {other:?}"),

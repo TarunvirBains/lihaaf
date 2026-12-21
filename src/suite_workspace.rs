@@ -274,7 +274,7 @@ fn synthesize_workspace(
     let workspace_name = std::ffi::OsStr::new("lihaaf-suite-workspace");
     let workspace_dir = build_dir.path().join(workspace_name);
     // The previous run's staged workspace goes only as lihaaf's own: one
-    // lihaaf did not create stops the session, whatever it holds.
+    // without lihaaf's marker stops the session, whatever it holds.
     build_dir
         .remove_owned_dir(workspace_name)
         .map_err(|e| Error::owned_dir(e, "removing suite workspace", workspace_dir.clone()))?;
@@ -2261,13 +2261,13 @@ mod tests {
     }
 
     /// The staged workspace directory is recreated only as lihaaf's own:
-    /// a directory lihaaf created there (with its marker) is replaced,
-    /// while anything else at its name — a link to another directory, a
-    /// directory without the marker — stops the session, and nothing in it
-    /// or behind it is touched.
+    /// a directory there that holds its marker is replaced, while anything
+    /// else at its name — a link to another directory, a directory without
+    /// the marker — stops the session, and nothing in it or behind it is
+    /// touched.
     #[cfg(unix)]
     #[test]
-    fn a_staged_workspace_lihaaf_did_not_create_is_refused() {
+    fn a_staged_workspace_not_marked_as_lihaafs_own_is_refused() {
         let tmp = TempDir::new().expect("tempdir");
         let manifest = package_with_path_dev_dependency(tmp.path());
         let outside = TempDir::new().expect("tempdir");
@@ -2304,12 +2304,12 @@ mod tests {
         std::fs::remove_dir_all(&staged).unwrap();
         std::os::unix::fs::symlink(outside.path(), &staged).unwrap();
         let message = config_invalid_message(synthesize().expect_err("a link is refused"));
-        assert!(message.contains("lihaaf did not create"), "{message}");
+        assert!(message.contains("not marked as lihaaf's own"), "{message}");
         assert!(staged.symlink_metadata().unwrap().is_symlink());
         std::fs::remove_file(&staged).unwrap();
         write(&staged.join("Cargo.toml"), "precious");
         let message = config_invalid_message(synthesize().expect_err("an unmarked dir is refused"));
-        assert!(message.contains("lihaaf did not create"), "{message}");
+        assert!(message.contains("not marked as lihaaf's own"), "{message}");
         assert_eq!(
             std::fs::read_to_string(staged.join("Cargo.toml")).unwrap(),
             "precious"
