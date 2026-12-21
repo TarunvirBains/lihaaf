@@ -63,9 +63,9 @@
 //!    is `Kept` with the reason, never removed on a guess. A removal opens
 //!    `target_root` and every directory below it without following a
 //!    symbolic link, so it cannot reach outside the root, and removes a
-//!    directory only when lihaaf created it (it holds lihaaf's marker); a
-//!    path it cannot reach that way, or a directory lihaaf did not create,
-//!    is `Kept` with the reason too.
+//!    directory, with everything in it, only while it holds lihaaf's
+//!    marker; a path it cannot reach that way, or a directory without the
+//!    marker, is `Kept` with the reason too.
 //! 4. **`--keep-output` overrides `Cleaned`, never `Ignored` /
 //!    `Committed`.** A flag designed for local debugging does not
 //!    override the user's explicit `.gitignore` or `git add` choice.
@@ -604,15 +604,15 @@ enum Removal {
 /// the root is opened (a symbolic link on the way to it is the adopter's
 /// choice), every directory below it is opened without following a
 /// symbolic link, and the last entry is removed as itself — a file, or a
-/// symbolic link as a link; a directory only when lihaaf created it (it
-/// holds lihaaf's marker), with its contents but nothing a link inside it
-/// points at (see [`crate::managed_fs::ManagedDir::remove_owned_dir`]).
+/// symbolic link as a link; a directory only while it holds lihaaf's
+/// marker, with its contents but nothing a link inside it points at (see
+/// [`crate::managed_fs::ManagedDir::remove_owned_dir`]).
 ///
 /// # Errors
 ///
 /// [`Error::Io`] when the removal itself fails; a path that is not inside
 /// the root, not reachable inside it without following a link, or a
-/// directory lihaaf did not create, is [`Removal::Refused`] instead.
+/// directory without lihaaf's marker, is [`Removal::Refused`] instead.
 fn remove_generated(entry: &PendingPath) -> Result<Removal, Error> {
     use crate::managed_fs::ManagedDir;
 
@@ -672,8 +672,8 @@ fn remove_generated(entry: &PendingPath) -> Result<Removal, Error> {
             Ok(()) => {}
             Err(crate::managed_fs::OwnedDirError::NotOwned(entry)) => {
                 return Ok(Removal::Refused(format!(
-                    "{entry}, so lihaaf, which removes only directories it created, did not \
-                     remove it"
+                    "{entry}, so lihaaf, which removes a directory only while it holds lihaaf's \
+                     marker, did not remove it"
                 )));
             }
             Err(crate::managed_fs::OwnedDirError::Io(e)) => return Err(io(e)),
@@ -847,7 +847,7 @@ mod tests {
         match remove_generated(&pending(tmp.path(), &dir)) {
             Ok(Removal::Refused(reason)) => {
                 assert!(
-                    reason.contains("removes only directories it created"),
+                    reason.contains("removes a directory only while it holds lihaaf's marker"),
                     "{reason}"
                 )
             }

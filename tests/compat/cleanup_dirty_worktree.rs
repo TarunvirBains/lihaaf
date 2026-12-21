@@ -481,7 +481,7 @@ fn a_directory_lihaaf_did_not_create_is_kept_with_the_reason() {
         .and_then(|entry| entry.kept_because.as_deref())
         .unwrap_or_default();
     assert!(
-        reason.contains("removes only directories it created"),
+        reason.contains("removes a directory only while it holds lihaaf's marker"),
         "{reason}"
     );
     assert_eq!(
