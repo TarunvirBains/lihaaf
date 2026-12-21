@@ -921,20 +921,24 @@ impl ConfigDiagnostic {
     }
 }
 
-/// The `CONFIG_INVALID` error for `entries`, each something lihaaf did not
-/// create at the name of one of its directories (see
-/// [`crate::managed_fs::OwnedDir`]): the run stops before anything in or
-/// behind them is written or removed, and the message says how to clear
+/// The `CONFIG_INVALID` error for `entries`, each something other than a
+/// directory holding lihaaf's marker at the name of one of its directories
+/// (see [`crate::managed_fs::OwnedDir`]): the run stops before anything in
+/// or behind them is written or removed, and the message says how to clear
 /// them, also for the directories a release that wrote no marker left.
 pub(crate) fn not_owned(entries: &[crate::managed_fs::NotOwned]) -> Error {
-    let (heading, names) = if entries.len() == 1 {
-        ("this entry", "the name of one of its directories")
+    let (heading, names, verb) = if entries.len() == 1 {
+        (
+            "This entry",
+            "the name of one of lihaaf's directories",
+            "is",
+        )
     } else {
-        ("these entries", "the names of its directories")
+        ("These entries", "the names of lihaaf's directories", "are")
     };
     ConfigDiagnostic::new(
         format!(
-            "lihaaf did not create {heading}, at {names}:\n{}",
+            "{heading}, at {names}, {verb} not marked as lihaaf's own:\n{}",
             entries
                 .iter()
                 .map(|entry| format!("  - {entry}"))
@@ -942,10 +946,11 @@ pub(crate) fn not_owned(entries: &[crate::managed_fs::NotOwned]) -> Error {
                 .join("\n")
         ),
         format!(
-            "lihaaf writes into, and removes, only directories it created, each holding the \
-             `{marker}` file it wrote; an entry it did not create may hold your files, which \
-             `--no-cache` or the next run would delete or overwrite, so lihaaf leaves it as it \
-             is.",
+            "lihaaf writes into a directory at one of its names, or removes one with everything \
+             in it, only while the directory holds the `{marker}` file lihaaf writes into the \
+             directories it creates; without it, the entry may be one lihaaf did not create, \
+             holding your files, which `--no-cache` or the next run would delete or overwrite, so \
+             lihaaf leaves it as it is.",
             marker = crate::managed_fs::OWNERSHIP_MARKER
         ),
         "remove or rename each entry (keeping what you need from it), and lihaaf creates its own \

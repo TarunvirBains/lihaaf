@@ -3584,7 +3584,8 @@ mod tests {
         crate::error::assert_config_diagnostic(&message);
         assert!(
             message.starts_with(
-                "lihaaf did not create these entries, at the names of its directories:\n"
+                "These entries, at the names of lihaaf's directories, are not marked as lihaaf's \
+                 own:\n"
             ),
             "{message}"
         );
@@ -3604,8 +3605,11 @@ mod tests {
                      directories it manages)",
                     target.join("lihaaf-build-slow").display()
                 ),
+                // Empty: what an interrupted removal leaves, and said so.
                 format!(
-                    "`{}` is a directory without lihaaf's `.lihaaf-owned` marker",
+                    "`{}` is an empty directory without lihaaf's `.lihaaf-owned` marker (a \
+                     removal by lihaaf that is interrupted after it takes the marker away leaves \
+                     one behind; it holds nothing: delete it by hand)",
                     target.join("lihaaf/deps-fast").display()
                 ),
             ],
@@ -3619,7 +3623,7 @@ mod tests {
         // and nothing is written into it.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("lihaaf/deps")).unwrap();
-        std::fs::create_dir_all(tmp.path().join("lihaaf-build")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("lihaaf-build/debug")).unwrap();
         let root = crate::managed_fs::ManagedDir::open_root(tmp.path()).unwrap();
         let message = match open_lihaaf_dir(&root, &suites) {
             Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
@@ -3627,7 +3631,8 @@ mod tests {
         };
         assert!(
             message.starts_with(&format!(
-                "lihaaf did not create these entries, at the names of its directories:\n  - `{}` \
+                "These entries, at the names of lihaaf's directories, are not marked as lihaaf's \
+                 own:\n  - `{}` \
                  is a directory without lihaaf's `.lihaaf-owned` marker\n  - `{}` is a directory \
                  without lihaaf's `.lihaaf-owned` marker\nWhy this matters: ",
                 tmp.path().join("lihaaf").display(),

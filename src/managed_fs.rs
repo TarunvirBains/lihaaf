@@ -971,8 +971,8 @@ impl ManagedDir {
 
     /// What is at `name` in this directory by lihaaf's ownership rule (see
     /// the module docs): nothing, a directory lihaaf created — opened, its
-    /// marker read through the open handle — or an entry lihaaf did not
-    /// create. Nothing is followed, created, or changed.
+    /// marker read through the open handle — or anything else ([`Found`]
+    /// says what). Nothing is followed, created, or changed.
     ///
     /// # Errors
     ///
@@ -998,6 +998,14 @@ impl ManagedDir {
         };
         match dir.marker_problem()? {
             None => Ok(Ownership::Owned(OwnedDir { dir })),
+            // A removal interrupted between the marker's removal and the
+            // directory's leaves the directory empty and without the
+            // marker; its description says so, since such a directory can
+            // be deleted with nothing lost. A listing that fails shows
+            // nothing of the kind, and the plainer description stands.
+            Some(Found::Unmarked) if matches!(dir.child_names(), Ok(names) if names.is_empty()) => {
+                not_owned(Found::EmptyUnmarked)
+            }
             Some(found) => not_owned(found),
         }
     }
@@ -1400,12 +1408,16 @@ pub(crate) enum Ownership {
     Absent,
     /// A directory lihaaf created, opened.
     Owned(OwnedDir),
-    /// An entry lihaaf did not create.
+    /// Anything else: an entry lihaaf did not create, or cannot tell it
+    /// did.
     NotOwned(NotOwned),
 }
 
-/// An entry lihaaf did not create, at a name where it would open, create,
-/// or remove a directory of its own. lihaaf leaves it as it is.
+/// An entry at a name where lihaaf would open, create, or remove a
+/// directory of its own that is not one: no directory holding lihaaf's
+/// marker, whether lihaaf did not create it or a removal of lihaaf's was
+/// interrupted in it (see [`Found::EmptyUnmarked`]). lihaaf leaves it as it
+/// is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotOwned {
     /// The entry's path.
@@ -1417,8 +1429,13 @@ pub(crate) struct NotOwned {
 /// What a [`NotOwned`] entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Found {
-    /// A directory without the ownership marker.
+    /// A directory without the ownership marker that holds something.
     Unmarked,
+    /// A directory without the ownership marker that holds nothing: what a
+    /// removal of lihaaf's leaves behind when it is interrupted between the
+    /// marker's removal and the directory's (or an empty directory created
+    /// there otherwise). Deleting it loses nothing.
+    EmptyUnmarked,
     /// A directory whose marker entry is not a regular file (a symbolic
     /// link, a directory, a FIFO).
     MarkerNotAFile,
@@ -1439,6 +1456,12 @@ impl std::fmt::Display for NotOwned {
             Found::Unmarked => write!(
                 f,
                 "`{path}` is a directory without lihaaf's `{OWNERSHIP_MARKER}` marker"
+            ),
+            Found::EmptyUnmarked => write!(
+                f,
+                "`{path}` is an empty directory without lihaaf's `{OWNERSHIP_MARKER}` marker (a \
+                 removal by lihaaf that is interrupted after it takes the marker away leaves one \
+                 behind; it holds nothing: delete it by hand)"
             ),
             Found::MarkerNotAFile => write!(
                 f,
@@ -1462,8 +1485,8 @@ impl std::fmt::Display for NotOwned {
 /// Why lihaaf did not open, create, or remove a directory of its own.
 #[derive(Debug)]
 pub(crate) enum OwnedDirError {
-    /// An entry lihaaf did not create is at the name; nothing in it, or
-    /// behind it, was touched.
+    /// Something other than a directory of lihaaf's is at the name;
+    /// nothing in it, or behind it, was touched.
     NotOwned(NotOwned),
     /// An I/O error.
     Io(io::Error),
@@ -1478,7 +1501,7 @@ impl From<io::Error> for OwnedDirError {
 impl std::fmt::Display for OwnedDirError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotOwned(entry) => write!(f, "lihaaf did not create it: {entry}"),
+            Self::NotOwned(entry) => write!(f, "{entry}; lihaaf leaves it as it is"),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -2494,7 +2517,10 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             marker(&dir.join(OWNERSHIP_MARKER));
         };
-        seed("unmarked", &|_| {});
+        seed("unmarked", &|marker| {
+            std::fs::write(marker.with_file_name("kept"), b"").unwrap();
+        });
+        seed("empty", &|_| {});
         seed("linked-marker", &|marker| {
             std::os::unix::fs::symlink(&real_marker, marker).unwrap();
         });
@@ -2526,6 +2552,7 @@ mod tests {
         };
         assert_eq!(found("owned"), None);
         assert_eq!(found("unmarked"), Some(Found::Unmarked));
+        assert_eq!(found("empty"), Some(Found::EmptyUnmarked));
         assert_eq!(found("linked-marker"), Some(Found::MarkerNotAFile));
         assert_eq!(found("marker-dir"), Some(Found::MarkerNotAFile));
         assert_eq!(found("marker-fifo"), Some(Found::MarkerNotAFile));
@@ -2920,6 +2947,65 @@ mod tests {
         assert_eq!(names(&tmp.path().join("owned")), Vec::<OsString>::new());
     }
 
+    /// An empty directory without the marker — what a removal interrupted
+    /// between the marker's removal and the directory's leaves behind — is
+    /// refused like any directory without the marker, but its description
+    /// says what leaves one and that it can be deleted by hand. A directory
+    /// without the marker that holds anything is not described so. Neither
+    /// is changed.
+    #[test]
+    fn an_empty_directory_without_the_marker_says_how_to_clear_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ManagedDir::open_root(tmp.path()).unwrap();
+        // What the interrupted removal leaves: no entry, no marker.
+        root.create_owned_dir(OsStr::new("interrupted")).unwrap();
+        std::fs::remove_file(tmp.path().join("interrupted").join(OWNERSHIP_MARKER)).unwrap();
+        std::fs::create_dir(tmp.path().join("unmarked")).unwrap();
+        std::fs::write(tmp.path().join("unmarked/kept"), b"precious").unwrap();
+
+        let refused = |name: &str| match root.ownership(OsStr::new(name)).unwrap() {
+            Ownership::NotOwned(entry) => entry,
+            Ownership::Owned(_) => panic!("{name} is not lihaaf's"),
+            Ownership::Absent => panic!("{name} is there"),
+        };
+        let interrupted = refused("interrupted");
+        assert_eq!(interrupted.found, Found::EmptyUnmarked);
+        let message = interrupted.to_string();
+        for expected in [
+            format!("`{}`", tmp.path().join("interrupted").display()),
+            "is an empty directory without".to_string(),
+            "interrupted".to_string(),
+            "delete it by hand".to_string(),
+        ] {
+            assert!(message.contains(&expected), "{expected:?} in: {message}");
+        }
+        let unmarked = refused("unmarked");
+        assert_eq!(unmarked.found, Found::Unmarked);
+        assert!(!unmarked.to_string().contains("interrupted"), "{unmarked}");
+
+        for name in ["interrupted", "unmarked"] {
+            assert!(
+                matches!(
+                    root.remove_owned_dir(OsStr::new(name)),
+                    Err(OwnedDirError::NotOwned(_))
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    root.ensure_owned_dir(OsStr::new(name)),
+                    Err(OwnedDirError::NotOwned(_))
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            names(&tmp.path().join("interrupted")),
+            Vec::<OsString>::new()
+        );
+        assert_eq!(names(&tmp.path().join("unmarked")), ["kept"]);
+    }
+
     /// `ensure_owned_dir` creates lihaaf's directory once and opens it
     /// afterwards; anything else at the name is refused, never followed.
     #[cfg(unix)]
@@ -2933,14 +3019,21 @@ mod tests {
         assert!(first.identity().is_some());
         assert_eq!(first.identity(), again.identity());
         std::fs::create_dir(tmp.path().join("unmarked")).unwrap();
+        std::fs::write(tmp.path().join("unmarked/kept"), b"").unwrap();
+        std::fs::create_dir(tmp.path().join("empty")).unwrap();
         std::os::unix::fs::symlink(outside.path(), tmp.path().join("link")).unwrap();
-        for (name, found) in [("unmarked", Found::Unmarked), ("link", Found::Symlink)] {
+        for (name, found) in [
+            ("unmarked", Found::Unmarked),
+            ("empty", Found::EmptyUnmarked),
+            ("link", Found::Symlink),
+        ] {
             match root.ensure_owned_dir(OsStr::new(name)) {
                 Err(OwnedDirError::NotOwned(entry)) => assert_eq!(entry.found, found),
                 other => panic!("{name}: expected NotOwned, got {other:?}"),
             }
         }
-        assert_eq!(names(&tmp.path().join("unmarked")), Vec::<OsString>::new());
+        assert_eq!(names(&tmp.path().join("unmarked")), ["kept"]);
+        assert_eq!(names(&tmp.path().join("empty")), Vec::<OsString>::new());
         assert_eq!(names(outside.path()), Vec::<OsString>::new());
     }
 
