@@ -3251,9 +3251,11 @@ mod tests {
     fn an_empty_directory_without_the_marker_says_how_to_clear_it() {
         let tmp = tempfile::tempdir().unwrap();
         let root = ManagedDir::open_root(tmp.path()).unwrap();
-        // What the interrupted removal leaves: no entry, no marker.
-        root.create_owned_dir(OsStr::new("interrupted")).unwrap();
-        std::fs::remove_file(tmp.path().join("interrupted").join(OWNERSHIP_MARKER)).unwrap();
+        // What the interrupted removal leaves: no entry, no marker. The
+        // directories are named for nothing the message says, so that what
+        // it says is not found in the path it names.
+        root.create_owned_dir(OsStr::new("hollow")).unwrap();
+        std::fs::remove_file(tmp.path().join("hollow").join(OWNERSHIP_MARKER)).unwrap();
         std::fs::create_dir(tmp.path().join("unmarked")).unwrap();
         std::fs::write(tmp.path().join("unmarked/kept"), b"precious").unwrap();
 
@@ -3262,22 +3264,29 @@ mod tests {
             Ownership::Owned(_) => panic!("{name} is not lihaaf's"),
             Ownership::Absent => panic!("{name} is there"),
         };
-        let interrupted = refused("interrupted");
-        assert_eq!(interrupted.found, Found::EmptyUnmarked);
-        let message = interrupted.to_string();
+        let hollow = refused("hollow");
+        assert_eq!(hollow.found, Found::EmptyUnmarked);
+        let message = hollow.to_string();
         for expected in [
-            format!("`{}`", tmp.path().join("interrupted").display()),
+            format!("`{}`", tmp.path().join("hollow").display()),
             "is an empty directory without".to_string(),
-            "interrupted".to_string(),
-            "delete it by hand".to_string(),
+            "a removal by lihaaf that is interrupted after it takes the marker away leaves one \
+             behind"
+                .to_string(),
+            "it holds nothing: delete it by hand".to_string(),
         ] {
             assert!(message.contains(&expected), "{expected:?} in: {message}");
         }
         let unmarked = refused("unmarked");
         assert_eq!(unmarked.found, Found::Unmarked);
-        assert!(!unmarked.to_string().contains("interrupted"), "{unmarked}");
+        for unexpected in ["interrupted", "empty directory", "by hand"] {
+            assert!(
+                !unmarked.to_string().contains(unexpected),
+                "{unexpected:?} in: {unmarked}"
+            );
+        }
 
-        for name in ["interrupted", "unmarked"] {
+        for name in ["hollow", "unmarked"] {
             assert!(
                 matches!(
                     root.remove_owned_dir(OsStr::new(name)),
@@ -3293,10 +3302,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(
-            names(&tmp.path().join("interrupted")),
-            Vec::<OsString>::new()
-        );
+        assert_eq!(names(&tmp.path().join("hollow")), Vec::<OsString>::new());
         assert_eq!(names(&tmp.path().join("unmarked")), ["kept"]);
     }
 
