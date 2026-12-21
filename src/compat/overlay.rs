@@ -7082,9 +7082,15 @@ demo = { path = "." }
         for _ in 0..2 {
             mirror_upstream_into_overlay(&upstream_dir, &overlay).expect("mirror");
             assert!(staged.join("src").symlink_metadata().unwrap().is_symlink());
+            // Listed rather than looked up: where the filesystem folds
+            // case, a lookup of the other spelling finds the marker.
+            let listed: Vec<_> = std::fs::read_dir(&staged)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
             assert!(
-                staged.join(".LIHAAF-OWNED").symlink_metadata().is_err(),
-                "not mirrored"
+                !listed.iter().any(|name| name == ".LIHAAF-OWNED"),
+                "not mirrored: {listed:?}"
             );
             assert_eq!(
                 std::fs::read(staged.join(crate::managed_fs::OWNERSHIP_MARKER)).unwrap(),
