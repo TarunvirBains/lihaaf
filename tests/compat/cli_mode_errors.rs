@@ -8,12 +8,12 @@
 //! - For "non-compat run rejects `--compat-*` flags": exit code is 2
 //!   (clap-style usage error) and stderr names the offending flag plus
 //!   the `--compat` prerequisite.
-//! - For "compat run rejects shadowed v0.1 flags" (`--filter`,
+//! - For "compat run rejects shadowed normal-mode flags" (`--filter`,
 //!   `--manifest-path`): exit code is 2 and stderr names the
 //!   `--compat-*` replacement.
 //! - For "compat run requires `--compat-*` flags": exit code is 2 and
 //!   stderr names the missing required flag.
-//! - For `non_compat_run_unchanged`: a fully-formed v0.1 invocation
+//! - For `non_compat_run_unchanged`: a fully-formed normal-mode invocation
 //!   reaches the non-compat session path (does NOT trip the mode-error
 //!   validator). Because the synthetic manifest path is non-existent,
 //!   the run fails at config-loading with the CONFIG_INVALID exit code,
@@ -22,8 +22,8 @@
 //! The two pass-through happy-path tests
 //! (`compat_run_accepts_pass_through_flags`,
 //! `compat_run_accepts_omitted_cargo_test_argv`) are asserted at the
-//! Rust API layer via `Cli::try_parse_from(...)` +
-//! `cli.validate_mode_consistency()`. Originally these spawned the
+//! Rust API layer via `lihaaf::cli::parse_from(...)`, which runs clap
+//! and the mode-consistency validator. Originally these spawned the
 //! binary against `--compat-root "."` (the lihaaf repo itself); the
 //! stub `run_compat` is now a full end-to-end driver, so the spawn
 //! would run `cargo test` → `rustc` against lihaaf's own tree (because
@@ -120,7 +120,7 @@ fn non_compat_run_rejects_compat_report() {
 
 #[test]
 fn non_compat_run_rejects_compat_filter() {
-    let out = run_binary(&["--compat-filter", "phase7"]);
+    let out = run_binary(&["--compat-filter", "compile_fail"]);
     assert_cli_mode_error(&out, &["--compat-filter", "--compat"]);
 }
 
@@ -159,7 +159,7 @@ fn compat_run_rejects_bare_filter() {
         "--compat-report",
         "/tmp/lihaaf-compat-report-test",
         "--filter",
-        "phase7",
+        "compile_fail",
     ]);
     // Validator naming: the diagnostic must name the replacement flag
     // (`--compat-filter`) so the adopter knows where to go.
@@ -210,35 +210,18 @@ fn compat_run_accepts_pass_through_flags() {
     // (because the test passes `--compat-root .`), and the parallel
     // fan-out can exhaust constrained hosts. The assertion now operates
     // at the CLI parser layer: a
-    // fully-formed compat invocation including every v0.1
+    // fully-formed compat invocation including every normal-mode
     // pass-through flag must parse cleanly AND survive the
     // mode-consistency validator. That is the behavior the test
     // originally cared about; the full-driver integration belongs in
     // a hermetic harness that knows how to stand up a synthetic
     // compat-root.
-    use clap::Parser;
-    let cli = lihaaf::Cli::try_parse_from([
-        "cargo-lihaaf",
-        "--compat",
-        "--compat-root",
-        ".",
-        "--compat-report",
-        "/tmp/lihaaf-compat-report-pass-through.json",
-        "--bless",
-        "--no-cache",
-        "--jobs",
-        "4",
-        "-v",
-    ])
-    .expect("clap must accept the fully-formed compat invocation with pass-through flags");
-    // Validator must accept the combination (compat: true; both
-    // required compat flags present; no shadowed v0.1 flags). The
-    // method is `pub(crate)` for direct callers but observable via
-    // `lihaaf::run(cli)` — passing a Cli that passes the validator
-    // never returns Error::Cli with a mode-error message. To assert
-    // at this layer without invoking the full session, drive the
-    // public `lihaaf::cli::parse_from` entry the binary uses; it
-    // calls the validator internally and surfaces any mode error as
+    //
+    // The validator must accept the combination (compat: true; both
+    // required compat flags present; no shadowed flags). To assert at
+    // this layer without invoking the full session, drive the public
+    // `lihaaf::cli::parse_from` entry the binary uses; it runs clap and
+    // the validator and surfaces any rejection as
     // `Error::Cli { clap_exit_code: 2, message }`.
     let argv: Vec<String> = [
         "cargo-lihaaf",
@@ -256,7 +239,7 @@ fn compat_run_accepts_pass_through_flags() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    lihaaf::cli::parse_from(argv).expect(
+    let cli = lihaaf::cli::parse_from(argv).expect(
         "cli::parse_from must accept the fully-formed compat invocation: clap parse + \
          mode-consistency validator both green",
     );
@@ -321,38 +304,34 @@ fn compat_run_accepts_omitted_cargo_test_argv() {
 
 // --- Rust API also enforces mode-consistency. ---
 
-/// A Rust caller that constructs `Cli` via direct field initialization
-/// (or via `Cli::try_parse_from`) bypasses `cli::parse_from`, so the
-/// validator must ALSO run at the top of `lihaaf::run`. Without this,
-/// a Rust adopter could pass `--compat-root` without `--compat` and
-/// the harness would silently ignore the compat-only flag — exactly
-/// the shape the §3.1 mode-error matrix exists to reject.
+/// A Rust caller can adjust the public fields of a parsed `Cli` after
+/// `cli::parse_from` validated it, so the validator must ALSO run at
+/// the top of `lihaaf::run`. Without this, a Rust adopter could set
+/// `compat_root` without `compat` and the harness would silently ignore
+/// the compat-only flag — exactly the shape the §3.1 mode-error matrix
+/// exists to reject.
 ///
-/// This test constructs a `Cli` with `compat: false` and
+/// This test adjusts a parsed `Cli` to `compat: false` with
 /// `compat_root: Some(...)`, calls `lihaaf::run(cli)`, and asserts the
 /// returned error is the mode-consistency diagnostic (clap_exit_code
 /// 2, message names the offending flag and `--compat`).
 #[test]
 fn rust_api_run_enforces_mode_consistency() {
-    // Construct the Cli via clap's `try_parse_from` (the same path
-    // `cli::parse_from` takes minus the validator call). This gives us
-    // a Cli with `compat: false` and `compat_root: Some(...)` —
-    // exactly the inconsistent shape the validator must reject — while
-    // leaving the harness-private `inner_compat_normalize` field at its
-    // clap-derive default. Then call `lihaaf::run` and assert the
-    // validator (invoked from inside `run`) fires.
-    use clap::Parser;
-    let cli = lihaaf::Cli::try_parse_from([
-        "cargo-lihaaf",
-        "--compat-root",
+    // `cli::parse_from` only returns valid combinations, but `Cli`'s
+    // fields are public, so a Rust caller can adjust a parsed value into
+    // the inconsistent shape the validator must reject: `compat: false`
+    // with `compat_root: Some(...)`. `lihaaf::run` must re-validate.
+    let mut cli = lihaaf::cli::parse_from(vec!["cargo-lihaaf".to_string()])
+        .expect("an empty argv parses to the default posture");
+    cli.compat_root = Some(std::path::PathBuf::from(
         "/tmp/lihaaf-rust-api-validator-test",
-    ])
-    .expect("clap parse should succeed; validation runs inside lihaaf::run");
+    ));
     let err = lihaaf::run(cli).expect_err("validator must fire on the Rust API path");
     match err {
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(clap_exit_code, 2, "mode-consistency must use exit code 2");
             assert!(
@@ -368,11 +347,86 @@ fn rust_api_run_enforces_mode_consistency() {
     }
 }
 
+/// A compat command line is a different workflow, which the binary
+/// routes to the compat driver before `run`. `lihaaf::run` refuses one
+/// with a usage error instead of running a normal session that silently
+/// ignores every `--compat*` flag — and touches nothing on disk first.
+#[test]
+fn rust_api_run_refuses_a_compat_command_line() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("crate");
+    let report = tmp.path().join("report.json");
+    let cli = lihaaf::cli::parse_from(vec![
+        "cargo-lihaaf".to_string(),
+        "--compat".to_string(),
+        "--compat-root".to_string(),
+        root.display().to_string(),
+        "--compat-report".to_string(),
+        report.display().to_string(),
+    ])
+    .expect("a complete compat command line parses");
+    let err = lihaaf::run(cli).expect_err("run must refuse compat mode");
+    match err {
+        lihaaf::Error::Cli {
+            clap_exit_code,
+            message,
+            ..
+        } => {
+            assert_eq!(clap_exit_code, 2);
+            assert!(
+                message.contains("compat mode runs through `cargo lihaaf --compat`"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Error::Cli, got {other:?}"),
+    }
+    assert!(!root.exists() && !report.exists());
+}
+
+/// A usage error compat mode finds after parsing — here `--package`
+/// naming no member of the workspace at `--compat-root` — exits 2 like
+/// one clap finds, and prints clap-style (`error: ...`), before anything
+/// is written. The binary used to map such an error through
+/// `Error::exit_code` and exit 64.
+#[test]
+fn a_usage_error_found_after_parsing_exits_with_the_usage_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(workspace.join("member/src")).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("member/Cargo.toml"),
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("member/src/lib.rs"), "").unwrap();
+    let report = tmp.path().join("report.json");
+
+    let out = run_binary(&[
+        "lihaaf",
+        "--compat",
+        "--compat-root",
+        workspace.to_str().unwrap(),
+        "--package",
+        "no-such-member",
+        "--compat-report",
+        report.to_str().unwrap(),
+    ]);
+    assert_cli_mode_error(&out, &["error: `--package <no-such-member>`"]);
+    let stderr = stderr_string(&out);
+    assert!(!stderr.contains("lihaaf: error:"), "{stderr}");
+    assert!(!report.exists(), "no envelope is written");
+}
+
 // --- Regression bite: non-compat surface stays byte-identical. ---
 
 #[test]
 fn non_compat_run_unchanged() {
-    // The v0.1 surface — `--filter` plus `--manifest-path` — must
+    // The normal surface — `--filter` plus `--manifest-path` — must
     // parse cleanly when `--compat` is NOT set. The synthetic manifest
     // path does not exist; the run will fail at config-loading with a
     // session-level outcome (exit 64 = CONFIG_INVALID), but the
@@ -380,7 +434,7 @@ fn non_compat_run_unchanged() {
     // stderr must NOT mention `--compat`.
     let out = run_binary(&[
         "--filter",
-        "phase7",
+        "compile_fail",
         "--manifest-path",
         "/tmp/lihaaf-non-existent-manifest.toml",
     ]);

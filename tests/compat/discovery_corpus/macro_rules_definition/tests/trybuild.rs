@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: a `macro_rules!`
+// Discovery-corpus fixture (§3.2.1): a `macro_rules!`
 // definition is NOT a macro invocation — it is a local helper the
 // adopter has declared for use within the same file or crate. The
 // visitor must skip the definition without surfacing it as

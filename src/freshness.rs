@@ -1,6 +1,6 @@
-//! Per-dispatch freshness validation (the policy).
+//! Per-dispatch freshness validation (spec §4.5).
 //!
-//! the policy: "Before each fixture worker dispatches, the harness
+//! The specification: "Before each fixture worker dispatches, the harness
 //! re-checks four invariants against the in-memory manifest captured at
 //! startup":
 //!
@@ -15,32 +15,34 @@
 //!    per-dispatch loop so a same-release-line drift on host /
 //!    commit_hash / sysroot still trips here.
 //!
-//! the policy: "ANY divergence → blow the cache, re-run from stage 3
+//! On drift it says: "ANY divergence → blow the cache, re-run from stage 3
 //! (dylib build), re-copy, re-validate, then proceed. No 'try anyway'
 //! fallback."
 //!
-//! In practice — and per the dispatch-orchestrator brief — v0.1 hard-
-//! fails with a diagnostic similar in shape to the policy `TOOLCHAIN_DRIFT`
-//! rather than attempting a mid-session rebuild. The mid-session
-//! rebuild is anchored deferral: it requires re-issuing the dylib
-//! build under whatever rustc is currently active, re-copying, and
-//! re-validating every in-flight worker; safer to refuse and let the
-//! adopter re-run the session against the now-current toolchain.
+//! In practice lihaaf hard-fails with a diagnostic similar in shape to
+//! `TOOLCHAIN_DRIFT` (spec §4.6) rather than attempting a mid-session
+//! rebuild. A mid-session rebuild is not implemented: it requires
+//! re-issuing the dylib build under whatever rustc is currently active,
+//! re-copying, and re-validating every in-flight worker; safer to refuse
+//! and let the adopter re-run the session against the now-current
+//! toolchain.
 //!
 //! ## Why per-dispatch and not per-session
 //!
 //! A long-running session can outlive a `rustup update`, a sibling
 //! cargo build that touches `target/lihaaf/`, or a clock skew event.
 //! The freshness check is the only line of defense against silent ABI
-//! mismatch (per the policy: "load-time crash (loud, survivable) or silent
+//! mismatch (in the specification's words: "load-time crash (loud, survivable) or silent
 //! miscompilation (quiet, catastrophic)"). The per-dispatch cost is
 //! dominated by the SHA-256 over a page-cache-warm artifact (~30 ms
 //! for a 10–50 MB dylib on a laptop) plus a short `rustc --version
 //! --verbose` subprocess — small enough that paying it on every
 //! dispatch is the right call given the blast radius of a stale dylib.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::error::Error;
+use crate::managed_fs::{FileIdentity, SourceFile};
 use crate::toolchain;
 use crate::util;
 
@@ -72,6 +74,66 @@ pub struct FreshnessSnapshot {
     /// a same-release-line drift on host / commit_hash / sysroot still
     /// trips here.
     pub original_toolchain: toolchain::Toolchain,
+    /// The managed copy's identity when the session placed it. Invariant
+    /// 1 then also requires the file at `managed_dylib_path` to be that
+    /// very file: a copy replaced by another file — even one with the
+    /// same bytes — is drift. `None` checks no identity (with
+    /// `--use-symlink`, or where the platform reports none).
+    pub original_identity: Option<FileIdentity>,
+    /// `--use-symlink`: `managed_dylib_path` is a link to Cargo's dylib and
+    /// is followed. Otherwise it must be the regular file lihaaf copied,
+    /// and a symbolic link there is drift.
+    pub follows_link: bool,
+}
+
+impl FreshnessSnapshot {
+    /// Capture the four invariants for the managed dylib the session just
+    /// placed at `managed_dylib`. The mtime, the SHA-256, and the identity
+    /// all come from one open handle, so they describe the same file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the managed dylib cannot be opened or read (in
+    /// copy mode, also when it is not a regular file).
+    pub fn capture(
+        managed_dylib: &Path,
+        follows_link: bool,
+        toolchain: &toolchain::Toolchain,
+    ) -> Result<Self, Error> {
+        let io = |e| {
+            Error::io(
+                e,
+                "reading the managed dylib",
+                Some(managed_dylib.to_path_buf()),
+            )
+        };
+        let (metadata, sha256, identity) = if follows_link {
+            let metadata = std::fs::metadata(managed_dylib).map_err(io)?;
+            (metadata, util::sha256_file(managed_dylib)?, None)
+        } else {
+            let source = SourceFile::open(managed_dylib).map_err(io)?;
+            let sha256 = util::sha256_bytes(&source.read_all().map_err(io)?);
+            (source.metadata().map_err(io)?, sha256, source.identity())
+        };
+        Ok(Self {
+            managed_dylib_path: managed_dylib.to_path_buf(),
+            original_mtime_unix_secs: mtime_secs(&metadata),
+            original_sha256: sha256,
+            original_toolchain: toolchain.clone(),
+            original_identity: identity,
+            follows_link,
+        })
+    }
+}
+
+/// `metadata`'s mtime in Unix seconds (0 when the platform reports none,
+/// or one before the epoch).
+fn mtime_secs(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs() as i64)
 }
 
 /// One of the four policy invariants and its drift detail.
@@ -84,6 +146,15 @@ pub enum FreshnessFailure {
     DylibMissing {
         /// Path that was expected to exist.
         path: PathBuf,
+    },
+    /// Invariant 1, too: a file is at the captured path, but not the one
+    /// lihaaf placed there — another file replaced the managed copy, or a
+    /// symbolic link or other non-regular file sits where the copy was.
+    DylibReplaced {
+        /// Path of the managed copy.
+        path: PathBuf,
+        /// What was found there.
+        found: String,
     },
     /// Invariant 2: the managed dylib's mtime moved backward relative
     /// to the captured value. Implies clock skew, an external file
@@ -107,8 +178,8 @@ pub enum FreshnessFailure {
         observed_sha256: String,
     },
     /// Invariant 4: captured toolchain key drifted between session
-    /// startup and this dispatch. Same shape as the policy
-    /// `TOOLCHAIN_DRIFT`, but fired from the per-dispatch path rather
+    /// startup and this dispatch. Same shape as the session-start
+    /// `TOOLCHAIN_DRIFT` check, but fired from the per-dispatch path rather
     /// than the one-shot pre-dispatch check. Any of `release_line`,
     /// `host`, `commit_hash`, or `sysroot` may differ — the rendered
     /// detail names which dimension(s) drifted.
@@ -120,10 +191,17 @@ pub enum FreshnessFailure {
     RustcDrift {
         /// Full toolchain captured at session startup.
         original: Box<toolchain::Toolchain>,
-        /// Toolchain observed at this dispatch. When the re-capture
-        /// itself failed (e.g. rustc no longer on PATH), this is a
-        /// placeholder with empty strings + empty PathBuf.
+        /// Toolchain observed at this dispatch.
         observed: Box<toolchain::Toolchain>,
+    },
+    /// Invariant 4, too: the session's compiler could no longer report its
+    /// identity (it is gone, or fails), which the session start never saw
+    /// — a drift as well.
+    RustcUnavailable {
+        /// Full toolchain captured at session startup.
+        original: Box<toolchain::Toolchain>,
+        /// Why the compiler could not be captured again.
+        error: String,
     },
 }
 
@@ -133,10 +211,10 @@ impl FreshnessFailure {
     /// fixed token rather than a free-form message body.
     pub fn invariant_label(&self) -> &'static str {
         match self {
-            Self::DylibMissing { .. } => "managed_dylib_path",
+            Self::DylibMissing { .. } | Self::DylibReplaced { .. } => "managed_dylib_path",
             Self::DylibMtimeBackward { .. } => "dylib_mtime",
             Self::DylibShaMismatch { .. } => "dylib_sha256",
-            Self::RustcDrift { .. } => "rustc_release",
+            Self::RustcDrift { .. } | Self::RustcUnavailable { .. } => "rustc_release",
         }
     }
 
@@ -146,6 +224,12 @@ impl FreshnessFailure {
         match self {
             Self::DylibMissing { path } => {
                 format!("managed dylib no longer exists at {}", path.display())
+            }
+            Self::DylibReplaced { path, found } => {
+                format!(
+                    "managed dylib at {} is no longer the file lihaaf placed there: {found}",
+                    path.display()
+                )
             }
             Self::DylibMtimeBackward {
                 path,
@@ -203,6 +287,14 @@ impl FreshnessFailure {
                     obs_sr = observed.sysroot.display(),
                 )
             }
+            Self::RustcUnavailable { original, error } => format!(
+                "rustc could not be captured again (original: {orig_rl}, host: {orig_host}, \
+                 commit-hash: {orig_ch}, sysroot: {orig_sr}): {error}",
+                orig_rl = original.release_line,
+                orig_host = original.host,
+                orig_ch = original.commit_hash,
+                orig_sr = original.sysroot.display(),
+            ),
         }
     }
 }
@@ -222,23 +314,56 @@ impl FreshnessFailure {
 /// check, so a same-release-line drift on host / commit_hash / sysroot
 /// trips here too — no shadow comparator with a narrower key.
 pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
-    // Invariant 1: existence.
+    // Invariant 1: existence — in copy mode, of the very file lihaaf
+    // placed. Invariants 2 and 3 read the same open file.
     let path = &snapshot.managed_dylib_path;
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => {
-            return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+    let (meta, observed_sha) = if snapshot.follows_link {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
+        };
+        match util::sha256_file(path) {
+            Ok(sha) => (meta, sha),
+            Err(_) => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
+        }
+    } else {
+        let source = match SourceFile::open(path) {
+            Ok(source) => source,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
+            Err(e) => {
+                return Err(FreshnessFailure::DylibReplaced {
+                    path: path.clone(),
+                    found: e.to_string(),
+                });
+            }
+        };
+        if snapshot.original_identity.is_some() && source.identity() != snapshot.original_identity {
+            return Err(FreshnessFailure::DylibReplaced {
+                path: path.clone(),
+                found: "another file (a different inode)".to_string(),
+            });
+        }
+        let read = source.metadata().and_then(|meta| {
+            source
+                .read_all()
+                .map(|bytes| (meta, util::sha256_bytes(&bytes)))
+        });
+        match read {
+            Ok(read) => read,
+            Err(_) => {
+                return Err(FreshnessFailure::DylibMissing { path: path.clone() });
+            }
         }
     };
 
     // Invariant 2: mtime not moved backward.
-    let observed_mtime = match meta.modified() {
-        Ok(t) => t
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-        Err(_) => 0,
-    };
+    let observed_mtime = mtime_secs(&meta);
     if observed_mtime < snapshot.original_mtime_unix_secs {
         return Err(FreshnessFailure::DylibMtimeBackward {
             path: path.clone(),
@@ -248,12 +373,6 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
     }
 
     // Invariant 3: SHA-256 unchanged.
-    let observed_sha = match util::sha256_file(path) {
-        Ok(s) => s,
-        Err(_) => {
-            return Err(FreshnessFailure::DylibMissing { path: path.clone() });
-        }
-    };
     if observed_sha != snapshot.original_sha256 {
         return Err(FreshnessFailure::DylibShaMismatch {
             path: path.clone(),
@@ -265,7 +384,7 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
     // Invariant 4: captured toolchain key unchanged. Compared with the
     // session-startup `toolchain::matches` comparator across all four
     // key fields (release_line, host, commit_hash, sysroot).
-    match toolchain::capture() {
+    match toolchain::recapture(&snapshot.original_toolchain) {
         Ok(observed) => {
             if !toolchain::matches(&snapshot.original_toolchain, &observed) {
                 return Err(FreshnessFailure::RustcDrift {
@@ -274,21 +393,12 @@ pub fn check(snapshot: &FreshnessSnapshot) -> Result<(), FreshnessFailure> {
                 });
             }
         }
-        Err(_) => {
+        Err(error) => {
             // A captured toolchain that can no longer be re-captured is
-            // itself a drift. Surface it as RustcDrift with a
-            // placeholder `observed` so the detail renderer still has
-            // valid fields to compare and the user sees a clear
-            // "rustc disappeared" delta rather than a silent pass.
-            return Err(FreshnessFailure::RustcDrift {
+            // itself a drift; the error says why.
+            return Err(FreshnessFailure::RustcUnavailable {
                 original: Box::new(snapshot.original_toolchain.clone()),
-                observed: Box::new(toolchain::Toolchain {
-                    release_line: String::new(),
-                    release: String::new(),
-                    host: String::new(),
-                    commit_hash: String::new(),
-                    sysroot: PathBuf::new(),
-                }),
+                error: error.to_string(),
             });
         }
     }
@@ -321,6 +431,9 @@ mod tests {
             host: "x86_64-unknown-linux-gnu".into(),
             commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: "rustc".into(),
+            cargo: "cargo".into(),
+            cwd: PathBuf::from("/"),
         }
     }
 
@@ -347,6 +460,8 @@ mod tests {
             original_mtime_unix_secs: mtime,
             original_sha256: sha,
             original_toolchain,
+            original_identity: None,
+            follows_link: false,
         }
     }
 
@@ -357,6 +472,8 @@ mod tests {
             original_mtime_unix_secs: 0,
             original_sha256: "deadbeef".into(),
             original_toolchain: placeholder_toolchain(),
+            original_identity: None,
+            follows_link: false,
         };
         let r = check(&snap).unwrap_err();
         assert_eq!(r.invariant_label(), "managed_dylib_path");
@@ -380,6 +497,8 @@ mod tests {
             original_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
                 .into(),
             original_toolchain: placeholder_toolchain(),
+            original_identity: None,
+            follows_link: false,
         };
         let err = check(&snap).unwrap_err();
         match &err {
@@ -387,6 +506,35 @@ mod tests {
             other => panic!("expected DylibShaMismatch, got {other:?}"),
         }
         assert_eq!(err.invariant_label(), "dylib_sha256");
+    }
+
+    /// The managed copy replaced by another file — even one with the
+    /// same bytes and a newer mtime — is drift of invariant 1, as is a
+    /// symbolic link where the copy was.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_managed_copy_is_drift() {
+        let tmp = tempdir().unwrap();
+        let p = write_dylib_stub(tmp.path(), b"hello world");
+        let snap = FreshnessSnapshot::capture(&p, false, &placeholder_toolchain()).unwrap();
+        assert!(snap.original_identity.is_some());
+
+        let replacement = tmp.path().join("replacement");
+        std::fs::write(&replacement, b"hello world").unwrap();
+        std::fs::rename(&replacement, &p).unwrap();
+        let err = check(&snap).unwrap_err();
+        assert!(
+            matches!(err, FreshnessFailure::DylibReplaced { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.invariant_label(), "managed_dylib_path");
+
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &p).unwrap();
+        assert!(matches!(
+            check(&snap).unwrap_err(),
+            FreshnessFailure::DylibReplaced { .. }
+        ));
     }
 
     #[test]
@@ -478,6 +626,31 @@ mod tests {
         });
     }
 
+    /// A compiler that can no longer report its identity is drift whose
+    /// detail says why, instead of an observed toolchain of empty fields.
+    #[test]
+    fn a_compiler_that_cannot_be_captured_again_says_why() {
+        let tmp = tempdir().unwrap();
+        let mut original = placeholder_toolchain();
+        original.rustc = tmp.path().join("no-such-rustc").into_os_string();
+        let snap = snapshot_with_synthetic_toolchain(tmp.path(), original);
+        let err = check(&snap).unwrap_err();
+        assert!(
+            matches!(err, FreshnessFailure::RustcUnavailable { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.invariant_label(), "rustc_release");
+        let detail = err.detail();
+        assert!(
+            detail.starts_with("rustc could not be captured again (original: rustc 1.95.0"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("failed to spawn") && detail.contains("no-such-rustc"),
+            "the error is kept: {detail}"
+        );
+    }
+
     /// `detail()` rendering is byte-deterministic across the new
     /// `RustcDrift` shape. Two calls produce identical strings and the
     /// changed-fields list lands in canonical (release_line, host,
@@ -490,6 +663,9 @@ mod tests {
             host: "x86_64-unknown-linux-gnu".into(),
             commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: "rustc".into(),
+            cargo: "cargo".into(),
+            cwd: PathBuf::from("/"),
         };
         let observed = toolchain::Toolchain {
             release_line: "rustc 1.96.0 (def 2026-07-01)".into(),
@@ -497,6 +673,9 @@ mod tests {
             host: "aarch64-apple-darwin".into(),
             commit_hash: "59807616e2031c7c44a76b1b0c1bbd0fed9a07cf".into(),
             sysroot: PathBuf::from("/usr/local/rustup/toolchains/stable-x86_64"),
+            rustc: "rustc".into(),
+            cargo: "cargo".into(),
+            cwd: PathBuf::from("/"),
         };
         let f = FreshnessFailure::RustcDrift {
             original: Box::new(original),

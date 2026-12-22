@@ -1,5 +1,5 @@
-//! Phase 6 of compat mode — §3.2.1 fixture-invocation discovery
-//! integration tests.
+//! Compat mode's §3.2.1 fixture-invocation discovery — integration
+//! tests.
 //!
 //! Every test in this file calls into [`lihaaf::compat_discover`]
 //! (declared as a `#[doc(hidden)]` re-export in `src/lib.rs`). The
@@ -12,15 +12,17 @@
 //! 1. **Pattern 1 (direct).** `trybuild::TestCases::new().compile_fail("path")` —
 //!    literal argument, no glob. The visitor must surface exactly one
 //!    fixture pointing at the literal path.
-//! 2. **Pattern 2 (glob).** `*` / `?` / `[abc]` expansion via stdlib
-//!    `std::fs` traversal; sorted deterministically. The `**`
-//!    metacharacter is NOT supported in v0.1 and must surface as a
-//!    `discovery_unrecognized` entry.
+//! 2. **Pattern 2 (glob).** A literal containing `*` is expanded from
+//!    the package root with trybuild's `glob` rules (`?`, `*`, and
+//!    `[...]` sets with ranges and negation); a literal without `*`
+//!    names one file. The `**` metacharacter is NOT supported and must
+//!    surface as a `discovery_unrecognized` entry.
 //! 3. **Pattern 3 (`#[test]`-wrapped).** The visitor descends into
 //!    `#[test]` function bodies, tracks `let t = TestCases::new();`
-//!    bindings, and applies pattern 1 to `t.compile_fail(...)` calls.
-//!    Cross-function tracking is impossible by construction (the
-//!    bindings table is saved and reset on every `visit_item_fn`).
+//!    bindings with Rust's scoping, and applies pattern 1 to
+//!    `t.compile_fail(...)` calls. Cross-function tracking is
+//!    impossible by construction (a function starts without the
+//!    bindings around it).
 //! 4. **Custom-macro aliases** via `--compat-trybuild-macro`. Multiple
 //!    aliases are OR'd. `use ... as ...` aliases are NOT syntactically
 //!    recognized (Q6 locked); adopters must register via the flag.
@@ -534,7 +536,7 @@ fn ui() {\n\
 /// types `::trybuild::TestCases::new()` at the call site, the matcher
 /// declines because `leading_colon.is_some()`.
 ///
-/// This test documents the v0.1 limitation rather than working around
+/// This test documents the limitation rather than working around
 /// it; the doc-comment fix removes the "register via flag" advice that
 /// implied a workaround existed.
 #[test]
@@ -555,14 +557,14 @@ fn ui() {\n\
 
     // Registering the absolute form via the flag does NOT make the
     // call site recognizable. The matcher's `leading_colon.is_some()`
-    // check is the v0.1-locked behavior; the doc comment used to
+    // check is the locked behavior; the doc comment used to
     // suggest this flag invocation as an escape hatch, but it does
     // not work.
     let aliases = vec!["::trybuild::TestCases".to_string()];
     let out = discover(&crate_root, &aliases).expect("discover succeeds");
     assert!(
         out.fixtures.is_empty(),
-        "leading-`::` call sites are NOT recognized in v0.1, even with --compat-trybuild-macro; got {:?}",
+        "leading-`::` call sites are NOT recognized, even with --compat-trybuild-macro; got {:?}",
         out.fixtures
             .iter()
             .map(|f| f.relative_path.as_str())
@@ -811,7 +813,7 @@ fn b() {\n\
     assert_eq!(b.kind, CompatFixtureKind::CompileFail);
 }
 
-/// **`**` glob is NOT supported in v0.1.** A pattern containing `**`
+/// **`**` glob is NOT supported.** A pattern containing `**`
 /// produces a `discovery_unrecognized` entry; the rest of the file's
 /// discovery continues.
 #[test]
@@ -832,7 +834,7 @@ fn ui() {\n\
     let out = discover(&crate_root, &[]).expect("discover succeeds");
     assert!(
         out.fixtures.is_empty(),
-        "`**` patterns must not produce fixtures in v0.1; got {:?}",
+        "`**` patterns must not produce fixtures; got {:?}",
         out.fixtures
             .iter()
             .map(|f| f.relative_path.as_str())
@@ -852,9 +854,10 @@ fn ui() {\n\
     );
 }
 
-/// **`?` glob metacharacter** — matches exactly one non-`/` byte.
+/// **`?` glob metacharacter** — inside a glob (a literal with `*`),
+/// matches exactly one character.
 #[test]
-fn glob_question_mark_matches_one_byte() {
+fn glob_question_mark_matches_one_character() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let crate_root = tmp.path().to_path_buf();
     let ui = crate_root.join("tests").join("ui");
@@ -867,76 +870,56 @@ fn glob_question_mark_matches_one_byte() {
 #[test]\n\
 fn ui() {\n\
     let t = trybuild::TestCases::new();\n\
-    t.compile_fail(\"tests/ui/fix_?.rs\");\n\
+    t.compile_fail(\"tests/ui/*fix_?.rs\");\n\
 }\n";
     std::fs::write(crate_root.join("tests").join("trybuild.rs"), source).unwrap();
 
     let out = discover(&crate_root, &[]).expect("discover succeeds");
-    let names: Vec<&str> = out
-        .fixtures
-        .iter()
-        .map(|f| f.relative_path.as_str())
-        .collect();
     assert_eq!(
-        out.fixtures.len(),
-        2,
-        "exactly two fixtures (fix_a.rs, fix_b.rs); got {names:?}"
+        relative_paths(&out.fixtures),
+        ["tests/ui/fix_a.rs", "tests/ui/fix_b.rs"]
     );
-    assert!(
-        out.fixtures[0].relative_path.ends_with("fix_a.rs"),
-        "first must be fix_a.rs (ASCII); got {names:?}"
-    );
-    assert!(
-        out.fixtures[1].relative_path.ends_with("fix_b.rs"),
-        "second must be fix_b.rs; got {names:?}"
-    );
-    for fix in &out.fixtures {
-        assert!(
-            !fix.relative_path.contains("fix_ab"),
-            "fix_ab.rs must NOT match `fix_?.rs` (two chars > one); got {}",
-            fix.relative_path
-        );
-    }
 }
 
-/// **`[abc]` glob metacharacter** — matches any one of the bytes in
-/// the class.
+/// **`[...]` glob sets** — inside a glob, a set matches one character
+/// from it: listed characters, ranges, or (with `!`) anything else, as
+/// the `glob` crate trybuild uses reads them.
 #[test]
-fn glob_character_class_matches_listed_bytes() {
+fn glob_character_sets_match_as_trybuild_matches() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let crate_root = tmp.path().to_path_buf();
     let ui = crate_root.join("tests").join("ui");
     std::fs::create_dir_all(&ui).unwrap();
-    std::fs::write(ui.join("fixa.rs"), "fn main() {}\n").unwrap();
-    std::fs::write(ui.join("fixb.rs"), "fn main() {}\n").unwrap();
-    std::fs::write(ui.join("fixc.rs"), "fn main() {}\n").unwrap();
-    std::fs::write(ui.join("fixd.rs"), "fn main() {}\n").unwrap(); // must NOT match
-
+    for name in ["fixa.rs", "fixb.rs", "fixc.rs", "fixd.rs", "fix-.rs"] {
+        std::fs::write(ui.join(name), "fn main() {}\n").unwrap();
+    }
     let source = "\
 #[test]\n\
 fn ui() {\n\
     let t = trybuild::TestCases::new();\n\
-    t.compile_fail(\"tests/ui/fix[abc].rs\");\n\
+    t.compile_fail(\"tests/ui/*fix[abc].rs\");\n\
+    let u = trybuild::TestCases::new();\n\
+    u.pass(\"tests/ui/*fix[!a-c].rs\");\n\
 }\n";
     std::fs::write(crate_root.join("tests").join("trybuild.rs"), source).unwrap();
 
     let out = discover(&crate_root, &[]).expect("discover succeeds");
+    let kinds: Vec<(&str, CompatFixtureKind)> = out
+        .fixtures
+        .iter()
+        .map(|f| (f.relative_path.as_str(), f.kind))
+        .collect();
     assert_eq!(
-        out.fixtures.len(),
-        3,
-        "exactly three fixtures from `[abc]`; got {:?}",
-        out.fixtures
-            .iter()
-            .map(|f| f.relative_path.as_str())
-            .collect::<Vec<_>>()
+        kinds,
+        [
+            ("tests/ui/fix-.rs", CompatFixtureKind::Pass),
+            ("tests/ui/fixa.rs", CompatFixtureKind::CompileFail),
+            ("tests/ui/fixb.rs", CompatFixtureKind::CompileFail),
+            ("tests/ui/fixc.rs", CompatFixtureKind::CompileFail),
+            ("tests/ui/fixd.rs", CompatFixtureKind::Pass),
+        ]
     );
-    for fix in &out.fixtures {
-        assert!(
-            !fix.relative_path.contains("fixd"),
-            "`fixd.rs` must NOT match `fix[abc].rs`; got {}",
-            fix.relative_path
-        );
-    }
+    assert!(out.fixtures.iter().all(|f| f.unsupported.is_none()));
 }
 
 /// **Non-literal argument produces a `discovery_unrecognized` entry.**
@@ -1986,6 +1969,7 @@ fn corpus_scenarios_exist_on_disk() {
         "subdir_ignored",
         "type_alias_unrecognized",
         "cfg_gated_fn_unrecognized",
+        "registrations_in_order",
     ] {
         let path: &Path = &corpus(scenario);
         assert!(
@@ -1994,4 +1978,525 @@ fn corpus_scenarios_exist_on_disk() {
             path.display()
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// trybuild's own resolution: paths, globs, registrations, and identity
+// ---------------------------------------------------------------------
+
+/// The report names of `fixtures`, in order.
+fn relative_paths(fixtures: &[CompatDiscoveredFixture]) -> Vec<&str> {
+    fixtures.iter().map(|f| f.relative_path.as_str()).collect()
+}
+
+/// A crate in a fresh temporary directory holding `files` (path, contents)
+/// and `tests/trybuild.rs` with `body` inside `#[test] fn ui() { ... }`.
+fn crate_with(files: &[(&str, &str)], body: &str) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (path, contents) in files {
+        let path = tmp.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+    std::fs::write(
+        tmp.path().join("tests/trybuild.rs"),
+        format!("#[test]\nfn ui() {{\n{body}\n}}\n"),
+    )
+    .unwrap();
+    tmp
+}
+
+/// The fixture named `name`, which must be listed once.
+fn fixture<'a>(out: &'a lihaaf::CompatDiscoveryOutput, name: &str) -> &'a CompatDiscoveredFixture {
+    let found: Vec<_> = out
+        .fixtures
+        .iter()
+        .filter(|f| f.relative_path == name)
+        .collect();
+    assert_eq!(found.len(), 1, "{name} once in {:?}", out.fixtures);
+    found[0]
+}
+
+/// A literal without `*` names one file, as trybuild treats it, even
+/// when it contains `?` or `[`: discovery used to expand it as a glob and
+/// substitute other files.
+#[test]
+fn a_literal_without_a_star_names_one_file() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/fix_?.rs", "fn main() {}\n"),
+            ("tests/ui/fix_a.rs", "fn main() {}\n"),
+            ("tests/ui/fix[1].rs", "fn main() {}\n"),
+            ("tests/ui/fix1.rs", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/ui/fix_?.rs\");\n\
+         t.pass(\"tests/ui/fix[1].rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/fix[1].rs", "tests/ui/fix_?.rs"]
+    );
+    assert!(out.unrecognized.is_empty(), "{:?}", out.unrecognized);
+}
+
+/// trybuild resolves a registered path against the package root alone:
+/// discovery used to fall back to the test file's directory, naming a
+/// file trybuild never runs (trybuild reports the registration as
+/// failing).
+#[test]
+fn registered_paths_resolve_against_the_package_root_only() {
+    let tmp = crate_with(
+        &[("tests/ui/foo.rs", "fn main() {}\n")],
+        "let t = trybuild::TestCases::new();\n\
+         t.compile_fail(\"ui/foo.rs\");\n\
+         t.compile_fail(\"ui/*.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert!(out.fixtures.is_empty(), "{:?}", out.fixtures);
+    let details: Vec<&str> = out.unrecognized.iter().map(|u| u.detail.as_str()).collect();
+    assert_eq!(details.len(), 2, "{details:?}");
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("`ui/foo.rs` names no file"))
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("glob `ui/*.rs` matches no file"))
+    );
+}
+
+/// trybuild's glob matches a leading `.`; discovery used to skip such
+/// files, silently dropping a fixture trybuild runs.
+#[test]
+fn globs_match_hidden_files_as_trybuild_does() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/.hidden.rs", "fn main() {}\n"),
+            ("tests/ui/plain.rs", "fn main() {}\n"),
+        ],
+        "trybuild::TestCases::new().pass(\"tests/ui/*.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/.hidden.rs", "tests/ui/plain.rs"]
+    );
+}
+
+/// Two fixtures with one file name in different directories are two
+/// fixtures, each named by its own path.
+#[test]
+fn fixtures_with_one_name_in_two_directories_stay_apart() {
+    let tmp = crate_with(
+        &[
+            ("tests/a/check.rs", "// first\n"),
+            ("tests/b/check.rs", "// second\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/a/check.rs\");\n\
+         t.pass(\"tests/b/check.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/a/check.rs", "tests/b/check.rs"]
+    );
+    for fixture in &out.fixtures {
+        assert_eq!(fixture.unsupported, None);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.fixture_path).unwrap(),
+            if fixture.relative_path.contains("/a/") {
+                "// first\n"
+            } else {
+                "// second\n"
+            }
+        );
+    }
+}
+
+/// Overlapping globs on one `TestCases` value run each file once, as
+/// trybuild runs it: discovery used to list the file once per glob.
+#[test]
+fn overlapping_globs_on_one_value_name_each_file_once() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/a.rs", "fn main() {}\n"),
+            ("tests/ui/b.rs", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.compile_fail(\"tests/ui/*.rs\");\n\
+         t.compile_fail(\"tests/ui/a*.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/a.rs", "tests/ui/b.rs"]
+    );
+    let a = fixture(&out, "tests/ui/a.rs");
+    assert_eq!(a.unsupported, None);
+    assert_eq!(a.registrations.len(), 2, "both globs named it");
+    assert_eq!(a.trybuild_paths, ["tests/ui/a.rs"]);
+}
+
+/// **Registrations in order, over the checked-in corpus.** Two files
+/// named `check.rs` are two fixtures, named by their directories; a
+/// literal after the glob that matched one changes its kind; a binding
+/// shadowed in an inner scope leaves the runner usable after it;
+/// overlapping globs name a file once; and the relative `mod` input of a
+/// fixture is no fixture. Discovery used to resolve each registration on
+/// its own: `tests/ui/a/check.rs` ran under both kinds.
+#[test]
+fn registrations_apply_in_order_over_the_corpus() {
+    let crate_root = corpus("registrations_in_order");
+    let out = discover(&crate_root, &[]).expect("discover succeeds");
+    assert!(out.unrecognized.is_empty(), "{:?}", out.unrecognized);
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/a/check.rs", "tests/ui/b/check.rs"]
+    );
+    let a = &out.fixtures[0];
+    assert_eq!(a.kind, CompatFixtureKind::Pass);
+    assert_eq!(a.unsupported, None);
+    assert_eq!(a.registrations.len(), 2, "the glob and the literal");
+    assert_eq!(a.trybuild_paths, ["tests/ui/a/check.rs"]);
+    let b = &out.fixtures[1];
+    assert_eq!(b.kind, CompatFixtureKind::CompileFail);
+    assert_eq!(b.unsupported, None);
+    assert_eq!(b.registrations.len(), 2, "both globs");
+    assert_eq!(b.trybuild_paths, ["tests/ui/b/check.rs"]);
+    assert_eq!(
+        a.fixture_path,
+        crate_root
+            .join("tests/ui/a/check.rs")
+            .canonicalize()
+            .unwrap()
+    );
+}
+
+/// A path a glob produced takes the kind of a later registration on the
+/// same value — trybuild's idiom for one compile_fail file among passes.
+/// Discovery used to list the file twice, once per kind.
+#[test]
+fn a_later_registration_changes_the_kind_of_a_glob_match() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/good.rs", "fn main() {}\n"),
+            ("tests/ui/bad.rs", "fn main() { x }\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/ui/*.rs\");\n\
+         t.compile_fail(\"tests/ui/bad.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/bad.rs", "tests/ui/good.rs"]
+    );
+    assert_eq!(
+        fixture(&out, "tests/ui/bad.rs").kind,
+        CompatFixtureKind::CompileFail
+    );
+    assert_eq!(
+        fixture(&out, "tests/ui/good.rs").kind,
+        CompatFixtureKind::Pass
+    );
+    assert!(out.fixtures.iter().all(|f| f.unsupported.is_none()));
+}
+
+/// A file trybuild runs twice — a literal registered again, a literal
+/// before a glob that also matches it, the same file under two
+/// spellings, or one file in two `TestCases` values — is listed once and
+/// unsupported, naming every registration: the report has one result
+/// per fixture.
+#[test]
+fn a_fixture_trybuild_runs_twice_is_unsupported() {
+    let cases = [
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/ui/a.rs\");\n\
+         t.pass(\"tests/ui/a.rs\");",
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/ui/a.rs\");\n\
+         t.compile_fail(\"tests/ui/*.rs\");",
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/ui/a.rs\");\n\
+         t.pass(\"tests/ui/../ui/a.rs\");",
+        "trybuild::TestCases::new().pass(\"tests/ui/a.rs\");\n\
+         let u = trybuild::TestCases::new();\n\
+         u.pass(\"tests/ui/a.rs\");",
+    ];
+    for body in cases {
+        let tmp = crate_with(&[("tests/ui/a.rs", "fn main() {}\n")], body);
+        let out = discover(tmp.path(), &[]).expect("discover succeeds");
+        assert_eq!(relative_paths(&out.fixtures), ["tests/ui/a.rs"], "{body}");
+        let why = out.fixtures[0].unsupported.as_deref().unwrap_or_default();
+        assert!(why.contains("trybuild runs it 2 times"), "{body}: {why}");
+        assert_eq!(out.fixtures[0].registrations.len(), 2, "{body}");
+    }
+}
+
+/// A fixture reached through a symbolic link to its directory, or `..`,
+/// is named by where it is: two spellings are one fixture.
+#[cfg(unix)]
+#[test]
+fn a_fixture_is_named_by_its_resolved_directory() {
+    let tmp = crate_with(
+        &[("tests/ui/a.rs", "fn main() {}\n")],
+        "trybuild::TestCases::new().pass(\"tests/linked/a.rs\");",
+    );
+    std::os::unix::fs::symlink(tmp.path().join("tests/ui"), tmp.path().join("tests/linked"))
+        .unwrap();
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(relative_paths(&out.fixtures), ["tests/ui/a.rs"]);
+    assert_eq!(out.fixtures[0].unsupported, None);
+    assert_eq!(out.fixtures[0].trybuild_paths, ["tests/linked/a.rs"]);
+}
+
+/// A fixture that is itself a symbolic link is listed, unsupported:
+/// compat compiles a fixture where it lives and keeps its snapshot beside
+/// the file itself.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_fixture_is_unsupported() {
+    let tmp = crate_with(
+        &[("tests/real/x.rs", "fn main() {}\n")],
+        "trybuild::TestCases::new().pass(\"tests/ui/*.rs\");",
+    );
+    std::fs::create_dir_all(tmp.path().join("tests/ui")).unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("tests/real/x.rs"),
+        tmp.path().join("tests/ui/link.rs"),
+    )
+    .unwrap();
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(relative_paths(&out.fixtures), ["tests/ui/link.rs"]);
+    let why = out.fixtures[0].unsupported.as_deref().unwrap_or_default();
+    assert!(why.contains("symbolic link"), "{why}");
+}
+
+/// What a glob matches that is not a file — a directory — is listed,
+/// unsupported, instead of being dropped: trybuild tries to compile it.
+#[test]
+fn a_directory_a_glob_matches_is_unsupported() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/a.rs", "fn main() {}\n"),
+            ("tests/ui/sub/inner.rs", "fn main() {}\n"),
+        ],
+        "trybuild::TestCases::new().pass(\"tests/ui/*\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/a.rs", "tests/ui/sub"]
+    );
+    assert_eq!(fixture(&out, "tests/ui/a.rs").unsupported, None);
+    let why = fixture(&out, "tests/ui/sub")
+        .unsupported
+        .as_deref()
+        .unwrap_or_default();
+    assert!(why.contains("directory"), "{why}");
+}
+
+/// Two fixtures whose snapshot is one file (`a.rs` and `a` both use
+/// `a.stderr`) are unsupported, each naming the other.
+#[test]
+fn fixtures_sharing_a_snapshot_are_unsupported() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/a.rs", "fn main() {}\n"),
+            ("tests/ui/a", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.pass(\"tests/ui/a.rs\");\n\
+         t.pass(\"tests/ui/a\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/ui/a", "tests/ui/a.rs"]
+    );
+    for (name, other) in [
+        ("tests/ui/a", "tests/ui/a.rs"),
+        ("tests/ui/a.rs", "tests/ui/a"),
+    ] {
+        let why = fixture(&out, name)
+            .unsupported
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            why.contains("a.stderr") && why.contains(other),
+            "{name}: {why}"
+        );
+    }
+}
+
+/// A binding in an inner block shadows only inside it: discovery used to
+/// forget the outer `TestCases` after the block (missing `y.rs`) and to
+/// let an inner one leak out after its block (adding `z.rs`).
+#[test]
+fn bindings_follow_block_scopes() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/x.rs", "fn main() {}\n"),
+            ("tests/ui/y.rs", "fn main() {}\n"),
+            ("tests/ui/z.rs", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         {\n\
+             let t = String::new();\n\
+             t.pass(\"tests/ui/x.rs\");\n\
+         }\n\
+         t.compile_fail(\"tests/ui/y.rs\");\n\
+         {\n\
+             let u = trybuild::TestCases::new();\n\
+         }\n\
+         u.pass(\"tests/ui/z.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(relative_paths(&out.fixtures), ["tests/ui/y.rs"]);
+    assert_eq!(out.fixtures[0].kind, CompatFixtureKind::CompileFail);
+}
+
+/// A closure parameter, a `for` binding, a `match` arm, and an `if let`
+/// binding named like a `TestCases` binding shadow it inside their
+/// bodies only: discovery used to treat calls on them as registrations.
+#[test]
+fn pattern_binders_shadow_inside_their_bodies() {
+    let tmp = crate_with(
+        &[
+            ("tests/ui/a.rs", "fn main() {}\n"),
+            ("tests/ui/b.rs", "fn main() {}\n"),
+            ("tests/ui/c.rs", "fn main() {}\n"),
+            ("tests/ui/d.rs", "fn main() {}\n"),
+            ("tests/ui/e.rs", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         let f = |t: Other| t.pass(\"tests/ui/a.rs\");\n\
+         for t in others() { t.pass(\"tests/ui/b.rs\"); }\n\
+         match other() { t => t.pass(\"tests/ui/c.rs\"), }\n\
+         if let Some(t) = other() { t.pass(\"tests/ui/d.rs\"); }\n\
+         t.pass(\"tests/ui/e.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(relative_paths(&out.fixtures), ["tests/ui/e.rs"]);
+}
+
+/// A call on a `TestCases` a function receives as a parameter is
+/// reported: which value it is depends on the caller.
+#[test]
+fn a_testcases_parameter_is_reported() {
+    let tmp = crate_with(
+        &[("tests/ui/a.rs", "fn main() {}\n")],
+        "let t = trybuild::TestCases::new();\n\
+         helper(&t);\n\
+         }\n\
+         fn helper(t: &trybuild::TestCases) {\n\
+         t.pass(\"tests/ui/a.rs\");",
+    );
+    let out = discover(tmp.path(), &[]).expect("discover succeeds");
+    assert!(out.fixtures.is_empty(), "{:?}", out.fixtures);
+    assert_eq!(out.unrecognized.len(), 1, "{:?}", out.unrecognized);
+    assert!(
+        out.unrecognized[0].detail.contains("parameter"),
+        "{:?}",
+        out.unrecognized[0]
+    );
+}
+
+/// For a workspace member, fixtures are named relative to the repository
+/// root (the workspace), as every other path in the report is, while
+/// registered paths still resolve against the member's own root.
+#[test]
+fn a_member_fixture_is_named_relative_to_the_repository_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let member = tmp.path().join("crates/member");
+    std::fs::create_dir_all(member.join("tests/ui")).unwrap();
+    std::fs::write(member.join("tests/ui/a.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        member.join("tests/trybuild.rs"),
+        "#[test]\nfn ui() {\n    trybuild::TestCases::new().pass(\"tests/ui/*.rs\");\n}\n",
+    )
+    .unwrap();
+    let out = lihaaf::compat_discover_in(&member, tmp.path(), &[]).expect("discover succeeds");
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["crates/member/tests/ui/a.rs"]
+    );
+    assert_eq!(out.fixtures[0].trybuild_paths, ["tests/ui/a.rs"]);
+    assert_eq!(out.fixtures[0].unsupported, None);
+}
+
+/// A glob matches names as the `glob` crate does, which passes over a
+/// name that is not UTF-8 — so neither glob expansion nor trybuild runs
+/// it. One the pattern would match is reported (the registration is
+/// unrecognized) instead of left out of the comparison silently; one it
+/// would not match is no concern. A path discovery cannot inspect — here
+/// a link loop, on a glob's way and under a literal — is reported too,
+/// where it read as nothing there.
+#[cfg(unix)]
+#[test]
+fn glob_entries_discovery_cannot_read_are_reported() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = crate_with(
+        &[
+            ("tests/ui/a.rs", "fn main() {}\n"),
+            ("tests/other/d.rs", "fn main() {}\n"),
+            ("tests/deep/ok/x.rs", "fn main() {}\n"),
+            ("tests/sub/s.rs", "fn main() {}\n"),
+        ],
+        "let t = trybuild::TestCases::new();\n\
+         t.compile_fail(\"tests/ui/*.rs\");\n\
+         t.compile_fail(\"tests/other/*.rs\");\n\
+         t.compile_fail(\"tests/*/s.rs\");\n\
+         t.pass(\"tests/deep/*/x.rs\");\n\
+         t.pass(\"tests/deep/loop/x.rs\");",
+    );
+    let root = tmp.path();
+    for (dir, name) in [
+        ("tests/ui", &b"b\xff.rs"[..]),
+        ("tests/other", b"e\xff.txt"),
+    ] {
+        std::fs::write(
+            root.join(dir).join(std::ffi::OsStr::from_bytes(name)),
+            "fn main() {}\n",
+        )
+        .unwrap();
+    }
+    // A link to itself: inspecting anything through it fails, and not as
+    // "not found".
+    std::os::unix::fs::symlink("loop", root.join("tests/deep/loop")).unwrap();
+
+    let out = discover(root, &[]).expect("discover succeeds");
+    let details: Vec<&str> = out.unrecognized.iter().map(|u| u.detail.as_str()).collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.starts_with("glob `tests/ui/*.rs`") && d.contains("not UTF-8")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.starts_with("glob `tests/deep/*/x.rs`") && d.contains("cannot inspect")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("`tests/deep/loop/x.rs` names") && d.contains("cannot inspect")),
+        "{details:?}"
+    );
+    assert_eq!(details.len(), 3, "{details:?}");
+    // `tests/*/s.rs` passes `tests/trybuild.rs` (a file, so nothing is
+    // below it) on its way to `tests/sub/s.rs`.
+    assert_eq!(
+        relative_paths(&out.fixtures),
+        ["tests/other/d.rs", "tests/sub/s.rs"]
+    );
 }

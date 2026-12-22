@@ -2,8 +2,6 @@
 //! normalization helpers used by snapshot comparisons.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -44,23 +42,33 @@ fn nibble_to_hex(n: u8) -> char {
     }
 }
 
-/// Atomic write helper: write to `path.tmp` then rename into place.
-/// `rename` is atomic on POSIX; on Windows read/readiness issues
-/// surface through normal session checks.
+/// Atomically replace the file at `path` with `contents`, creating missing
+/// parent directories first.
 ///
-/// The `.tmp` suffix is per-call (not per-process) to avoid collisions
-/// when the same path is rewritten in quick succession.
+/// For a destination the caller names explicitly (a report path, a file
+/// under a directory it chose): symbolic links in `path`'s directories are
+/// followed, as for any path a user passes. The bytes go to an exclusively
+/// created, randomly named temporary file in the destination's directory,
+/// which is renamed onto `path` (see
+/// [`crate::managed_fs::ManagedDir::write_file_atomic`]); nothing already at
+/// a predictable name is opened or truncated, and a link at `path` itself is
+/// replaced rather than written through.
 pub fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Error> {
-    let parent = path.parent().ok_or_else(|| {
+    let file_name = path.file_name().ok_or_else(|| {
         Error::io(
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "path has no parent directory",
+                "the path does not end in a file name",
             ),
             "atomic write",
             Some(path.to_path_buf()),
         )
     })?;
+    // `Path::parent` is empty for a bare file name: the current directory.
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     std::fs::create_dir_all(parent).map_err(|e| {
         Error::io(
             e,
@@ -68,28 +76,9 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Error> {
             Some(parent.to_path_buf()),
         )
     })?;
-
-    let mut tmp_path: PathBuf = path.to_path_buf();
-    let mut tmp_name = tmp_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    tmp_name.push(".lihaaf.tmp");
-    tmp_path.set_file_name(tmp_name);
-
-    {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| Error::io(e, "creating tmp file", Some(tmp_path.clone())))?;
-        f.write_all(contents)
-            .map_err(|e| Error::io(e, "writing tmp file", Some(tmp_path.clone())))?;
-        f.sync_all()
-            .map_err(|e| Error::io(e, "syncing tmp file", Some(tmp_path.clone())))?;
-    }
-
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| Error::io(e, "renaming tmp file into place", Some(path.to_path_buf())))?;
-
-    Ok(())
+    crate::managed_fs::ManagedDir::open_root(parent)
+        .and_then(|dir| dir.write_file_atomic(file_name, contents))
+        .map_err(|e| Error::io(e, "writing file atomically", Some(path.to_path_buf())))
 }
 
 /// Convert a path's separators to forward-slash form. Used by the
@@ -130,7 +119,7 @@ impl fmt::Display for RelativePathError {
 
 /// Render an out-of-base path without an absolute prefix.
 ///
-/// v0.1 compat envelopes are Linux-only, but this still routes through
+/// Compat envelopes are produced on Linux, but this still routes through
 /// [`to_forward_slash`] so the fallback is stable if a backslash-bearing
 /// diagnostic path reaches this boundary.
 pub fn non_absolute_outside_base_path(path: &Path) -> String {
@@ -195,132 +184,6 @@ pub(crate) fn canonicalize_within_base(base: &Path, candidate: &Path) -> std::io
     Ok(canonical_candidate)
 }
 
-/// Remove `path` from the filesystem without relying on a prior
-/// `symlink_metadata` stat. Best-effort: a non-existent path is treated
-/// as already-cleaned (no error) so cleanup is idempotent across reruns.
-///
-/// ## Race-free cascade
-///
-/// The naïve shape is `symlink_metadata(path)` → branch on `file_type`
-/// → dispatch to `remove_file` / `remove_dir` / `remove_dir_all`. That
-/// is TOCTOU-vulnerable: between the stat and the removal call, the
-/// path entry can be swapped to a different entry kind (e.g. a symlink
-/// pointing outside the intended scope), and the wrong syscall fires.
-///
-/// This cascade eliminates the stat-then-dispatch. Each step operates
-/// on the path's current state via a single syscall, and each step's
-/// error space tells us which step to try next:
-///
-/// 1. **`remove_file`** — handles regular files AND file-symlinks.
-///    - Unix: `unlink(2)` removes the directory entry for both regular
-///      files and symlinks (regardless of target type) — never follows
-///      the link.
-///    - Windows: `DeleteFileW` handles regular files and file-symlinks;
-///      it refuses directories and directory-symlinks with
-///      `ERROR_ACCESS_DENIED` (surfaced as `PermissionDenied`, and in
-///      some cases `IsADirectory`).
-///    - On `IsADirectory` we proceed to step 2 (Unix EISDIR and the
-///      stable mapping some Windows shapes surface).
-///    - **`PermissionDenied` is platform-specific.** On Windows it is
-///      the "this entry is a directory" signal, so we fall through.
-///      On Unix it is a real EACCES (parent without write permission,
-///      immutable attribute, missing search bit on an ancestor) —
-///      surfacing that as "not a file → try step 2" would mask the
-///      cause, so we return it directly.
-/// 2. **`remove_dir`** — handles empty directories AND directory-symlinks.
-///    - Unix: `rmdir(2)` succeeds on empty directories; fails
-///      `ENOTEMPTY` (`DirectoryNotEmpty`) on non-empty ones.
-///    - Windows: `RemoveDirectoryW` removes empty directories AND
-///      directory-symlinks AND junctions — it removes the LINK, not the
-///      target tree.
-///    - On `DirectoryNotEmpty` we proceed to step 3.
-///    - **Windows-only `PermissionDenied` fall-through.** A read-only
-///      non-empty Windows directory returns `ERROR_ACCESS_DENIED`
-///      from `RemoveDirectoryW` instead of `DirectoryNotEmpty`. Treat
-///      it as "non-empty, try recursive" so step 3 can clear it.
-/// 3. **`remove_dir_all`** — recursive removal of a non-empty directory.
-///    - Rust 1.84+ `std::fs::remove_dir_all` is race-safe internally: it
-///      refuses to follow symlinks during the recursive walk. MSRV is
-///      1.95 (see `Cargo.toml`), so the race-safe behavior is
-///      guaranteed.
-///
-/// Each step independently checks `NotFound` — a concurrent unlink
-/// between steps is treated as already-cleaned (idempotent).
-///
-/// ## `context_prefix`
-///
-/// Callers supply a short noun phrase that describes the artifact
-/// being removed. The three step-specific error contexts are built by
-/// concatenating:
-///
-/// - `"removing {context_prefix} file/symlink"`
-/// - `"removing {context_prefix} empty dir / dir-symlink"`
-/// - `"recursively removing {context_prefix} directory"`
-///
-/// For compat-cleanup the prefix is `"compat-generated"`; for the
-/// managed-dylib swap it is `"prior managed dylib"`. Keep the prefix
-/// short and noun-shaped — the surrounding template names the syscall
-/// stage.
-pub(crate) fn remove_path_race_free(path: &Path, context_prefix: &str) -> Result<(), Error> {
-    use std::io::ErrorKind;
-
-    // Step 1: try to unlink as a file or file-symlink.
-    match std::fs::remove_file(path) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        // IsADirectory is stable across platforms as the "not a file"
-        // signal (Unix EISDIR; some Windows shapes surface here too).
-        Err(e) if e.kind() == ErrorKind::IsADirectory => {}
-        // Windows-only: DeleteFileW returns ERROR_ACCESS_DENIED for
-        // directories and directory-symlinks (mapped to
-        // PermissionDenied). Treat as "this is a directory" → step 2.
-        // Unix PermissionDenied is a real EACCES; let it surface
-        // via the catch-all so the diagnostic stays honest.
-        #[cfg(windows)]
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-        Err(e) => {
-            return Err(Error::io(
-                e,
-                format!("removing {context_prefix} file/symlink"),
-                Some(path.to_path_buf()),
-            ));
-        }
-    }
-
-    // Step 2: try to remove as an empty directory or a directory-symlink.
-    match std::fs::remove_dir(path) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
-        // Windows-only: RemoveDirectoryW returns ERROR_ACCESS_DENIED
-        // (PermissionDenied) for a read-only non-empty directory
-        // instead of DirectoryNotEmpty. Treat as "non-empty" so step
-        // 3 clears it. Unix's `rmdir(2)` does not return EACCES for
-        // a non-empty directory; the catch-all preserves the
-        // diagnostic.
-        #[cfg(windows)]
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-        Err(e) => {
-            return Err(Error::io(
-                e,
-                format!("removing {context_prefix} empty dir / dir-symlink"),
-                Some(path.to_path_buf()),
-            ));
-        }
-    }
-
-    // Step 3: recursive removal of a non-empty directory.
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io(
-            e,
-            format!("recursively removing {context_prefix} directory"),
-            Some(path.to_path_buf()),
-        )),
-    }
-}
-
 /// Read total system RAM in MB.
 ///
 /// Linux: `/proc/meminfo`'s `MemTotal:` line in KiB.
@@ -368,10 +231,68 @@ pub fn total_ram_mb() -> Option<u64> {
     }
 }
 
+/// Helpers the unit tests of several modules share.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Write `contents` to `path` as an executable script, ready to run at
+    /// once.
+    ///
+    /// The file is written by a child `sh`, never through a descriptor of
+    /// this process. Tests run in parallel threads, and a thread that forks
+    /// (to start any program) while another holds a script open for
+    /// writing gives its child a copy of that descriptor until the child
+    /// execs; running the script then fails with "text file busy"
+    /// (`ETXTBSY`). A descriptor that only the writing child ever held
+    /// cannot be copied that way.
+    ///
+    /// # Panics
+    ///
+    /// When `sh` cannot be started or does not write the file.
+    pub(crate) fn write_executable(path: &Path, contents: &str) {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start sh to write a test script");
+        child
+            .stdin
+            .take()
+            .expect("the child's stdin is piped")
+            .write_all(contents.as_bytes())
+            .expect("send the script to sh");
+        let status = child.wait().expect("wait for sh");
+        assert!(status.success(), "sh could not write {}", path.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A script written for a test runs at once, its contents exactly as
+    /// given.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_script_runs_as_soon_as_it_is_written() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("dir with 'quote'/script");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        test_support::write_executable(&script, "#!/bin/sh\nprintf '%s' \"$1\"\n");
+        let output = std::process::Command::new(&script)
+            .arg("a $b `c`")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"a $b `c`");
+    }
 
     #[test]
     fn sha256_bytes_matches_known_vector() {
@@ -394,11 +315,69 @@ mod tests {
         write_file_atomic(&target, b"hello world").unwrap();
         let read = std::fs::read(&target).unwrap();
         assert_eq!(read, b"hello world");
-        // The .tmp sidecar must have been renamed away.
-        let mut tmp_name = target.file_name().unwrap().to_os_string();
-        tmp_name.push(".lihaaf.tmp");
-        let tmp_sidecar = target.with_file_name(tmp_name);
-        assert!(!tmp_sidecar.exists());
+        // Nothing but the destination is left in its directory.
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("out.txt")]);
+    }
+
+    /// `out.txt.lihaaf.tmp` used to be the temporary file, opened with a
+    /// truncating create that follows a symbolic link: a link planted at
+    /// that name redirected the write to its target.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_does_not_follow_a_link_at_a_predictable_temporary_name() {
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let target = tmp.path().join("out.txt");
+        std::os::unix::fs::symlink(&sentinel, tmp.path().join("out.txt.lihaaf.tmp")).unwrap();
+
+        write_file_atomic(&target, b"new bytes").unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new bytes");
+    }
+
+    /// A hard link at the old temporary name shared the sentinel's inode,
+    /// so truncating it destroyed the sentinel's bytes.
+    #[test]
+    fn write_file_atomic_does_not_truncate_a_hard_link_at_a_predictable_temporary_name() {
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let target = tmp.path().join("out.txt");
+        std::fs::hard_link(&sentinel, tmp.path().join("out.txt.lihaaf.tmp")).unwrap();
+
+        write_file_atomic(&target, b"new bytes").unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new bytes");
+    }
+
+    /// The destination's own links are replaced as directory entries:
+    /// the file a symbolic link points at, and the other name of a hard
+    /// link, keep their bytes.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_replaces_linked_destinations_without_writing_through_them() {
+        let tmp = tempdir().unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let symlinked = tmp.path().join("symlinked.txt");
+        std::os::unix::fs::symlink(&sentinel, &symlinked).unwrap();
+        let hard_linked = tmp.path().join("hard_linked.txt");
+        std::fs::hard_link(&sentinel, &hard_linked).unwrap();
+
+        write_file_atomic(&symlinked, b"one").unwrap();
+        write_file_atomic(&hard_linked, b"two").unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious");
+        assert!(!symlinked.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(&symlinked).unwrap(), b"one");
+        assert_eq!(std::fs::read(&hard_linked).unwrap(), b"two");
     }
 
     #[test]

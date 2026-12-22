@@ -1,5 +1,22 @@
 # Security
 
+## Reporting a vulnerability
+
+Please report security problems privately through GitHub's
+[private vulnerability reporting][advisory] (the **Security** tab, then
+**Report a vulnerability**). Do not file a public issue, pull request,
+or comment with the details.
+
+[advisory]: https://github.com/TarunvirBains/lihaaf/security/advisories/new
+
+A useful report says what the problem is, what an attacker could do
+with it, how to reproduce it, and which version or commit is affected.
+
+lihaaf has a single maintainer, so response times are best effort: an
+acknowledgement within about 7 days and a status update within about
+30 days. Only the most recent published release and the `main` branch
+receive security fixes.
+
 ## Sensitive information
 
 This repo has a local pre-commit guard at `scripts/scan-secrets.sh` that
@@ -76,8 +93,3 @@ sides still agree.
   inline text of issues, PRs, and comments.
 - Does not block the event. The workflow posts an advisory comment;
   the author must edit the offending text manually.
-
-## Reporting a vulnerability
-
-Email TarunvirBains@kindnudge.app with a clear description. Do not file a
-public GitHub issue with the vulnerability details.

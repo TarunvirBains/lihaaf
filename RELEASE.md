@@ -1,6 +1,6 @@
 # lihaaf release playbook
 
-General publish steps and per-release checklists.
+General publish steps and the per-release checklist.
 
 ## General publish steps
 
@@ -13,19 +13,20 @@ These steps apply to every release and should be followed in order.
 2. **Verify CI is fully green on the release branch.** All check suites
    must pass — do not publish with a failing CI lane.
 
-3. **Bump `Cargo.toml` version.** Change `version = "0.1.0-beta.N"` to the
-   target release version (e.g. `version = "0.1.0"`). Commit with message
+3. **Bump `Cargo.toml` version.** Change the pre-release version (for
+   example `version = "X.Y.Z-beta.N"`) to the target release version
+   (`version = "X.Y.Z"`). Commit with message
    `chore(release): bump version to X.Y.Z`.
 
 4. **Update `CHANGELOG.md`.** Move the `## [Unreleased]` section contents
-   into a new dated section (e.g. `## [0.1.0] — YYYY-MM-DD`). Leave an
+   into a new dated section (e.g. `## [X.Y.Z] — YYYY-MM-DD`). Leave an
    empty `## [Unreleased]` section at the top for post-release commits.
 
 5. **Merge the release branch to `main` via PR.** Require all reviewers and
    CI to pass before merging. Do not push directly to `main`.
 
-6. **Tag the release commit.** After merge: `git tag v0.1.0 <sha>` and
-   `git push origin v0.1.0`. The tag triggers the crates.io publish workflow
+6. **Tag the release commit.** After merge: `git tag vX.Y.Z <sha>` and
+   `git push origin vX.Y.Z`. The tag triggers the crates.io publish workflow
    if one is wired; otherwise continue to step 7.
 
 7. **`cargo publish --dry-run`.** Run from the repo root against the tagged
@@ -45,25 +46,27 @@ These steps apply to every release and should be followed in order.
 
 ---
 
-## v0.1.0 release checklist
+## Release checklist
 
-Current milestone issues: #40, #43, #47, #53 — verify all are closed before
-proceeding to publish.
+Work through this list for every release, with `X.Y.Z` standing for the
+version being published.
 
-- [ ] All v0.1.0-milestone issues closed (#40, #43, #47, #53 — verify
-      current status on GitHub before publishing; this list may be stale)
-- [ ] CI fully green on the release branch (no failing lanes)
-- [ ] `Cargo.toml` `version` bumped from `0.1.0-beta.N` to `0.1.0`
+- [ ] All issues in the release's milestone closed (verify current status
+      on GitHub before publishing)
+- [ ] CI fully green on the release branch (no failing lanes), including
+      every release-toolchain lane (Rust 1.88 through 1.100) and the
+      integration corpus's exact exit status
+- [ ] `Cargo.toml` `version` bumped from `X.Y.Z-beta.N` to `X.Y.Z`
 - [ ] `CHANGELOG.md` `[Unreleased]` section converted to
-      `[0.1.0] — YYYY-MM-DD`
+      `[X.Y.Z] — YYYY-MM-DD`
 - [ ] `cargo publish --dry-run` clean (run from repo root, zero warnings)
 - [ ] crates.io login active (`cargo login`)
 - [ ] docs.rs build clean (`RUSTDOCFLAGS="-D warnings" cargo +stable doc --no-deps --all-features`)
 - [ ] README renders correctly on crates.io (no broken intra-doc links,
       code blocks display as expected)
-- [ ] Git tag `v0.1.0` pushed after merge to `main`
+- [ ] Git tag `vX.Y.Z` pushed after merge to `main`
 - [ ] docs.rs page live and showing the correct crate summary and README
-- [ ] GitHub milestone `v0.1.0` closed
+- [ ] GitHub milestone `vX.Y.Z` closed
 
 ### Pre-publish verification commands
 
@@ -72,13 +75,22 @@ proceeding to publish.
 cargo fmt --all -- --check
 
 # Lint (jobs=2 to stay within WSL2 RAM budget)
-cargo clippy --all-features --jobs 2 -- -D warnings
+cargo clippy --all-targets --jobs 2 -- -D warnings
+cargo clippy --all-targets --all-features --jobs 2 -- -D warnings
+
+# Published text: no review or build-process vocabulary anywhere
+bash scripts/check-public-docs.sh --all
 
 # Library unit tests (safe on WSL2 — does NOT run OOM-prone integration tests)
 cargo test --lib --jobs 2
 
 # Docs — must build clean; broken intra-doc links fail docs.rs at publish
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --jobs 2
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --jobs 2
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --jobs 2
+
+# The files that ship, then the dry run
+cargo package --list
 
 # Publish dry-run
 cargo publish --dry-run

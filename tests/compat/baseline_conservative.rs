@@ -10,432 +10,422 @@
 //! > stable path matches; otherwise the fixture baseline is `unknown`
 //! > and the report must say why.
 //!
-//! Practically: every test in this file constructs a libtest stdout
-//! capture by hand, calls [`lihaaf::compat_parse_libtest_output`] (or
-//! the end-to-end [`lihaaf::compat_baseline_run_with_recognized_fixtures`])
-//! with a precisely-chosen recognized-fixture set, and asserts on the
-//! returned [`lihaaf::CompatParsedBaseline`] (or [`lihaaf::CompatBaselineResult`])
-//! shape. The §3.3 envelope's `results.baseline.{pass,fail}` are
-//! honest about absence — empty-recognition input produces zero
-//! pass/fail signal rather than inferred counts;
-//! [`recognized_fixtures_empty_yields_all_unknown`] is the acid test
-//! for that property.
+//! trybuild prints one result line per fixture it runs, to stderr
+//! (`test tests/ui/foo.rs ... ok`), naming the fixture by the path it was
+//! registered (or a glob expanded it) as; libtest prints its own result
+//! lines, for the `#[test]` wrapper, to stdout. Every test in this file
+//! hands [`lihaaf::compat_parse_baseline_output`] (or the end-to-end
+//! [`lihaaf::compat_baseline_run_with_recognized_fixtures`]) such output
+//! with a precisely chosen recognized-fixture set, and asserts what each
+//! fixture's evidence is.
 //!
 //! ## Reaching the parser
 //!
 //! Every entry point is reached through `#[doc(hidden)]` re-exports in
-//! `src/lib.rs` (`compat_parse_libtest_output`, `CompatFixtureId`, etc.).
-//! Those re-exports exist exclusively for this test crate and the
-//! `cargo-lihaaf` binary; the v0.1 supported entry to compat mode is
+//! `src/lib.rs`. Those re-exports exist exclusively for this test crate
+//! and the `cargo-lihaaf` binary; the supported entry to compat mode is
 //! `cargo lihaaf --compat`, not the Rust API.
-//!
-//! ## Why every test is hermetic
-//!
-//! Tests that exercise the parser directly need no filesystem. The
-//! end-to-end [`sidecar_records_v2_schema`] test owns a
-//! `tempfile::TempDir` and writes the v2 sidecar JSON inside it; the
-//! runner's only filesystem effect is that single write, so a leak
-//! would be visible.
-
-use std::path::PathBuf;
 
 use lihaaf::{
-    CompatBaselineMismatch, CompatBaselineVerdict, CompatFixtureId,
+    CompatBaselineEvidence as Evidence, CompatBaselineMismatch, CompatBaselineVerdict,
+    CompatFixtureId, CompatFixtureKind,
     compat_baseline_run_with_recognized_fixtures as run_with_recognized,
-    compat_parse_libtest_output as parse,
+    compat_parse_baseline_output as parse,
 };
 
-/// Convenience constructor — every test builds a few of these.
-fn fid(path: &str) -> CompatFixtureId {
+/// A recognized fixture named `path`, printed by trybuild as `path`.
+fn fid(path: &str, kind: CompatFixtureKind) -> CompatFixtureId {
     CompatFixtureId {
-        repo_relative_path: PathBuf::from(path),
+        fixture: path.to_string(),
+        trybuild_paths: vec![path.to_string()],
+        kind,
     }
 }
 
-/// **Acid test for the conservatism rule.**
-///
-/// An empty `recognized_fixtures` slice means the parser has no
-/// authorization to assign fixture-level verdicts. The result must
-/// be:
-///
-/// - `pass.is_none()` — no fixture-level pass count is meaningful.
-/// - `fail.is_none()` — same.
-/// - Every libtest verdict line counts toward `unknown_count`.
-///
-/// A regression that infers `pass`/`fail` from arbitrary libtest
-/// output would violate the §1 contract and diverge from §3.3's
-/// conservatism: the envelope's `results.baseline.{pass,fail}` would
-/// claim fixture-level truth that the parser did not actually
-/// derive from recognized trybuild invocations.
+/// The evidence the parse reported for `fixture`.
+fn evidence<'a>(parsed: &'a lihaaf::CompatParsedBaseline, fixture: &str) -> &'a Evidence {
+    &parsed
+        .fixtures
+        .iter()
+        .find(|(name, _)| name == fixture)
+        .unwrap_or_else(|| panic!("{fixture} in {:?}", parsed.fixtures))
+        .1
+}
+
+/// **Acid test for the conservatism rule.** With no recognized fixture,
+/// pass/fail stay `None` and every result line is unknown — including
+/// trybuild's, which name fixtures nobody recognized.
 #[test]
 fn recognized_fixtures_empty_yields_all_unknown() {
-    let stdout = "\
-        running 3 tests\n\
-        test tests/foo ... ok\n\
-        test tests/bar ... FAILED\n\
-        test tests/baz ... ok\n\
-        \n\
-        test result: FAILED. 2 passed; 1 failed; 0 ignored\n";
-    let result = parse(stdout, &[]);
-    assert!(
-        result.pass.is_none(),
-        "pass must be None when recognized_fixtures is empty; got {:?}",
-        result.pass
+    let parsed = parse(
+        "running 1 test\ntest ui ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\n",
+        "test tests/foo.rs ... ok\ntest tests/bar.rs ... mismatch\n",
+        &[],
     );
-    assert!(
-        result.fail.is_none(),
-        "fail must be None when recognized_fixtures is empty; got {:?}",
-        result.fail
-    );
-    assert_eq!(
-        result.unknown_count, 3,
-        "every verdict line must count as unknown; got {}",
-        result.unknown_count
-    );
-    assert!(
-        result.mismatch_entries.is_empty(),
-        "no mismatch entries possible without recognition"
-    );
+    assert_eq!((parsed.pass, parsed.fail), (None, None));
+    assert_eq!(parsed.unknown_count, 3);
+    assert!(parsed.mismatch_entries.is_empty());
+    assert!(parsed.fixtures.is_empty());
 }
 
-/// A single recognized fixture matched against a `... ok` line
-/// increments `pass`. The mismatch entry records the fixture path
-/// in canonical forward-slash form with the `.rs` suffix preserved.
+/// trybuild's result lines are on stderr: a fixture's result comes from
+/// there. The parser read stdout alone, where trybuild prints nothing, so
+/// every real fixture was unknown.
 #[test]
-fn single_recognized_pass_counts_in_pass() {
-    let recognized = vec![fid("tests/trybuild/compile_pass/foo.rs")];
-    let stdout = "test tests/trybuild/compile_pass/foo ... ok\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.pass, Some(1));
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
-    assert_eq!(
-        result.mismatch_entries[0].fixture,
-        "tests/trybuild/compile_pass/foo.rs"
-    );
-    assert_eq!(
-        result.mismatch_entries[0].baseline_verdict,
-        CompatBaselineVerdict::Pass
-    );
-}
-
-/// A single recognized fixture matched against a `... FAILED` line
-/// increments `fail`. Mirror of the pass test.
-#[test]
-fn single_recognized_fail_counts_in_fail() {
-    let recognized = vec![fid("tests/trybuild/compile_fail/bar.rs")];
-    let stdout = "test tests/trybuild/compile_fail/bar ... FAILED\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.pass, Some(0));
-    assert_eq!(result.fail, Some(1));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
-    assert_eq!(
-        result.mismatch_entries[0].baseline_verdict,
-        CompatBaselineVerdict::Fail
-    );
-}
-
-/// **Prefix-collision regression.** A recognized fixture
-/// `tests/ui/foo.rs` must NOT correlate to a libtest verdict line
-/// for `tests/ui/foo_extra`. The earlier substring-match shape would
-/// have happily attributed the `foo_extra` verdict to `foo`; the
-/// canonical-form exact-match rule closes that class — both sides
-/// canonicalize distinctly (`tests/ui/foo` vs `tests/ui/foo_extra`).
-///
-/// The fixture `tests/ui/foo_extra.rs` IS recognized in this corpus,
-/// so the test also asserts the verdict lands on `foo_extra` (where
-/// it belongs), not on `foo`.
-#[test]
-fn recognized_fixture_prefix_does_not_match_longer_libtest_name() {
-    let recognized = vec![fid("tests/ui/foo.rs"), fid("tests/ui/foo_extra.rs")];
-    let stdout = "test tests/ui/foo_extra ... ok\n";
-    let result = parse(stdout, &recognized);
-    // The verdict must land on `foo_extra`, not on `foo`.
-    assert_eq!(
-        result.pass,
-        Some(1),
-        "exactly one recognized fixture passed"
-    );
-    assert_eq!(result.fail, Some(0));
-    // `foo.rs` was never named — counts as unknown (absence of
-    // evidence).
-    assert_eq!(
-        result.unknown_count, 1,
-        "the unnamed `tests/ui/foo.rs` fixture counts as one unknown; got {}",
-        result.unknown_count
-    );
-    assert_eq!(result.mismatch_entries.len(), 1);
-    assert_eq!(
-        result.mismatch_entries[0].fixture, "tests/ui/foo_extra.rs",
-        "verdict must correlate to the exact-match fixture, not the prefix; got {}",
-        result.mismatch_entries[0].fixture
-    );
-    assert_eq!(
-        result.mismatch_entries[0].baseline_verdict,
-        CompatBaselineVerdict::Pass
-    );
-}
-
-/// **Test-name shape acceptance.** Libtest can emit the test name in
-/// several shapes depending on how the trybuild macro expands and
-/// what naming convention the host crate uses. The parser must
-/// canonicalize both sides before exact-match comparison so all
-/// three correlate to the same recognized fixture:
-///
-/// - `tests/ui/foo` — path stem (the historic shape)
-/// - `tests/ui/foo.rs` — extension preserved
-/// - `tests::ui::foo` — `::` module-path separator
-///
-/// The parser must strip `.rs` and normalize separators consistently
-/// on both sides; otherwise `.rs`-preserved and `::`-separator shapes
-/// fail to correlate and silently become `unknown_count`.
-#[test]
-fn libtest_name_with_rs_extension_correlates() {
-    let recognized = vec![fid("tests/ui/foo.rs")];
-    let stdout = "test tests/ui/foo.rs ... ok\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(
-        result.pass,
-        Some(1),
-        "extension-preserved libtest name must correlate"
-    );
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
-    assert_eq!(result.mismatch_entries[0].fixture, "tests/ui/foo.rs");
-}
-
-#[test]
-fn libtest_name_with_colon_separator_correlates() {
-    let recognized = vec![fid("tests/ui/foo.rs")];
-    let stdout = "test tests::ui::foo ... ok\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(
-        result.pass,
-        Some(1),
-        "`::`-separator libtest name must correlate"
-    );
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
-    assert_eq!(result.mismatch_entries[0].fixture, "tests/ui/foo.rs");
-}
-
-/// **Conservatism rule, absence of evidence form.**
-///
-/// A recognized fixture the libtest output never names must count as
-/// `unknown_count`, not as a free pass. The parser must NOT assume
-/// "didn't fail therefore passed".
-#[test]
-fn recognized_fixture_absent_from_output_counts_unknown() {
-    let recognized = vec![fid("tests/ghost.rs")];
-    let stdout = "test other_thing ... ok\n";
-    let result = parse(stdout, &recognized);
-    // The `other_thing` line doesn't correlate to `tests/ghost` —
-    // that's one unknown.
-    // The `tests/ghost.rs` fixture itself was never named — that's
-    // another unknown.
-    assert_eq!(
-        result.unknown_count, 2,
-        "both the unrecognized libtest line AND the absent recognized fixture count as unknown; \
-         got {}",
-        result.unknown_count
-    );
-    // pass/fail are populated because recognized was non-empty, but
-    // both should be zero (no recognized fixture saw a verdict).
-    assert_eq!(result.pass, Some(0));
-    assert_eq!(result.fail, Some(0));
-    assert!(result.mismatch_entries.is_empty());
-}
-
-/// **Conservatism rule, unrecognized-libtest-line form.**
-///
-/// Even when a recognized-fixture set is provided, libtest verdict
-/// lines whose test names don't correlate to any recognized fixture
-/// must count as `unknown_count`. Cannot claim parity for fixtures
-/// the discovery walker never authorized.
-#[test]
-fn unrecognized_libtest_line_counts_unknown_even_when_pass() {
-    let recognized = vec![fid("tests/recognized.rs")];
-    // Libtest passes a different test; the recognized fixture wasn't
-    // mentioned. Two unknowns: one for the unrecognized line, one
-    // for the absent recognized fixture.
-    let stdout = "\
-        test tests/recognized ... ok\n\
-        test some/other/test ... ok\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.pass, Some(1), "recognized fixture passed");
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(
-        result.unknown_count, 1,
-        "the unrecognized `some/other/test` line counts as 1 unknown; got {}",
-        result.unknown_count
-    );
-}
-
-/// **Mixed correlation acceptance test.** Multiple recognized
-/// fixtures, mixed verdict shapes, plus some unrecognized lines.
-/// This is the integration shape the v0.1 pilot gate will see.
-#[test]
-fn mixed_recognized_and_unrecognized_partitions_correctly() {
-    let recognized = vec![
-        fid("tests/pass_a.rs"),
-        fid("tests/pass_b.rs"),
-        fid("tests/fail_c.rs"),
-        fid("tests/absent_d.rs"),
+fn trybuild_results_on_stderr_decide_fixtures() {
+    let recognized = [
+        fid("tests/ui/ok.rs", CompatFixtureKind::CompileFail),
+        fid("tests/ui/differs.rs", CompatFixtureKind::CompileFail),
+        fid("tests/ui/broken.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/new.rs", CompatFixtureKind::CompileFail),
     ];
-    let stdout = "\
-        running 5 tests\n\
-        test tests/pass_a ... ok\n\
-        test tests/pass_b ... ok\n\
-        test tests/fail_c ... FAILED\n\
-        test unrelated/thing ... ok\n\
-        test unrelated/other ... FAILED\n\
-        \n\
-        test result: FAILED.\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.pass, Some(2), "two recognized fixtures passed");
-    assert_eq!(result.fail, Some(1), "one recognized fixture failed");
-    // Two unrecognized libtest lines + one absent recognized fixture
-    // (`tests/absent_d`) = 3 unknowns.
-    assert_eq!(
-        result.unknown_count, 3,
-        "2 unrecognized lines + 1 absent recognized fixture = 3; got {}",
-        result.unknown_count
+    let parsed = parse(
+        "running 1 test\ntest ui ... FAILED\n",
+        "test tests/ui/ok.rs ... ok\n\
+         test tests/ui/differs.rs ... mismatch\n\
+         test tests/ui/broken.rs ... error\n\
+         test tests/ui/new.rs ... wip\n",
+        &recognized,
     );
-    assert_eq!(result.mismatch_entries.len(), 3);
-    // Sorted by fixture in forward-slash ASCII order:
-    // tests/fail_c.rs < tests/pass_a.rs < tests/pass_b.rs.
-    assert_eq!(result.mismatch_entries[0].fixture, "tests/fail_c.rs");
-    assert_eq!(result.mismatch_entries[1].fixture, "tests/pass_a.rs");
-    assert_eq!(result.mismatch_entries[2].fixture, "tests/pass_b.rs");
+    assert_eq!((parsed.pass, parsed.fail), (Some(1), Some(3)));
+    assert_eq!(*evidence(&parsed, "tests/ui/ok.rs"), Evidence::Pass);
+    for failing in [
+        "tests/ui/differs.rs",
+        "tests/ui/broken.rs",
+        "tests/ui/new.rs",
+    ] {
+        assert_eq!(*evidence(&parsed, failing), Evidence::Fail, "{failing}");
+    }
+    assert_eq!(parsed.unknown_count, 1, "only the wrapper line");
 }
 
-/// `mismatch_entries` is sorted by fixture in forward-slash ASCII
-/// byte order. Tests that insert in reverse order produce sorted
-/// output — the Phase 8 envelope writer relies on this so its
-/// `mismatch_examples` sort is a no-op.
+/// The kind trybuild names on a line (when the run holds both kinds) is
+/// stripped from the name and checked: a line running the fixture as the
+/// other kind leaves its result unknown.
 #[test]
-fn mismatch_entries_sorted_for_determinism() {
-    let recognized = vec![
-        fid("tests/zzz_last.rs"),
-        fid("tests/aaa_first.rs"),
-        fid("tests/mmm_middle.rs"),
+fn the_kind_trybuild_names_is_checked() {
+    let recognized = [
+        fid("tests/ui/pass.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/fail.rs", CompatFixtureKind::CompileFail),
+        fid("tests/ui/swapped.rs", CompatFixtureKind::Pass),
     ];
-    // Libtest output in reverse order — sort happens at the parser
-    // layer.
-    let stdout = "\
-        test tests/zzz_last ... ok\n\
-        test tests/mmm_middle ... FAILED\n\
-        test tests/aaa_first ... ok\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.mismatch_entries.len(), 3);
-    assert_eq!(result.mismatch_entries[0].fixture, "tests/aaa_first.rs");
-    assert_eq!(result.mismatch_entries[1].fixture, "tests/mmm_middle.rs");
-    assert_eq!(result.mismatch_entries[2].fixture, "tests/zzz_last.rs");
+    let parsed = parse(
+        "",
+        "test tests/ui/pass.rs [should pass] ... ok\n\
+         test tests/ui/fail.rs [should fail to compile] ... ok\n\
+         test tests/ui/swapped.rs [should fail to compile] ... ok\n",
+        &recognized,
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/pass.rs"), Evidence::Pass);
+    assert_eq!(*evidence(&parsed, "tests/ui/fail.rs"), Evidence::Pass);
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/swapped.rs"), Evidence::Unknown(why) if why.contains("compile_fail")),
+        "{:?}",
+        parsed.fixtures
+    );
 }
 
-/// **Mismatch fixtures preserve the original path.** The
-/// `mismatch_entries[*].fixture` field must be byte-equal to the
-/// original `repo_relative_path`
-/// (forward-slash projected), NOT to a `canonical_test_name + ".rs"`
-/// reconstruction. The earlier code reconstructed via
-/// `normalized[idx].0.clone() + ".rs"`, which:
-///
-/// 1. Lost any `::` separator in the original path (the canonical
-///    form folds `::` to `/`), and
-/// 2. Hardcoded a `.rs` suffix, breaking any future non-`.rs` fixture.
-///
-/// This test exercises (1) by choosing a recognized fixture whose
-/// canonical stem is `tests/ui/foo` (same as a more conventional
-/// `tests/ui/foo.rs`) but whose original `repo_relative_path` uses
-/// the `::` module-path-style separator. Old code emitted
-/// `tests/ui/foo.rs` (the canonical-form reconstruction); the expected
-/// output is the original `tests::ui::foo.rs` byte-for-byte.
+/// Names match exactly: no `.rs`, separator, or `::` folding. The parser
+/// folded `tests/ui/a` and `tests::ui::a` onto `tests/ui/a.rs`, so two
+/// recognized fixtures could take one line, or another test's line.
 #[test]
-fn mismatch_fixture_preserves_original_repo_relative_path() {
-    // Two fixtures whose canonical forms collide on `tests/ui/foo`
-    // would defeat parser correlation entirely, so we pick one with
-    // a recognizable canonical-vs-original divergence.
-    let recognized = vec![CompatFixtureId {
-        repo_relative_path: PathBuf::from("tests::ui::foo.rs"),
+fn names_match_exactly_without_folding() {
+    let recognized = [
+        fid("tests/ui/a.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/a", CompatFixtureKind::Pass),
+    ];
+    let parsed = parse(
+        "test tests::ui::a ... ok\n",
+        "test tests/ui/a ... mismatch\ntest tests/ui/a.rs ... ok\n",
+        &recognized,
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/a.rs"), Evidence::Pass);
+    assert_eq!(*evidence(&parsed, "tests/ui/a"), Evidence::Fail);
+    assert_eq!(parsed.unknown_count, 1, "the `::` line names no fixture");
+}
+
+/// A recognized fixture's result is never a prefix match:
+/// `tests/ui/foo_extra.rs` is another fixture.
+#[test]
+fn recognized_fixture_prefix_does_not_match_longer_name() {
+    let recognized = [fid("tests/ui/foo.rs", CompatFixtureKind::Pass)];
+    let parsed = parse("", "test tests/ui/foo_extra.rs ... ok\n", &recognized);
+    assert!(matches!(
+        evidence(&parsed, "tests/ui/foo.rs"),
+        Evidence::Unknown(_)
+    ));
+    assert_eq!(parsed.unrecognized_results, ["tests/ui/foo_extra.rs"]);
+}
+
+/// Two result lines for one fixture are duplicate evidence: its result is
+/// unknown, not counted twice. The parser counted each line.
+#[test]
+fn duplicate_results_are_unknown_not_counted_twice() {
+    let recognized = [fid("tests/ui/twice.rs", CompatFixtureKind::Pass)];
+    let parsed = parse(
+        "",
+        "test tests/ui/twice.rs ... ok\ntest tests/ui/twice.rs ... ok\n",
+        &recognized,
+    );
+    assert_eq!((parsed.pass, parsed.fail), (Some(0), Some(0)));
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/twice.rs"), Evidence::Unknown(why) if why.contains("2 results")),
+        "{:?}",
+        parsed.fixtures
+    );
+    assert!(parsed.mismatch_entries.is_empty());
+}
+
+/// A recognized fixture trybuild printed nothing for is unknown, saying
+/// so: absence of evidence is not a pass.
+#[test]
+fn recognized_fixture_absent_from_output_is_unknown() {
+    let recognized = [fid("tests/ui/missing.rs", CompatFixtureKind::Pass)];
+    let parsed = parse("test ui ... ok\n", "", &recognized);
+    assert_eq!((parsed.pass, parsed.fail), (Some(0), Some(0)));
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/missing.rs"), Evidence::Unknown(why) if why.contains("no result")),
+        "{:?}",
+        parsed.fixtures
+    );
+    assert_eq!(parsed.unknown_count, 2, "the wrapper line and the fixture");
+}
+
+/// A trybuild result line naming a fixture discovery did not recognize is
+/// listed: trybuild ran a fixture the comparison does not include. libtest
+/// lines — a wrapper test, a doc test — are not.
+#[test]
+fn unrecognized_trybuild_results_are_listed() {
+    let recognized = [fid("tests/ui/known.rs", CompatFixtureKind::Pass)];
+    let parsed = parse(
+        "test ui ... ok\ntest src/lib.rs - widget (line 3) ... ok\n",
+        "test tests/ui/known.rs ... ok\n\
+         test tests/ui/hidden_by_a_macro.rs ... ok\n\
+         test ui_wrapper ... ok\n",
+        &recognized,
+    );
+    assert_eq!(
+        parsed.unrecognized_results,
+        ["tests/ui/hidden_by_a_macro.rs"]
+    );
+    assert_eq!(parsed.unknown_count, 4);
+}
+
+/// Only libtest's summary (`test result: ok. ...`) is skipped as one: a
+/// fixture whose path starts with `result` — `results/foo.rs` — is a
+/// result line like any other. The parser skipped every name beginning
+/// `result`, so such a fixture never had a baseline result and a fixture
+/// trybuild ran there was never reported.
+#[test]
+fn fixtures_named_like_the_summary_are_result_lines() {
+    let recognized = [
+        fid("results/foo.rs", CompatFixtureKind::Pass),
+        fid("result_x.rs", CompatFixtureKind::CompileFail),
+    ];
+    let parsed = parse(
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\
+         test result: FAILED. 0 passed; 1 failed\n",
+        "test results/foo.rs ... ok\n\
+         test result_x.rs ... mismatch\n\
+         test results/unregistered.rs ... ok\n",
+        &recognized,
+    );
+    assert_eq!(*evidence(&parsed, "results/foo.rs"), Evidence::Pass);
+    assert_eq!(*evidence(&parsed, "result_x.rs"), Evidence::Fail);
+    assert_eq!(parsed.unrecognized_results, ["results/unregistered.rs"]);
+    assert_eq!(
+        parsed.unknown_count, 1,
+        "the unregistered fixture; the summaries are not result lines"
+    );
+}
+
+/// A fixture trybuild ran that discovery did not recognize is listed
+/// whichever stream names it: an argv that merges the streams puts
+/// trybuild's lines on stdout. The parser listed only stderr lines, so a
+/// fixture printed to stdout was missing from the comparison silently.
+#[test]
+fn an_unrecognized_fixture_is_listed_from_either_stream() {
+    let recognized = [fid("tests/ui/known.rs", CompatFixtureKind::Pass)];
+    let parsed = parse(
+        "test ui ... ok\ntest tests/ui/on_stdout.rs ... mismatch\n",
+        "test tests/ui/known.rs ... ok\ntest tests/ui/on_stderr.rs ... ok\n",
+        &recognized,
+    );
+    assert_eq!(
+        parsed.unrecognized_results,
+        ["tests/ui/on_stderr.rs", "tests/ui/on_stdout.rs"]
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/known.rs"), Evidence::Pass);
+}
+
+/// A printed path that names two recognized fixtures decides neither:
+/// the parser kept the last owner and gave it the path's result, while
+/// the other was reported as never run.
+#[test]
+fn a_path_printed_for_two_recognized_fixtures_decides_neither() {
+    let shared = |fixture: &str| CompatFixtureId {
+        fixture: fixture.to_string(),
+        trybuild_paths: vec!["tests/ui/a.rs".to_string()],
+        kind: CompatFixtureKind::Pass,
+    };
+    let recognized = [shared("tests/ui/a.rs"), shared("member/tests/ui/a.rs")];
+    let parsed = parse("", "test tests/ui/a.rs ... ok\n", &recognized);
+    for fixture in ["tests/ui/a.rs", "member/tests/ui/a.rs"] {
+        assert!(
+            matches!(evidence(&parsed, fixture), Evidence::Unknown(why) if why.contains("cannot be told apart")),
+            "{fixture}: {:?}",
+            parsed.fixtures
+        );
+    }
+    assert_eq!((parsed.pass, parsed.fail), (Some(0), Some(0)));
+    assert!(parsed.mismatch_entries.is_empty());
+}
+
+/// trybuild prints its verdict as the rest of the line, so only exactly
+/// `ok`, `error`, `mismatch`, or `wip` decides a fixture: the parser took
+/// the first word, so `ok, but` passed.
+#[test]
+fn only_the_exact_verdict_decides_a_fixture() {
+    let recognized = [
+        fid("tests/ui/a.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/b.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/c.rs", CompatFixtureKind::Pass),
+    ];
+    let parsed = parse(
+        "",
+        "test tests/ui/a.rs ... ok, but not really\n\
+         test tests/ui/b.rs ... mismatch (forged)\n\
+         test tests/ui/c.rs ... ok   \n",
+        &recognized,
+    );
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/a.rs"), Evidence::Unknown(why) if why.contains("`ok, but not really`")),
+        "{:?}",
+        parsed.fixtures
+    );
+    assert!(matches!(
+        evidence(&parsed, "tests/ui/b.rs"),
+        Evidence::Unknown(_)
+    ));
+    assert_eq!(
+        *evidence(&parsed, "tests/ui/c.rs"),
+        Evidence::Pass,
+        "trailing whitespace is not part of the verdict"
+    );
+}
+
+/// The output is read as bytes: a result line that is not UTF-8 names no
+/// recognized path, so it decides nothing — trybuild prints its fixture
+/// paths lossily and never writes one. The parser decoded the streams
+/// lossily first, so such a line could take the result of a fixture
+/// whose name holds U+FFFD. Lines around it, CRLF endings included, are
+/// read as usual.
+#[test]
+fn a_result_line_that_is_not_utf8_decides_nothing() {
+    let recognized = [
+        fid("tests/ui/a\u{fffd}.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/b.rs", CompatFixtureKind::Pass),
+    ];
+    let stderr: &[u8] = b"test tests/ui/a\xff.rs ... ok\ntest tests/ui/b.rs ... ok\r\n";
+    let parsed = parse(&b""[..], stderr, &recognized);
+    assert!(
+        matches!(evidence(&parsed, "tests/ui/a\u{fffd}.rs"), Evidence::Unknown(why) if why.contains("no result")),
+        "{:?}",
+        parsed.fixtures
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/b.rs"), Evidence::Pass);
+    assert_eq!(parsed.unknown_count, 2, "the line and the fixture");
+    assert!(parsed.unrecognized_results.is_empty());
+}
+
+/// The names libtest prints for its own tests — Rust paths (Unicode
+/// identifiers too), doc tests, and either with the mode libtest names —
+/// are not fixtures trybuild ran, on either stream; anything else with a
+/// trybuild verdict is.
+#[test]
+fn libtest_names_with_modes_are_not_unrecognized_fixtures() {
+    let parsed = parse(
+        "",
+        "test tests::panics - should panic ... ok\n\
+         test src/lib.rs - (line 1) ... ok\n\
+         test src/lib.rs - widget::Widget (line 12) - compile fail ... ok\n\
+         test src/lib.rs - widget (line 3) - compile ... ok\n\
+         test caf\u{e9}::t ... ok\n\
+         test tests/ui/run_by_a_macro.rs ... ok\n\
+         test 1::2 ... ok\n",
+        &[],
+    );
+    assert_eq!(
+        parsed.unrecognized_results,
+        ["1::2", "tests/ui/run_by_a_macro.rs"]
+    );
+}
+
+/// A fixture registered under another spelling is matched by it.
+#[test]
+fn every_printed_path_of_a_fixture_matches() {
+    let recognized = [CompatFixtureId {
+        fixture: "tests/ui/a.rs".to_string(),
+        trybuild_paths: vec!["./tests/ui/a.rs".to_string()],
+        kind: CompatFixtureKind::Pass,
     }];
-    // Libtest emits the `::`-separator shape — the parser canonicalizes
-    // and correlates back to the recognized fixture.
-    let stdout = "test tests::ui::foo ... ok\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.pass, Some(1));
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
-    // The fixture field must be the ORIGINAL `repo_relative_path`
-    // (forward-slash projected). The old reconstruction would have
-    // produced `tests/ui/foo.rs`; the fix preserves `tests::ui::foo.rs`.
-    assert_eq!(
-        result.mismatch_entries[0].fixture, "tests::ui::foo.rs",
-        "mismatch entries must carry the original repo-relative path byte-for-byte, \
-         not a reconstruction from the canonical form; got {}",
-        result.mismatch_entries[0].fixture
-    );
+    let parsed = parse("", "test ./tests/ui/a.rs ... ok\n", &recognized);
+    assert_eq!(*evidence(&parsed, "tests/ui/a.rs"), Evidence::Pass);
 }
 
-/// **Garbled output safety.** A truncated line, a verdict word the
-/// parser doesn't recognize, and an embedded ANSI escape inside an
-/// otherwise-valid line all must not panic. Every parse failure
-/// must increment `unknown_count` rather than corrupt the count.
+/// ANSI color around the name and verdict (trybuild colors when the
+/// terminal allows) is stripped before matching.
+#[test]
+fn ansi_escapes_around_name_and_verdict_are_stripped() {
+    let recognized = [fid("tests/ui/colored.rs", CompatFixtureKind::Pass)];
+    let parsed = parse(
+        "",
+        "test \x1b[1mtests/ui/colored.rs\x1b[0m ... \x1b[32mok\x1b[0m\n",
+        &recognized,
+    );
+    assert_eq!(*evidence(&parsed, "tests/ui/colored.rs"), Evidence::Pass);
+}
+
+/// Garbled output never panics and never decides a fixture.
 #[test]
 fn garbled_output_does_not_panic_and_counts_unknown() {
-    let recognized = vec![fid("tests/foo.rs"), fid("tests/bar.rs")];
-    let stdout = "\
-        running 2 tests\n\
-        test tests/foo ... bench\n\
-        test tests/bar ... \n\
-        test tests/midline_cut_o\n\
-        test result: FAILED. 0 passed; 2 fai";
-    let result = parse(stdout, &recognized);
-    // None of the garbled lines produce a pass/fail. Both
-    // recognized fixtures stay unknown, so 0/0 + at least 2 for
-    // never-seen-fixtures. Both verdict-shape failures count, plus
-    // the dangling `test tests/midline_cut_o` (no `...` separator)
-    // is unknown.
-    assert_eq!(result.pass, Some(0));
-    assert_eq!(result.fail, Some(0));
-    assert!(
-        result.unknown_count >= 2,
-        "garbled lines + 2 absent recognized fixtures must yield >= 2 unknowns; got {}",
-        result.unknown_count
+    let recognized = [fid("tests/ui/a.rs", CompatFixtureKind::Pass)];
+    let parsed = parse(
+        "test \ntest ... \n\u{0}\u{ffff}",
+        "test tests/ui/a.rs ...ok\ntest tests/ui/a.rs ... maybe\n",
+        &recognized,
     );
-    assert!(result.mismatch_entries.is_empty());
+    assert!(matches!(
+        evidence(&parsed, "tests/ui/a.rs"),
+        Evidence::Unknown(_)
+    ));
+    assert!(parsed.unknown_count >= 1);
 }
 
-/// ANSI escape codes around the verdict word do not block
-/// classification. The parser's `strip_ansi` pass must run before
-/// the verdict-token check.
+/// `mismatch_entries` (the sidecar's decided results) are sorted by
+/// fixture whatever order trybuild printed them in.
 #[test]
-fn ansi_escapes_around_verdict_are_stripped() {
-    let recognized = vec![fid("tests/colored.rs")];
-    // Real libtest with color emits something like this:
-    //   test foo ... \x1b[32mok\x1b[0m
-    // We test both shapes (verdict-only color and full-line color).
-    let stdout = "test tests/colored ... \x1b[32mok\x1b[0m\n";
-    let result = parse(stdout, &recognized);
-    assert_eq!(result.pass, Some(1));
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
-    assert_eq!(
-        result.mismatch_entries[0].baseline_verdict,
-        CompatBaselineVerdict::Pass
+fn mismatch_entries_sorted_for_determinism() {
+    let recognized = [
+        fid("tests/ui/z.rs", CompatFixtureKind::Pass),
+        fid("tests/ui/a.rs", CompatFixtureKind::Pass),
+    ];
+    let parsed = parse(
+        "",
+        "test tests/ui/z.rs ... ok\ntest tests/ui/a.rs ... error\n",
+        &recognized,
     );
+    let fixtures: Vec<&str> = parsed
+        .mismatch_entries
+        .iter()
+        .map(|m| m.fixture.as_str())
+        .collect();
+    assert_eq!(fixtures, ["tests/ui/a.rs", "tests/ui/z.rs"]);
 }
 
-/// **End-to-end: the v2 sidecar carries the parsed counts.** Spawns
-/// a real child (`/usr/bin/true`) to capture an empty libtest output,
-/// then asserts the on-disk sidecar reports the parser's verdict
-/// in canonical fields. An empty recognized set ⇒ `pass`/`fail`
-/// null, `unknown_count` zero (no verdict lines to classify).
+/// **End-to-end: the v2 sidecar carries the parsed counts.** An empty
+/// recognized set ⇒ `pass`/`fail` null, `unknown_count` zero (no result
+/// lines from `true`).
 #[test]
 fn sidecar_records_v2_schema() {
     let tmp = tempfile::tempdir().unwrap();
@@ -444,93 +434,98 @@ fn sidecar_records_v2_schema() {
     let result = run_with_recognized(&argv, tmp.path(), &sidecar, &[])
         .expect("`true` must spawn from a tempdir");
     assert_eq!(result.exit_code, 0);
-    assert!(
-        result.pass.is_none(),
-        "empty recognized set ⇒ pass is None; got {:?}",
-        result.pass
-    );
-    assert!(
-        result.fail.is_none(),
-        "empty recognized set ⇒ fail is None; got {:?}",
-        result.fail
-    );
-    assert_eq!(result.unknown_count, 0, "no verdict lines from `true`");
+    assert!(result.pass.is_none());
+    assert!(result.fail.is_none());
+    assert_eq!(result.unknown_count, 0);
 
-    // Sidecar shape.
-    let bytes = std::fs::read(&sidecar).expect("sidecar must exist");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).expect("sidecar must exist")).unwrap();
     assert_eq!(
         v.get("schema_version").and_then(serde_json::Value::as_u64),
-        Some(2),
-        "v2 sidecar must stamp schema_version == 2"
+        Some(2)
     );
-    // `pass` and `fail` are JSON `null` rather than missing —
-    // adopters parsing the sidecar need a stable shape.
     assert!(v.get("pass").is_some_and(serde_json::Value::is_null));
     assert!(v.get("fail").is_some_and(serde_json::Value::is_null));
     assert_eq!(
         v.get("unknown_count").and_then(serde_json::Value::as_u64),
         Some(0)
     );
+    assert!(
+        v.get("mismatch_entries")
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// **End-to-end with parser bite.** A child that prints a trybuild result
+/// line to stderr decides the recognized fixture, in memory and in the
+/// sidecar. (`sh` is the program the test chooses; the runner itself never
+/// builds a shell command line.)
+#[cfg(unix)]
+#[test]
+fn sidecar_v2_records_results_trybuild_printed_to_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sidecar = tmp.path().join("baseline_capture.json");
+    let argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'test ui ... ok\\n'; printf 'test tests/recognized.rs ... ok\\n' >&2".to_string(),
+    ];
+    let recognized = [fid("tests/recognized.rs", CompatFixtureKind::Pass)];
+    let result =
+        run_with_recognized(&argv, tmp.path(), &sidecar, &recognized).expect("`sh` must spawn");
+    assert_eq!(result.exit_code, 0);
+    assert_eq!((result.pass, result.fail), (Some(1), Some(0)));
+    assert_eq!(result.unknown_count, 1);
+    assert_eq!(
+        result.mismatch_entries,
+        [CompatBaselineMismatch {
+            fixture: "tests/recognized.rs".to_string(),
+            baseline_verdict: CompatBaselineVerdict::Pass,
+        }]
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).expect("sidecar must exist")).unwrap();
     let entries = v
         .get("mismatch_entries")
         .and_then(serde_json::Value::as_array)
         .unwrap();
-    assert!(entries.is_empty());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["fixture"], "tests/recognized.rs");
+    assert_eq!(entries[0]["baseline_verdict"], "pass");
 }
 
-/// **End-to-end with parser bite.** Verify the v2 entry point wires
-/// `parse_libtest_output` correctly: stdout that names a recognized
-/// fixture produces a populated `mismatch_entries` array on disk.
-/// Uses `printf` (POSIX coreutils) to emit a single libtest-shaped
-/// line; the child's exit code matches the printf default.
+/// A baseline killed by a signal has no exit status of its own: its exit
+/// code is the `-1` sentinel and the result says how it ended, so the
+/// compat driver can report it (`baseline_terminated`) rather than let a
+/// failing fixture it printed first stand for a finished run. An ordinary
+/// failing exit is no termination.
+#[cfg(unix)]
 #[test]
-fn sidecar_v2_records_mismatch_entries_when_recognized() {
+fn a_baseline_killed_by_a_signal_says_how_it_ended() {
     let tmp = tempfile::tempdir().unwrap();
     let sidecar = tmp.path().join("baseline_capture.json");
-    // `printf` is available on every POSIX platform lihaaf targets
-    // and (unlike `echo`) treats its first argument as a format
-    // string, so the test does not depend on shell builtin shadows.
-    let argv = vec![
-        "printf".to_string(),
-        "test tests/recognized ... ok\n".to_string(),
+    let recognized = [fid("tests/ui/a.rs", CompatFixtureKind::CompileFail)];
+    let killed = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'test tests/ui/a.rs ... mismatch\\n' >&2; kill -9 $$".to_string(),
     ];
-    let recognized = vec![CompatFixtureId {
-        repo_relative_path: PathBuf::from("tests/recognized.rs"),
-    }];
     let result =
-        run_with_recognized(&argv, tmp.path(), &sidecar, &recognized).expect("`printf` must spawn");
-    assert_eq!(result.exit_code, 0);
-    assert_eq!(result.pass, Some(1));
-    assert_eq!(result.fail, Some(0));
-    assert_eq!(result.unknown_count, 0);
-    assert_eq!(result.mismatch_entries.len(), 1);
+        run_with_recognized(&killed, tmp.path(), &sidecar, &recognized).expect("`sh` must spawn");
+    assert_eq!(result.exit_code, -1);
+    let termination = result.termination.expect("a signal is a termination");
+    assert!(termination.contains("signal 9"), "{termination}");
     assert_eq!(
-        result.mismatch_entries[0],
-        CompatBaselineMismatch {
-            fixture: "tests/recognized.rs".to_string(),
-            baseline_verdict: CompatBaselineVerdict::Pass,
-        }
+        result.fixtures,
+        [("tests/ui/a.rs".to_string(), Evidence::Fail)],
+        "what it printed is still read"
     );
 
-    // On-disk sidecar mirrors the in-memory result.
-    let bytes = std::fs::read(&sidecar).expect("sidecar must exist");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let entries = v
-        .get("mismatch_entries")
-        .and_then(serde_json::Value::as_array)
-        .expect("mismatch_entries must be an array");
-    assert_eq!(entries.len(), 1);
-    assert_eq!(
-        entries[0]
-            .get("fixture")
-            .and_then(serde_json::Value::as_str),
-        Some("tests/recognized.rs")
-    );
-    assert_eq!(
-        entries[0]
-            .get("baseline_verdict")
-            .and_then(serde_json::Value::as_str),
-        Some("pass")
-    );
+    let failed = vec!["sh".to_string(), "-c".to_string(), "exit 101".to_string()];
+    let result =
+        run_with_recognized(&failed, tmp.path(), &sidecar, &recognized).expect("`sh` must spawn");
+    assert_eq!(result.exit_code, 101);
+    assert_eq!(result.termination, None);
 }

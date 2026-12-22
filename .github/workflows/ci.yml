@@ -24,7 +24,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          components: clippy, rustfmt
+          # rust-src lets `tests/rust_src_normalization.rs` compare the
+          # standard-library paths rustc prints with the component against
+          # those it prints without it (the test hides it with a sysroot
+          # of its own).
+          components: clippy, rustfmt, rust-src
 
       - name: Cache cargo registry and build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -33,8 +37,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          # The self-test steps below run lihaaf in `target/`, and lihaaf
+          # stops at a `target/lihaaf*` directory it did not mark as its
+          # own. The `marked` segment keeps caches saved by runs of a
+          # lihaaf that wrote no `.lihaaf-owned` marker from coming back.
+          key: ${{ runner.os }}-cargo-marked-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-marked-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -42,17 +50,23 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Published text carries no process history
+        # Every tracked file that ships or is published, against the
+        # identifiers of review and build-process history; the pre-commit
+        # hook checks only the lines a commit adds.
+        run: bash scripts/check-public-docs.sh --all
+
       - name: Build (release)
         run: cargo build --release
 
       - name: Test
         env:
-          # Opt into the gated `cargo rustc` integration test that
-          # codifies the PR #34 overlay-staging-path fix
-          # (`cargo_accepts_staged_overlay_for_dylib_build` in
-          # `tests/compat/overlay_determinism.rs`). The gate exists so
-          # RAM-limited local boxes can skip the test by default; CI
-          # explicitly opts in to make the test authoritative.
+          # Opt into the tests that run real Cargo builds and compat
+          # sessions. The gate exists so RAM-limited local boxes can skip
+          # them by default; CI opts in to make them authoritative.
           LIHAAF_RUN_CARGO_BUILD_TESTS: "1"
         run: cargo test
 
@@ -68,7 +82,7 @@ jobs:
         # `compile_fail/` + `compile_pass/`, then the named
         # `suite_demo` suite over `compile_pass_suite_demo/` with
         # `--features suite_demo` activated. The named suite proves
-        # the v0.1.0-alpha.3 multi-suite capability propagates the
+        # the multi-suite capability propagates the
         # feature set to BOTH the dylib build AND the per-fixture rustc
         # invocation: the demo fixture references
         # `lihaaf::SUITE_DEMO_MARKER` (only exposed under the feature),
@@ -78,67 +92,126 @@ jobs:
         # A non-zero exit fails CI; the success path proves the full
         # session pipeline (config load → toolchain capture → per-suite
         # dylib build → per-suite manifest refresh → discovery → worker
-        # pool dispatch with §4.5 freshness checks → §3.3 aggregate
+        # pool dispatch with freshness checks → aggregate
         # report) works end-to-end on the current toolchain across two
         # independent suites.
         run: cargo run --release --bin cargo-lihaaf -- lihaaf
 
       - name: Self-test corpus (integration_corpus)
-        # FIX_BEFORE_BETA Spec D: a real-adopter-shaped integration
-        # corpus that exercises lihaaf's negative-path verdict classes
-        # in CI. The corpus lives under `tests/integration_corpus/`
-        # (excluded from lihaaf's own package via `[package].exclude`
-        # in the root Cargo.toml) and uses a two-crate layout — a
-        # regular library `integration_corpus` (which lihaaf builds as
-        # the dylib_crate) plus a sibling `integration_corpus_macros`
-        # proc-macro crate (which lihaaf cannot build as a dylib;
-        # cargo rejects `[lib] proc-macro = true` with
-        # `--crate-type=dylib`). The macros are re-exported through
-        # the parent crate so fixtures use a single
-        # `use integration_corpus::*;` shape (the serde/serde_derive
-        # layout).
+        # A real-adopter-shaped corpus that exercises lihaaf's
+        # negative-path verdicts. It lives under `tests/integration_corpus/`
+        # (excluded from lihaaf's package) and uses a two-crate layout: a
+        # library lihaaf builds as the dylib crate, and a proc-macro crate
+        # it re-exports, so fixtures write `use integration_corpus::*;`.
         #
-        # The six fixtures cover one verdict class each:
-        # - uses_corpus_noop.rs       → OK (no-op macro + const)
-        # - corpus_error_basic.rs     → OK (snapshot match)
-        # - large_snapshot.rs         → SNAPSHOT_DIFF + LARGE_SNAPSHOT
-        #                                warning (>10K-line diagnostic
-        #                                with one mutated snapshot line)
-        # - missing_snapshot.rs       → SNAPSHOT_MISSING (no .stderr)
-        # - intentional_timeout.rs    → TIMEOUT (macro sleeps forever)
-        # - intentional_oom.rs        → MEMORY_EXHAUSTED (paced 16 MiB
-        #                                writes against a 128 MiB cap)
+        # Each fixture has one expected verdict, checked by its own line:
+        # - compile_fail/corpus_error_basic.rs  -> OK (snapshot matches)
+        # - compile_pass/uses_corpus_noop.rs    -> OK
+        # - compile_fail/large_snapshot.rs      -> SNAPSHOT_DIFF, plus the
+        #                                          LARGE_SNAPSHOT warning
+        # - compile_fail/missing_snapshot.rs    -> SNAPSHOT_MISSING
+        # - compile_pass/intentional_timeout.rs -> TIMEOUT
+        # - compile_pass/intentional_oom.rs     -> MEMORY_EXHAUSTED
         #
-        # The grep gates anchor on the verdict labels in
-        # `src/verdict.rs::Verdict::label` and on the warning line
-        # emitted in `src/session.rs::emit_fixture_warnings`. Any
-        # regression that drops one of those labels — e.g. renaming
-        # `MEMORY_EXHAUSTED` to `OOM`, dropping the LARGE_SNAPSHOT
-        # warning emit, or short-circuiting the snapshot-missing path
-        # — flips CI red here, even if the rest of lihaaf still builds
-        # and the self-test suite still passes.
-        #
-        # `|| true` after `tee` ensures the verdict-bearing lihaaf
-        # invocation does not fail the step (lihaaf exits non-zero
-        # whenever fixtures don't all pass — by design, this corpus
-        # has four deliberate failures); the six `grep -q` calls are
-        # the real assertion: four negative-verdict labels, the
-        # LARGE_SNAPSHOT warning, and the aggregate summary line.
+        # The run must exit 4, MEMORY_EXHAUSTED, the most severe of those
+        # verdicts: any other status — a crash, an environment failure, a
+        # clean pass — fails the step, as does any missing verdict line.
         run: |
+          set -o pipefail
+          status=0
           cargo run --release --bin cargo-lihaaf -- lihaaf \
             --manifest-path tests/integration_corpus/Cargo.toml \
-            --quiet 2>&1 | tee /tmp/corpus.log || true
-          grep -q SNAPSHOT_MISSING /tmp/corpus.log
-          grep -q TIMEOUT /tmp/corpus.log
-          grep -q MEMORY_EXHAUSTED /tmp/corpus.log
-          grep -q LARGE_SNAPSHOT /tmp/corpus.log
-          grep -q SNAPSHOT_DIFF /tmp/corpus.log
-          grep -qE 'lihaaf: 2 ok, 2 failed, 1 timeout, 1 memory_exhausted' /tmp/corpus.log
+            2>&1 | tee /tmp/corpus.log || status=$?
+          if [ "$status" -ne 4 ]; then
+            echo "::error::the integration corpus exited $status; expected 4 (MEMORY_EXHAUSTED)"
+            exit 1
+          fi
+          expect() {
+            if ! grep -qE "$1" /tmp/corpus.log; then
+              echo "::error::no line matching: $1"
+              exit 1
+            fi
+          }
+          expect '^lihaaf: +OK tests/lihaaf/compile_fail/corpus_error_basic\.rs \([0-9]+ ms\)$'
+          expect '^lihaaf: +OK tests/lihaaf/compile_pass/uses_corpus_noop\.rs \([0-9]+ ms\)$'
+          expect '^lihaaf: +SNAPSHOT_DIFF tests/lihaaf/compile_fail/large_snapshot\.rs \([0-9]+ ms\)$'
+          expect '^lihaaf: LARGE_SNAPSHOT tests/lihaaf/compile_fail/large_snapshot\.rs \([0-9]+/[0-9]+ lines\)$'
+          expect '^lihaaf: +SNAPSHOT_MISSING tests/lihaaf/compile_fail/missing_snapshot\.rs \([0-9]+ ms\)$'
+          expect '^lihaaf: +TIMEOUT tests/lihaaf/compile_pass/intentional_timeout\.rs \([0-9]+ ms\)$'
+          expect '^lihaaf: +MEMORY_EXHAUSTED tests/lihaaf/compile_pass/intentional_oom\.rs \([0-9]+ ms\)$'
+          expect '^lihaaf: 2 ok, 2 failed, 1 timeout, 1 memory_exhausted$'
         env:
           CARGO_TERM_COLOR: always
 
       - name: Secrets-scan self-tests
         run: bash scripts/run-scan-tests.sh
+
+      - name: Pilot workflow's envelope validator against the gate's corpus
+        # The parse step of compat/templates/pilot-stage2.yml must score or
+        # refuse every envelope of tests/fixtures/compat-gate/corpus.json
+        # as the §5 gate does (tests/compat/gate_smoke.rs checks the gate).
+        run: bash scripts/run-pilot-gate-tests.sh
+
+  release-toolchains:
+    # The Cargo-backed suite on every toolchain this release supports,
+    # from the `rust-version` in Cargo.toml (1.88) to 1.100, with the
+    # committed Cargo.lock (`--locked`), which must hold no dependency
+    # newer than that floor. Toolchains differ in ways the stable job
+    # cannot see: Cargo's build-directory layout, the lints rustc reports on
+    # the crates lihaaf writes, the paths it records for workspace sources,
+    # and the wording of the Cargo and rustc messages lihaaf reads.
+    name: Release toolchain (Rust ${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - "1.88.0"
+          - "1.89.0"
+          - "1.90.0"
+          - "1.91.0"
+          - "1.92.0"
+          - "1.93.0"
+          - "1.94.0"
+          - "1.95.0"
+          - "1.96.0"
+          - "1.97.0"
+          - "1.98.0"
+          - "1.99.0"
+          - "1.100.0"
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          # rust-src as in the check job: `tests/rust_src_normalization.rs`
+          # compares the standard-library paths rustc prints with and
+          # without it.
+          toolchain: ${{ matrix.toolchain }}
+          components: rust-src
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ matrix.toolchain }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ matrix.toolchain }}-
+
+      - name: Check all targets
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: cargo "+$TOOLCHAIN" check --all-targets --locked
+
+      - name: Test, with the Cargo-backed tests
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+          LIHAAF_RUN_CARGO_BUILD_TESTS: "1"
+        run: cargo "+$TOOLCHAIN" test --locked
 
   docs:
     name: cargo doc
@@ -163,7 +236,10 @@ jobs:
       - name: cargo doc (warnings as errors)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
+        run: |
+          cargo doc --no-deps
+          cargo doc --no-deps --all-features
+          cargo doc --no-deps --document-private-items
 
   audit:
     name: cargo audit

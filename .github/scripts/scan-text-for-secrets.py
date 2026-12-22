@@ -32,9 +32,9 @@ written to that file in heredoc form:
     DELIM
 
 That makes the categories available to the next step as
-`steps.<id>.outputs.findings`. This addresses Gemini-3-Pro round-1
-finding #1 against the original Spec F draft, which used
-`print('FINDINGS::...')` and never wrote to $GITHUB_OUTPUT.
+`steps.<id>.outputs.findings`. A plain `print('FINDINGS::...')`
+would not: printing never writes to $GITHUB_OUTPUT, so the next step
+would see no findings.
 
 Exit codes:
 
@@ -57,9 +57,8 @@ Allow-list: a line containing `<word>`-style placeholder syntax (regex
 skipped. This matches the local guard's behavior — see SECURITY.md.
 
 The allow-list check looks at the WHOLE LINE, not the regex match
-span. This addresses Gemini-3-Pro round-1 finding #4 against the
-original Spec F draft, which used `m.group(0)` (only the matched
-secret-shaped substring) and so could not see surrounding placeholder
+span: `m.group(0)` holds only the matched secret-shaped substring,
+so a check against it alone could not see surrounding placeholder
 markers on the same line.
 
 Security discipline
@@ -136,7 +135,7 @@ def _scan(text: str) -> list[str]:
     for raw_line in text.splitlines():
         # Allow-list: any line with a <word>-style placeholder is
         # treated as documentation and skipped. Check the WHOLE LINE,
-        # not a per-match span (Gemini round-1 finding #4).
+        # not a per-match span.
         if PLACEHOLDER_RE.search(raw_line):
             continue
         for name, pattern in CATEGORIES:

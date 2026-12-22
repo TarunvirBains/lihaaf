@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: this file lives under
+// Discovery-corpus fixture (§3.2.1): this file lives under
 // `tests/nested/inner.rs` (a subdirectory). The discovery walk is
 // flat — `tests/*.rs` only — so this file must NOT be visited.
 // Discovery from `subdir_ignored/` must produce exactly one fixture

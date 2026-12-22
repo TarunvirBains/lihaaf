@@ -31,28 +31,30 @@ use crate::util;
 
 /// One adopter-defined `extra_substitutions` entry.
 ///
-/// `from` is the literal-substring needle (gated by `is_path_like`
-/// at config-parse time — see [`crate::config`] §3.3); `to` is the
-/// replacement (subject only to the no-newline rule — adopters
-/// legitimately need `to = ""` (strip-via-substitute), `to = "$RUST"`,
-/// and compound paths). The needle is
-/// matched left-to-right, advancing past each match so already-
-/// rewritten bytes do not re-match (same `replace_advancing` shape as
-/// the built-in path substitutions).
+/// `from` is the literal-substring needle, required to be path-shaped
+/// at config-parse time (spec §6.6); `to` is the replacement (subject
+/// only to the no-newline rule — adopters legitimately need `to = ""`
+/// (strip-via-substitute), `to = "$RUST"`, and compound paths). The
+/// needle is matched left-to-right, advancing past each match so
+/// already-rewritten bytes do not re-match (the same advancing replace
+/// as the built-in path substitutions).
 ///
-/// Validation rules are in [`crate::config`]; this struct is the
+/// Validation rules live in [`crate::config`]; this struct is the
 /// validated typed shape passed into the normalizer.
 ///
 /// # Serde validation
 ///
-/// Deserialization routes through [`crate::config::RawSubstitution`]
-/// via `#[serde(try_from = "RawSubstitution")]`. The `TryFrom` impl
-/// (in `crate::config`) enforces the `is_path_like` + no-newline rules
-/// identically to the TOML parse path, so any external format
-/// (JSON, TOML, etc.) that constructs a `Substitution` cannot bypass
-/// validation.
+/// Deserialization runs the same checks as the TOML parse path (a
+/// non-empty, path-shaped `from`; a single-line `to`), so any external
+/// format (JSON, TOML, etc.) that produces a `Substitution` cannot
+/// bypass validation. The struct is `#[non_exhaustive]` for the same
+/// reason: outside this crate a value comes only from deserialization,
+/// never from a struct literal that skips the checks.
+///
+/// Public path: `lihaaf::config::Substitution`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSubstitution")]
+#[non_exhaustive]
 pub struct Substitution {
     /// Literal-substring needle. Allowlist-gated to be path-shaped
     /// (`is_path_like`) at config-parse time so `from` cannot rewrite
@@ -63,6 +65,15 @@ pub struct Substitution {
     /// match; arbitrary path-shaped replacement is accepted).
     pub to: String,
 }
+
+/// The virtual directory rustc records standard-library sources under,
+/// followed by the compiler's commit hash.
+const STD_SOURCE_ROOT: &str = "/rustc/";
+
+/// What `<sysroot>/lib/rustlib/src/rust/` — where the `rust-src` component
+/// puts the standard library's sources — becomes under the `$RUST`
+/// substitution.
+pub(crate) const STD_SOURCE_PLACEHOLDER: &str = "$RUST/lib/rustlib/src/rust/";
 
 /// Which foreign tree a `-->`/`:::` pointer resolved to. Selects the
 /// kind-matched placeholder token emitted for a suppressed body.
@@ -86,7 +97,7 @@ impl SpanKind {
 }
 
 /// Per-block suppression state, threaded through the per-line loop as
-/// `Option<ActiveBlock>` (`None` between blocks). See §5.2 of the design spec.
+/// `Option<ActiveBlock>` (`None` between blocks).
 struct ActiveBlock {
     /// Lines still to consume in the active block (frame + content),
     /// including the current line. Drained one per consumed line.
@@ -101,15 +112,21 @@ struct ActiveBlock {
 #[derive(Debug, Clone)]
 pub struct NormalizationContext {
     /// Workspace root placeholder source. Suites without
-    /// `build_targets` pass the `package.metadata.lihaaf` host crate's
-    /// parent to preserve the existing byte shape; staged
-    /// `build_targets` suites pass the nearest ancestor Cargo workspace
-    /// root so sibling-member diagnostics normalize portably. Path
+    /// `build_targets` pass the directory of the package that holds
+    /// `[package.metadata.lihaaf]`; staged `build_targets` suites pass the
+    /// root of the workspace Cargo reports for that package (`cargo
+    /// metadata`), so sibling-member diagnostics normalize portably. Path
     /// prefixes equal to this are rewritten to `$WORKSPACE`.
     pub workspace_root: PathBuf,
     /// rustc sysroot (from `rustc --print sysroot`). Rewritten to
     /// `$RUST`.
     pub sysroot: PathBuf,
+    /// The prefix under which rustc names standard-library sources it
+    /// cannot read, `/rustc/<commit-hash>/`, or `None` when the compiler
+    /// reports no commit hash. Rewritten to `$RUST/lib/rustlib/src/rust/`,
+    /// the form the same file takes when the `rust-src` component is
+    /// installed (see [`Self::with_rust_commit_hash`]).
+    pub std_source_prefix: Option<String>,
     /// `<CARGO_HOME>/registry/`. Rewritten to `$CARGO/registry/`.
     pub cargo_registry: Option<PathBuf>,
     /// Compat-mode flag (§3.2.2). When `true`, the normalizer emits
@@ -127,7 +144,7 @@ pub struct NormalizationContext {
     /// removes the shell and the hash together.
     pub compat_short_cargo: bool,
     /// Adopter-defined `extra_substitutions` (per-suite, REPLACE
-    /// semantics — see `docs/spec/lihaaf-v0.2.md` §3.6). Applied
+    /// semantics — see `docs/spec/lihaaf.md` §3.6). Applied
     /// left-to-right in declared order, AFTER built-in path
     /// substitutions and BEFORE TypeId collapse. Empty by default;
     /// when empty, no adopter substitutions are applied.
@@ -136,7 +153,7 @@ pub struct NormalizationContext {
     /// Full-line exact-match drops applied after trim-trailing-whitespace
     /// and before blank-line collapse. Empty by default. Each entry
     /// must be `is_path_like` OR `is_banner_shape` per config-parse
-    /// validation — see `docs/spec/lihaaf-v0.2.md` §6.6.
+    /// validation — see `docs/spec/lihaaf.md` §6.6.
     pub strip_lines: Vec<String>,
     /// Adopter-defined `strip_line_prefixes` (per-suite, REPLACE
     /// semantics). Prefix-match drops applied after trim-trailing-
@@ -145,7 +162,7 @@ pub struct NormalizationContext {
     /// config-parse validation.
     pub strip_line_prefixes: Vec<String>,
     /// Adopter-defined `keep_foreign_span_bodies` (per-suite, REPLACE
-    /// semantics — see `docs/spec/lihaaf-v0.2.md` §6.6). When `false` (the
+    /// semantics — see `docs/spec/lihaaf.md` §6.6). When `false` (the
     /// default), the source body of any `-->`/`:::` span whose pointer
     /// resolves to a non-fixture placeholder (`$RUST` / `$CARGO` /
     /// `$WORKSPACE`) is collapsed to a single kind-matched placeholder line
@@ -188,6 +205,7 @@ impl NormalizationContext {
         Self {
             workspace_root,
             sysroot,
+            std_source_prefix: None,
             cargo_registry,
             compat_short_cargo: false,
             extra_substitutions: Vec::new(),
@@ -195,6 +213,30 @@ impl NormalizationContext {
             strip_line_prefixes: Vec::new(),
             keep_foreign_span_bodies: false,
         }
+    }
+
+    /// Name the compiler's commit hash, so that standard-library paths
+    /// rustc prints without the `rust-src` component normalize like the
+    /// paths it prints with it.
+    ///
+    /// Official toolchains record their standard library's sources under
+    /// the virtual prefix `/rustc/<commit-hash>/`. With `rust-src`
+    /// installed, rustc maps that prefix back to
+    /// `<sysroot>/lib/rustlib/src/rust/` — which the `$RUST` substitution
+    /// turns into `$RUST/lib/rustlib/src/rust/` — and quotes the source;
+    /// without it, rustc prints the virtual path. Rewriting the virtual
+    /// prefix to the same `$RUST/lib/rustlib/src/rust/` keeps the hash,
+    /// which changes with every toolchain, out of snapshots, and makes the
+    /// pointer of such a span identical either way. Only the path: rustc
+    /// also lays out the rest of a diagnostic differently when it cannot
+    /// read a source (no quoted body, other spans and labels, a narrower
+    /// line-number gutter), and lihaaf does not normalize the layout. An
+    /// empty hash
+    /// (custom builds) leaves the context unchanged.
+    pub fn with_rust_commit_hash(mut self, commit_hash: &str) -> Self {
+        self.std_source_prefix =
+            (!commit_hash.is_empty()).then(|| format!("{STD_SOURCE_ROOT}{commit_hash}/"));
+        self
     }
 
     /// Builder-style mutator to set [`Self::compat_short_cargo`].
@@ -244,7 +286,7 @@ impl NormalizationContext {
     /// Set `keep_foreign_span_bodies` (the foreign-span body-suppression
     /// opt-out). Defaults to `false` (= suppress); pass `true` to preserve
     /// foreign span source bodies. See the field doc and
-    /// `docs/spec/lihaaf-v0.2.md` §6.6 for the body-content-only scope (the
+    /// `docs/spec/lihaaf.md` §6.6 for the body-content-only scope (the
     /// pointer `:LINE:COL` tail is stripped regardless of this flag).
     pub fn with_keep_foreign_span_bodies(mut self, enabled: bool) -> Self {
         self.keep_foreign_span_bodies = enabled;
@@ -261,7 +303,7 @@ impl NormalizationContext {
 /// ## No silent drops
 ///
 /// Every line this normalizer removes or rewrites belongs to a documented
-/// normalization category (see `docs/spec/lihaaf-v0.2.md` §6.2). Nothing is
+/// normalization category (see `docs/spec/lihaaf.md` §6.2). Nothing is
 /// dropped silently. In particular, the rustc summary lines `error: aborting
 /// due to N previous error[s]` and `For more information about this error, try
 /// \`rustc --explain ...\`` are PRESERVED byte-for-byte — they are diagnostic
@@ -292,8 +334,11 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
     push_path(&mut substitutions, fixture_dir, "$DIR");
     push_path(&mut substitutions, &ctx.workspace_root, "$WORKSPACE");
     push_path(&mut substitutions, &ctx.sysroot, "$RUST");
-    // The `$CARGO/registry` literal substitution is only pushed in v0.1
-    // stable mode. In compat mode (§3.2.2) the registry rewrite runs as
+    if let Some(prefix) = &ctx.std_source_prefix {
+        substitutions.push((prefix.clone(), STD_SOURCE_PLACEHOLDER));
+    }
+    // The `$CARGO/registry` literal substitution is only pushed in the
+    // normal (non-compat) mode. In compat mode (§3.2.2) the registry rewrite runs as
     // a structural post-pass — see `rewrite_cargo_short` below — because
     // the trybuild short form `$CARGO/<crate>-<ver>/<rest>` requires
     // hash-shape recognition that does not fit the literal-prefix loop.
@@ -303,7 +348,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
         push_path(&mut substitutions, reg, "$CARGO/registry");
     }
     // Sort by descending source-string length so the longest prefix
-    // wins (the policy longest-prefix-wins rule).
+    // wins (spec §6.4).
     substitutions.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
 
     // Step 1: line endings.
@@ -319,9 +364,9 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
 
     for (idx, &line) in raw_lines.iter().enumerate() {
         let mut s = line.to_string();
-        // Backslashes inside path-shaped substrings: the policy says to
-        // rewrite "backslashes in paths" — restricted to `--> ` and
-        // `::: ` lines (the policy documents the limitation). For the
+        // Backslashes inside path-shaped substrings: the specification
+        // rewrites "backslashes in paths" (§6.2), restricted to `--> ` and
+        // `::: ` lines (the composition order in §6.6). For the
         // path-prefix substitution, a copy with backslashes pre-converted
         // is used so the prefix match works on either OS.
         if has_path_marker(&s) {
@@ -335,14 +380,13 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
         // `$DIR` matches don't leak through.
         s = rewrite_long_type_note_path(&s);
         for (needle, repl) in &substitutions {
-            // Replace every occurrence; the policy just says rewrite
-            // matches. Using `str::replace` here would scan repeatedly
+            // Replace every occurrence. Using `str::replace` here would scan repeatedly
             // for already-replaced content; instead the walk goes left-to-
             // right, advancing past each replacement so no accidental
             // match occurs inside the placeholder.
             s = replace_advancing(&s, needle, repl);
         }
-        // Class K-fix (composition step 4, non-compat only): collapse the
+        // Composition step 4, non-compat only: collapse the
         // registry index hash to $CARGO_HASH. Runs as part of the
         // $CARGO/registry substitution — only when that prefix was pushed,
         // i.e. non-compat. In compat mode the prefix is not pushed and
@@ -379,7 +423,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
         if let Some(mut block) = active_block.take() {
             // Frame line: pipe-only (optionally preceded by whitespace).
             // Emits canonical "   |" without consuming a placeholder slot.
-            // Drained one per consumed line (spec §5.2) — frames are body lines.
+            // Drained one per consumed line — frames are body lines.
             if line.trim_start_matches([' ', '\t']) == "|" {
                 s = "   |".to_string();
                 block.remaining = block.remaining.saturating_sub(1);
@@ -483,7 +527,7 @@ pub fn normalize(input: &str, ctx: &NormalizationContext, fixture_dir: &Path) ->
 /// (prefix match).
 ///
 /// Both rule sets are validated upstream at config-parse time
-/// (`is_path_like || is_banner_shape`) — see `crate::config` §3.3.
+/// (`is_path_like || is_banner_shape`) — see [`crate::config`].
 /// With empty rule vectors, both `iter().any` calls collapse to
 /// constant `false` and normalizer output is unchanged.
 fn should_strip_line(line: &str, exact: &[String], prefixes: &[String]) -> bool {
@@ -623,7 +667,7 @@ fn rewrite_cargo_short(s: &str, cargo_registry: &Path) -> String {
     out
 }
 
-/// Class K-fix (NON-COMPAT only): collapse the volatile registry index hash
+/// NON-COMPAT only: collapse the volatile registry index hash
 /// segment `<host>-<16hex>` to the stable placeholder token `$CARGO_HASH`,
 /// retaining the `$CARGO/registry/src/.../` shell. Operates on a line that has
 /// ALREADY had the `$CARGO/registry` literal prefix substituted (composition
@@ -681,7 +725,7 @@ fn collapse_registry_hash(s: &str) -> String {
     out
 }
 
-/// Rewrite TypeId hashes (the policy final paragraph): every occurrence
+/// Rewrite TypeId hashes (spec §6.2): every occurrence
 /// of `#` followed by one or more ASCII digits is replaced with
 /// `$TYPEID`.
 fn rewrite_type_ids(s: &str) -> String {
@@ -716,7 +760,7 @@ fn rewrite_type_ids(s: &str) -> String {
     out
 }
 
-/// Unify CRLF / CR / LF to LF. the policy.
+/// Unify CRLF / CR / LF to LF (spec §6.2).
 fn unify_line_endings(s: &str) -> String {
     if !s.contains('\r') {
         return s.to_string();
@@ -748,8 +792,8 @@ fn unify_line_endings(s: &str) -> String {
 }
 
 /// True when a line looks like it carries a path (rustc's `--> ` or
-/// `::: ` marker). Used to gate the backslash-to-slash rewrite per
-/// the policy.
+/// `::: ` marker). Used to gate the backslash-to-slash rewrite to those
+/// lines.
 fn has_path_marker(line: &str) -> bool {
     line.contains("--> ") || line.contains("::: ")
 }
@@ -890,6 +934,7 @@ mod tests {
         NormalizationContext {
             workspace_root: PathBuf::from(workspace),
             sysroot: PathBuf::from(sysroot),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: Vec::new(),
@@ -916,7 +961,7 @@ mod tests {
     fn rewrites_dir_prefix_then_workspace_prefix() {
         // rustc preserves indentation in path-marker lines as part of
         // diagnostic formatting. The normalizer does NOT strip leading
-        // whitespace — only trailing (the policy). The test fixture
+        // whitespace — only trailing (spec §6.2). The test fixture
         // mirrors rustc's two-space pad so adopters reading the test
         // corpus see the byte-equivalent shape.
         let input = "  --> /p/tests/lihaaf/compile_fail/foo.rs:3:1\n";
@@ -937,6 +982,59 @@ mod tests {
         let out = normalize(input, &c, &dir);
         let expected = "  --> $DIR/foo.rs:3:1\n  ::: $WORKSPACE/src/lib.rs";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn std_source_paths_normalize_alike_with_and_without_rust_src() {
+        // Captured from one rustc 1.100.1 for `vec![NotOrd].sort()`, run
+        // from a toolchain with the rust-src component and from one
+        // without it.
+        let hash = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf";
+        let sysroot = "/home/u/.rustup/toolchains/stable-x86_64-unknown-linux-gnu";
+        let c = NormalizationContext::new(PathBuf::from("/p"), PathBuf::from(sysroot))
+            .with_rust_commit_hash(hash);
+        let dir = PathBuf::from("/p/tests/lihaaf/compile_fail");
+        let with_src = normalize(
+            &format!(
+                "note: required by a bound in `slice::<impl [T]>::sort`\n   --> \
+                 {sysroot}/lib/rustlib/src/rust/library/alloc/src/slice.rs:133:12\n    |\n \
+                 69 | impl<T> [T] {{\n...\n133 |         T: Ord,\n    |            ^^^ \
+                 required by this bound in `slice::<impl [T]>::sort`\n"
+            ),
+            &c,
+            &dir,
+        );
+        let without_src = normalize(
+            &format!(
+                "note: required by a bound in `slice::<impl [T]>::sort`\n --> \
+                 /rustc/{hash}/library/alloc/src/slice.rs:131:4\n"
+            ),
+            &c,
+            &dir,
+        );
+        let pointer = |out: &str| {
+            out.lines()
+                .find(|line| line.contains("-->"))
+                .map(|line| line.trim_start().to_string())
+        };
+        assert_eq!(
+            pointer(&with_src).as_deref(),
+            Some("--> $RUST/lib/rustlib/src/rust/library/alloc/src/slice.rs")
+        );
+        assert_eq!(pointer(&without_src), pointer(&with_src));
+        assert!(!without_src.contains(hash), "{without_src}");
+        // Only the compiler's own hash is rewritten: another toolchain's
+        // sources are not this sysroot's.
+        let other = normalize(
+            " --> /rustc/0000000000000000000000000000000000000000/library/core/src/lib.rs:1:1\n",
+            &c,
+            &dir,
+        );
+        assert!(other.contains("/rustc/0000"), "{other}");
+        // Without a commit hash (a custom build) nothing changes.
+        let custom = NormalizationContext::new(PathBuf::from("/p"), PathBuf::from(sysroot))
+            .with_rust_commit_hash("");
+        assert_eq!(custom.std_source_prefix, None);
     }
 
     #[test]
@@ -1010,7 +1108,7 @@ mod tests {
     fn is_foreign_pointer_rejects_dir_and_non_pointer_and_midline() {
         // $DIR is the fixture's own dir — not foreign.
         assert_eq!(is_foreign_pointer("  --> $DIR/foo.rs:3:1"), None);
-        // mid-line marker is not a pointer (spec §4.2 anchoring requirement).
+        // mid-line marker is not a pointer (markers count only at the line start).
         assert_eq!(
             is_foreign_pointer("= note: see --> for the closure syntax"),
             None
@@ -1175,13 +1273,12 @@ $WORKSPACE/.cargo-cache/dropped
 
     #[test]
     fn long_type_note_two_sessions_normalize_to_same_bytes() {
-        // Reproduces the exact failure from the djogi validation rerun:
-        // two real lihaaf sessions produced two different paths for the
+        // Two real lihaaf sessions produced two different paths for the
         // same fixture's long-type spillover note (different target
         // root, different session dir suffix, different type hash).
         // After normalization both inputs must be byte-identical.
-        let session_a = "     = note: the full name for the type has been written to '/tmp/phase85-orchestration/lihaaf-djogi-validation/target/lihaaf-session-NqO1Du/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-13784649802967031202.txt'\n";
-        let session_b = "     = note: the full name for the type has been written to '/tmp/phase85-targets/djogi-lihaaf/lihaaf-session-b8ldWS/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-3815226114102655174.txt'\n";
+        let session_a = "     = note: the full name for the type has been written to '/tmp/first-checkout/consumer/target/lihaaf-session-NqO1Du/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-13784649802967031202.txt'\n";
+        let session_b = "     = note: the full name for the type has been written to '/tmp/second-target/consumer/lihaaf-session-b8ldWS/tests_lihaaf_compile_fail_sealed_into_distinct_columns.rs/sealed_into_distinct_columns.long-type-3815226114102655174.txt'\n";
         let c = ctx("/p", "/r");
         let dir = PathBuf::from("/p/tests/lihaaf/compile_fail");
         let out_a = normalize(session_a, &c, &dir);
@@ -1316,6 +1413,7 @@ error: aborting due to 1 previous error
         NormalizationContext {
             workspace_root: PathBuf::from(workspace),
             sysroot: PathBuf::from(sysroot),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: true,
             extra_substitutions: Vec::new(),
@@ -1329,6 +1427,7 @@ error: aborting due to 1 previous error
         NormalizationContext {
             workspace_root: PathBuf::from(workspace),
             sysroot: PathBuf::from(sysroot),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: Vec::new(),
@@ -1371,9 +1470,9 @@ error: aborting due to 1 previous error
     #[test]
     fn compat_d_flag_off_collapses_registry_hash() {
         // Non-compat mode: the literal-prefix substitution rewrites the
-        // registry path to $CARGO/registry, then the Class K-fix collapses
+        // registry path to $CARGO/registry, then the registry-hash collapse folds
         // the volatile `<host>-<16hex>` hash segment to $CARGO_HASH. The
-        // :LINE:COL tail is stripped by D-3a for foreign pointers.
+        // :LINE:COL tail is stripped for foreign pointers.
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:3:1\n";
         let c = ctx_non_compat_no_collision("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1409,6 +1508,7 @@ error: aborting due to 1 previous error
         NormalizationContext {
             workspace_root: PathBuf::from("/lihaaf_test_ws_root"),
             sysroot: PathBuf::from("/lihaaf_test_sysroot"),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/lihaaf_test_cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: extras,
@@ -1564,7 +1664,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn strip_patterns_apply_after_trim_trailing_whitespace() {
-        // Per plan §4: line-drop runs AFTER per-line trim-trailing-
+        // Line-drop runs AFTER per-line trim-trailing-
         // whitespace. The input line has trailing whitespace; after the
         // trim, the trimmed body matches the strip rule, so the line
         // drops. If the trim hadn't run first, the pattern wouldn't match.
@@ -1598,7 +1698,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitutions_run_before_type_id_collapse() {
-        // Per plan §4: extras run BEFORE TypeId. An adopter rule that
+        // Extras run BEFORE TypeId. An adopter rule that
         // introduces a `#<digits>` sequence must collapse to `$TYPEID`
         // on the same line. Without the ordering guarantee, the
         // introduced sequence would slip past TypeId normalization.
@@ -1619,7 +1719,7 @@ error: aborting due to 1 previous error
     #[test]
     fn compose_with_compat_short_cargo() {
         // Exercises normalizer-internal composition. Adopter extras remain
-        // unsupported in compat mode per §5 / §6.6 of the v0.1 spec —
+        // unsupported in compat mode per §6.6 of the spec —
         // but the composition order is pinned here so the ordering is
         // already correct if compat-mode adopter extras are ever added:
         // short-CARGO post-pass runs first, then adopter extras, then
@@ -1632,6 +1732,7 @@ error: aborting due to 1 previous error
         let c = NormalizationContext {
             workspace_root: PathBuf::from("/lihaaf_test_ws_root"),
             sysroot: PathBuf::from("/lihaaf_test_sysroot"),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: true,
             extra_substitutions: extras,
@@ -1673,7 +1774,7 @@ error: aborting due to 1 previous error
         // of `replace_advancing` doesn't silently change behavior.
         assert!(out.contains("$WORKSPACE/inserted"));
         // The `:1:1` tail that originally followed `/a/b/c` now sits on the
-        // first line as `::: $WORKSPACE/inserted:1:1`. D-3a strips the tail,
+        // first line as `::: $WORKSPACE/inserted:1:1`. The foreign-pointer rule strips the tail,
         // and the embedded newline splits the replacement across two lines,
         // so `bad` lands on its own line without the column suffix.
         assert!(out.contains("bad"));
@@ -1687,14 +1788,14 @@ error: aborting due to 1 previous error
         assert!(!d.keep_foreign_span_bodies, "default is false");
     }
 
-    // -- §8 span body suppression coverage tests --
+    // -- span body suppression coverage tests --
     // These tests verify that foreign -->/::: pointer bodies collapse
     // to kind-matched $*_SRC placeholders. They will fail RED until
     // Task 8 implements the interleaved suppression loop.
 
     #[test]
     fn foreign_primary_arrow_body_is_suppressed() {
-        // §8.1a: primary --> with body gets collapsed
+        // primary --> with body gets collapsed
         let input = "  --> /home/u/.rustup/x/lib/core/src/option.rs:512:9\n   |\n512 | pub enum Option<T> {\n513 |     None,\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -1707,7 +1808,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn compat_mode_suppresses_primary_arrow_foreign_body() {
-        // §8.3a: primary --> with compat-short $CARGO gets collapsed
+        // primary --> with compat-short $CARGO gets collapsed
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:9\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_compat("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1720,7 +1821,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn compat_mode_default_context_suppresses_foreign_body() {
-        // §8.2: compat-default ::: with body gets collapsed
+        // compat-default ::: with body gets collapsed
         let input = "  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_compat("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1733,12 +1834,9 @@ error: aborting due to 1 previous error
 
     #[test]
     fn compat_mode_primary_arrow_suppression_is_deliberate_lihaaf_divergence() {
-        // §8.3a (Form B — two-halves direct assertion, the spec-sanctioned
-        // substitute when no Pass/Fail compat-envelope harness exists; verified at
-        // plan time that tests/compat/ has no verdict harness, only raw-output
-        // assertions). Records that the primary-`-->` compat-mode foreign-span
-        // suppression is the DELIBERATE trybuild-vs-lihaaf divergence (the C-3
-        // carve-out, not `:::`-only), and that the verdict-relevant pointer line is
+        // A direct assertion on both halves of the comparison. Records that the primary-`-->` compat-mode foreign-span
+        // suppression is the DELIBERATE trybuild-vs-lihaaf divergence (primary
+        // `-->` spans are suppressed too, not only `:::`), and that the verdict-relevant pointer line is
         // unaffected.
         //
         // Half 1 (lihaaf produces the suppressed shape): the body collapses to the
@@ -1777,7 +1875,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_cargo_registry_span_body_is_suppressed() {
-        // §8.1 Class B non-compat: ::: with cargo registry path
+        // Non-compat: ::: with cargo registry path
         let input = "  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_non_compat_no_collision("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1790,7 +1888,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_cargo_short_span_body_is_suppressed() {
-        // §8.1 Class B compat-short: ::: with cargo registry, compat mode on
+        // Compat-short: ::: with cargo registry, compat mode on
         let input = "  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx_compat("/p", "/sysroot");
         let dir = PathBuf::from("/p/x");
@@ -1803,7 +1901,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn opt_out_keeps_extra_substitution_remapped_foreign_body() {
-        // §8.4 cross-key: extra_substitution remaps nix path to $RUST,
+        // cross-key: extra_substitution remaps nix path to $RUST,
         // keep_foreign_span_bodies = true keeps the body (no placeholder),
         // tail still stripped, path still remapped.
         let input = "  ::: /nix/store/abc-rust-stdlib/lib/rustlib/src/rust/library/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
@@ -1825,7 +1923,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitution_remap_alone_triggers_suppression() {
-        // §8.4 D-7: same input as above but WITHOUT keep_foreign_span_bodies.
+        // Same input as above but WITHOUT keep_foreign_span_bodies.
         // Extra sub remaps to $RUST, then suppression step detects foreign
         // pointer → body collapsed.
         let input = "  ::: /nix/store/abc-rust-stdlib/lib/rustlib/src/rust/library/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
@@ -1847,7 +1945,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn opt_out_body_is_pipeline_normalized_not_raw_bypass() {
-        // §8.4 — kept body still flows through TypeId.
+        // kept body still flows through TypeId.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | struct Foo(Bar#0);\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x").with_keep_foreign_span_bodies(true);
         let dir = PathBuf::from("/p/x");
@@ -1860,7 +1958,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn default_behavior_byte_identical_when_no_foreign_spans() {
-        // §8.4 zero-blast-radius: no foreign span → output unchanged
+        // zero-blast-radius: no foreign span → output unchanged
         // (no suppression fires). May already pass pre-Task-8.
         let input = "error[E0277]: the trait bound is not satisfied\n  --> $DIR/tests/foo.rs:3:1\n   |\n3 | let x = bad();\n   | ^^^\n";
         assert_normalizes(
@@ -1869,11 +1967,11 @@ error: aborting due to 1 previous error
         );
     }
 
-    // -- §8.1 core suppression tests --
+    // -- core suppression tests --
 
     #[test]
     fn foreign_rust_span_body_is_suppressed() {
-        // §8.1 — close frame PRESENT. Four-line collapsed block.
+        // close frame PRESENT. Four-line collapsed block.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -1889,7 +1987,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_rust_multi_line_body_collapses_to_one_placeholder() {
-        // §8.1 multi-line variant — three content lines collapse to ONE.
+        // multi-line variant — three content lines collapse to ONE.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n439 |     ptr: NonNull<T>,\n440 | }\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -1903,7 +2001,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_rust_span_body_without_close_frame_is_suppressed() {
-        // §8.1b — NO close frame (the §1.1 motivating shape). THREE-line block,
+        // NO close frame. THREE-line block,
         // blank survives, trailing diagnostic survives byte-for-byte.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n\nerror: aborting due to 1 previous error\n";
         let c = ctx("/p", "/home/u/.rustup/x");
@@ -1915,11 +2013,11 @@ error: aborting due to 1 previous error
         );
     }
 
-    // -- §8.1c workspace body tests --
+    // -- workspace body tests --
 
     #[test]
     fn foreign_workspace_span_body_is_suppressed() {
-        // §8.1c — $WORKSPACE body collapses to $WORKSPACE_SRC (NOT $RUST_SRC).
+        // $WORKSPACE body collapses to $WORKSPACE_SRC (NOT $RUST_SRC).
         let input = "  ::: /p/axum/src/method_routing.rs:167:16\n   |\n167 | pub fn on(filter: MethodFilter, svc: T) -> Self {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/r");
         let dir = PathBuf::from("/p/x");
@@ -1934,7 +2032,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn opt_out_keeps_workspace_span_body() {
-        // §8.1c opt-out variant — body kept, tail still stripped.
+        // opt-out variant — body kept, tail still stripped.
         let input = "  ::: /p/axum/src/method_routing.rs:167:16\n   |\n167 | pub fn on(filter: MethodFilter, svc: T) -> Self {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/r").with_keep_foreign_span_bodies(true);
         let dir = PathBuf::from("/p/x");
@@ -1945,11 +2043,11 @@ error: aborting due to 1 previous error
         assert!(!out.contains("$WORKSPACE_SRC"));
     }
 
-    // -- §8.4 opt-out + pass-through tests --
+    // -- opt-out + pass-through tests --
 
     #[test]
     fn opt_out_keeps_foreign_body() {
-        // §8.4 — opt-out keeps the $RUST body content; tail still stripped.
+        // opt-out keeps the $RUST body content; tail still stripped.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x").with_keep_foreign_span_bodies(true);
         let dir = PathBuf::from("/p/x");
@@ -1962,7 +2060,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn fixture_own_dir_span_keeps_line_numbers() {
-        // §8.4 — $DIR span body passes through with numbers intact.
+        // $DIR span body passes through with numbers intact.
         let input = "  --> /p/tests/foo.rs:3:1\n   |\n3 | let x = bad();\n   | ^^^\n";
         let c = ctx("/p", "/r");
         let dir = PathBuf::from("/p/tests");
@@ -1974,7 +2072,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn primary_diagnostic_text_survives_foreign_span() {
-        // §8.4 — primary message + aborting summary survive; only foreign body suppressed.
+        // primary message + aborting summary survive; only foreign body suppressed.
         let input = "error[E0277]: the trait bound is not satisfied\n  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n\nerror: aborting due to 1 previous error\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -1987,7 +2085,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn mixed_dir_and_rust_spans() {
-        // §8.4 — $DIR keeps numbers, $RUST suppressed, in one pass; state resets.
+        // $DIR keeps numbers, $RUST suppressed, in one pass; state resets.
         let input = "  --> /p/tests/foo.rs:3:1\n   |\n3 | let x = bad();\n   | ^^^\n  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/tests");
@@ -1999,11 +2097,11 @@ error: aborting due to 1 previous error
         assert!(!out.contains("pub struct Vec"));
     }
 
-    // -- §8.4a consecutive blocks + frame tests --
+    // -- consecutive blocks + frame tests --
 
     #[test]
     fn consecutive_foreign_blocks_each_get_one_placeholder() {
-        // §8.4a — two back-to-back foreign blocks, no blank between; per-block reset.
+        // two back-to-back foreign blocks, no blank between; per-block reset.
         let input = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n  ::: /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/serde-1.0.0/src/lib.rs:42:1\n   |\n42 | pub trait Serialize {\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2016,7 +2114,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn interleaved_frame_line_inside_body_does_not_steal_placeholder_slot() {
-        // §8.4a — a bare frame between two content lines; one placeholder only.
+        // a bare frame between two content lines; one placeholder only.
         let input = "  ::: /home/u/.rustup/x/lib/core/src/option.rs:5:1\n   |\n5 | pub enum Option<T> {\n   |\n6 |     None,\n   | ^^^ ...\n   |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2027,11 +2125,11 @@ error: aborting due to 1 previous error
         assert!(out.contains("   |"));
     }
 
-    // -- §8.4b cross-width canonicalization test --
+    // -- cross-width canonicalization test --
 
     #[test]
     fn foreign_span_frame_lines_canonicalized_across_gutter_width() {
-        // §8.4b — two blocks differing only in gutter width normalize byte-equal.
+        // two blocks differing only in gutter width normalize byte-equal.
         let block3 = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:438:1\n   |\n438 | pub struct Vec<T> {\n   | ^^^ ...\n   |\n";
         let block4 = "  ::: /home/u/.rustup/x/lib/alloc/src/vec/mod.rs:1438:1\n    |\n1438 | pub struct Vec<T> {\n    | ^^^ ...\n    |\n";
         let c = ctx("/p", "/home/u/.rustup/x");
@@ -2046,11 +2144,11 @@ error: aborting due to 1 previous error
         );
     }
 
-    // -- §8.4 mid-line marker + blank boundary tests --
+    // -- mid-line marker + blank boundary tests --
 
     #[test]
     fn contains_but_not_anchored_marker_is_not_a_pointer() {
-        // §8.4 — mid-line markers + body-shaped followers are NOT suppressed.
+        // mid-line markers + body-shaped followers are NOT suppressed.
         let input = "= note: see --> for the closure syntax\n   |\n438 | pub struct Foo {\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2065,7 +2163,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn foreign_pointer_block_boundary_stops_at_blank_line() {
-        // §8.4 — blank terminates look-ahead; trailing diagnostic survives.
+        // blank terminates look-ahead; trailing diagnostic survives.
         let input = "  ::: /home/u/.rustup/x/lib/core/src/option.rs:5:1\n5 | pub enum Option<T> {\n\nerror: aborting due to 1 previous error\n";
         let c = ctx("/p", "/home/u/.rustup/x");
         let dir = PathBuf::from("/p/x");
@@ -2117,7 +2215,7 @@ error: aborting due to 1 previous error
         assert_eq!(count_body_lines(&lines, 0), 1);
     }
 
-    // -- Class K-fix: non-compat registry hash collapse to $CARGO_HASH --
+    // -- Non-compat registry hash collapse to $CARGO_HASH --
 
     #[test]
     fn non_compat_collapses_index_crates_io_registry_hash() {
@@ -2185,7 +2283,7 @@ error: aborting due to 1 previous error
 
     #[test]
     fn extra_substitution_matching_cargo_hash_fires_after_collapse() {
-        // §8.2a — K-fix (step 4) runs BEFORE extras (step 6).
+        // The registry-hash collapse (step 4) runs BEFORE extras (step 6).
         let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:5:1\n";
         let extras = vec![
             Substitution {
@@ -2202,6 +2300,7 @@ error: aborting due to 1 previous error
         let c = NormalizationContext {
             workspace_root: PathBuf::from("/lihaaf_test_ws_root"),
             sysroot: PathBuf::from("/lihaaf_test_sysroot"),
+            std_source_prefix: None,
             cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
             compat_short_cargo: false,
             extra_substitutions: extras,

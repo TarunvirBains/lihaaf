@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: pattern 1 with a literal
+// Discovery-corpus fixture (§3.2.1): pattern 1 with a literal
 // (non-glob) string argument. The discovery walk must produce exactly
 // one DiscoveredFixture pointing at `tests/ui/foo.rs`.
 //

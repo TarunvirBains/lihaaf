@@ -7,7 +7,7 @@
 # stabler run reduces its ceiling) but MUST NOT INCREASE without
 # explicit review.
 #
-# v0.1.0-beta.4 ships this table empty: no pilots are enrolled. Each
+# The table is empty while no pilots are enrolled. Each
 # pilot crate adds its first entry via a PR to this repo once its first
 # stable run is recorded. The shrinking-only rule is enforced by PR
 # review, not by the gate itself (the gate reads only the current
@@ -17,13 +17,13 @@
 #
 #     [crate-name]
 #     n_max = <non-negative integer>
-#     expected_exit_code = <integer, optional>
 #
-# `expected_exit_code` is the §5 expected-fail surface: when set, the
-# gate allows BOTH baseline and lihaaf exit codes to equal that value
-# (not `0`) without flagging the run as broken. Used by pilots whose
-# baseline `cargo test` legitimately exits non-zero. Omit the key to
-# require both exit codes equal `0`.
+# A row says nothing about exit codes: the gate checks each side's exit
+# code against that side's own per-fixture results (lihaaf's must be the
+# one its verdicts imply; the baseline `cargo test` must fail exactly
+# when trybuild failed a recognized fixture), so a pilot whose fixtures
+# fail on both sides scores, and a fixture only lihaaf fails counts
+# against `n_max`. An `expected_exit_code` key is refused.
 #
 # Example (do not uncomment; left here for reference):
 #
@@ -32,8 +32,4 @@
 #
 #     [anyhow]
 #     n_max = 3
-#
-#     [pilot-with-documented-fail]
-#     n_max = 0
-#     expected_exit_code = 101
 #

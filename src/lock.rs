@@ -36,9 +36,6 @@
 //!   fails loudly with "The process cannot access the file because
 //!   it is being used by another process" and the user knows to kill
 //!   the hung process instead.
-//!
-//! See `docs/superpowers/specs/2026-05-13-fix-before-beta-toctou-session-lock-design.md`
-//! for the full design rationale.
 //
 // MANUAL_VERIFY: from two terminals, run `cargo lihaaf` concurrently
 // against the same checkout. The second invocation must print
@@ -46,16 +43,16 @@
 // immediately on contention, block, and then run to completion after
 // the first releases. If the wait crosses `POST_WAIT_REPORT_MS`
 // (50 ms), a follow-up `lihaaf: acquired session lock after N ms`
-// addendum is emitted. The spec authorizes deferring the automated
-// stderr-capture test for this diagnostic (spec §5, fallback
-// paragraph) — wiring an in-process stderr-capture seam costs more
-// than it saves at this scope; the manual procedure above remains
+// addendum is emitted. There is no automated stderr-capture test for
+// this diagnostic: wiring an in-process stderr-capture seam costs more
+// than it saves at this scope, so the manual procedure above remains
 // the regression guard for the session-lock implementation.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::error::Error;
+use crate::managed_fs::ManagedDir;
 
 /// The lockfile name lives under `<workspace_target>/lihaaf/`.
 /// Same parent as the rest of the per-session state so the lock and
@@ -84,12 +81,17 @@ pub(crate) struct SessionLock {
 }
 
 impl SessionLock {
-    /// Blocking acquire.
+    /// Blocking acquire of `.session.lock` in `lihaaf_dir`, the target
+    /// directory's `lihaaf/` directory (opened by the caller, which
+    /// refuses a symbolic link there).
     ///
-    /// 1. `mkdir -p <workspace_target>/lihaaf/` (idempotent).
-    /// 2. Open `.session.lock` (`O_CREAT | O_RDWR`, mode 0644 on Unix;
+    /// 1. (The caller opened `lihaaf_dir`.)
+    /// 2. Open `.session.lock` relative to it, creating it when absent and
+    ///    never truncating it (`O_CREAT | O_RDWR`, mode 0644 on Unix;
     ///    on Windows additionally `share_mode(FILE_SHARE_READ |
-    ///    FILE_SHARE_WRITE)` — omits `FILE_SHARE_DELETE`).
+    ///    FILE_SHARE_WRITE)` — omits `FILE_SHARE_DELETE`). A symbolic
+    ///    link at that name is refused rather than followed, so a link
+    ///    cannot make the lock create or lock a file elsewhere.
     /// 3. Non-blocking exclusive lock attempt. On success, return.
     /// 4. On contention, emit a single-line "waiting" diagnostic to
     ///    stderr BEFORE blocking (so the user knows what they are
@@ -100,18 +102,20 @@ impl SessionLock {
     /// 6. If the wait exceeded [`POST_WAIT_REPORT_MS`], emit a
     ///    follow-up "acquired session lock after N ms" line so log
     ///    scrapers have a duration to grep on.
-    pub(crate) fn acquire(workspace_target: &Path) -> Result<SessionLock, Error> {
-        let lock_dir = workspace_target.join("lihaaf");
-        std::fs::create_dir_all(&lock_dir).map_err(|e| {
-            Error::io(
-                e,
-                "creating session lock parent dir",
-                Some(lock_dir.clone()),
-            )
-        })?;
+    pub(crate) fn acquire(lihaaf_dir: &ManagedDir) -> Result<SessionLock, Error> {
+        Self::acquire_file(lihaaf_dir, LOCK_FILE_NAME, "lihaaf session")
+    }
 
-        let lock_path: PathBuf = lock_dir.join(LOCK_FILE_NAME);
-        let file = open_lock_file(&lock_path)?;
+    /// [`Self::acquire`] for the lock file `name` in `dir`; `holder` names
+    /// what the waiting line says it waits for ("another `<holder>`").
+    /// Compat mode serializes whole compat runs this way.
+    pub(crate) fn acquire_file(
+        dir: &ManagedDir,
+        name: &str,
+        holder: &str,
+    ) -> Result<SessionLock, Error> {
+        let lock_path = dir.path().join(name);
+        let file = open_lock_file(dir, name, &lock_path)?;
 
         // Step 3: non-blocking try-lock first. Single-session adopters
         // hit this fast path and never emit a diagnostic.
@@ -121,7 +125,7 @@ impl SessionLock {
                 // Step 4: emit the "waiting" line BEFORE the blocking
                 // call. The user gets feedback before any visible wait.
                 eprintln!(
-                    "lihaaf: waiting for another lihaaf session to release {} ...",
+                    "lihaaf: waiting for another {holder} to release {} ...",
                     lock_path.display(),
                 );
             }
@@ -151,13 +155,51 @@ impl SessionLock {
     }
 }
 
-/// Open the lockfile with platform-appropriate flags. Pulled into a
-/// helper so the cfg gating is contained to a single function rather
-/// than spread across the acquire flow.
-fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, Error> {
+/// Open the lockfile in `lihaaf_dir` without following a link at its
+/// name (see [`ManagedDir::open_lock_file`]).
+#[cfg(unix)]
+fn open_lock_file(
+    lihaaf_dir: &ManagedDir,
+    name: &str,
+    lock_path: &Path,
+) -> Result<std::fs::File, Error> {
+    lihaaf_dir
+        .open_lock_file(std::ffi::OsStr::new(name))
+        .map_err(|e| {
+            Error::io(
+                e,
+                "opening session lock file",
+                Some(lock_path.to_path_buf()),
+            )
+        })
+}
+
+/// Open the lockfile with the Windows share mode. A link at the name is
+/// refused first; the check and the open are separate steps on Windows.
+#[cfg(windows)]
+fn open_lock_file(
+    lihaaf_dir: &ManagedDir,
+    name: &str,
+    lock_path: &Path,
+) -> Result<std::fs::File, Error> {
+    let kind = lihaaf_dir
+        .entry_kind(std::ffi::OsStr::new(name))
+        .map_err(|e| {
+            Error::io(
+                e,
+                "opening session lock file",
+                Some(lock_path.to_path_buf()),
+            )
+        })?;
+    if matches!(kind, Some(kind) if kind != crate::managed_fs::EntryKind::File) {
+        return Err(Error::io(
+            std::io::Error::other("the session lock is not a regular file"),
+            "opening session lock file",
+            Some(lock_path.to_path_buf()),
+        ));
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).write(true).truncate(false);
-    #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) = 3.
@@ -338,14 +380,24 @@ impl Drop for SessionLock {
 mod tests {
     use super::*;
 
-    /// Test 1 (§5): a fresh acquire creates the lockfile at the
+    /// The `lihaaf/` directory of a fresh target directory under `tmp`.
+    fn lihaaf_dir(tmp: &Path) -> ManagedDir {
+        let target = tmp.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        ManagedDir::open_root(&target)
+            .unwrap()
+            .ensure_dir(std::ffi::OsStr::new("lihaaf"))
+            .unwrap()
+    }
+
+    /// Test 1: a fresh acquire creates the lockfile at the
     /// documented path under `<workspace_target>/lihaaf/`.
     #[test]
     fn acquire_creates_lockfile_under_target_lihaaf() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace_target = tmp.path().join("target");
 
-        let _guard = SessionLock::acquire(&workspace_target).unwrap();
+        let _guard = SessionLock::acquire(&lihaaf_dir(tmp.path())).unwrap();
 
         let lock_path = workspace_target.join("lihaaf").join(LOCK_FILE_NAME);
         assert!(
@@ -355,7 +407,7 @@ mod tests {
         );
     }
 
-    /// Test 2 (§5): dropping the guard releases the lock for an
+    /// Test 2: dropping the guard releases the lock for an
     /// immediate same-process re-acquire. The second `acquire` MUST
     /// hit the try-lock fast path; if it blocked, this test would
     /// either hang or (on Windows without the explicit `UnlockFileEx`
@@ -368,18 +420,18 @@ mod tests {
     #[test]
     fn drop_releases_lock_for_same_process_reacquire() {
         let tmp = tempfile::tempdir().unwrap();
-        let workspace_target = tmp.path().join("target");
+        let dir = lihaaf_dir(tmp.path());
 
         {
-            let _guard = SessionLock::acquire(&workspace_target).unwrap();
+            let _guard = SessionLock::acquire(&dir).unwrap();
         } // _guard drops here, releasing the lock.
 
         // Second acquire must succeed quickly. Wall-clock under
         // POST_WAIT_REPORT_MS is the practical observable; we cannot
         // assert "no waiting line printed" portably without an
-        // in-process stderr-capture seam (deferred per spec §5).
+        // in-process stderr-capture seam.
         let start = std::time::Instant::now();
-        let _guard2 = SessionLock::acquire(&workspace_target).unwrap();
+        let _guard2 = SessionLock::acquire(&dir).unwrap();
         let elapsed = start.elapsed();
         assert!(
             elapsed.as_millis() < POST_WAIT_REPORT_MS,
@@ -388,7 +440,7 @@ mod tests {
         );
     }
 
-    /// Test 3 (§5): two `acquire` calls against the same
+    /// Test 3: two `acquire` calls against the same
     /// `workspace_target` resolve to the same lockfile path
     /// deterministically. Regression guard for accidental
     /// random-suffix paths or PID-namespaced paths slipping into
@@ -397,20 +449,38 @@ mod tests {
     fn lockfile_path_is_deterministic() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace_target = tmp.path().join("target");
+        let dir = lihaaf_dir(tmp.path());
 
         let expected = workspace_target.join("lihaaf").join(LOCK_FILE_NAME);
 
         {
-            let _g1 = SessionLock::acquire(&workspace_target).unwrap();
+            let _g1 = SessionLock::acquire(&dir).unwrap();
             assert!(expected.is_file());
         }
         {
-            let _g2 = SessionLock::acquire(&workspace_target).unwrap();
+            let _g2 = SessionLock::acquire(&dir).unwrap();
             assert!(expected.is_file());
         }
     }
 
-    // Spec §5 test 4 ("acquire_emits_waiting_diagnostic_on_contention")
+    /// A symbolic link at the lock file's name used to be followed: the
+    /// session created (and locked) a file wherever it pointed. It is
+    /// refused, and nothing appears at its target.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = lihaaf_dir(tmp.path());
+        let would_be_created = outside.path().join("created-by-lihaaf");
+        std::os::unix::fs::symlink(&would_be_created, dir.path().join(LOCK_FILE_NAME)).unwrap();
+
+        let error = SessionLock::acquire(&dir).err().unwrap().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(!would_be_created.exists());
+    }
+
+    // A contention test ("acquire_emits_waiting_diagnostic_on_contention")
     // is intentionally NOT implemented as a unit test.
     //
     // Capturing stderr from a specific thread inside a Rust unit test

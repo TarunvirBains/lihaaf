@@ -4,7 +4,7 @@
 //! `#[doc(hidden)]` re-exports declared in `src/lib.rs`
 //! (`lihaaf::CompatEnvelope`, `lihaaf::compat_write_envelope`, etc.).
 //! The re-exports exist exclusively for this test crate (and for the
-//! `cargo-lihaaf` binary). The v0.1 supported entry to compat mode is
+//! `cargo-lihaaf` binary). The supported entry to compat mode is
 //! `cargo lihaaf --compat`, not the Rust API.
 //!
 //! ## The contract under test
@@ -48,7 +48,7 @@
 //!   migration, or if the mode literal is renamed.
 //! - `additive_field_evolution_compatibility`: bites if a `#[serde(...)]`
 //!   attribute is added that flips `deny_unknown_fields` on, which
-//!   would break v0.2 forward-compatibility.
+//!   would break forward-compatibility with additive fields.
 //! - `gate_fields_present`: bites if a refactor renames or removes a
 //!   field the §5 CI gate reads, silently breaking the pilot gate.
 //! - `field_declaration_order_matches_on_disk_layout`: bites if
@@ -61,7 +61,8 @@ use std::path::PathBuf;
 use lihaaf::{
     CompatBaselineCounts as BaselineCounts, CompatCommands as Commands, CompatEnvelope,
     CompatEnvelopeError as EnvelopeError, CompatEnvelopeGeneratedPath as GeneratedPath,
-    CompatExcludedFixture as ExcludedFixture, CompatGeneratedPath as CleanupGeneratedPath,
+    CompatExcludedFixture as ExcludedFixture, CompatFixtureEvidence as FixtureEvidence,
+    CompatGeneratedPath as CleanupGeneratedPath,
     CompatGeneratedPathClass as CleanupGeneratedPathClass, CompatLihaafCounts as LihaafCounts,
     CompatMismatchExample as MismatchExample, CompatOverlayMetadata as OverlayMetadata,
     CompatResults as Results, compat_envelope_generated_path_from_cleanup as from_cleanup,
@@ -109,6 +110,7 @@ fn empty_envelope() -> CompatEnvelope {
             upstream_already_has_dylib: false,
         },
         toolchain: "rustc 1.95.0 (abc 2026-01-01)".into(),
+        fixtures: Vec::new(),
     }
 }
 
@@ -189,9 +191,10 @@ fn envelope_round_trips_through_disk() {
 /// outside the timing fields.
 ///
 /// Synthesizes both envelopes from the same fixture rather than
-/// re-running compat mode end-to-end — the real-cargo run is Phase 10
-/// work. Phase 8's contract is "the serializer is deterministic
-/// modulo `dur_ms`", which this test verifies by construction.
+/// re-running compat mode end-to-end — the real-cargo run is covered
+/// elsewhere. The envelope writer's contract is "the serializer is
+/// deterministic modulo `dur_ms`", which this test verifies by
+/// construction.
 #[test]
 fn two_runs_byte_equal_modulo_dur_ms() {
     let mut first = empty_envelope();
@@ -481,7 +484,7 @@ fn paths_are_repo_relative_forward_slash() {
     }
 }
 
-/// Test 8 — `schema_version` is exactly `1` in v0.1. Pins the value
+/// Test 8 — `schema_version` is exactly `1`. Pins the value
 /// so a refactor that bumps the schema without a documented migration
 /// path is caught.
 #[test]
@@ -497,7 +500,7 @@ fn schema_version_is_one() {
     );
 }
 
-/// Test 9 — `mode` is exactly `"compat"` in v0.1. Reserved literal for
+/// Test 9 — `mode` is exactly `"compat"`. Reserved literal for
 /// the §3.3 schema; a rename would break every downstream consumer.
 #[test]
 fn mode_is_compat() {
@@ -512,11 +515,11 @@ fn mode_is_compat() {
     );
 }
 
-/// Test 10 — additive field evolution: a JSON document with a v0.2-style
-/// unknown field must deserialize back into the v0.1 struct without
+/// Test 10 — additive field evolution: a JSON document with an
+/// unknown field must deserialize back into the current struct without
 /// error. This is the cross-version compatibility invariant the spec
-/// guarantees so v0.1 consumers (CI gate scripts, dashboards) keep
-/// working against v0.2 envelopes that add new fields.
+/// guarantees so consumers (CI gate scripts, dashboards) keep working
+/// against envelopes that add new fields.
 #[test]
 fn additive_field_evolution_compatibility() {
     let mut env = empty_envelope();
@@ -535,12 +538,11 @@ fn additive_field_evolution_compatibility() {
         "injection-anchor sanity check: the replace must change the text"
     );
 
-    // Deserializing the injected JSON via the v0.1 struct must
+    // Deserializing the injected JSON via the current struct must
     // succeed — serde's default policy ignores unknown fields, and
     // the envelope does NOT opt into `deny_unknown_fields`.
-    let parsed: CompatEnvelope = serde_json::from_str(&injected_text).expect(
-        "v0.1 struct must tolerate unknown future-v0.2 fields (no deny_unknown_fields opt-in)",
-    );
+    let parsed: CompatEnvelope = serde_json::from_str(&injected_text)
+        .expect("the struct must tolerate unknown added fields (no deny_unknown_fields opt-in)");
     assert_eq!(
         parsed.schema_version, 1,
         "known fields must still parse around the injected unknown field"
@@ -656,6 +658,7 @@ fn field_declaration_order_matches_on_disk_layout() {
         "\n  \"generated_paths\":",
         "\n  \"overlay\":",
         "\n  \"toolchain\":",
+        "\n  \"fixtures\":",
     ];
     let mut last_pos = 0usize;
     for field in expected {
@@ -674,9 +677,8 @@ fn field_declaration_order_matches_on_disk_layout() {
 /// types. The cleanup module produces absolute [`PathBuf`] entries
 /// with a typed classification enum; the §3.3 envelope needs
 /// repo-relative forward-slash strings with a stringly-typed class
-/// field for v0.2-additive evolution. Phase 9 wires the conversion
-/// into `compat::run`; this test pins the conversion contract until
-/// then.
+/// field, so classes can be added without a schema change.
+/// `compat::run` uses the conversion; this test pins its contract.
 ///
 /// The four enum variants are checked explicitly so a renamed variant
 /// would fail compilation here rather than silently producing
@@ -697,6 +699,7 @@ fn generated_path_from_cleanup_round_trip() {
                 .join("lihaaf-overlay")
                 .join("Cargo.toml"),
             class: cleanup_class,
+            kept_because: None,
         };
         let envelope_entry = from_cleanup(&cleanup_entry, &compat_root);
         assert_eq!(envelope_entry.path, "target/lihaaf-overlay/Cargo.toml");
@@ -710,6 +713,7 @@ fn generated_path_from_cleanup_round_trip() {
     let cleanup_entry = CleanupGeneratedPath {
         path: nested,
         class: CleanupGeneratedPathClass::Cleaned,
+        kept_because: None,
     };
     let envelope_entry = from_cleanup(&cleanup_entry, &compat_root);
     assert!(
@@ -881,4 +885,78 @@ fn error_detail_paths_cross_root_byte_determinism() {
         !text_b.contains("/workspace/local/my-crate"),
         "runner-B root must not appear in serialized envelope; got:\n{text_b}"
     );
+}
+
+/// The per-fixture evidence is sorted by fixture whatever order it was
+/// built in, and an empty `detail` is left out.
+#[test]
+fn fixture_evidence_sorted_by_fixture() {
+    let entry = |fixture: &str, detail: &str| FixtureEvidence {
+        fixture: fixture.into(),
+        kind: "compile_fail".into(),
+        baseline: "pass".into(),
+        lihaaf: "OK".into(),
+        outcome: "match".into(),
+        detail: detail.into(),
+    };
+    let mut env = empty_envelope();
+    env.fixtures = vec![entry("tests/ui/z.rs", ""), entry("tests/ui/a.rs", "why")];
+    let (_tmp, _path, bytes) = write_to_tmp(&mut env);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let a = text.find("tests/ui/a.rs").unwrap();
+    let z = text.find("tests/ui/z.rs").unwrap();
+    assert!(a < z, "{text}");
+    assert_eq!(text.matches("\"detail\":").count(), 1, "{text}");
+}
+
+/// An envelope written without per-fixture evidence (by an older lihaaf)
+/// still reads back, with no fixtures: the gate then refuses to score it.
+#[test]
+fn an_envelope_without_fixture_evidence_reads_back_empty() {
+    let mut env = empty_envelope();
+    let (_tmp, _path, bytes) = write_to_tmp(&mut env);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let without = text.replacen(",\n  \"fixtures\": []", "", 1);
+    assert_ne!(without, text);
+    let parsed: CompatEnvelope = serde_json::from_str(&without).unwrap();
+    assert!(parsed.fixtures.is_empty());
+}
+
+/// An exclusion reason, a mismatch's notes, and a fixture's evidence
+/// detail lose the absolute compat root like an error's detail, so two
+/// checkouts at different paths write the same bytes.
+#[test]
+fn every_free_text_field_loses_the_compat_root() {
+    let root = PathBuf::from("/home/runner/work/my-crate");
+    let quoted = format!(
+        "`{}/tests/ui/a.rs` and `{}`",
+        root.display(),
+        root.display()
+    );
+    let mut env = empty_envelope();
+    env.excluded_fixtures = vec![ExcludedFixture {
+        fixture: "tests/ui/a.rs".into(),
+        reason: quoted.clone(),
+    }];
+    env.mismatch_examples = vec![MismatchExample {
+        fixture: "tests/ui/a.rs".into(),
+        mismatch_type: "infra_error".into(),
+        notes: quoted.clone(),
+    }];
+    env.fixtures = vec![FixtureEvidence {
+        fixture: "tests/ui/a.rs".into(),
+        kind: "pass".into(),
+        baseline: "pass".into(),
+        lihaaf: "TIMEOUT".into(),
+        outcome: "mismatch".into(),
+        detail: quoted,
+    }];
+    normalize_error_detail_paths(&mut env, &root);
+    for text in [
+        &env.excluded_fixtures[0].reason,
+        &env.mismatch_examples[0].notes,
+        &env.fixtures[0].detail,
+    ] {
+        assert_eq!(text, "`tests/ui/a.rs` and ``");
+    }
 }

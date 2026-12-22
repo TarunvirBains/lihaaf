@@ -1,6 +1,6 @@
 /// Integration test for the `allow_lints` config key (GH #43).
 ///
-/// Design rationale (plan §4c):
+/// Design rationale:
 ///
 /// The fixture uses `unused_imports` — a default-on lint that fires under
 /// bare rustc with no `--check-cfg`, survives alongside an E0308 type error
@@ -19,7 +19,7 @@
 /// normalized stderr contains both the warning and the error; diff is
 /// non-empty → `Verdict::Diff`.
 ///
-/// Guard ordering per plan §4c.3:
+/// Guard ordering:
 /// 1. Skip-guard: `LIHAAF_RUN_CARGO_BUILD_TESTS` absent → `eprintln!` + `return`.
 /// 2. Panic-guard: env var present but `rustc` absent → `panic!`.
 #[test]
@@ -82,7 +82,7 @@ allow_lints = ["unused_imports"]
     std::fs::create_dir_all(&fixture_dir).expect("creating fixture dir");
 
     // The fixture: `unused_imports` warning + E0308 type error.
-    // Mirrors probe.rs from plan §4c.0:
+    // Mirrors the original probe:
     //   rustc --edition 2021 --crate-type=bin --error-format=json -o out probe.rs
     // produces (rustc 1.95.0):
     //   (1) warning: unused import: `std::collections::HashMap`
@@ -163,5 +163,47 @@ For more information about this error, try `rustc --explain E0308`.
         "expected Verdict::Ok but got {verdict:?};\n\
          if the verdict is Verdict::Diff, the `unused_imports` warning was NOT \
          suppressed — check that apply_allow_lints is wired in spawn_and_monitor"
+    );
+}
+
+/// An `allow_lints` entry starting with `@` would make rustc read further
+/// compiler arguments from that file; the session refuses the
+/// configuration before it builds anything. Needs no Cargo build, so it
+/// runs without `LIHAAF_RUN_CARGO_BUILD_TESTS`.
+#[test]
+fn an_allow_lints_entry_naming_an_argument_file_is_config_invalid() {
+    let tmp = tempfile::tempdir().expect("creating tempdir");
+    let crate_root = tmp.path();
+    std::fs::write(
+        crate_root.join("Cargo.toml"),
+        r#"[package]
+name = "allow_lints_argfile_adopter"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.lihaaf]
+dylib_crate = "allow_lints_argfile_adopter"
+extern_crates = ["allow_lints_argfile_adopter"]
+fixture_dirs = ["tests/lihaaf/compile_pass"]
+allow_lints = ["@flags.txt"]
+"#,
+    )
+    .expect("writing adopter Cargo.toml");
+    let cli = lihaaf::cli::parse_from(vec![
+        "cargo-lihaaf".to_string(),
+        "--manifest-path".to_string(),
+        crate_root.join("Cargo.toml").to_string_lossy().into_owned(),
+    ])
+    .expect("parse_from must succeed for valid argv");
+    let error = lihaaf::run(cli).expect_err("the configuration is invalid");
+    assert_eq!(error.exit_code(), lihaaf::ExitCode::ConfigInvalid);
+    let message = error.to_string();
+    assert!(
+        message.contains("allow_lints entry \"@flags.txt\" starts with `@`"),
+        "{message}"
+    );
+    assert!(
+        !crate_root.join("target").exists(),
+        "nothing may be built or written for an invalid configuration"
     );
 }

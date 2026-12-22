@@ -72,7 +72,7 @@ migration steps below.
 lihaaf is driven entirely by `[package.metadata.lihaaf]` in the crate's
 `Cargo.toml`. There is no library import — you run `cargo lihaaf` as a standalone
 binary. The full key reference is in
-[`docs/spec/lihaaf-v0.2.md` §3.2](spec/lihaaf-v0.2.md).
+[`docs/spec/lihaaf.md` §3.2](spec/lihaaf.md).
 
 **Minimal example** — single crate, fixtures only import from the crate itself
 (like anyhow: 7 fixtures, `use anyhow::...`, no macro sibling):
@@ -86,7 +86,11 @@ edition       = "2021"
 fixture_dirs  = ["tests/compile_fail"]
 ```
 
-`dylib_crate` is the workspace member (or current crate) built as a dylib.
+`dylib_crate` is the workspace member (or current crate) built as a dylib,
+named by its package name. Fixtures import it under its library name — the
+`[lib] name`, or the package name with `-` written `_` — just as trybuild's
+test crates did: a package `widget-tools` with `[lib] name = "widget_core"`
+is listed as `"widget-tools"` and imported as `use widget_core::...`.
 `extern_crates[0]` **must** equal `dylib_crate` — this is enforced at startup.
 `fixture_dirs` overrides the spec default (`tests/lihaaf/compile_fail` and
 `tests/lihaaf/compile_pass`); the recommended no-infix layout uses
@@ -120,7 +124,10 @@ Key points:
   grouped-layout section below.
 - `features` controls which Cargo features are enabled for both the dylib build
   and every per-fixture `rustc` invocation. Use it when test helpers are gated
-  behind a feature (e.g. `features = ["testing"]`).
+  behind a feature (e.g. `features = ["testing"]`). List one feature per entry
+  (`["testing", "spatial"]`, not `["testing,spatial"]`); a dependency's
+  feature (`"serde/derive"`) configures the dependency and gives fixtures no
+  `cfg`.
 - `edition` should match the edition of your fixtures. Defaults to `"2021"`;
   valid values are `"2015"`, `"2018"`, `"2021"`, `"2024"`.
 
@@ -267,7 +274,7 @@ same whether you're on GitHub Actions or another CI system.
 
 ```diff
 +      - name: Install cargo-lihaaf
-+        run: cargo install lihaaf --version 0.1.1 --locked
++        run: cargo install lihaaf --version X.Y.Z --locked
 
        - name: Compile-fixture suite
 -        run: cargo test --test compiletest
@@ -279,10 +286,16 @@ makes the install deterministic across runs (uses lihaaf's published `Cargo.lock
 When you upgrade lihaaf, bump the pin and re-bless snapshots in the same commit.
 
 **`rust-src` component** — keep it if any committed `.stderr` snapshot contains
-`$RUST/` (a stdlib span reference), because lihaaf needs the sysroot sources to
-resolve those paths. Drop it if no snapshot references `$RUST/`. The sassi
-conversion dropped `rust-src` (its fixtures don't reference stdlib internals);
-djogi and the anyhow conversion kept it (their snapshots reference `$RUST/core/...`).
+`$RUST/` (a stdlib span reference). rustc renders a diagnostic that points into
+the standard library differently when the component is missing: it quotes no
+source, may pick other spans or labels, and narrows the line-number gutter.
+lihaaf normalizes the path either way (the `/rustc/<commit-hash>/` path rustc
+prints without the component becomes the same `$RUST/lib/rustlib/src/rust/...`),
+but not the layout, so such snapshots match only where the component is
+installed the same way they were recorded. Drop it if no snapshot references
+`$RUST/`. The sassi conversion dropped `rust-src` (its fixtures don't reference
+stdlib internals); djogi and the anyhow conversion kept it (their snapshots
+reference `$RUST/core/...`).
 
 ```diff
        - uses: dtolnay/rust-toolchain@master
@@ -564,31 +577,66 @@ Keep the `rust-src` component in your CI toolchain install if any committed
 grep -r '\$RUST' tests/compile_fail/ tests/compile_pass/
 ```
 
-If the grep is empty, drop `rust-src`. If it returns hits, keep it — lihaaf
-needs the sysroot sources to normalize those paths at bless time.
+If the grep is empty, drop `rust-src`. If it returns hits, keep it, and install it
+on every machine that runs or blesses those fixtures: rustc lays out
+standard-library spans differently without it, so snapshots recorded with and
+without the component differ. A run without `rust-src` that compares or blesses
+such a snapshot says so in a `lihaaf: warning:` line.
 
 ### `dev_deps` resolution
 
 The `dev_deps` key lists crates that fixtures `use` directly beyond `extern_crates`.
-lihaaf resolves each entry via `cargo metadata` and forwards it as a `--extern`
-flag on the per-fixture `rustc` invocation. If a fixture fails with
-`error[E0432]: unresolved import` for a crate that is in `[dev-dependencies]`
-but not in `extern_crates` or `dev_deps`, add it to `dev_deps`.
+lihaaf resolves each entry against the libraries Cargo reports while building the
+suite (its `compiler-artifact` messages, which work the same under every Cargo
+artifact layout) and forwards it as a `--extern` flag on the per-fixture `rustc`
+invocation. If a fixture fails with `error[E0432]: unresolved import` for a crate
+that is in `[dev-dependencies]` but not in `extern_crates` or `dev_deps`, add it
+to `dev_deps`.
 
-When the default dylib build already leaves the needed rlibs in Cargo's deps dir,
-`dev_deps` is usually enough. If the fixture still fails to resolve a
-metadata-side dev-dep after adding it to `dev_deps`, opt that suite into
-`build_targets = ["tests"]`. Named suites inherit `dev_deps` when they omit it,
-but they do not inherit `build_targets`, so add the opt-in to each named suite
-that needs the staged dev-dep collector.
+For a crate the dylib declares (or, with `build_targets = ["tests"]`, a
+`[dev-dependencies]` entry), list the key it is declared under in `Cargo.toml`:
+lihaaf hands fixtures exactly the build that declaration names, whatever other
+versions of the crate the graph holds, so no version is needed. A renamed
+dependency such as `alias = { package = "realpkg" }` may be listed as `alias` or
+`realpkg`; either way fixtures import it as `alias`, just as trybuild would have
+compiled them. Any other crate of the build graph is named by its library name
+(`md5`) or package name (`md-5`); when the graph holds several versions of it,
+add the version: `"rand_core@0.6"`.
+
+When the crate is also a dependency of the dylib crate, `dev_deps` is enough. If
+it is not, the run ends with a `CONFIG_INVALID` error that names the entry and
+the reason (for example a `[dev-dependencies]` entry the suite build does not
+compile, or an optional dependency the suite's features leave off) before any
+fixture of any selected suite runs. For a `[dev-dependencies]` entry, opt that
+suite into `build_targets = ["tests"]` so the staged dev-dep collector builds it;
+in such a suite, `dev_deps` entries name `[dev-dependencies]` entries by key (or,
+for a renamed entry, by package name). Named suites inherit `dev_deps` when they
+omit it, but they do not inherit `features` or `build_targets`: give a named suite
+its own `dev_deps` (`dev_deps = []` when it needs none; a suite with
+`build_targets = ["tests"]` needs at least one `[dev-dependencies]` entry) when the
+inherited list names crates its build does not compile, and add the
+`build_targets` opt-in to each named suite that needs the staged dev-dep
+collector. In such a suite, crates the dylib depends on belong in
+`extern_crates`. The same goes for `extern_crates`, whose own list starts with the
+dylib crate (`extern_crates = ["consumer"]` when fixtures use nothing else).
+
+If a run ends with `CRATE_LOAD_FAILED` (exit code 68), a fixture's rustc showed
+that the environment lihaaf built is unusable: it could not load a crate lihaaf
+supplies, saw two different builds of one crate, or failed before reporting any
+diagnostic. That is a broken build environment, not a fixture result: that
+fixture's output was neither compared nor blessed. The message names the cause
+and what to do; `--verbose` prints the rustc invocation (its only
+`-L dependency=` path is the suite's fixture dependency directory,
+`target/lihaaf/deps` or `target/lihaaf/deps-<suite>`), and `--no-cache` rebuilds
+the suite from scratch.
 
 ## Troubleshooting and Debugging with `--keep-output`
 
 During migration, you might encounter compilation errors, unresolved imports, or unexpected snapshot mismatches. The `--keep-output` flag acts as an escape hatch to help you diagnose these migration-specific scenarios:
 
 - **Inspecting staged manifests:** In compat mode, `lihaaf` generates a staged manifest overlay inside `target/lihaaf-overlay/Cargo.toml`. If a compat run complains about workspace dependencies or ambiguous specifications, you can pass `--keep-output` to inspect this generated file and check if path-dependencies, workspaces, or patches were absolutized correctly.
-- **Investigating failing compiler invocations:** When a fixture fails with unexpected compiler output, you can find its preserved work directory in the system's temporary folder (the exact path will be logged). This directory contains the exact compiled objects, dependency files, and stderr records. You can navigate into the directory and manually run the `rustc` command (print it via `cargo lihaaf -v`) to tweak arguments, isolate failures, or check header linkages.
-- **Reviewing staged/copied fixtures:** If AST-based fixture discovery in compat mode behaves unexpectedly, `--keep-output` preserves the copied test fixture files and their snapshots. This lets you confirm that the AST traversal mapped trybuild's `t.compile_fail(...)` calls to the correct directory structures.
+- **Investigating failing compiler invocations:** When a fixture fails with unexpected compiler output, you can find its preserved work directory under the target directory, `target/lihaaf-session-<random>/<n>-<suite>/<NNNN>-<stem>/` (lihaaf prints the session directory's path when the run ends; each rustc run compiles in its own `attempt-<k>/`). This directory contains the exact compiled objects, dependency files, and stderr records. You can navigate into the directory and manually run the `rustc` command (print it via `cargo lihaaf -v`) to tweak arguments, isolate failures, or check header linkages.
+- **Reviewing staged/copied fixtures:** If AST-based fixture discovery in compat mode behaves unexpectedly, `--keep-output` preserves the staged copies of the fixtures and their snapshots under `target/lihaaf-overlay/target/lihaaf-compat-converted/`, each at its path in the checkout. This lets you confirm which files the AST traversal mapped trybuild's `t.compile_fail(...)` calls to.
 
 ## Benchmarking your conversion
 
@@ -623,7 +671,7 @@ Before merging, confirm:
 
 ## Further reading
 
-- [`docs/spec/lihaaf-v0.2.md`](spec/lihaaf-v0.2.md) — full specification: metadata
+- [`docs/spec/lihaaf.md`](spec/lihaaf.md) — full specification: metadata
   schema, normalizer rules, verdict types, named suites, workspace-member entry.
 - README [lihaaf vs trybuild](#lihaaf-vs-trybuild) section — rationale and measured
   timing from the djogi-macros conversion (237 fixtures).

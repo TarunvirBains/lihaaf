@@ -1,23 +1,32 @@
-//! Exit codes for the v0.1 stable contract.
+//! Process exit codes.
 //!
-//! Adding a new failure mode produces a new code; existing codes keep
-//! their meaning. Multiple verdicts in one run map to the maximum
-//! severity exit code — see [`ExitCode::merge`].
+//! The codes and their meanings are part of the semver-covered surface
+//! (see "Stability" in the crate docs): a new failure mode gets a new
+//! code, and an existing code never changes meaning within a minor
+//! series. Multiple verdicts in one run map to the maximum severity exit
+//! code — see [`ExitCode::merge`].
 //!
 //! ## Numbering
 //!
 //! - `0` — all OK or BLESSED.
 //! - `1–8` — fixture-level failures (least to most severe).
-//! - `64+` — `<sysexits.h>`-styled session-level "couldn't even start"
-//!   failures.
+//! - `64+` — `<sysexits.h>`-styled session-level failures. `64`–`66` stop
+//!   the session before any fixture runs; `67` and `68` can also stop it
+//!   while fixtures run, after some verdicts — and, with `--bless`, some
+//!   snapshots — already exist.
 //!
 //! `CleanupResidue` (8) sits between fixture failures and session-level
 //! outcomes — disk hygiene is worse than a normal fixture failure but
 //! does not invalidate the verdict signal.
 
-/// Exit codes exposed by the process. `repr(u8)` is the public wire shape.
+/// Exit codes exposed by the process. `repr(u8)` is the public wire shape:
+/// `code as u8` is the process exit status.
+///
+/// `#[non_exhaustive]`: a later release may add a code for a new failure
+/// mode, so a `match` needs a wildcard arm. The numeric casts keep working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum ExitCode {
     /// All fixtures `OK` or `BLESSED`.
     Ok = 0,
@@ -30,29 +39,49 @@ pub enum ExitCode {
     Timeout = 3,
     /// One or more `MEMORY_EXHAUSTED`.
     MemoryExhausted = 4,
-    /// One or more `WORKER_CRASHED`.
+    /// One or more `WORKER_CRASHED`: a compiler that crashed or did not
+    /// finish its fixture, output lihaaf could not read completely, or a
+    /// panic in lihaaf's handling of a fixture.
     WorkerCrashed = 5,
     /// One or more `SNAPSHOT_DIFF_TOO_LARGE`.
     SnapshotDiffTooLarge = 6,
-    /// One or more `MALFORMED_DIAGNOSTIC`.
+    /// One or more `MALFORMED_DIAGNOSTIC`: rustc's output or a snapshot
+    /// that could not be read as diagnostics.
     MalformedDiagnostic = 7,
     /// One or more `CLEANUP_FAILED` diagnostics.
     CleanupResidue = 8,
     /// `[package.metadata.lihaaf]` missing or invalid.
     ConfigInvalid = 64,
-    /// The dylib build returned non-zero.
+    /// The dylib build returned non-zero, or `cargo metadata` failed while
+    /// lihaaf read the package's workspace, a package outside it that a
+    /// path dependency names, or the suite's dependency declarations.
     DylibBuildFailed = 65,
-    /// cargo succeeded but no `compiler-artifact` named the dylib.
+    /// cargo succeeded but no `compiler-artifact` named the dylib, or
+    /// several did, so lihaaf cannot tell which one fixtures should link
+    /// ([`crate::Outcome::DylibAmbiguous`]).
     DylibNotFound = 66,
-    /// rustc release drifted between dylib build and fixture dispatch.
+    /// The rustc toolchain, or the managed dylib copy, changed between the
+    /// suite build and fixture dispatch. Checked before each suite's
+    /// fixtures and before each fixture, so it can stop a session midway.
     ToolchainDrift = 67,
+    /// A fixture's rustc showed that the fixture environment is unusable:
+    /// it could not load a crate lihaaf supplies (the dylib crate, a crate
+    /// an `extern_crates` / `dev_deps` entry resolved to, one of their
+    /// dependencies, or a sysroot crate), it saw two different builds of
+    /// one crate, it could not link the fixture, write its output, or link
+    /// one copy of a crate, or it failed without reporting any diagnostic
+    /// (see [`crate::CrateLoadCause`]). Detected while fixtures run:
+    /// dispatch stops, and that fixture's output is neither compared nor
+    /// blessed (earlier fixtures keep their verdicts).
+    CrateLoadFailed = 68,
 }
 
 impl ExitCode {
     /// Take the maximum (most severe) of two exit codes.
     ///
     /// The ordering is the explicit numeric ordering: `1 < 2 < 3 < 4 <
-    /// 5 < 6 < 7 < 8 < 64 < 65 < 66 < 67`. `Ok` (`0`) is the identity.
+    /// 5 < 6 < 7 < 8 < 64 < 65 < 66 < 67 < 68`. `Ok` (`0`) is the
+    /// identity.
     pub fn merge(self, other: ExitCode) -> ExitCode {
         if (self as u8) >= (other as u8) {
             self
@@ -79,6 +108,7 @@ impl ExitCode {
             Self::DylibBuildFailed => "DYLIB_BUILD_FAILED",
             Self::DylibNotFound => "DYLIB_NOT_FOUND",
             Self::ToolchainDrift => "TOOLCHAIN_DRIFT",
+            Self::CrateLoadFailed => "CRATE_LOAD_FAILED",
         }
     }
 }
@@ -104,6 +134,8 @@ mod tests {
         assert_eq!(ExitCode::DylibBuildFailed as u8, 65);
         assert_eq!(ExitCode::DylibNotFound as u8, 66);
         assert_eq!(ExitCode::ToolchainDrift as u8, 67);
+        assert_eq!(ExitCode::CrateLoadFailed as u8, 68);
+        assert_eq!(ExitCode::CrateLoadFailed.name(), "CRATE_LOAD_FAILED");
     }
 
     #[test]

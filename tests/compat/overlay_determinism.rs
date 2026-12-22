@@ -44,7 +44,7 @@
 //!    — see test bullet 9 below.
 //! 8. Richer cargo-build regression (`cargo_accepts_rich_overlay_for_dylib_build`)
 //!    exercising path-dep + `[patch.crates-io]` path entry + relative
-//!    `--compat-root` — the production failure shapes from the compat review.
+//!    `--compat-root` — the production failure shapes pilots hit.
 //! 9. Workspace identity and inheritance preservation:
 //! - `staged_overlay_overrides_upstream_workspace_inheritance`
 //!   pins the selective rewrite contract: the staged overlay
@@ -114,6 +114,106 @@ fn read_overlay(sibling_path: &Path) -> String {
     let bytes = std::fs::read(sibling_path)
         .expect("staged overlay `target/lihaaf-overlay/Cargo.toml` must exist");
     String::from_utf8(bytes).expect("staged overlay must be valid UTF-8")
+}
+
+/// Every entry under `dir`, recursively, with file contents, for
+/// before/after comparisons.
+#[cfg(unix)]
+fn snapshot_tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            let rel = path.strip_prefix(dir).unwrap().display().to_string();
+            if meta.is_dir() {
+                pending.push(path);
+                entries.push((rel, Vec::new()));
+            } else if meta.is_file() {
+                entries.push((rel, std::fs::read(&path).unwrap()));
+            } else {
+                entries.push((rel, b"<link>".to_vec()));
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// `target/lihaaf-overlay` as a symbolic link to another directory: the
+/// overlay used to be written behind it, and its stale-entry pass removed
+/// that directory's files as orphans. The link is refused and nothing
+/// behind it changes.
+#[cfg(unix)]
+#[test]
+fn a_linked_overlay_directory_is_refused() {
+    let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("Cargo.toml"), "precious").unwrap();
+    std::fs::write(outside.path().join("orphan.txt"), "precious").unwrap();
+    let before = snapshot_tree(outside.path());
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("target/lihaaf-overlay")).unwrap();
+
+    let error = materialize_overlay(&manifest).expect_err("a linked overlay dir is refused");
+    let rendered = error.to_string();
+    assert!(rendered.contains("lihaaf-overlay"), "{rendered}");
+    assert_eq!(snapshot_tree(outside.path()), before);
+}
+
+/// A stale symbolic link in the overlay an earlier run staged — with no
+/// upstream counterpart — is removed as a link; the directory it points at
+/// keeps its files. (It used to be skipped as an "escaping" entry and left
+/// in place.)
+#[cfg(unix)]
+#[test]
+fn a_stale_link_in_the_overlay_is_removed_as_a_link() {
+    let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("precious.txt"), "precious").unwrap();
+    let before = snapshot_tree(outside.path());
+    let overlay = tmp.path().join("target/lihaaf-overlay");
+    materialize_overlay(&manifest).expect("first materialize");
+    std::os::unix::fs::symlink(outside.path(), overlay.join("stale")).unwrap();
+
+    materialize_overlay(&manifest).expect("materialize");
+    assert!(overlay.join("stale").symlink_metadata().is_err());
+    assert_eq!(snapshot_tree(outside.path()), before);
+    assert!(overlay.join("src").symlink_metadata().unwrap().is_symlink());
+    // The marker that makes the overlay lihaaf's is no stale entry.
+    assert!(overlay.join(".lihaaf-owned").is_file());
+}
+
+/// A `target/lihaaf-overlay` without lihaaf's marker — one an older
+/// release staged, or a directory of the adopter's — is refused: its
+/// stale-entry pass used to delete every entry upstream does not have.
+/// Nothing in it changes.
+#[cfg(unix)]
+#[test]
+fn an_overlay_directory_without_the_marker_is_refused() {
+    let (tmp, manifest) = write_upstream("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+    let overlay = tmp.path().join("target/lihaaf-overlay");
+    std::fs::create_dir_all(overlay.join("notes")).unwrap();
+    std::fs::write(overlay.join("notes/precious.txt"), "precious").unwrap();
+    std::fs::write(overlay.join("Cargo.toml"), "precious").unwrap();
+    let before = snapshot_tree(&overlay);
+
+    let error = materialize_overlay(&manifest).expect_err("an unmarked overlay is refused");
+    match &error {
+        lihaaf::Error::Session(lihaaf::Outcome::ConfigInvalid { message, .. }) => {
+            assert!(message.contains("not marked as lihaaf's own"), "{message}");
+            assert!(message.contains("lihaaf-overlay"), "{message}");
+        }
+        other => panic!("expected CONFIG_INVALID, got {other:?}"),
+    }
+    assert_eq!(snapshot_tree(&overlay), before);
 }
 
 #[test]
@@ -280,7 +380,7 @@ version = "0.1.0"
 fn workspace_root_manifest_is_rejected_with_directed_diagnostic() {
     // `[workspace]` without `[package]` is a workspace root — cargo
     // cannot build it as a library and the lihaaf stage-3 dylib pass
-    // would fail with an opaque error. Phase 2 overlay rejects this
+    // would fail with an opaque error. The overlay rejects this
     // upfront with a directed diagnostic.
     //
     // augments the diagnostic to recommend `--package
@@ -296,6 +396,7 @@ members = ["crate-a", "crate-b"]
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(clap_exit_code, 2, "exit code must be the clap usage code");
             assert!(
@@ -347,6 +448,7 @@ edition = "2021"
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(clap_exit_code, 2, "exit code must be the clap usage code");
             assert!(
@@ -459,7 +561,7 @@ fn byte_identical_across_two_lihaaf_binaries_on_corpus() {
     // for every fixture. Divergence on a `toml` patch bump trips this
     // test in CI; the person handling the bump regenerates the
     // corpus and re-asserts the `overlay_serializer_drift` envelope
-    // contract (Phase 8 surfaces this).
+    // contract (the envelope surfaces this).
     //
     // **Path-absolutization caveat.** After the staged-overlay redesign, the
     // staged overlay carries absolute paths in its `[lib] path` and
@@ -550,7 +652,7 @@ unsafe_code = "forbid"
             let actual = read_overlay(&plan.sibling_manifest);
             // The overlay's `[lib].path` and Rule-1-INJECTed
             // self-patch path are anchored against the MEMBER root
-            // (per §3.1.bis routing table — overlay materialization
+            // (per the dual-root routing — overlay materialization
             // anchors on `member_root`), so the `__UPSTREAM_DIR__`
             // placeholder substitutes for the member dir.
             let member_dir = member_manifest
@@ -753,19 +855,118 @@ version = "0.1.0"
     );
 }
 
+/// Build the fork at `upstream_dir` as compat mode builds it: through the
+/// `cargo-lihaaf` binary, whose inner session materializes the staged
+/// overlay and builds its dylib with lihaaf's own invocation (the probe's
+/// flags plus `-C prefer-dynamic`, `--target <host>`, lihaaf's build
+/// directory), then compiles one pass fixture — `extern crate` of the
+/// fork's library — against it. A trybuild test registering the fixture,
+/// and a git checkout, are added as a pilot fork would have them; the
+/// baseline is scripted. Panics, with the envelope, unless the fixture is
+/// `OK` and the comparison complete.
+fn build_overlay_through_compat(upstream_dir: &Path) {
+    let manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(upstream_dir.join("Cargo.toml")).unwrap()).unwrap();
+    let library = manifest
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            manifest["package"]["name"]
+                .as_str()
+                .expect("the fork's root manifest names its package")
+                .replace('-', "_")
+        });
+    let write = |name: &str, contents: &str| {
+        let path = upstream_dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "tests/trybuild.rs",
+        "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+         t.pass(\"tests/ui/builds.rs\");\n}\n",
+    );
+    write(
+        "tests/ui/builds.rs",
+        &format!("extern crate {library};\nfn main() {{}}\n"),
+    );
+    write(".gitignore", "target/\n");
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "fork"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(upstream_dir)
+            .args([
+                "-c",
+                "user.email=lihaaf@example.invalid",
+                "-c",
+                "user.name=lihaaf",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    let report = upstream_dir.join("target/compat-report.json");
+    let baseline = serde_json::to_string(&[
+        "sh",
+        "-c",
+        "printf '%s\\n' 'test tests/ui/builds.rs [should pass] ... ok' >&2",
+    ])
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(upstream_dir)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["lihaaf", "--compat", "--compat-root"])
+        .arg(upstream_dir)
+        .arg("--compat-report")
+        .arg(&report)
+        .arg("--compat-cargo-test-argv")
+        .arg(&baseline)
+        .output()
+        .expect("spawning cargo-lihaaf");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        envelope["errors"],
+        serde_json::json!([]),
+        "the overlay must build: {envelope}\n{stderr}"
+    );
+    let fixture = &envelope["fixtures"][0];
+    assert_eq!(
+        (
+            fixture["fixture"].as_str(),
+            fixture["lihaaf"].as_str(),
+            fixture["outcome"].as_str()
+        ),
+        (Some("tests/ui/builds.rs"), Some("OK"), Some("match")),
+        "{envelope}\n{stderr}"
+    );
+}
+
 /// **Cargo actually accepts the staged overlay and builds the dylib.**
 ///
 /// This test builds a synthetic single-crate fork with
 /// `<upstream>/Cargo.toml` + `<upstream>/src/lib.rs`, materialize the
-/// overlay, then invoke `cargo rustc --manifest-path <staged>
-/// --crate-type=dylib --lib` and assert exit 0. Without the
-/// path-absolutization fix landed in this PR, cargo emits
+/// overlay, then build it as compat mode does
+/// ([`build_overlay_through_compat`]). Without the
+/// path absolutization, cargo emits
 /// `can't find library "demo", rename file to "src/lib.rs" or specify
 /// lib.path` and exits non-zero — every stage-2 pilot would then fail
 /// with `lihaaf_session_failed` in the §3.3 envelope.
 ///
 /// **Why this is gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS`.** The test
-/// spawns a real `cargo rustc` invocation against a freshly-staged
+/// runs a real compat session, building a freshly-staged
 /// crate, which downloads no deps but still costs ~5–10 s of wall-clock
 /// and a few hundred MB of disk for the new target dir under
 /// `<tempdir>/target/`. Local CI on RAM-limited boxes (Arch / WSL2 with
@@ -836,43 +1037,8 @@ edition = "2021"
         "overlay must be staged at <upstream>/target/lihaaf-overlay/Cargo.toml"
     );
 
-    // The acid test: invoke cargo rustc against the staged manifest.
-    // The flags mirror `dylib::build()`'s production invocation (see
-    // `src/dylib.rs`):
-    //
-    // cargo rustc -p <crate> --lib --release --crate-type=dylib
-    // --manifest-path <staged> --target-dir <isolated>
-    //
-    // We point `--target-dir` at a sibling of the staged overlay so
-    // build artifacts don't collide with the staged dir itself.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("demo")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        // `-C prefer-dynamic` mirrors production; absence wouldn't
-        // change build success on this minimal crate but keeps the
-        // invocation faithful.
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must succeed against the staged overlay; got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    // The acid test: build the staged overlay as compat mode does.
+    build_overlay_through_compat(upstream_dir);
 }
 
 /// **Path-absolutization fixed-point: the staged overlay contains
@@ -1087,7 +1253,7 @@ serde = { git = "https://example.com/serde", branch = "main" }
         .and_then(|v| v.get("crates-io"))
         .expect("[patch.crates-io] must survive overlay");
 
-    // cxx-demo path = "." → absolute staged overlay dir (Rule 2 REMAP, Option H §4.2).
+    // cxx-demo path = "." → absolute staged overlay dir (Rule 2 REMAP, Option H).
     // The self-patch entry is remapped to the staged dir so cargo resolves the
     // overlay manifest, not the upstream root directly.
     let cxx_path = crates_io
@@ -1457,6 +1623,7 @@ serde = "1"
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(
                 clap_exit_code, 2,
@@ -1555,6 +1722,7 @@ foo = { workspace = true }
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(
                 clap_exit_code, 2,
@@ -1585,8 +1753,7 @@ foo = { workspace = true }
 
 /// **ancestor-workspace rejection invariant: ancestor-workspace implicit-member case is REJECTED.**
 ///
-/// The a compat review () surfaced a high-severity correctness
-/// gap: a manifest can be an IMPLICIT workspace member even without
+/// The correctness gap this guards: a manifest can be an IMPLICIT workspace member even without
 /// any `{ workspace = true }` inheritance references. Cargo's
 /// dependency resolution walks up the filesystem from the manifest
 /// and applies state from the first ancestor `Cargo.toml` carrying
@@ -1667,6 +1834,7 @@ serde = "1"
         lihaaf::Error::Cli {
             clap_exit_code,
             message,
+            ..
         } => {
             assert_eq!(
                 clap_exit_code, 2,
@@ -1777,8 +1945,8 @@ shared = "1.0"
 /// and would NOT have caught `[patch.crates-io.X].path` because
 /// it has no `[patch]` block.
 ///
-/// This test exercises the three production failure shapes the compat review
-/// surfaced:
+/// This test exercises the three production failure shapes pilots
+/// hit:
 ///
 /// 1. A path-dep (`demo-impl = { path = "impl" }`) — catches any regression
 ///    to `[dependencies.X].path` absolutization.
@@ -1888,32 +2056,8 @@ rich-demo = { path = "." }
         "relative [patch.crates-io.rich-demo].path must not survive; overlay:\n{content}"
     );
 
-    // The acid test: cargo rustc against the staged overlay.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("rich-demo")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must succeed against the rich staged overlay; got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    // The acid test: build the staged overlay as compat mode does.
+    build_overlay_through_compat(upstream_dir);
 }
 
 /// **Workspace-style cargo-build regression for workspace-identity case.**
@@ -1941,7 +2085,7 @@ rich-demo = { path = "." }
 /// error on conflict).
 ///
 /// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` for the same OOM
-/// reason as the other `cargo_accepts_*` tests — cargo rustc spawns a
+/// reason as the other `cargo_accepts_*` tests — a compat session spawns a
 /// real subprocess, which costs ~5–10s of wall-clock and a few hundred
 /// MB of disk. CI sets the env var; local-only test runs skip.
 #[test]
@@ -2053,35 +2197,10 @@ ws-demo-impl = { path = "impl" }
  and absolutized form); got overlay:\n{content}"
     );
 
-    // The acid test: cargo rustc against the staged overlay. Without the
+    // The acid test: build the staged overlay as compat mode does. Without the
     // workspace-identity fix, this produces `package <X>/impl/Cargo.toml
     // is a member of the wrong workspace` and exits 65.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("ws-demo")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must succeed against the workspace-style staged overlay; \
- got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    build_overlay_through_compat(upstream_dir);
 }
 
 /// **selective rewrite regression: `{ workspace = true }` inheritance reference resolves
@@ -2116,7 +2235,7 @@ ws-demo-impl = { path = "impl" }
 /// (only `members` / `exclude` / `default-members` are stripped), so
 /// the inheritance reference resolves correctly.
 ///
-/// **Why this test is gated.** Runs `cargo rustc` as a subprocess —
+/// **Why this test is gated.** Runs a compat session as a subprocess —
 /// same OOM concern as the other `cargo_accepts_*` tests. CI sets
 /// `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; local runs skip by default.
 ///
@@ -2217,36 +2336,11 @@ ws-demo-impl = { workspace = true }
         ws_deps.keys().collect::<Vec<_>>()
     );
 
-    // The acid test: cargo rustc against the staged overlay. Under full clobber
+    // The acid test: build the staged overlay as compat mode does. Under full clobber
     // (with a full clobber), this produces: "workspace inheritance was
     // specified but `[workspace.dependencies]` was not defined". Under
-    // selective rewrite (this commit), it succeeds.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("ws-demo")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must accept the workspace-inheritance overlay (workspace-inheritance repro); \
- got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    // selective rewrite, it succeeds.
+    build_overlay_through_compat(upstream_dir);
 }
 
 /// **`[replace]` path entries are absolutized in the overlay.**
@@ -2299,35 +2393,28 @@ version = "0.1.0"
 }
 
 // =====================================================================
-// Self-patch policy §5.2 cargo-build-gated integration tests.
+// Self-patch policy cargo-build-gated integration tests.
 //
 // These tests prove the Option H 4-rule self-patch policy and the
 // staged-mirror writer at the cargo-build integration layer, end to
-// end. Each gated test spawns a real `cargo rustc` (or `cargo build`)
-// against the materialized overlay and asserts cargo accepts the
+// end. Each gated test runs a real compat session, whose Cargo build
+// runs against the materialized overlay, and asserts cargo accepts the
 // resulting topology / package-root access pattern.
 //
-// **Gating contract.** All §5.2.5–§5.2.7 / §5.2.9–§5.2.11 tests gate
-// on `LIHAAF_RUN_CARGO_BUILD_TESTS=1` per [[lihaaf-no-local-binary-builds]]
-// — cargo spawns subprocess + downloads + on-disk artifacts that OOM
-// RAM-constrained WSL2 / dev hosts. CI exports the env var so the
-// authoritative verification happens there; local-only test runs
-// silently skip. Section §5.2.8 is intentionally UNGATED — it is a
-// negative test that exercises the materializer's REJECT branch and
-// makes NO cargo invocation, so the OOM gate does not apply (a plan
-// surface deviation: §5.2.8 was labelled "Cargo-build-gated test" in
-// the §5.2 list header, but its mechanics make no cargo call; the
-// gate would silently skip the integration-layer Rule 4 REJECT
-// coverage on local runs, defeating the discipline contract).
-// §5.2.12 (the absolute-path pin) is also UNGATED — it is a
-// unit-style integration assertion that runs `materialize_overlay`
-// and inspects the emitted byte shape, no cargo spawn.
-//
-// Plan reference: `docs/plans/issue-40-47-overlay-vs-registry.md`
-// §5.2 (ancestor-workspace rejection Option H 4-rule mapping + staged-mirror closure/idempotency extension staged-mirror closure).
+// **Gating contract.** The tests that spawn cargo gate on
+// `LIHAAF_RUN_CARGO_BUILD_TESTS=1` — cargo spawns subprocesses,
+// downloads, and on-disk artifacts that OOM RAM-constrained WSL2 / dev
+// hosts. CI exports the env var so the authoritative verification
+// happens there; local-only test runs silently skip. The Rule 4 REJECT
+// test is intentionally UNGATED: it exercises the materializer's REJECT
+// branch and makes NO cargo invocation, so the OOM gate does not apply,
+// and gating it would silently skip the integration-layer REJECT
+// coverage on local runs. The absolute-path pin is also UNGATED — it
+// runs `materialize_overlay` and inspects the emitted byte shape, no
+// cargo spawn.
 // =====================================================================
 
-/// §5.2.5 — Rule 1 INJECT cargo-graph proof (anyhow-shape).
+/// Rule 1 INJECT cargo-graph proof (anyhow-shape).
 ///
 /// Constructs the minimal anyhow-shape repro: a clean single-crate
 /// upstream with no pre-existing `[patch.crates-io.<self>]` table.
@@ -2335,14 +2422,14 @@ version = "0.1.0"
 /// `[patch.crates-io.anyhow-like] = { path = "<staged-overlay-dir>" }`.
 /// Cargo's resolver accepts the injected patch as benign because no
 /// workspace member references the crate by registry name — the patch
-/// is a no-op for the standalone case (plan §6.4).
+/// is a no-op for the standalone case.
 ///
 /// **What this test bites.** A regression that fails to absolutize
 /// the injected `path` value, or emits a relative `.` form, would
 /// break cargo's `[patch.crates-io.<X>].path` resolution (cargo
 /// anchors the path relative to the staged manifest dir; a `.` path
 /// would resolve to the staged overlay dir itself, accidentally
-/// correct today but coincidence-dependent per plan §6.5). An
+/// correct today but coincidence-dependent). An
 /// absolute path is unambiguous.
 ///
 /// **Pre-fix:** without Option H Rule 1, no patch is injected → the
@@ -2350,8 +2437,7 @@ version = "0.1.0"
 /// verify). Post-fix: the patch is injected AND cargo accepts the
 /// resulting graph.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` per
-/// [[lihaaf-no-local-binary-builds]]; plan §5.2.5.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_inject_when_clean_upstream_anyhow_shape() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2413,40 +2499,15 @@ path = "src/lib.rs"
         "Rule 1 emission must target the staged-overlay-dir; got `{inject_path}`"
     );
 
-    // Acid test: cargo rustc against the staged overlay. The patch
+    // Acid test: build the staged overlay as compat mode does. The patch
     // is benign for the standalone anyhow-shape (no workspace member
     // references `anyhow-like` by registry name), so cargo's
     // resolver collapses the unused patch and proceeds to compile
     // the root crate.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("anyhow-like")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must succeed against the Rule 1 INJECT overlay; \
- got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    build_overlay_through_compat(upstream_dir);
 }
 
-/// §5.2.6 — Rule 2 REMAP cargo-graph proof + staged-mirror (cxx-shape).
+/// Rule 2 REMAP cargo-graph proof + staged-mirror (cxx-shape).
 ///
 /// Constructs the cxx-shape repro: upstream carries
 /// `[patch.crates-io.foo] = { path = "." }` (resolves to upstream
@@ -2465,7 +2526,7 @@ path = "src/lib.rs"
 /// is not accessible from the staged overlay dir; post-mirror, the
 /// staged-overlay's `src/` is a symlink (or copy) to upstream's
 /// `src/`, so the build script can read it. The test validates BOTH
-/// the policy correctness AND the mirror correctness in a single
+/// the self-patch policy's correctness AND the mirror correctness in a single
 /// fixture.
 ///
 /// **What this test bites.** Two simultaneous regressions:
@@ -2474,7 +2535,7 @@ path = "src/lib.rs"
 /// - Mirror writer fails to populate `<staged>/src/` → build.rs
 ///   `read_to_string` fails with `No such file or directory`.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.6.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_remap_when_upstream_self_patch_cxx_shape() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2512,7 +2573,7 @@ fn cargo_accepts_remap_when_upstream_self_patch_cxx_shape() {
     // The real cxx avoids this because it never declares test-suite as a
     // root build dependency.
     //
-    // cargo rustc below runs `-p foo` against the staged overlay; the member
+    // The build below compiles the root against the staged overlay; the member
     // is in the workspace but is NOT a build dep of the root, mirroring real
     // cxx's build topology.
     std::fs::write(
@@ -2641,37 +2702,11 @@ foo = "1.0"
         mirrored_stub_h
     );
 
-    // The acid test: cargo rustc against the staged overlay.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("foo")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must succeed against the Rule 2 REMAP cxx-shape overlay \
- (validates BOTH policy correctness + staged-mirror correctness); \
- got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    // The acid test: build the staged overlay as compat mode does.
+    build_overlay_through_compat(upstream_dir);
 }
 
-/// §5.2.7 — Rule 3 CONTINUE-ABSOLUTIZE cargo-graph proof.
+/// Rule 3 CONTINUE-ABSOLUTIZE cargo-graph proof.
 ///
 /// Upstream has BOTH a self-patch (`foo` → Rule 2 REMAP) AND a
 /// non-self sibling patch (`foo-helper = { path = "helper" }` → Rule
@@ -2687,7 +2722,7 @@ foo = "1.0"
 /// → cargo resolution diverges) or (b) REJECT the sibling patch
 /// (cargo never runs).
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.7.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_continue_absolutize_when_non_root_patch() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2787,35 +2822,10 @@ path = "src/lib.rs"
  got `{foo_helper_path}`"
     );
 
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("foo")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must succeed against the Rule 3 overlay; \
- got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    build_overlay_through_compat(upstream_dir);
 }
 
-/// §5.2.8 — Rule 4 REJECT integration test.
+/// Rule 4 REJECT integration test.
 ///
 /// Negative test: upstream carries a vendored-fork-style self-patch
 /// (`path = "../my-fork"`). The path resolves to a sibling dir, NOT
@@ -2823,13 +2833,11 @@ path = "src/lib.rs"
 /// `Error::CompatPatchOverrideConflict` with a clear unsupported-
 /// combination diagnostic.
 ///
-/// **Plan-mechanics deviation.** Plan §5.2.8 was labelled
-/// "Cargo-build-gated test" in the §5.2 list header, but the test
-/// itself makes NO cargo invocation — it stops at the materializer's
-/// REJECT branch. Gating this test would silently skip the
-/// integration-layer Rule 4 REJECT coverage on local dev runs,
-/// defeating the discipline contract. The §5.1.7–§5.1.9 unit tests
-/// cover the same Rule 4 cases at the in-crate layer; this test is
+/// **Not gated.** The test makes NO cargo invocation — it stops at the
+/// materializer's REJECT branch — and gating it would silently skip the
+/// integration-layer Rule 4 REJECT coverage on local dev runs. The
+/// Rule 4 unit tests in `src/compat/overlay.rs` cover the same cases at
+/// the in-crate layer; this test is
 /// the cross-crate-boundary mirror that exercises the same path via
 /// the `lihaaf::Error::CompatPatchOverrideConflict` re-export.
 ///
@@ -2838,8 +2846,6 @@ path = "src/lib.rs"
 /// vendored-fork entry) would let cargo see a misrouted source-id
 /// at build time, producing a confusing downstream failure rather
 /// than a clear-message-up-front REJECT.
-///
-/// Plan §5.2.8.
 #[test]
 fn materialize_rejects_when_upstream_patch_targets_external_source_rule4() {
     let tmp = tempfile::tempdir().expect("creating tempdir for Rule 4 REJECT integration test");
@@ -2885,8 +2891,8 @@ foo = { path = "../my-fork" }
     match err {
         lihaaf::Error::CompatPatchOverrideConflict {
             crate_name,
-            upstream_entry: _,
             expected_resolution,
+            ..
         } => {
             assert_eq!(
                 crate_name, "foo",
@@ -2905,7 +2911,7 @@ foo = { path = "../my-fork" }
     }
 }
 
-/// §5.2.9 — SEC-8 Rule 1 INJECT cargo-graph proof: workspace member registry
+/// Rule 1 INJECT cargo-graph proof: workspace member registry
 /// dep remapped via injected self-patch (self-patch rescope rescope).
 ///
 /// **self-patch rescope rescope (implementation update):** The prior fixture
@@ -2934,10 +2940,10 @@ foo = { path = "../my-fork" }
 /// cycle (root declares test-suite as a `[dependencies]` entry that also
 /// dep-on-root-by-registry-name) is rejected by cargo regardless of patch
 /// state. That topology is unfaithful to real upstreams (cxx does not carry
-/// a root dep on its test-suite workspace member). Tests §5.2.6 and this
-/// §5.2.9 both mirror faithful upstream shapes.
+/// a root dep on its test-suite workspace member). The cxx-shape REMAP
+/// test and this one both mirror faithful upstream shapes.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.9.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_accepts_workspace_member_registry_dep_via_self_patch() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -2964,7 +2970,7 @@ fn cargo_accepts_workspace_member_registry_dep_via_self_patch() {
     // Adding that edge creates a `bar → test-suite → bar` active-dep cycle
     // that cargo rejects; omitting it is the correct faithful shape.
     //
-    // cargo rustc below runs `-p bar` against the staged overlay; the member
+    // The build below compiles the root against the staged overlay; the member
     // is in the workspace but not a build dep of the root.
     std::fs::write(
         &upstream_manifest,
@@ -3025,42 +3031,18 @@ bar = "1.0"
         "Rule 1 INJECT path must target the staged-overlay-dir; got `{bar_path}`"
     );
 
-    // The acid test: cargo rustc -p bar against the staged overlay. Pre-fix
+    // The acid test: build the staged overlay as compat mode does, which
+    // resolves the whole workspace, `test-suite` included. Pre-fix
     // (without Rule 1 INJECT), cargo's resolver sees `bar` referenced BOTH as
     // the workspace root (path source) AND via `test-suite`'s `bar = "1.0"`
     // registry-name dep → `specification \`bar\` is ambiguous`. Post-fix,
     // the injected patch redirects the registry-name reference to the
     // staged-overlay path → both references collapse to the same source-id →
     // resolution clean. Root doesn't dep on member so no active-dep cycle.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("rustc")
-        .arg("-p")
-        .arg("bar")
-        .arg("--lib")
-        .arg("--release")
-        .arg("--crate-type=dylib")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env("RUSTFLAGS", "-C prefer-dynamic")
-        .output()
-        .expect("spawning cargo rustc; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo rustc must accept the workspace-member-registry-dep-via-self-patch \
- topology (SEC-8 Rule 1 INJECT closure); got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    build_overlay_through_compat(upstream_dir);
 }
 
-/// §5.2.10 — M.5 staged-mirror fixes anyhow-shape silent-false probe.
+/// staged-mirror fixes anyhow-shape silent-false probe.
 ///
 /// Constructs the anyhow build-script probe pattern: `build.rs`
 /// checks `Path::new("src").join("nightly.rs")` via
@@ -3081,7 +3063,7 @@ bar = "1.0"
 /// Gating downstream code on the cfg via `compile_error!` makes the
 /// silent-false a loud, gate-tripping compile failure.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.10.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_build_anyhow_shape_probe_file_resolves_via_mirror() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -3176,38 +3158,19 @@ compile_error!("probe_file_missing: staged-mirror did not provide src/nightly.rs
     // `compile_error!` in src/lib.rs fires if `probe_file_missing`
     // → cargo build fails with the message. Post-mirror, the probe
     // file is accessible → `probe_file_found` → cargo build clean.
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .output()
-        .expect("spawning cargo build; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo build must succeed for the M.5 anyhow-shape probe \
- (staged-mirror provides src/nightly.rs); got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    build_overlay_through_compat(upstream_dir);
 }
 
-/// §5.2.11 — M.6 staged-mirror fixes thiserror-shape silent-false probe.
+/// staged-mirror fixes thiserror-shape silent-false probe.
 ///
-/// Same pattern as §5.2.10 but for the `build/probe.rs` path form
+/// Same pattern as the anyhow-shape mirror test but for the `build/probe.rs` path form
 /// (distinct top-level mirror entry: `build/` instead of `src/`).
 /// This pins the contract that the mirror writer handles top-level
 /// `build/` as a real directory to be mirrored, not as a cargo-
 /// reserved name. If the implementation special-cases `src/` but
 /// forgets `build/`, this test surfaces the gap.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`; plan §5.2.11.
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1`.
 #[test]
 fn cargo_build_thiserror_shape_probe_file_resolves_via_mirror() {
     if std::env::var_os("LIHAAF_RUN_CARGO_BUILD_TESTS").is_none() {
@@ -3293,29 +3256,10 @@ compile_error!("probe_file_missing: staged-mirror did not provide build/probe.rs
         mirrored_probe
     );
 
-    let target_dir = upstream_dir.join("target").join("lihaaf-build");
-    let output = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&plan.sibling_manifest)
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .output()
-        .expect("spawning cargo build; CI must have cargo on PATH");
-
-    assert!(
-        output.status.success(),
-        "cargo build must succeed for the M.6 thiserror-shape probe \
- (staged-mirror provides build/probe.rs); got exit {:?}\n\
- stdout:\n{}\n\
- stderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    build_overlay_through_compat(upstream_dir);
 }
 
-/// §5.2.12 — absolute-path pin for the injected/remapped self-patch.
+/// absolute-path pin for the injected/remapped self-patch.
 ///
 /// Unit-style integration test (UNGATED) that asserts the
 /// materialized overlay's `[patch.crates-io.<self>].path` value is:
@@ -3326,19 +3270,17 @@ compile_error!("probe_file_missing: staged-mirror did not provide build/probe.rs
 ///    directory shape).
 ///
 /// Applies to BOTH Rule 1 (INJECT) and Rule 2 (REMAP) emission
-/// paths — both rules emit the same absolute byte shape per plan
-/// §6.5 (the unified emission contract).
+/// paths — both rules emit the same absolute byte shape (one emission
+/// contract).
 ///
-/// **Why this is a separate test from §5.1.3 (the unit-test inode
-/// pin).** §5.1.3 is in `src/compat/overlay.rs::tests` and exercises
-/// the policy from inside the crate. §5.2.12 is at the
-/// integration-crate boundary, going through the
+/// **Why this is a separate test from the unit-test inode pin.** That
+/// pin is in `src/compat/overlay.rs::tests` and exercises the self-patch policy
+/// from inside the crate. This test is at the integration-crate
+/// boundary, going through the
 /// `lihaaf::compat_overlay_materialize` re-export. A future
 /// regression that downgraded the re-export's surface (e.g.
 /// returning a stripped path representation across the crate
-/// boundary) would slip past §5.1.3.
-///
-/// Plan §5.2.12 (the absolute-path pin).
+/// boundary) would slip past the unit-test pin.
 #[test]
 fn patch_crates_io_self_injection_absolute_path_only() {
     // Rule 1 INJECT case: clean upstream, no pre-existing patch.
@@ -3359,14 +3301,14 @@ version = "0.1.0"
         .expect("Rule 1 INJECT must produce [patch.crates-io.demo].path");
     assert!(
         Path::new(rule1_path).is_absolute(),
-        "Rule 1 INJECT path MUST be absolute (plan §6.5: avoids cargo's \
+        "Rule 1 INJECT path MUST be absolute (avoids cargo's \
  coincidental anchoring of `.`; future-proofs against \
  absolutize_patch_paths policy changes); got `{rule1_path}`"
     );
     assert!(
         rule1_path.ends_with("/target/lihaaf-overlay"),
         "Rule 1 INJECT path MUST tail-match `/target/lihaaf-overlay` \
- (plan §6.5 emission contract); got `{rule1_path}`"
+ (emission contract); got `{rule1_path}`"
     );
     drop(tmp1);
 
@@ -3391,7 +3333,7 @@ demo = { path = "." }
         .expect("Rule 2 REMAP must produce [patch.crates-io.demo].path");
     assert!(
         Path::new(rule2_path).is_absolute(),
-        "Rule 2 REMAP path MUST be absolute (plan §6.5 emission contract \
+        "Rule 2 REMAP path MUST be absolute (the emission contract \
  is unified across Rule 1 / Rule 2); got `{rule2_path}`"
     );
     assert!(
@@ -3424,7 +3366,7 @@ demo = { path = "." }
     drop(tmp2);
 }
 
-/// **§7.3 integration test: axum-macros workspace-member shape.**
+/// **Integration test: axum-macros workspace-member shape.**
 ///
 /// Synthesizes a workspace that mirrors `tokio-rs/axum`'s shape (virtual
 /// workspace with `members = ["pkg-a", "pkg-*"]`, `[workspace.package]
@@ -3438,11 +3380,11 @@ demo = { path = "." }
 /// 1. The resolver returns the member manifest at
 ///    `<ws>/pkg-macros/Cargo.toml`.
 /// 2. The overlay is staged at
-///    `<ws>/pkg-macros/target/lihaaf-overlay/Cargo.toml` per §3.1.bis
+///    `<ws>/pkg-macros/target/lihaaf-overlay/Cargo.toml` per the dual-root routing
 ///    (the staging dir is `<member_root>/target/lihaaf-overlay/`, NOT
 ///    `<workspace_root>/target/lihaaf-overlay/`).
 /// 3. The overlay's `[workspace.dependencies.serde]` carries the
-///    workspace-root value (carry-down from §5.3).
+///    workspace-root value (the workspace-root carry-down).
 /// 4. The overlay's `[workspace.package.edition]` carries the
 ///    workspace-root value.
 /// 5. The overlay's `[workspace]` table does NOT carry `members`,
@@ -3452,8 +3394,7 @@ demo = { path = "." }
 ///    workspace-member context suppresses Branches 2 + 3 of
 ///    `override_workspace_inheritance`.
 ///
-/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` per
-/// [[lihaaf-no-local-binary-builds]] — although this test does not
+/// Gated behind `LIHAAF_RUN_CARGO_BUILD_TESTS=1` — although this test does not
 /// spawn `cargo`, it stays under the same gate as the other compat-
 /// pipeline integration tests so adopters running `cargo test --lib`
 /// on RAM-limited boxes can opt in once for the whole compat-pipeline
@@ -3561,7 +3502,7 @@ serde = { workspace = true }
         .join("Cargo.toml");
     assert_eq!(
         plan.sibling_manifest, expected_overlay_path,
-        "overlay must be staged under <member_root>/target/lihaaf-overlay/ per §3.1.bis"
+        "overlay must be staged under <member_root>/target/lihaaf-overlay/ (dual-root routing)"
     );
 
     // 3-5. Read the overlay and assert the carry-down + strip
@@ -3627,7 +3568,7 @@ serde = { workspace = true }
     drop(tmp);
 }
 
-/// **case 1 §7.3 extension: dot-prefix + exclude integration test.**
+/// **Dot-prefix + exclude integration test.**
 ///
 /// Variant of `cargo_lihaaf_resolves_axum_macros_shape_workspace_member` that
 /// exercises the case 1 path-normalization contract end-to-end:

@@ -2,14 +2,13 @@
 //!
 //! [`CompatArgs`] is the typed projection of [`crate::cli::Cli`] used by
 //! the compat driver. Construction goes through [`CompatArgs::from_cli`],
-//! which is only valid to call after `Cli::validate_mode_consistency`
-//! has returned `Ok` — by that point `compat_root` and `compat_report`
-//! are known to be present and the `compat_cargo_test_argv` JSON shape
-//! can be checked once eagerly so a malformed value fails with a
-//! CLI-layer diagnostic instead of crashing deep inside the baseline
-//! driver.
+//! which checks the command line itself (`Cli::validate_mode_consistency`
+//! and that compat mode is selected), so `compat_root` and
+//! `compat_report` are present, and checks the `compat_cargo_test_argv`
+//! JSON shape once eagerly so a malformed value fails with a CLI-layer
+//! diagnostic instead of deep inside the baseline driver.
 //!
-//! Pass-through v0.1 flags (`--bless`, `--no-cache`, `--list`,
+//! Pass-through normal-mode flags (`--bless`, `--no-cache`, `--list`,
 //! `--quiet`, `--verbose`, `--use-symlink`, `--keep-output`, `--jobs`)
 //! travel inside [`CompatArgs::inner_cli`]; the compat driver re-uses
 //! that `Cli` when invoking the inner `lihaaf` session.
@@ -28,9 +27,10 @@ use crate::error::Error;
 /// Every downstream consumer in `overlay.rs` and `mod.rs` joins paths against
 /// `compat_root` (e.g. `upstream_dir`, `converted_fixtures_root`).  If
 /// `compat_root` is `"."` those joins produce relative strings like
-/// `./target/lihaaf-compat-converted/`, which cargo resolves against the
-/// staged manifest dir (`<upstream>/target/lihaaf-overlay/`) — not the crate
-/// root — causing the double-`target/` nonexistent-path failure.
+/// `./target/lihaaf-overlay/target/lihaaf-compat-converted/`, which lihaaf
+/// resolves against the staged manifest dir
+/// (`<upstream>/target/lihaaf-overlay/`) — not the crate root — causing a
+/// doubled-prefix nonexistent-path failure.
 ///
 /// The fix: absolutize ONCE here at the CLI boundary so all downstream code
 /// receives an absolute path.  We use `current_dir().join()` rather than
@@ -83,7 +83,7 @@ fn absolutize_required_path(base: PathBuf) -> Result<PathBuf, Error> {
 /// `compat_manifest` / `compat_commit` flow into envelope fields,
 /// `compat_filter` translates into `--filter` on the inner Cli,
 /// `compat_trybuild_macro` extends the §3.2.1 discovery alias set, and
-/// `inner_cli` provides the pass-through v0.1 flags.
+/// `inner_cli` provides the pass-through normal-mode flags.
 #[derive(Debug, Clone)]
 pub struct CompatArgs {
     /// Target crate checkout root. Always set (validated by
@@ -91,9 +91,10 @@ pub struct CompatArgs {
     pub(crate) compat_root: PathBuf,
     /// Output path for the §3.3 envelope. Always set.
     pub(crate) compat_report: PathBuf,
-    /// Parsed argv for the baseline `cargo test` invocation. Default
-    /// `["cargo", "test"]` (applied when `--compat-cargo-test-argv` is
-    /// not passed).
+    /// Parsed argv for the baseline `cargo test` invocation. Default (when
+    /// `--compat-cargo-test-argv` is not passed): the Cargo lihaaf runs —
+    /// `CARGO`, else `cargo` on `PATH` — with `test` (see
+    /// [`default_cargo_test_argv`]).
     pub(crate) compat_cargo_test_argv: Vec<String>,
     /// Sibling-manifest path override (`--compat-manifest`). When
     /// `None`, the compat driver derives the path from `--compat-root`
@@ -120,52 +121,67 @@ pub struct CompatArgs {
 }
 
 impl CompatArgs {
-    /// Project a validated [`Cli`] into a [`CompatArgs`] bundle.
+    /// Project a [`Cli`] into a [`CompatArgs`] bundle.
     ///
-    /// **Pre-condition:** the (`pub(crate)`) `Cli::validate_mode_consistency`
-    /// method has returned `Ok` for `cli`. This means `cli.compat` is
-    /// `true`, `cli.compat_root` is `Some`, and `cli.compat_report` is
-    /// `Some`.
+    /// The command line is checked here, whatever checked it before: a
+    /// `Cli` is public and its fields can be changed after
+    /// [`crate::cli::parse_from`], so a value without `compat` set, or
+    /// without `--compat-root` / `--compat-report`, is an error rather than
+    /// a panic.
     ///
-    /// **Returns** `Err(Error::Cli)` if the
-    /// `--compat-cargo-test-argv` JSON is malformed. The diagnostic
-    /// names the flag and the parse error in a single human-readable
-    /// line — adopters do not see a raw `serde_json` error.
+    /// # Errors
+    ///
+    /// [`Error::Cli`] (usage status 2) when `cli` does not select compat
+    /// mode, combines flags compat mode rejects or lacks one it requires
+    /// (the `Cli::validate_mode_consistency` rules), or carries a
+    /// `--compat-cargo-test-argv` that is not a JSON array of strings —
+    /// whose diagnostic names the flag and the parse error rather than a
+    /// raw `serde_json` error. [`Error::Io`] when the current directory,
+    /// needed to absolutize a relative path, cannot be read.
     ///
     /// `pub` for the same reason [`CompatArgs`] itself is `pub`: the
     /// crate's binary lives in a separate crate and must reach this
     /// constructor through the `#[doc(hidden)]` re-export at the crate
     /// root.
     pub fn from_cli(cli: Cli) -> Result<Self, Error> {
-        debug_assert!(
-            cli.compat,
-            "CompatArgs::from_cli called outside compat mode; validate_mode_consistency \
-             must have been bypassed"
-        );
+        if !cli.compat {
+            return Err(Error::Cli {
+                clap_exit_code: 2,
+                message: "error: this command line does not select compat mode (`compat` is not \
+                          set); pass `--compat` to compare a trybuild corpus, or run a normal \
+                          session with `lihaaf::run`."
+                    .to_string(),
+            });
+        }
+        cli.validate_mode_consistency()?;
+        // `validate_mode_consistency` requires both in compat mode; they are
+        // matched again rather than unwrapped.
+        let (Some(compat_root), Some(compat_report)) =
+            (cli.compat_root.clone(), cli.compat_report.clone())
+        else {
+            return Err(Error::Cli {
+                clap_exit_code: 2,
+                message: "error: `--compat-root` and `--compat-report` are required when \
+                          `--compat` is set."
+                    .to_string(),
+            });
+        };
         // Absolutize compat_root at the CLI entry boundary. Production usage
-        // passes `--compat-root .` (see `compat/templates/pilot-stage2.yml:209`),
+        // passes `--compat-root .` (see `compat/templates/pilot-stage2.yml`),
         // which is a relative path. Every downstream consumer joins additional
         // sub-paths against compat_root; if compat_root stays as `"."` those
-        // joins produce relative paths like `./target/lihaaf-compat-converted/`
-        // that cargo resolves against the staged manifest dir
+        // joins produce relative paths like
+        // `./target/lihaaf-overlay/target/lihaaf-compat-converted/` that
+        // resolve against the staged manifest dir
         // (`<upstream>/target/lihaaf-overlay/`) — not the crate root — causing
-        // the double-`target/` nonexistent-path failure. Fix once here
+        // a doubled-prefix nonexistent-path failure. Fix once here
         // so all consumers see an absolute path.
-        let compat_root = absolutize_required_path(
-            cli.compat_root
-                .clone()
-                .expect("validate_mode_consistency ensures compat_root is set"),
-        )?;
-        let compat_report = absolutize_required_path(
-            cli.compat_report
-                .clone()
-                .expect("validate_mode_consistency ensures compat_report is set"),
-        )?;
-        let compat_cargo_test_argv = parse_argv_json(
-            cli.compat_cargo_test_argv
-                .as_deref()
-                .unwrap_or(DEFAULT_CARGO_TEST_ARGV_JSON),
-        )?;
+        let compat_root = absolutize_required_path(compat_root)?;
+        let compat_report = absolutize_required_path(compat_report)?;
+        let compat_cargo_test_argv = match cli.compat_cargo_test_argv.as_deref() {
+            Some(json) => parse_argv_json(json)?,
+            None => default_cargo_test_argv(crate::toolchain::programs_from_env()?.1),
+        };
         // --compat-manifest is optional; absolutize it too so callers in
         // overlay.rs never receive a relative manifest path.
         let compat_manifest = absolutize_optional_path(cli.compat_manifest.clone())?;
@@ -190,11 +206,18 @@ impl CompatArgs {
     }
 }
 
-/// Default value for `--compat-cargo-test-argv` when the flag is not
-/// passed. The string is parsed through [`parse_argv_json`] so the
-/// default path and the user-supplied path share one validator and one
-/// failure mode.
-const DEFAULT_CARGO_TEST_ARGV_JSON: &str = r#"["cargo","test"]"#;
+/// The baseline argv when `--compat-cargo-test-argv` is not passed:
+/// `cargo` — the Cargo program the rest of the session runs (`CARGO`, set
+/// when Cargo runs `cargo lihaaf`, else `cargo` on `PATH`) — and `test`, so
+/// the baseline and lihaaf's own builds use one Cargo. A `cargo` path that
+/// is not UTF-8 cannot travel in the argv, which is a list of strings; the
+/// baseline then runs `cargo` from `PATH`, as it does when `CARGO` is unset.
+fn default_cargo_test_argv(cargo: std::ffi::OsString) -> Vec<String> {
+    vec![
+        cargo.into_string().unwrap_or_else(|_| "cargo".to_string()),
+        "test".to_string(),
+    ]
+}
 
 /// Parse `--compat-cargo-test-argv`'s JSON value into a `Vec<String>`.
 ///
@@ -359,10 +382,54 @@ mod tests {
         );
     }
 
+    /// A `Cli` changed after parsing — compat mode cleared, a required
+    /// flag removed, a normal-mode flag added — is a usage error from
+    /// `from_cli`, never a panic.
     #[test]
-    fn default_argv_parses_to_cargo_test() {
-        let argv = parse_argv_json(DEFAULT_CARGO_TEST_ARGV_JSON).expect("default must parse");
-        assert_eq!(argv, vec!["cargo".to_string(), "test".to_string()]);
+    fn from_cli_refuses_a_command_line_it_cannot_use() {
+        let compat = |adjust: &dyn Fn(&mut Cli)| {
+            let mut cli = crate::cli::parse_from(
+                [
+                    "cargo-lihaaf",
+                    "--compat",
+                    "--compat-root",
+                    "/tmp/ws",
+                    "--compat-report",
+                    "/tmp/r.json",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            )
+            .expect("a valid compat command line");
+            adjust(&mut cli);
+            match CompatArgs::from_cli(cli) {
+                Err(Error::Cli {
+                    clap_exit_code,
+                    message,
+                }) => {
+                    assert_eq!(clap_exit_code, 2, "{message}");
+                    message
+                }
+                Err(other) => panic!("expected a usage error, got {other:?}"),
+                Ok(_) => panic!("expected a usage error, got a compat run"),
+            }
+        };
+        assert!(compat(&|cli| cli.compat = false).contains("does not select compat mode"));
+        assert!(compat(&|cli| cli.compat_root = None).contains("`--compat-root` is required"));
+        assert!(compat(&|cli| cli.compat_report = None).contains("`--compat-report` is required"));
+        assert!(
+            compat(&|cli| cli.filter = vec!["x".into()]).contains("Use `--compat-filter` instead")
+        );
+    }
+
+    #[test]
+    fn default_argv_runs_the_sessions_cargo() {
+        assert_eq!(
+            default_cargo_test_argv("/toolchain/bin/cargo".into()),
+            ["/toolchain/bin/cargo", "test"]
+        );
+        assert_eq!(default_cargo_test_argv("cargo".into()), ["cargo", "test"]);
     }
 
     #[test]

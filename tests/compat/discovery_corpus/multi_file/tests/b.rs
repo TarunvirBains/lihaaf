@@ -1,4 +1,4 @@
-// Phase 6 (§3.2.1) discovery-corpus fixture: second top-level test
+// Discovery-corpus fixture (§3.2.1): second top-level test
 // file alongside `a.rs`. See `a.rs` for the pattern description.
 
 #[test]

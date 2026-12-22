@@ -20,6 +20,9 @@ workspace = true
 [patch.crates-io.pkg-macros]
 path = "__UPSTREAM_DIR__/target/lihaaf-overlay"
 
+[workspace]
+resolver = "1"
+
 [workspace.dependencies]
 serde = "1.0"
 

@@ -1,0 +1,948 @@
+{
+  "about": "Envelopes the §5 gate (src/compat/gate.rs) and the pilot workflow's parse step (compat/templates/pilot-stage2.yml) must judge alike. Each case scores or is refused. The crate is enrolled with an n_max no case exceeds; the workflow runs each with this commit as its fork commit.",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "n_max": 1000,
+  "cases": [
+    {
+      "name": "a consistent comparison whose two exit codes differ (101 and 1)",
+      "verdict": "scores",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "every pair of the comparison's truth table, the most severe verdict deciding lihaaf's exit code",
+      "verdict": "scores",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 9, "fail": 5, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 4, "fail": 9, "exit_code": 7, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 10
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/b.rs", "mismatch_type": "baseline_only_fail", "notes": "baseline: fail, lihaaf: OK"},
+          {"fixture": "tests/ui/c.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: BLESSED"},
+          {"fixture": "tests/ui/e.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF_TOO_LARGE"},
+          {"fixture": "tests/ui/f.rs", "mismatch_type": "verdict_mismatch", "notes": "baseline: pass, lihaaf: EXPECTED_FAIL_BUT_PASSED"},
+          {"fixture": "tests/ui/g.rs", "mismatch_type": "verdict_mismatch", "notes": "baseline: pass, lihaaf: EXPECTED_PASS_BUT_FAILED"},
+          {"fixture": "tests/ui/h.rs", "mismatch_type": "lihaaf_only_fail", "notes": "baseline: pass, lihaaf: SNAPSHOT_MISSING"},
+          {"fixture": "tests/ui/j.rs", "mismatch_type": "infra_error", "notes": "baseline: pass, lihaaf: TIMEOUT"},
+          {"fixture": "tests/ui/k.rs", "mismatch_type": "infra_error", "notes": "baseline: fail, lihaaf: MEMORY_EXHAUSTED"},
+          {"fixture": "tests/ui/l.rs", "mismatch_type": "infra_error", "notes": "baseline: pass, lihaaf: WORKER_CRASHED"},
+          {"fixture": "tests/ui/m.rs", "mismatch_type": "infra_error", "notes": "baseline: pass, lihaaf: MALFORMED_DIAGNOSTIC"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/n.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/a.rs", "kind": "pass", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/b.rs", "kind": "pass", "baseline": "fail", "lihaaf": "OK", "outcome": "mismatch", "detail": "baseline: fail, lihaaf: OK"},
+          {"fixture": "tests/ui/c.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "BLESSED", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: BLESSED"},
+          {"fixture": "tests/ui/d.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "BLESSED", "outcome": "match"},
+          {"fixture": "tests/ui/e.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF_TOO_LARGE", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF_TOO_LARGE"},
+          {"fixture": "tests/ui/f.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "EXPECTED_FAIL_BUT_PASSED", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: EXPECTED_FAIL_BUT_PASSED"},
+          {"fixture": "tests/ui/g.rs", "kind": "pass", "baseline": "pass", "lihaaf": "EXPECTED_PASS_BUT_FAILED", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: EXPECTED_PASS_BUT_FAILED"},
+          {"fixture": "tests/ui/h.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_MISSING", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_MISSING"},
+          {"fixture": "tests/ui/i.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_MISSING", "outcome": "match"},
+          {"fixture": "tests/ui/j.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "TIMEOUT", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: TIMEOUT"},
+          {"fixture": "tests/ui/k.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "MEMORY_EXHAUSTED", "outcome": "mismatch", "detail": "baseline: fail, lihaaf: MEMORY_EXHAUSTED"},
+          {"fixture": "tests/ui/l.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "WORKER_CRASHED", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: WORKER_CRASHED"},
+          {"fixture": "tests/ui/m.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "MALFORMED_DIAGNOSTIC", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: MALFORMED_DIAGNOSTIC"},
+          {"fixture": "tests/ui/n.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a baseline killed by a signal after it printed a failing fixture",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": -1, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a baseline that ended with a negative Windows status",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": -1073741819, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a fixture the baseline passed and lihaaf crashed on, claimed as a match",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 0, "fail": 3, "exit_code": 5, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "WORKER_CRASHED", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a mismatch given another type than its two sides make it",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "infra_error", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "an agreeing fixture claimed as a mismatch",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 2
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/agree_pass.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: OK"},
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: OK"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "an excluded fixture that claims a lihaaf verdict",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "an excluded fixture listed with another reason than its evidence gives",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "unsupported: a symbolic link"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a lihaaf verdict the gate does not know",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "PASSED", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a baseline result the gate does not know",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "skipped", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a fixture kind the gate does not know",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "should_panic", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "schema version 2",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 2,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a mode other than compat",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "strict",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a crate name that is no Cargo package name",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a lihaaf exit code its verdicts do not imply",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 0, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a lihaaf exit code that says more than its verdicts (a cleanup residue)",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 8, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a baseline that exited 0 beside a fixture trybuild failed",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 0, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a baseline that failed with every recognized fixture passing",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 4, "fail": 0, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 2
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/agree_fail.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "an incomplete fixture",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 2, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "unknown", "lihaaf": "OK", "outcome": "incomplete", "detail": "trybuild printed no result for it"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "an envelope with an error",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [
+          {"error_type": "baseline_terminated", "file": "", "line": 0, "detail": "the baseline did not finish (it was terminated by signal 9)"}
+        ],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "totals the excluded fixtures do not account for",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 4, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a mismatch listed twice",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a fixture listed twice",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"}
+        ]
+      }
+    },
+    {
+      "name": "a mismatch count the evidence does not show",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 0
+        },
+        "mismatch_examples": [],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "no per-fixture evidence",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": []
+      }
+    },
+    {
+      "name": "every recognized fixture excluded",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 1, "fail": 0, "unknown_count": 1, "exit_code": 0, "dur_ms": 1},
+          "lihaaf": {"pass": 0, "fail": 0, "exit_code": 0, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 0
+        },
+        "mismatch_examples": [],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a mismatch_count that is not an integer",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "exit_code": 1, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": "1"
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    },
+    {
+      "name": "a missing results.lihaaf.exit_code",
+      "verdict": "refused",
+      "envelope": {
+        "schema_version": 1,
+        "mode": "compat",
+        "crate_name": "corpus-pilot",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commands": {"baseline": "cargo test", "lihaaf": "cargo lihaaf --manifest-path target/lihaaf-overlay/Cargo.toml"},
+        "results": {
+          "baseline": {"pass": 3, "fail": 1, "unknown_count": 1, "exit_code": 101, "dur_ms": 1},
+          "lihaaf": {"pass": 1, "fail": 2, "dur_ms": 1, "toolchain": "rustc 1.95.0"},
+          "mismatch_count": 1
+        },
+        "mismatch_examples": [
+          {"fixture": "tests/ui/diff.rs", "mismatch_type": "snapshot_mismatch", "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"}
+        ],
+        "errors": [],
+        "excluded_fixtures": [
+          {"fixture": "tests/ui/skipped.rs", "reason": "not selected by --compat-filter"}
+        ],
+        "generated_paths": [],
+        "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+        "toolchain": "rustc 1.95.0",
+        "fixtures": [
+          {"fixture": "tests/ui/agree_fail.rs", "kind": "compile_fail", "baseline": "fail", "lihaaf": "SNAPSHOT_DIFF", "outcome": "match"},
+          {"fixture": "tests/ui/agree_pass.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+          {"fixture": "tests/ui/diff.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+          {"fixture": "tests/ui/skipped.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
+        ]
+      }
+    }
+  ]
+}

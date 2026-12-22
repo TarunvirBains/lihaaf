@@ -4,7 +4,7 @@
 //! adopter's target-crate checkout: the staged overlay
 //! (`target/lihaaf-overlay/Cargo.toml`), the §3.3 envelope, and a
 //! transient directory of converted fixtures under
-//! `target/lihaaf-compat-converted/`. Per
+//! `target/lihaaf-overlay/target/lihaaf-compat-converted/`. Per
 //! `docs/compatibility-plan.md` §3.2.3:
 //!
 //! > Generated overlays, copied fixture trees, and generated Lihaaf
@@ -55,10 +55,17 @@
 //!    classifier additionally treats `<target_root>/target/` as
 //!    `Ignored` even when no `.gitignore` covers it, because cargo
 //!    itself owns that directory.
-//! 3. **`git` absence falls back to `Cleaned`.** Without `git` on
-//!    `PATH` (or without a `.git/` directory in `target_root`), the
-//!    classifier cannot prove a path is ignored or committed; the safe
-//!    default is to remove the path on exit.
+//! 3. **Removal needs proof, and stays inside the root.** Outside a git
+//!    work tree (no `.git` in `target_root` or above it) nothing can be
+//!    committed, so a generated path is `Cleaned`. Inside one, a path is
+//!    removed only when git answers that it is neither tracked nor
+//!    ignored; when git cannot answer (it is missing, or fails), the path
+//!    is `Kept` with the reason, never removed on a guess. A removal opens
+//!    `target_root` and every directory below it without following a
+//!    symbolic link, so it cannot reach outside the root, and removes a
+//!    directory, with everything in it, only while it holds lihaaf's
+//!    marker; a path it cannot reach that way, or a directory without the
+//!    marker, is `Kept` with the reason too.
 //! 4. **`--keep-output` overrides `Cleaned`, never `Ignored` /
 //!    `Committed`.** A flag designed for local debugging does not
 //!    override the user's explicit `.gitignore` or `git add` choice.
@@ -89,7 +96,7 @@ use crate::error::Error;
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the
 /// crate root can `#[doc(hidden)]` re-export this for the test
-/// crate. Not part of any v0.1 stability contract.
+/// crate. Not part of any stability contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneratedPathClass {
     /// Path is tracked by the target crate's git index. Compat does
@@ -115,7 +122,7 @@ pub enum GeneratedPathClass {
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the
 /// crate root can `#[doc(hidden)]` re-export this for the test
-/// crate. Not part of any v0.1 stability contract.
+/// crate. Not part of any stability contract.
 #[derive(Debug, Clone)]
 pub struct GeneratedPath {
     /// Absolute path the driver produced.
@@ -123,6 +130,11 @@ pub struct GeneratedPath {
     /// Final classification, populated by
     /// [`CleanupGuard::finalize`].
     pub class: GeneratedPathClass,
+    /// Why a path that would have been removed was kept instead: git could
+    /// not say whether it tracks the path, or the path cannot be reached
+    /// inside its root without following a symbolic link. `None` for every
+    /// other outcome (including `--keep-output`).
+    pub kept_because: Option<String>,
 }
 
 /// One un-classified registration entry. The cleanup classifier walks
@@ -132,7 +144,7 @@ pub struct GeneratedPath {
 /// `target_root` is recorded per-entry rather than once per guard
 /// because future multi-root scenarios may add multiple roots (e.g. an overlay
 /// generated under one crate and a sidecar generated under another).
-/// In v0.1 every entry shares the same root, but the per-entry shape
+/// Today every entry shares the same root, but the per-entry shape
 /// keeps the structure additive.
 #[derive(Debug, Clone)]
 struct PendingPath {
@@ -186,7 +198,7 @@ struct CleanupTracker {
 /// secondary panic.
 /// `pub` (with the parent module pinned at `pub(crate)`) so the
 /// crate root can `#[doc(hidden)]` re-export this for the test
-/// crate. Not part of any v0.1 stability contract.
+/// crate. Not part of any stability contract.
 #[derive(Debug)]
 pub struct CleanupGuard {
     /// Tracker state. Behind a `Mutex` so `track` can be called from
@@ -321,19 +333,27 @@ impl CleanupGuard {
         let mut first_error: Option<Error> = None;
         let mut additional_failed_paths: Vec<PathBuf> = Vec::new();
         for entry in pending {
-            let final_class = classify_entry(&entry, self.keep_output);
-            if final_class == GeneratedPathClass::Cleaned
-                && let Err(err) = remove_path_best_effort(&entry.path)
-            {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                } else {
-                    additional_failed_paths.push(entry.path.clone());
+            let (mut final_class, mut kept_because) = classify_entry(&entry, self.keep_output);
+            if final_class == GeneratedPathClass::Cleaned {
+                match remove_generated(&entry) {
+                    Ok(Removal::Removed) => {}
+                    Ok(Removal::Refused(reason)) => {
+                        final_class = GeneratedPathClass::Kept;
+                        kept_because = Some(reason);
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        } else {
+                            additional_failed_paths.push(entry.path.clone());
+                        }
+                    }
                 }
             }
             classified.push(GeneratedPath {
                 path: entry.path,
                 class: final_class,
+                kept_because,
             });
         }
 
@@ -380,7 +400,7 @@ fn aggregate_cleanup_error(first_error: Error, additional: Vec<PathBuf>) -> Erro
                 path,
             }
         }
-        // `remove_path_best_effort` only returns `Error::Io`; any other
+        // `remove_generated` only returns `Error::Io`; any other
         // variant is a bug, but we surface it verbatim rather than
         // panic so the original diagnostic survives.
         other => other,
@@ -388,15 +408,15 @@ fn aggregate_cleanup_error(first_error: Error, additional: Vec<PathBuf>) -> Erro
 }
 
 /// Classify `entry` and apply the `--keep-output` promotion. Returns
-/// the final class so the caller can decide whether to remove the
-/// path (only [`GeneratedPathClass::Cleaned`] requires removal). The
-/// removal itself is the caller's responsibility — `finalize` uses `?`
-/// propagation; Drop swallows errors mid-unwind.
-fn classify_entry(entry: &PendingPath, keep_output: bool) -> GeneratedPathClass {
-    let class = classify(&entry.target_root, &entry.path);
-    match (class, keep_output) {
-        (GeneratedPathClass::Cleaned, true) => GeneratedPathClass::Kept,
-        (other, _) => other,
+/// the final class, and the reason for a `Kept` path git could not
+/// classify, so the caller can decide whether to remove the path (only
+/// [`GeneratedPathClass::Cleaned`] requires removal). The removal itself
+/// is the caller's responsibility — `finalize` uses `?` propagation; Drop
+/// swallows errors mid-unwind.
+fn classify_entry(entry: &PendingPath, keep_output: bool) -> (GeneratedPathClass, Option<String>) {
+    match classify_with_reason(&entry.target_root, &entry.path) {
+        (GeneratedPathClass::Cleaned, _) if keep_output => (GeneratedPathClass::Kept, None),
+        other => other,
     }
 }
 
@@ -405,9 +425,9 @@ impl Drop for CleanupGuard {
     ///
     /// Best-effort only: a filesystem error inside Drop is ignored
     /// rather than double-panicking — the original panic is the more
-    /// informative signal. Per the plan §5 risk note, this path uses
+    /// informative signal. This path uses
     /// `try_lock` rather than `lock` so a contended mutex (e.g. a
-    /// parallel fixture-conversion worker in Phase 6+) cannot cause
+    /// parallel fixture-conversion worker) cannot cause
     /// Drop to block or to panic on a poisoned lock.
     fn drop(&mut self) {
         // If `finalize` already ran, the atomic flag short-circuits
@@ -416,7 +436,7 @@ impl Drop for CleanupGuard {
             return;
         }
 
-        // `try_lock` avoids the two Drop-time hazards the plan calls
+        // `try_lock` avoids the two Drop-time hazards
         // out: blocking indefinitely when another thread holds the
         // lock, and an unwinding-Drop double-panic on a poisoned
         // mutex. If the lock is unavailable, we silently skip the
@@ -436,17 +456,24 @@ impl Drop for CleanupGuard {
         };
 
         for entry in pending {
-            let final_class = classify_entry(&entry, self.keep_output);
-            if final_class == GeneratedPathClass::Cleaned {
+            if classify_entry(&entry, self.keep_output).0 == GeneratedPathClass::Cleaned {
                 // Best-effort: discard the error so Drop does not
                 // double-panic on a filesystem failure mid-unwind.
-                let _ = remove_path_best_effort(&entry.path);
+                let _ = remove_generated(&entry);
             }
         }
     }
 }
 
-/// Classify one path against `target_root`'s git state.
+/// Classify one path against `target_root`'s git state (see
+/// [`classify_with_reason`]).
+#[cfg(test)]
+fn classify(target_root: &Path, path: &Path) -> GeneratedPathClass {
+    classify_with_reason(target_root, path).0
+}
+
+/// Classify one path against `target_root`'s git state, with the reason
+/// when it is kept because git could not answer.
 ///
 /// Order of checks:
 ///
@@ -454,30 +481,54 @@ impl Drop for CleanupGuard {
 ///    [`Ignored`](GeneratedPathClass::Ignored) without invoking git.
 ///    Cargo owns `target/`; even fork checkouts that lack a
 ///    `.gitignore` rule for it still treat it as transient.
-/// 2. `git ls-files --error-unmatch -- <path>` exits 0 — the path is
-///    committed.
-/// 3. `git check-ignore --quiet -- <path>` exits 0 — the path is
-///    ignored.
-/// 4. Otherwise — `Cleaned` (the driver removes it on exit).
+/// 2. Outside a git work tree (no `.git` entry in `target_root` or any
+///    directory above it), nothing can be committed or ignored:
+///    [`Cleaned`](GeneratedPathClass::Cleaned).
+/// 3. `git ls-files --error-unmatch -- <path>` exits 0 — the path is
+///    committed; it exits 1 — it is not.
+/// 4. `git check-ignore --quiet -- <path>` exits 0 — the path is
+///    ignored; it exits 1 — it is not.
+/// 5. Neither committed nor ignored — `Cleaned` (the driver removes it on
+///    exit).
+///
+/// Inside a work tree, any other answer from git — it is missing, or
+/// exits with another status (a corrupt index, a repository git refuses
+/// to read) — leaves the question open, and the path is
+/// [`Kept`](GeneratedPathClass::Kept) with the reason: a committed file
+/// must never be removed because git could not be asked.
 ///
 /// `git` invocations use `<target_root>` as the working directory so
 /// the right `.gitignore` rules apply (per-directory `.gitignore`
 /// files compose in git's pattern resolution).
-///
-/// Per locked decision §5.3, a missing `git` binary or a non-git
-/// directory falls through to `Cleaned` — the safe default when the
-/// classifier cannot prove the path is ignored or committed.
-fn classify(target_root: &Path, path: &Path) -> GeneratedPathClass {
+fn classify_with_reason(target_root: &Path, path: &Path) -> (GeneratedPathClass, Option<String>) {
     if is_under_cargo_target(target_root, path) {
-        return GeneratedPathClass::Ignored;
+        return (GeneratedPathClass::Ignored, None);
     }
-    if git_is_tracked(target_root, path) {
-        return GeneratedPathClass::Committed;
+    if !in_git_work_tree(target_root) {
+        return (GeneratedPathClass::Cleaned, None);
     }
-    if git_is_ignored(target_root, path) {
-        return GeneratedPathClass::Ignored;
+    let unanswered = |question: &str, answer: GitAnswer| match answer {
+        GitAnswer::Unknown(why) => Some(format!(
+            "git could not say whether it {question} the path ({why}), so lihaaf left it in \
+             place"
+        )),
+        _ => None,
+    };
+    let tracked = git_status(target_root, &["ls-files", "--error-unmatch", "--"], path);
+    if let Some(reason) = unanswered("tracks", tracked.clone()) {
+        return (GeneratedPathClass::Kept, Some(reason));
     }
-    GeneratedPathClass::Cleaned
+    if tracked == GitAnswer::Yes {
+        return (GeneratedPathClass::Committed, None);
+    }
+    let ignored = git_status(target_root, &["check-ignore", "--quiet", "--"], path);
+    if let Some(reason) = unanswered("ignores", ignored.clone()) {
+        return (GeneratedPathClass::Kept, Some(reason));
+    }
+    if ignored == GitAnswer::Yes {
+        return (GeneratedPathClass::Ignored, None);
+    }
+    (GeneratedPathClass::Cleaned, None)
 }
 
 /// Returns `true` when `path` lives under `<target_root>/target/`.
@@ -493,56 +544,143 @@ fn is_under_cargo_target(target_root: &Path, path: &Path) -> bool {
     path.starts_with(&target_dir)
 }
 
-/// `git ls-files --error-unmatch -- <path>` — exit 0 means the path is
-/// tracked. Any other exit (1, 128, "command not found", …) means
-/// the classifier cannot prove tracked status and should fall through.
-fn git_is_tracked(target_root: &Path, path: &Path) -> bool {
-    git_quiet_status(target_root, &["ls-files", "--error-unmatch", "--"], path)
+/// Whether `dir` lies in a git work tree: `dir` or a directory above it
+/// holds a `.git` that git would use — a directory with a `HEAD` file, or
+/// the `gitdir:` file of a worktree or submodule. (An empty `.git`
+/// directory is not a repository, and git says so.)
+fn in_git_work_tree(dir: &Path) -> bool {
+    dir.ancestors().any(|ancestor| {
+        let git = ancestor.join(".git");
+        match git.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => git.join("HEAD").is_file(),
+            Ok(metadata) if metadata.is_file() => {
+                std::fs::read(&git).is_ok_and(|contents| contents.starts_with(b"gitdir:"))
+            }
+            _ => false,
+        }
+    })
 }
 
-/// `git check-ignore --quiet -- <path>` — exit 0 means the path is
-/// covered by a `.gitignore` rule reachable from `target_root`.
-/// Any other exit means "not ignored" or "git unavailable"; both
-/// fall through to the `Cleaned` default.
-fn git_is_ignored(target_root: &Path, path: &Path) -> bool {
-    git_quiet_status(target_root, &["check-ignore", "--quiet", "--"], path)
+/// git's answer to a yes/no question about a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitAnswer {
+    /// Exit status 0.
+    Yes,
+    /// Exit status 1.
+    No,
+    /// Anything else: git could not be run, or failed; the text says how.
+    Unknown(String),
 }
 
-/// Shared spawn shape for the two classifier git calls.
-///
-/// Spawns `git <args> <path>` with `<target_root>` as the working
-/// directory, redirects stdout / stderr to null (we only consume the
-/// exit code), and returns `true` when exit is 0. Spawn failure (no
-/// `git` on `PATH`, OS error) returns `false` — the caller treats
-/// that as "classifier cannot prove the property" and falls through.
-fn git_quiet_status(target_root: &Path, args: &[&str], path: &Path) -> bool {
-    let output = Command::new("git")
+/// Run `git <args> <path>` with `<target_root>` as the working directory,
+/// stdout / stderr discarded, and read its exit status as a
+/// [`GitAnswer`]: both `ls-files --error-unmatch` and `check-ignore
+/// --quiet` exit 0 for yes and 1 for no.
+fn git_status(target_root: &Path, args: &[&str], path: &Path) -> GitAnswer {
+    let status = Command::new("git")
         .args(args)
         .arg(path)
         .current_dir(target_root)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    match output {
-        Ok(status) => status.success(),
-        Err(_) => false,
+    match status {
+        Ok(status) if status.code() == Some(0) => GitAnswer::Yes,
+        Ok(status) if status.code() == Some(1) => GitAnswer::No,
+        Ok(status) => GitAnswer::Unknown(format!("`git {}` {status}", args[0])),
+        Err(error) => GitAnswer::Unknown(format!("`git` could not be run: {error}")),
     }
 }
 
-/// Remove a compat-generated `path` from the filesystem without
-/// relying on a prior `symlink_metadata` stat. Best-effort: a
-/// non-existent path is treated as already-cleaned (no error) so the
-/// cleanup is idempotent across reruns.
+/// What [`remove_generated`] did.
+enum Removal {
+    /// The path is gone (or was already).
+    Removed,
+    /// The path was left in place; the text says why.
+    Refused(String),
+}
+
+/// Remove the generated `entry.path` without leaving `entry.target_root`:
+/// the root is opened (a symbolic link on the way to it is the adopter's
+/// choice), every directory below it is opened without following a
+/// symbolic link, and the last entry is removed as itself — a file, or a
+/// symbolic link as a link; a directory only while it holds lihaaf's
+/// marker, with its contents but nothing a link inside it points at (see
+/// [`crate::managed_fs::ManagedDir::remove_owned_dir`]).
 ///
-/// Thin wrapper that delegates to [`crate::util::remove_path_race_free`]
-/// with the `"compat-generated"` context prefix. The race-free cascade
-/// itself lives in `util` because the same TOCTOU shape exists at
-/// `src/dylib.rs`'s managed-dylib swap; sharing the cascade keeps both
-/// call sites in sync. The full cascade design,
-/// platform-specific cfg arms, and "why not pre-stat" rationale are
-/// documented on [`crate::util::remove_path_race_free`].
-fn remove_path_best_effort(path: &Path) -> Result<(), Error> {
-    crate::util::remove_path_race_free(path, "compat-generated")
+/// # Errors
+///
+/// [`Error::Io`] when the removal itself fails; a path that is not inside
+/// the root, not reachable inside it without following a link, or a
+/// directory without lihaaf's marker, is [`Removal::Refused`] instead.
+fn remove_generated(entry: &PendingPath) -> Result<Removal, Error> {
+    use crate::managed_fs::ManagedDir;
+
+    let Ok(relative) = entry.path.strip_prefix(&entry.target_root) else {
+        return Ok(Removal::Refused(format!(
+            "the path is not inside the root `{}` lihaaf removes generated files from",
+            entry.target_root.display()
+        )));
+    };
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(name) => components.push(name),
+            _ => {
+                return Ok(Removal::Refused(
+                    "the path climbs out of its root, so lihaaf did not remove it".to_string(),
+                ));
+            }
+        }
+    }
+    let Some(name) = components.pop() else {
+        return Ok(Removal::Refused(
+            "the path is the root itself, which lihaaf does not remove".to_string(),
+        ));
+    };
+    let io = |e| {
+        Error::io(
+            e,
+            "removing compat-generated path",
+            Some(entry.path.clone()),
+        )
+    };
+    let mut dir = match ManagedDir::open_root(&entry.target_root) {
+        Ok(dir) => dir,
+        // Nothing generated can remain under a root that is gone.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Removed),
+        Err(e) => return Err(io(e)),
+    };
+    for component in components {
+        dir = match dir.entry_kind(component).map_err(io)? {
+            None => return Ok(Removal::Removed),
+            Some(crate::managed_fs::EntryKind::Directory) => {
+                dir.ensure_dir(component).map_err(io)?
+            }
+            Some(_) => {
+                return Ok(Removal::Refused(format!(
+                    "`{}` on the way to it is a symbolic link or a file, which lihaaf does not \
+                     follow when it removes generated files",
+                    dir.path().join(component).display()
+                )));
+            }
+        };
+    }
+    match dir.entry_kind(name).map_err(io)? {
+        None => {}
+        Some(crate::managed_fs::EntryKind::Directory) => match dir.remove_owned_dir(name) {
+            Ok(()) => {}
+            Err(crate::managed_fs::OwnedDirError::NotOwned(entry)) => {
+                return Ok(Removal::Refused(format!(
+                    "{entry}, so lihaaf, which removes a directory only while it holds lihaaf's \
+                     marker, did not remove it"
+                )));
+            }
+            Err(crate::managed_fs::OwnedDirError::Io(e)) => return Err(io(e)),
+        },
+        Some(_) => dir.remove_file(name).map_err(io)?,
+    }
+    Ok(Removal::Removed)
 }
 
 /// Install a panic hook that names compat-generated paths in the
@@ -564,8 +702,7 @@ fn remove_path_best_effort(path: &Path) -> Result<(), Error> {
 /// **Diagnostic, not cleanup.** This hook does NOT perform cleanup —
 /// the Drop guard does. The hook exists to surface partial-path
 /// information that would otherwise be lost in the panic noise. See
-/// locked decision §5.6 in this module's header for the full
-/// rationale.
+/// this module's header for the full rationale.
 ///
 /// `pub` to allow the test crate's `#[doc(hidden)]` re-export to
 /// reach this function.
@@ -578,15 +715,17 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // The hook fires on every panic in the process, not just
-        // compat-mode panics. We deliberately keep the diagnostic
-        // minimal — adding context that depends on global state
-        // (e.g. "the current compat run was tracking <paths>") would
-        // require shared mutable state with its own poisoning
+        // compat-mode panics — including one the session catches, such
+        // as a worker panic it reports as a WORKER_CRASHED verdict — so
+        // the message holds either way. We deliberately keep the
+        // diagnostic minimal — adding context that depends on global
+        // state (e.g. "the current compat run was tracking <paths>")
+        // would require shared mutable state with its own poisoning
         // failure modes. The Drop guard owns the cleanup; this hook
         // just makes sure the panic surface stays informative.
         eprintln!(
-            "lihaaf compat: panic during compat run — Drop guard will attempt cleanup of \
-             registered paths; see envelope for residue list"
+            "lihaaf compat: a panic occurred during the compat run; if it ends the run, the \
+             registered paths are cleaned up as it unwinds — see the envelope for any residue"
         );
         previous(info);
     }));
@@ -597,8 +736,8 @@ mod tests {
     use super::*;
 
     /// Helper: classify a path against a directory that has no `git`
-    /// metadata. The classifier should fall through to `Cleaned` per
-    /// locked decision §5.3.
+    /// metadata. The classifier should fall through to `Cleaned`, the
+    /// safe default.
     #[test]
     fn classify_without_git_falls_through_to_cleaned() {
         let tmp = tempfile::tempdir().expect("tempdir for classify-no-git test");
@@ -636,25 +775,33 @@ mod tests {
         assert!(!is_under_cargo_target(tmp.path(), &sibling));
     }
 
-    /// `remove_path_best_effort` on a non-existent path is a no-op.
-    /// This is the rerun-idempotence invariant: cleanup may be called
-    /// on a path that a previous attempt already removed.
+    /// An entry for `path`, generated under `root`.
+    fn pending(root: &Path, path: &Path) -> PendingPath {
+        PendingPath {
+            path: path.to_path_buf(),
+            target_root: root.to_path_buf(),
+        }
+    }
+
+    fn removed(entry: &PendingPath) -> bool {
+        matches!(remove_generated(entry), Ok(Removal::Removed))
+    }
+
+    /// Removing a path that is already gone succeeds: cleanup may run
+    /// after an earlier attempt removed it.
     #[test]
     fn remove_nonexistent_path_is_ok() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("never-existed.txt");
-        remove_path_best_effort(&path).expect("removing non-existent path must succeed");
+        assert!(removed(&pending(tmp.path(), &path)));
+        assert!(removed(&pending(
+            tmp.path(),
+            &tmp.path().join("gone/deeper")
+        )));
     }
 
-    /// **`remove_path_best_effort` removes a symlink-to-directory
-    /// without following.** On Unix, step 1 of the cascade
-    /// (`std::fs::remove_file` → `unlink(2)`) unlinks the symlink
-    /// regardless of target kind, so this case terminates at step 1
-    /// without touching the target tree. On Windows the same case
-    /// falls through to step 2 (`std::fs::remove_dir` →
-    /// `RemoveDirectoryW`), which removes the directory-symlink LINK
-    /// without recursing into the target. Either way the target tree
-    /// is preserved.
+    /// A symbolic link to a directory is removed as a link: its target
+    /// keeps its contents.
     #[cfg(unix)]
     #[test]
     fn remove_symlink_to_directory_unix() {
@@ -662,62 +809,115 @@ mod tests {
         let target = tmp.path().join("real_dir");
         std::fs::create_dir_all(&target).expect("create target dir");
         std::fs::write(target.join("inside.txt"), b"keep me").expect("write into target");
-
         let link = tmp.path().join("link_to_dir");
         std::os::unix::fs::symlink(&target, &link).expect("create symlink-to-dir");
 
-        // Sanity: the link exists and resolves to a directory.
-        assert!(link.exists(), "symlink must exist before removal");
-        assert!(
-            link.symlink_metadata().unwrap().file_type().is_symlink(),
-            "link_to_dir must be a symlink, not a real dir"
-        );
+        assert!(removed(&pending(tmp.path(), &link)));
 
-        remove_path_best_effort(&link).expect("removing the symlink must succeed");
-
-        // The link is gone.
-        assert!(
-            !link.exists() && link.symlink_metadata().is_err(),
-            "symlink must be removed"
-        );
-        // The target tree is untouched (we removed the link, not its
-        // contents).
-        assert!(target.exists(), "target directory must NOT be removed");
-        assert!(
-            target.join("inside.txt").exists(),
-            "target's contents must NOT be removed"
-        );
+        assert!(link.symlink_metadata().is_err(), "symlink must be removed");
+        assert!(target.join("inside.txt").exists(), "target must survive");
     }
 
-    /// `remove_path_best_effort` deletes a directory tree
-    /// recursively. This matches the `target/lihaaf-compat-converted/`
-    /// shape Phase 6 will produce.
+    /// A generated directory tree holding lihaaf's marker is removed
+    /// recursively.
     #[test]
     fn remove_directory_tree() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        crate::managed_fs::ManagedDir::open_root(tmp.path())
+            .unwrap()
+            .create_owned_dir(std::ffi::OsStr::new("dir"))
+            .unwrap();
         let nested = tmp.path().join("dir").join("nested");
         std::fs::create_dir_all(&nested).expect("create nested dir");
         std::fs::write(nested.join("file.txt"), b"data").expect("write nested file");
 
         let dir = tmp.path().join("dir");
-        remove_path_best_effort(&dir).expect("recursive removal");
+        assert!(removed(&pending(tmp.path(), &dir)));
         assert!(!dir.exists(), "directory tree must be gone after cleanup");
     }
 
-    /// **Unix `PermissionDenied` on step 1 surfaces with the file-stage
-    /// context.** A regular file whose parent denies write permission
-    /// returns `EACCES` from `unlink(2)`. The cascade must not conflate
-    /// this with the Windows directory signal: the file must not fall
-    /// through to the empty-dir or recursive-removal contexts because
-    /// the failure has nothing to do with directories.
-    ///
-    /// Pin: the file-stage context (`"removing compat-generated
-    /// file/symlink"`) is what an operator sees, so they can map the
-    /// diagnostic to "fix the parent's write permission" without
-    /// hunting for a phantom directory.
+    /// A directory at a generated path that holds no marker is kept with the
+    /// reason, and every file in it stays.
+    #[test]
+    fn a_directory_without_the_marker_is_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/file.txt"), b"precious").unwrap();
+        match remove_generated(&pending(tmp.path(), &dir)) {
+            Ok(Removal::Refused(reason)) => {
+                assert!(
+                    reason.contains("removes a directory only while it holds lihaaf's marker"),
+                    "{reason}"
+                )
+            }
+            _ => panic!("a directory without the marker must be kept"),
+        }
+        assert_eq!(
+            std::fs::read(dir.join("nested/file.txt")).unwrap(),
+            b"precious"
+        );
+    }
+
+    /// A directory on the way to the path replaced by a symbolic link —
+    /// here to a directory outside the root holding a file of the same
+    /// name — is not followed: the path is kept, with the reason, and the
+    /// file behind the link survives. A path outside the root is never
+    /// removed either.
     #[cfg(unix)]
     #[test]
-    fn unix_permission_denied_surfaces_as_file_stage_error() {
+    fn removal_never_follows_a_link_or_leaves_the_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::fs::write(outside.path().join("generated.json"), b"precious").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("out")).unwrap();
+
+        let through_link = pending(tmp.path(), &tmp.path().join("out/generated.json"));
+        match remove_generated(&through_link) {
+            Ok(Removal::Refused(reason)) => {
+                assert!(reason.contains("symbolic link"), "{reason}")
+            }
+            _ => panic!("a path behind a link must be refused"),
+        }
+        let elsewhere = pending(tmp.path(), &outside.path().join("generated.json"));
+        assert!(matches!(
+            remove_generated(&elsewhere),
+            Ok(Removal::Refused(_))
+        ));
+        assert_eq!(
+            std::fs::read(outside.path().join("generated.json")).unwrap(),
+            b"precious"
+        );
+    }
+
+    /// Inside a git work tree, a path git cannot classify is kept — never
+    /// removed on a guess that it is untracked. (Here git fails because
+    /// the `.git` entry is not a repository.)
+    #[test]
+    fn a_path_git_cannot_classify_is_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join(".git"),
+            b"gitdir: /nonexistent/repository\n",
+        )
+        .unwrap();
+        let path = tmp.path().join("generated.json");
+        std::fs::write(&path, b"maybe committed").unwrap();
+
+        let guard = CleanupGuard::new(false);
+        guard.track(path.clone(), tmp.path());
+        let results = guard.finalize().expect("finalize must succeed");
+        assert_eq!(results[0].class, GeneratedPathClass::Kept);
+        let reason = results[0].kept_because.as_deref().unwrap_or_default();
+        assert!(reason.contains("git could not say"), "{reason}");
+        assert!(path.exists(), "the path must not be removed");
+    }
+
+    /// Unix EACCES while removing a file surfaces as the removal's error,
+    /// so the operator sees the real cause.
+    #[cfg(unix)]
+    #[test]
+    fn unix_permission_denied_surfaces_as_a_removal_error() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().expect("tempdir for unix-eacces test");
@@ -734,23 +934,20 @@ mod tests {
         std::fs::set_permissions(&blocked_parent, std::fs::Permissions::from_mode(0o555))
             .expect("strip parent write permission");
 
-        let result = remove_path_best_effort(&inside);
+        let result = remove_generated(&pending(tmp.path(), &inside));
 
         // Restore perms BEFORE the asserts so a panicking test still
-        // leaves the tempdir cleanable. (tempfile's drop() also walks
-        // the tree; without restored perms it would silently fail.)
+        // leaves the tempdir cleanable.
         std::fs::set_permissions(&blocked_parent, original_perms).expect("restore parent perms");
 
-        let err = result.expect_err("EACCES on file unlink must surface as error");
-        match err {
-            Error::Io { context, .. } => {
-                assert_eq!(
-                    context, "removing compat-generated file/symlink",
-                    "Unix EACCES must surface with the file-stage context, not \
-                     the empty-dir/recursive-dir context; got `{context}`"
-                );
+        match result {
+            Err(Error::Io {
+                context, source, ..
+            }) => {
+                assert_eq!(context, "removing compat-generated path");
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
             }
-            other => panic!("expected Error::Io for EACCES, got {other:?}"),
+            _ => panic!("EACCES on file unlink must surface as an error"),
         }
     }
 }

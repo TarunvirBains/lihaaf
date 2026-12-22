@@ -46,7 +46,7 @@
 //!   rule.
 //! - `keep_output_converts_cleaned_to_kept` would fail if the
 //!   `--keep-output` flag mistakenly cleaned anyway, violating §8.2 of
-//!   the v0.1 spec.
+//!   the spec.
 //! - `drop_runs_cleanup_on_panic` is the safety-net acid test: if Drop
 //!   ever stopped cleaning, a panicked compat run would leak residue.
 
@@ -373,7 +373,7 @@ fn untracked_unignored_path_classified_cleaned_and_removed() {
 /// **`--keep-output` converts `Cleaned` to `Kept` and preserves the
 /// path on disk.**
 ///
-/// Mirrors v0.1 spec §8.2 ("preserve all generated paths for local
+/// Mirrors spec §8.2 ("preserve all generated paths for local
 /// debugging"). The classification still records the residue so the
 /// §3.3 envelope can list it.
 ///
@@ -411,12 +411,18 @@ fn keep_output_converts_cleaned_to_kept() {
     );
 }
 
-/// **Directory trees are recursively cleaned.**
+/// The file that makes a directory lihaaf's own, and its contents, as the
+/// README and the specification give them.
+const MARKER: &str = ".lihaaf-owned";
+const MARKER_CONTENTS: &[u8] =
+    b"lihaaf created this directory and may delete it, with everything in it.\n";
+
+/// **Directory trees holding lihaaf's marker are recursively cleaned.**
 ///
-/// Phase 6 will produce `target/lihaaf-compat-converted/` as a
-/// directory of converted fixture trees. Removal via
-/// `std::fs::remove_dir_all` is the contract the cleanup module
-/// promises.
+/// Fixture conversion produces `target/lihaaf-compat-converted/` as a
+/// directory of converted fixture trees, holding lihaaf's ownership
+/// marker. Removing such a tree with everything in it is the contract the
+/// cleanup module promises.
 ///
 /// To force the `Cleaned` classification (not the `Ignored` shortcut
 /// that `<root>/target/` triggers), the test places the tree under
@@ -433,6 +439,7 @@ fn directory_tree_is_recursively_cleaned() {
     git_init(root);
 
     let tree_root = root.join("lihaaf-compat-staging");
+    write_artifact(&tree_root.join(MARKER), MARKER_CONTENTS);
     write_artifact(&tree_root.join("nested").join("a.rs"), b"// a\n");
     write_artifact(&tree_root.join("nested").join("b.rs"), b"// b\n");
     write_artifact(&tree_root.join("c.rs"), b"// c\n");
@@ -446,6 +453,40 @@ fn directory_tree_is_recursively_cleaned() {
         !tree_root.exists(),
         "directory tree must be recursively removed; survived at {}",
         tree_root.display()
+    );
+}
+
+/// **A directory without lihaaf's marker is kept, with the reason.**
+///
+/// A tracked path that is a directory without lihaaf's marker is not
+/// lihaaf's to remove, whatever git says about it: it is reported `Kept`
+/// with an explanation, and every file in it stays.
+#[test]
+fn a_directory_without_the_marker_is_kept_with_the_reason() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    git_init(root);
+
+    let tree_root = root.join("lihaaf-compat-staging");
+    write_artifact(&tree_root.join("nested").join("a.rs"), b"// a\n");
+
+    let guard = CleanupGuard::new(/*keep_output=*/ false);
+    guard.track(tree_root.clone(), root);
+
+    let results = guard.finalize().expect("finalize must succeed");
+    assert_eq!(class_of(&results, &tree_root), GeneratedPathClass::Kept);
+    let reason = results
+        .iter()
+        .find(|entry| entry.path == tree_root)
+        .and_then(|entry| entry.kept_because.as_deref())
+        .unwrap_or_default();
+    assert!(
+        reason.contains("removes a directory only while it holds lihaaf's marker"),
+        "{reason}"
+    );
+    assert_eq!(
+        std::fs::read(tree_root.join("nested").join("a.rs")).unwrap(),
+        b"// a\n"
     );
 }
 
@@ -696,7 +737,7 @@ fn cleanup_continues_after_individual_path_failure() {
 
 /// **Multiple paths in one guard sort deterministically.**
 ///
-/// The §3.3 envelope writer (Phase 8) reads `finalize`'s returned
+/// The §3.3 envelope writer reads `finalize`'s returned
 /// list and renders it into JSON. Two runs from identical input must
 /// produce byte-identical envelopes, which requires the cleanup
 /// result to be sorted by path.

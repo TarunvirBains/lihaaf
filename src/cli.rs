@@ -1,16 +1,17 @@
 //! CLI argument parsing.
 //!
-//! CLI parsing for the `cargo lihaaf` command.
+//! CLI parsing for the `cargo lihaaf` command. [`parse_from`] turns an
+//! argv vector into a validated [`Cli`], the value [`crate::run`]
+//! consumes.
 //!
-//! Each field maps directly to a subcommand flag and preserves the
-//! documented default behavior.
-//!
-//! ## Why clap derive
+//! ## Why clap stays private
 //!
 //! The flag set is small enough that hand-rolling argv parsing would
 //! work, but `clap` carries the `--help` / `--version` rendering and
 //! the validation that would otherwise need to be re-implemented (positive integer for
-//! `-j`, etc.).
+//! `-j`, etc.). The clap-derived argument struct is private to this
+//! module: the public [`Cli`] is a plain struct, so lihaaf's public API
+//! does not depend on clap's traits or major version.
 
 use std::path::PathBuf;
 
@@ -18,11 +19,105 @@ use clap::Parser;
 
 use crate::error::Error;
 
-/// Parsed CLI arguments.
+/// Parsed and validated `cargo lihaaf` arguments.
 ///
-/// Each field maps directly to a CLI flag.
-/// Defaults preserve the conservative "non-`--bless`,
-/// non-`--keep-output`, non-`--use-symlink`" posture.
+/// Build one with [`parse_from`]; [`crate::run`] consumes it. Each field
+/// mirrors one flag of the `cargo lihaaf` command line, so `--help`
+/// documents the meaning of every field. Fields are public so a Rust
+/// caller can inspect or adjust a parsed value before running it;
+/// [`crate::run`] re-validates the flag combination, so an adjusted value
+/// cannot bypass the compat-mode rules.
+///
+/// The struct is `#[non_exhaustive]`: new flags are added as new fields
+/// without a breaking change, which is why values cannot be built with a
+/// struct literal outside this crate.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Cli {
+    /// `--bless` (or `LIHAAF_OVERWRITE=1`, see [`Cli::effective_bless`]):
+    /// overwrite `.stderr` snapshots whose normalized output differs.
+    pub bless: bool,
+    /// `--compat`: run the trybuild migration comparison instead of a
+    /// normal session.
+    pub compat: bool,
+    /// `--compat-cargo-test-argv`: JSON array used as the baseline
+    /// `cargo test` argv in compat mode.
+    pub compat_cargo_test_argv: Option<String>,
+    /// `--compat-commit`: commit recorded in the compat report.
+    pub compat_commit: Option<String>,
+    /// `--compat-filter`: fixture path substrings selected in compat mode.
+    pub compat_filter: Vec<String>,
+    /// `--compat-manifest`: explicit manifest path for compat mode.
+    pub compat_manifest: Option<PathBuf>,
+    /// `--compat-report`: where compat mode writes its JSON report.
+    pub compat_report: Option<PathBuf>,
+    /// `--compat-root`: the crate checkout compat mode compares.
+    pub compat_root: Option<PathBuf>,
+    /// `--package` / `-p`: workspace member selected in compat mode.
+    pub compat_package: Option<String>,
+    /// `--compat-trybuild-macro`: extra macro paths compat discovery
+    /// treats as `trybuild::TestCases::new()`.
+    pub compat_trybuild_macro: Vec<String>,
+    /// `--filter`: run only fixtures whose relative path contains one of
+    /// these substrings.
+    pub filter: Vec<String>,
+    /// `--jobs` / `-j`: worker parallelism cap; `None` uses the default.
+    pub jobs: Option<u32>,
+    /// `--suite`: restrict the run to these suites (empty runs all).
+    pub suite: Vec<String>,
+    /// `--no-cache`: remove every suite's manifest, build directory, and
+    /// fixture dependency directory before building.
+    pub no_cache: bool,
+    /// `--manifest-path`: the consumer `Cargo.toml`; `None` searches the
+    /// current directory and its parents.
+    pub manifest_path: Option<PathBuf>,
+    /// `--list`: print the selected fixtures without building or running.
+    pub list: bool,
+    /// `--quiet` / `-q`: print only non-OK verdicts, warnings, and the
+    /// summary.
+    pub quiet: bool,
+    /// `--verbose` / `-v`: print each fixture's rustc command and stderr.
+    pub verbose: bool,
+    /// `--use-symlink`: symlink the managed dylib instead of copying it.
+    pub use_symlink: bool,
+    /// `--keep-output`: keep per-fixture work directories.
+    pub keep_output: bool,
+    /// Compat mode's driver sets this on the inner session it runs so the
+    /// normalizer emits trybuild's short `$CARGO/<crate>-<ver>/...` form.
+    /// It has no command-line flag.
+    pub(crate) inner_compat_normalize: bool,
+}
+
+impl From<Args> for Cli {
+    fn from(args: Args) -> Self {
+        Self {
+            bless: args.bless,
+            compat: args.compat,
+            compat_cargo_test_argv: args.compat_cargo_test_argv,
+            compat_commit: args.compat_commit,
+            compat_filter: args.compat_filter,
+            compat_manifest: args.compat_manifest,
+            compat_report: args.compat_report,
+            compat_root: args.compat_root,
+            compat_package: args.compat_package,
+            compat_trybuild_macro: args.compat_trybuild_macro,
+            filter: args.filter,
+            jobs: args.jobs,
+            suite: args.suite,
+            no_cache: args.no_cache,
+            manifest_path: args.manifest_path,
+            list: args.list,
+            quiet: args.quiet,
+            verbose: args.verbose,
+            use_symlink: args.use_symlink,
+            keep_output: args.keep_output,
+            inner_compat_normalize: false,
+        }
+    }
+}
+
+/// The clap-derived argument parser behind [`parse_from`]. The field doc
+/// comments are the `--help` text.
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "cargo-lihaaf",
@@ -47,7 +142,7 @@ use crate::error::Error;
                   each suite that needs staged dev-dep collection. See the \
                   repository migration guide at `docs/migrating-from-trybuild.md`."
 )]
-pub struct Cli {
+struct Args {
     /// Overwrite `.stderr` snapshots whose normalized output differs from disk.
     ///
     /// Use when you intentionally change a proc macro's error output or when a
@@ -57,15 +152,19 @@ pub struct Cli {
     ///
     /// Equivalent env: `LIHAAF_OVERWRITE=1`.
     #[arg(long)]
-    pub bless: bool,
+    bless: bool,
 
-    /// Switch the binary into compat mode.
+    /// Switch the binary into compat mode (experimental).
     ///
     /// Compat mode is a migration and validation workflow for proc-macro crates
     /// that already use trybuild. It executes the existing trybuild suite via
     /// `cargo test` as a baseline, statically discovers fixtures via AST analysis,
     /// runs them under a staged lihaaf overlay, and aggregates outcomes into a
     /// byte-deterministic comparison report.
+    ///
+    /// Compat mode is experimental: it, its report schema, and its gate and pilot
+    /// tooling are outside lihaaf's stability guarantees until it is declared
+    /// stable, and every compat run starts with a warning saying so.
     ///
     /// This allows verifying diagnostic output and behavior parity across toolchains
     /// prior to committing to a full migration.
@@ -76,33 +175,34 @@ pub struct Cli {
     /// while formatting, caching, and execution flags (`--bless`, `--no-cache`, `-q`,
     /// `-v`, `--use-symlink`, `--keep-output`, `-j`) remain valid as pass-throughs.
     #[arg(long)]
-    pub compat: bool,
+    compat: bool,
 
     /// Optional in compat mode. JSON array passed verbatim as argv to
-    /// the baseline `cargo test` invocation (no shell). Defaults to
-    /// `["cargo","test"]` when not specified.
+    /// the baseline `cargo test` invocation (no shell). Defaults to the
+    /// Cargo lihaaf runs (`CARGO`, else `cargo`) with `test` when not
+    /// specified.
     #[arg(long, value_name = "JSON")]
-    pub compat_cargo_test_argv: Option<String>,
+    compat_cargo_test_argv: Option<String>,
 
     /// Recorded in the §3.3 envelope's `commit` field for traceability.
     #[arg(long, value_name = "SHA")]
-    pub compat_commit: Option<String>,
+    compat_commit: Option<String>,
 
     /// Substring filter on fixture paths in compat mode (shadows `--filter`).
     #[arg(long, value_name = "SUBSTR")]
-    pub compat_filter: Vec<String>,
+    compat_filter: Vec<String>,
 
     /// Sibling-manifest path override (shadows `--manifest-path`).
     #[arg(long, value_name = "PATH")]
-    pub compat_manifest: Option<PathBuf>,
+    compat_manifest: Option<PathBuf>,
 
     /// Required when `--compat` is set. §3.3 envelope output path.
     #[arg(long, value_name = "PATH")]
-    pub compat_report: Option<PathBuf>,
+    compat_report: Option<PathBuf>,
 
     /// Required when `--compat` is set. Target crate checkout path.
     #[arg(long, value_name = "DIR")]
-    pub compat_root: Option<PathBuf>,
+    compat_root: Option<PathBuf>,
 
     /// Compat-mode workspace-member package selector. When set, the
     /// upstream manifest is resolved from the workspace rooted at
@@ -118,16 +218,16 @@ pub struct Cli {
     ///
     /// Mutually exclusive with `--compat-manifest` (which supplies an
     /// explicit manifest path, bypassing the workspace-member resolver).
-    /// See `docs/spec/lihaaf-v0.2.md` §8.2 and `docs/compatibility-plan.md`
+    /// See `docs/spec/lihaaf.md` §8.2 and `docs/compatibility-plan.md`
     /// §3.2.3 ("Workspace-member entry via `--package`") for the
     /// adopter-facing surface.
     #[arg(short = 'p', long = "package", value_name = "PACKAGE", value_parser = parse_compat_package)]
-    pub compat_package: Option<String>,
+    compat_package: Option<String>,
 
     /// Additional fully-qualified macro paths the §3.2.1 AST walk treats as
     /// aliases for `trybuild::TestCases::new()`. Repeatable; OR'd.
     #[arg(long, value_name = "PATH")]
-    pub compat_trybuild_macro: Vec<String>,
+    compat_trybuild_macro: Vec<String>,
 
     /// Run only fixtures whose relative path contains the substring.
     ///
@@ -138,7 +238,7 @@ pub struct Cli {
     /// - `--filter ui` runs fixtures containing `ui` in their relative path.
     /// - `--filter pass --filter fail` runs fixtures containing either `pass` OR `fail`.
     #[arg(long)]
-    pub filter: Vec<String>,
+    filter: Vec<String>,
 
     /// Override the worker parallelism cap. The RAM cap still applies —
     /// this override does not bypass it.
@@ -146,7 +246,7 @@ pub struct Cli {
     /// `-j 0` is rejected at parse time; explicit values are required.
     /// Omit the flag to use the default.
     #[arg(short = 'j', long = "jobs", value_parser = parse_jobs)]
-    pub jobs: Option<u32>,
+    jobs: Option<u32>,
 
     /// Limit the run to the named suite(s). Repeatable. Without
     /// `--suite`, every defined suite runs in declared metadata order
@@ -158,34 +258,38 @@ pub struct Cli {
     /// their declared `name`. Unknown names are rejected at session
     /// startup with the list of valid names.
     #[arg(long, value_name = "NAME")]
-    pub suite: Vec<String>,
+    suite: Vec<String>,
 
-    /// Force a fresh dylib build, ignoring any existing manifest.
-    /// Equivalent to deleting `target/lihaaf/manifest.json` before
-    /// invocation.
+    /// Force a fresh build of every suite. Before building, removes each
+    /// configured suite's manifest (`target/lihaaf/manifest[-<suite>].json`),
+    /// lihaaf build directory (`target/lihaaf-build[-<suite>]`), and
+    /// fixture dependency directory (`target/lihaaf/deps[-<suite>]`) — for
+    /// every suite in the configuration, not only the selected ones. A
+    /// directory is removed, with everything in it, only when it holds
+    /// lihaaf's `.lihaaf-owned` marker.
     #[arg(long)]
-    pub no_cache: bool,
+    no_cache: bool,
 
     /// Override the consumer `Cargo.toml` location. Default is cargo's
     /// normal "current directory + parent walk" lookup.
     #[arg(long, value_name = "PATH")]
-    pub manifest_path: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
 
     /// Print the fixtures the harness would run, one relative path per
     /// line, and exit 0. Does not build the dylib or invoke rustc.
     /// Composable with `--filter`.
     #[arg(long)]
-    pub list: bool,
+    list: bool,
 
-    /// Suppress per-fixture progress; only the aggregate report and
-    /// non-OK verdict lines print.
+    /// Suppress per-fixture progress; only the aggregate report,
+    /// non-OK verdict lines, and warnings print.
     #[arg(short = 'q', long)]
-    pub quiet: bool,
+    quiet: bool,
 
     /// Print each fixture's rustc command before running it, plus
     /// captured stderr regardless of normalization outcome.
     #[arg(short = 'v', long)]
-    pub verbose: bool,
+    verbose: bool,
 
     /// Skip the lihaaf-managed dylib copy; create a symbolic link instead.
     ///
@@ -200,7 +304,7 @@ pub struct Cli {
     /// overwrites the underlying dylib during test execution, parallel rustc workers
     /// may encounter compilation errors, undefined behavior, or link failures.
     #[arg(long)]
-    pub use_symlink: bool,
+    use_symlink: bool,
 
     /// Preserve per-fixture work directories and generated staging files after verdict capture.
     ///
@@ -222,21 +326,7 @@ pub struct Cli {
     /// Note: This is a local-development escape hatch only — never set this flag in CI,
     /// as it prevents cleanup and will leak directories/files, consuming disk space.
     #[arg(long)]
-    pub keep_output: bool,
-
-    /// Internal flag — NOT exposed on argv. Compat mode's driver sets
-    /// this to `true` when invoking the inner `session::run` so the
-    /// inner session constructs a [`crate::normalize::NormalizationContext`]
-    /// with `compat_short_cargo = true` and the §3.2.2 short-form
-    /// `$CARGO/<crate>-<ver>/...` rewrite fires for compat snapshots.
-    ///
-    /// The clap `skip` attribute keeps the field off the CLI surface
-    /// entirely; clap does not generate a flag for it and `parse_from`
-    /// always leaves it at the default `false`. The field is set
-    /// programmatically by `compat::mod::build_inner_cli` so adopters
-    /// using `cargo lihaaf --compat` do not need to know it exists.
-    #[arg(skip)]
-    pub(crate) inner_compat_normalize: bool,
+    keep_output: bool,
 }
 
 /// Reject empty `--package` values at parse time. clap's default
@@ -276,17 +366,24 @@ fn parse_jobs(s: &str) -> Result<u32, String> {
 /// Parse `argv` (already stripped of the cargo subcommand prefix) into a
 /// [`Cli`].
 ///
+/// `argv[0]` is the program name, as in [`std::env::args`]. This is the
+/// only way to build a [`Cli`] outside this crate.
+///
 /// After clap-derive parsing succeeds, the (`pub(crate)`)
 /// `validate_mode_consistency` method is run to enforce the mode-error
-/// matrix for compat vs non-compat flag combinations. Both clap errors
-/// and validator errors return [`Error::Cli`] with `clap_exit_code = 2`;
-/// mode-error diagnostics are printed to stderr before the typed error
-/// bubbles up so the user sees the directed message even in pipelines
-/// that discard the returned error body.
+/// matrix for compat vs non-compat flag combinations.
+///
+/// # Errors
+///
+/// [`Error::Cli`] for every rejection. clap errors carry clap's exit code
+/// (`0` for `--help` / `--version`, `2` for usage errors); mode-error
+/// violations carry `2`. The diagnostic is printed to stderr before the
+/// typed error bubbles up so the user sees the directed message even in
+/// pipelines that discard the returned error body.
 pub fn parse_from(argv: Vec<String>) -> Result<Cli, Error> {
     use clap::error::ErrorKind;
-    let cli = match Cli::try_parse_from(argv) {
-        Ok(cli) => cli,
+    let cli = match Args::try_parse_from(argv) {
+        Ok(args) => Cli::from(args),
         Err(e) => {
             // For `--help` / `--version`, clap returns a "graceful" error
             // and should print and exit 0.
@@ -333,7 +430,7 @@ impl Cli {
     }
 
     /// Reject inconsistent mode combinations between `--compat` and the
-    /// v0.1 surface.
+    /// normal (non-compat) surface.
     ///
     /// Called by [`parse_from`] after clap parsing succeeds AND by
     /// [`crate::session::run`] at the top of its dispatch — both entry
@@ -436,9 +533,9 @@ impl Cli {
 
 /// Build the `Error::Cli` for a compat-mode shadowed-flag rejection.
 ///
-/// `bare_flag` is the v0.1 flag that the user passed; `compat_flag` is
+/// `bare_flag` is the normal-mode flag that the user passed; `compat_flag` is
 /// the compat-mode replacement; `rationale` is the short phrase that
-/// explains *why* the v0.1 flag is rejected. The rendered diagnostic
+/// explains *why* the normal-mode flag is rejected. The rendered diagnostic
 /// names all three so the user can fix the invocation without reading
 /// the spec.
 fn cli_mode_error(bare_flag: &str, compat_flag: &str, rationale: &str) -> Error {
@@ -506,7 +603,7 @@ mod tests {
 
     /// Every compat field defaults to its empty / `None` / `false`
     /// posture when no `--compat*` flag is on the command line. The
-    /// v0.1 surface stays in the "compat is off" branch of the
+    /// normal surface stays in the "compat is off" branch of the
     /// validator, so adopters who never opt in see no behavioral
     /// drift.
     #[test]
@@ -525,8 +622,8 @@ mod tests {
 
     #[test]
     fn filter_accumulates() {
-        let c = parse(&["--filter", "phase7", "--filter", "phase8"]);
-        assert_eq!(c.filter, vec!["phase7".to_string(), "phase8".to_string()]);
+        let c = parse(&["--filter", "derive", "--filter", "attr"]);
+        assert_eq!(c.filter, vec!["derive".to_string(), "attr".to_string()]);
     }
 
     #[test]

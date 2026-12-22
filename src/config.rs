@@ -37,8 +37,11 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Outcome};
-use crate::normalize::Substitution;
+use crate::error::{ConfigDiagnostic, Error, Outcome};
+/// The validated `extra_substitutions` entry type of [`Suite`]. Defined
+/// beside the normalizer that applies it; re-exported here so the type of
+/// the public [`Suite::extra_substitutions`] field is nameable.
+pub use crate::normalize::Substitution;
 
 /// Default value for `fixture_dirs` when omitted. Callers with custom
 /// layouts should override this key.
@@ -75,7 +78,12 @@ pub const DEFAULT_SUITE_NAME: &str = "default";
 /// stored order; index 0 is always the implicit "default" suite built
 /// from the top-level table, and indices 1.. are named
 /// `[[package.metadata.lihaaf.suite]]` entries in source order.
+///
+/// Build one with [`parse`] or [`load`] (or deserialize one, which runs the
+/// same validation). `#[non_exhaustive]` so keys can be added in a
+/// compatible release.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct Config {
     /// Required workspace member crate to build as the dylib. One per
     /// session — `dylib_crate` is NOT overridable per-suite because the
@@ -86,8 +94,12 @@ pub struct Config {
     /// the manifest snapshot. Always populated by [`parse`]; `default`
     /// keeps serde round-tripping possible for tests that synthesize
     /// a `Config` without parsing text first.
+    ///
+    /// Crate-private so the public API does not expose a `toml` type: the
+    /// typed fields are the interface, and the raw table only feeds the
+    /// manifest's `metadata_snapshot`.
     #[serde(default = "empty_toml_table")]
-    pub raw_metadata: toml::Value,
+    pub(crate) raw_metadata: toml::Value,
 
     /// All suites in declared run order. `suites[0]` is always the
     /// implicit "default" suite (built from the top-level table);
@@ -110,8 +122,32 @@ impl<'de> Deserialize<'de> for Config {
         D: serde::Deserializer<'de>,
     {
         let raw = SerdeConfig::deserialize(deserializer)?;
+        validate_dylib_crate_for_serde(&raw.dylib_crate).map_err(serde::de::Error::custom)?;
+        if raw.suites.first().is_none_or(|first| !first.is_default()) {
+            return Err(serde::de::Error::custom(
+                "a configuration's first suite is the default suite (named \"default\"), built \
+                 from the top-level [package.metadata.lihaaf] table.\nWhy this matters: every \
+                 session runs it, and named suites inherit from it.\nFix: list the default suite \
+                 first.",
+            ));
+        }
+        for suite in &raw.suites {
+            if suite.extern_crates[0] != raw.dylib_crate {
+                return Err(serde::de::Error::custom(format!(
+                    "suite \"{}\".extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\n\
+                     Why this matters: the dylib's `--extern` flag is the link the fixture takes \
+                     back to the consumer crate.\nFix: start the list with \"{}\".",
+                    suite.name, suite.extern_crates[0], raw.dylib_crate, raw.dylib_crate
+                )));
+            }
+        }
+        validate_unique_suite_names(&raw.suites).map_err(|error| match error {
+            Error::Session(Outcome::ConfigInvalid { message }) => serde::de::Error::custom(message),
+            other => serde::de::Error::custom(other.to_string()),
+        })?;
         validate_build_targets_for_suites_for_serde(&raw.suites)
             .map_err(serde::de::Error::custom)?;
+        validate_suite_destinations_for_serde(&raw.suites).map_err(serde::de::Error::custom)?;
         Ok(Config {
             dylib_crate: raw.dylib_crate,
             raw_metadata: raw.raw_metadata,
@@ -127,7 +163,12 @@ impl<'de> Deserialize<'de> for Config {
 /// when omitted from a named suite. Replacement keys such as `features` and
 /// `build_targets` resolve to their own defaults instead. The resolved values
 /// are baked in here so downstream modules never re-resolve inheritance.
+///
+/// Part of a [`Config`]; `#[non_exhaustive]` so keys can be added in a
+/// compatible release.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "SuiteFields")]
+#[non_exhaustive]
 pub struct Suite {
     /// Suite name. The default suite is named [`DEFAULT_SUITE_NAME`].
     /// Named-suite names must be non-empty,
@@ -146,25 +187,31 @@ pub struct Suite {
     pub fixture_dirs: Vec<PathBuf>,
 
     /// Cargo features enabled for both this suite's dylib build and its
-    /// per-fixture rustc invocations. Empty by default. A named suite
-    /// that omits `features` does NOT inherit the default suite's
-    /// features — the explicit-replacement rule keeps a "spatial only"
-    /// suite from accidentally pulling in a sibling testing feature.
-    pub features: Vec<String>,
+    /// per-fixture rustc invocations: each entry is one `--features`
+    /// value for Cargo and, for a feature of the dylib package, one
+    /// `--cfg feature="<name>"` for every fixture (see [`Feature`]).
+    /// Empty by default. A named suite that omits `features` does NOT
+    /// inherit the default suite's features — the explicit-replacement
+    /// rule keeps a "spatial only" suite from accidentally pulling in a
+    /// sibling testing feature.
+    pub features: Vec<Feature>,
 
     /// Edition for the per-fixture rustc invocation. Inherits from the
     /// default suite if omitted on a named suite.
     pub edition: String,
 
     /// Extra crates beyond `extern_crates` that fixtures import directly
-    /// (e.g., serde, serde_json). Resolved via the suite's deps dir and
-    /// forwarded as `--extern` flags. Inherits from the default suite if
-    /// omitted on a named suite.
+    /// (e.g., serde, serde_json). Each entry is resolved to a library in
+    /// the dependency graph Cargo reports for the suite build and
+    /// forwarded as an `--extern` flag; an entry the graph does not
+    /// contain stops the session with `CONFIG_INVALID` instead of
+    /// leaving fixtures to fail on an unresolved crate. Inherits from the
+    /// default suite if omitted on a named suite.
     pub dev_deps: Vec<String>,
 
     /// Optional suite-level build targets that ask lihaaf to prebuild
     /// additional fixture support artifacts before per-fixture rustc
-    /// runs. Empty by default. v0.1.0 accepts only `"tests"`.
+    /// runs. Empty by default. The only supported target is `"tests"`.
     ///
     /// **Per-suite REPLACE semantics.** A named suite that omits
     /// `build_targets` gets `[]`, even if the default suite opts in.
@@ -202,7 +249,7 @@ pub struct Suite {
 
     /// Adopter-defined extra substitutions applied to normalized stderr
     /// AFTER built-in path placeholders and BEFORE TypeId collapse
-    /// (see `docs/spec/lihaaf-v0.2.md` §6.6). Empty by default.
+    /// (see `docs/spec/lihaaf.md` §6.6). Empty by default.
     ///
     /// **Per-suite REPLACE semantics.** A named suite that omits
     /// `extra_substitutions` does NOT inherit the default suite's
@@ -224,7 +271,7 @@ pub struct Suite {
     /// **Per-suite REPLACE semantics** — same as
     /// [`Self::extra_substitutions`]. Each entry must pass
     /// `is_path_like` OR `is_banner_shape` per config-parse validation
-    /// (see `docs/spec/lihaaf-v0.2.md` §6.6).
+    /// (see `docs/spec/lihaaf.md` §6.6).
     ///
     /// The [`StripPattern`] wrapper guarantees this invariant holds on
     /// every construction path, including direct serde deserialization.
@@ -255,6 +302,123 @@ pub struct Suite {
     /// `features`.
     #[serde(default)]
     pub keep_foreign_span_bodies: bool,
+
+    /// Which keys this suite did not set itself: inherited from the
+    /// top-level table (named suites) or filled with lihaaf's default.
+    /// Diagnostics use it to name the inheritance as the reason an entry
+    /// is present, and discovery to tolerate absent default directories.
+    /// Not serialized: it describes how the TOML was written, not the
+    /// suite.
+    #[serde(skip)]
+    pub(crate) inherited: InheritedKeys,
+}
+
+/// The fields of a [`Suite`] as deserialization reads them, before the
+/// checks [`parse`] applies to every suite (see `TryFrom<SuiteFields>`).
+#[derive(Deserialize)]
+struct SuiteFields {
+    name: String,
+    extern_crates: Vec<String>,
+    fixture_dirs: Vec<PathBuf>,
+    features: Vec<Feature>,
+    edition: String,
+    dev_deps: Vec<String>,
+    #[serde(default)]
+    build_targets: BuildTargets,
+    compile_fail_marker: String,
+    fixture_timeout_secs: u32,
+    per_fixture_memory_mb: u32,
+    allow_lints: Vec<String>,
+    extra_substitutions: Vec<Substitution>,
+    strip_lines: Vec<StripPattern>,
+    strip_line_prefixes: Vec<StripPattern>,
+    #[serde(default)]
+    keep_foreign_span_bodies: bool,
+}
+
+impl TryFrom<SuiteFields> for Suite {
+    type Error = String;
+
+    /// Run the checks [`parse`] applies to one suite: its name, a
+    /// non-empty `extern_crates` and the shape of every entry, the
+    /// edition, positive timeout and memory ceiling, lint names, and the
+    /// compile_fail marker. (`features`, the substitutions, the strip
+    /// patterns, and `build_targets` validate themselves as they
+    /// deserialize.) A deserialized suite is held to the same rules as a
+    /// parsed one, so nothing built from it can reach rustc unchecked.
+    ///
+    /// # Errors
+    ///
+    /// The message [`parse`] gives for the first rule the suite breaks.
+    fn try_from(fields: SuiteFields) -> Result<Self, Self::Error> {
+        let message = |error: Error| match error {
+            Error::Session(Outcome::ConfigInvalid { message }) => message,
+            other => other.to_string(),
+        };
+        let name = fields.name;
+        if name != DEFAULT_SUITE_NAME {
+            validate_named_suite_name(0, &name).map_err(message)?;
+        }
+        if fields.extern_crates.is_empty() {
+            return Err(format!(
+                "suite \"{name}\".extern_crates is empty.\nWhy this matters: every fixture needs \
+                 at least one --extern flag (the dylib_crate).\nFix: start the list with the \
+                 dylib crate."
+            ));
+        }
+        validate_crate_entries(&name, &fields.extern_crates, &fields.dev_deps).map_err(message)?;
+        validate_edition(&name, &fields.edition).map_err(message)?;
+        if fields.fixture_timeout_secs == 0 {
+            return Err(format!(
+                "suite \"{name}\".fixture_timeout_secs must be a positive integer.\nWhy this \
+                 matters: a zero timeout would kill every fixture immediately.\nFix: set it to \
+                 the seconds a fixture may take, or leave it out for the default."
+            ));
+        }
+        if fields.per_fixture_memory_mb == 0 {
+            return Err(format!(
+                "suite \"{name}\".per_fixture_memory_mb must be a positive integer.\nWhy this \
+                 matters: a zero ceiling would kill every fixture instantly.\nFix: set it to the \
+                 megabytes a fixture's rustc may use, or leave it out for the default."
+            ));
+        }
+        validate_allow_lints(&name, &fields.allow_lints).map_err(message)?;
+        validate_compile_fail_marker_for_serde(
+            &format!("suite \"{name}\".compile_fail_marker"),
+            &fields.compile_fail_marker,
+        )?;
+        Ok(Self {
+            name,
+            extern_crates: fields.extern_crates,
+            fixture_dirs: fields.fixture_dirs,
+            features: fields.features,
+            edition: fields.edition,
+            dev_deps: fields.dev_deps,
+            build_targets: fields.build_targets,
+            compile_fail_marker: fields.compile_fail_marker,
+            fixture_timeout_secs: fields.fixture_timeout_secs,
+            per_fixture_memory_mb: fields.per_fixture_memory_mb,
+            allow_lints: fields.allow_lints,
+            extra_substitutions: fields.extra_substitutions,
+            strip_lines: fields.strip_lines,
+            strip_line_prefixes: fields.strip_line_prefixes,
+            keep_foreign_span_bodies: fields.keep_foreign_span_bodies,
+            inherited: InheritedKeys::default(),
+        })
+    }
+}
+
+/// Keys of a suite the TOML did not set (see [`Suite`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InheritedKeys {
+    /// `extern_crates` came from the top-level table.
+    pub(crate) extern_crates: bool,
+    /// `dev_deps` came from the top-level table.
+    pub(crate) dev_deps: bool,
+    /// `fixture_dirs` is [`DEFAULT_FIXTURE_DIRS`]: the default suite left
+    /// it unset. Only then may a listed directory be absent; a directory
+    /// the TOML names must exist.
+    pub(crate) default_fixture_dirs: bool,
 }
 
 impl Suite {
@@ -304,26 +468,10 @@ impl TryFrom<String> for StripPattern {
     /// Returns an error string when `s` fails both predicates. The string
     /// is surfaced by serde as a deserialization error.
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        if s.contains('\n') {
-            return Err(format!(
-                "\"{s}\" contains a newline character; strip patterns must be single-line."
-            ));
+        match strip_pattern_problem(&format!("\"{}\"", s.escape_debug()), &s) {
+            Some(diagnostic) => Err(diagnostic.message()),
+            None => Ok(StripPattern(s)),
         }
-        if !is_path_like(&s) && !is_banner_shape(&s) {
-            return Err(format!(
-                "\"{s}\" is neither path-shaped nor banner-shaped \
-                 (must contain '/', '\\\\', start with a $X placeholder token where X is an \
-                 ASCII uppercase letter, OR match the banner allowlist — \
-                 see docs/spec/lihaaf-v0.2.md §6.6). \
-                 Patterns starting with '$' must have an ASCII uppercase letter immediately after, \
-                 regardless of path separators — '$lowercase/path' is rejected. \
-                 Bare placeholder patterns are full-string anchored: \
-                 '$DIR-', '$RUST.', '$A!' are rejected; '$DIR/x' is accepted \
-                 via the path-separator branch. \
-                 Strip patterns target path-shaped environment noise OR known banner shapes only."
-            ));
-        }
-        Ok(StripPattern(s))
     }
 }
 
@@ -333,7 +481,7 @@ impl From<StripPattern> for String {
     }
 }
 
-/// Validated `build_targets` list. v0.1.0 accepts only `"tests"` and
+/// Validated `build_targets` list. The only supported target is `"tests"`; it
 /// rejects duplicate targets on every serde construction path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<String>", into = "Vec<String>")]
@@ -355,7 +503,7 @@ impl BuildTargets {
 impl TryFrom<Vec<String>> for BuildTargets {
     type Error = String;
 
-    /// Validate `build_targets` against the v0.1.0 allow-list.
+    /// Validate `build_targets` against the supported targets.
     ///
     /// # Errors
     ///
@@ -366,16 +514,24 @@ impl TryFrom<Vec<String>> for BuildTargets {
         let mut seen = std::collections::BTreeSet::new();
         for target in &targets {
             if target != "tests" {
-                return Err(format!(
-                    "build_targets entry \"{target}\" is not supported. \
-                     v0.1.0 accepts only \"tests\"."
-                ));
+                return Err(ConfigDiagnostic::new(
+                    format!(
+                        "build_targets entry \"{}\" is not supported.",
+                        target.escape_debug()
+                    ),
+                    "\"tests\" is the only target lihaaf builds fixture dependencies for.",
+                    "write build_targets = [\"tests\"], or remove the key.",
+                )
+                .message());
             }
             if !seen.insert(target.as_str()) {
-                return Err(format!(
-                    "build_targets contains duplicate target \"{target}\". \
-                     Each build target may appear at most once."
-                ));
+                return Err(ConfigDiagnostic::new(
+                    format!("build_targets contains duplicate target \"{target}\"."),
+                    "each target is built once; lihaaf rejects a repeated entry rather than \
+                     guess what the list meant.",
+                    "list each target once: build_targets = [\"tests\"].",
+                )
+                .message());
             }
         }
         Ok(BuildTargets(targets))
@@ -385,6 +541,250 @@ impl TryFrom<Vec<String>> for BuildTargets {
 impl From<BuildTargets> for Vec<String> {
     fn from(targets: BuildTargets) -> Vec<String> {
         targets.0
+    }
+}
+
+/// One entry of a suite's [`features`](Suite::features): exactly one Cargo
+/// feature, in one of the forms `cargo build --features` accepts.
+///
+/// - `name` — a feature of the dylib package. Its fixtures see it as
+///   `#[cfg(feature = "name")]`, exactly as the dylib does.
+/// - `<dylib_crate>/name` — the same feature, qualified with the dylib
+///   package's name.
+/// - `dependency/name` — a feature of one of the dylib package's
+///   dependencies, which also enables that dependency when it is optional
+///   (`serde/derive`). It configures the dependency, not the dylib
+///   package, so it gives fixtures no `cfg`: to compile fixture code
+///   behind one of the dylib's own features, list that feature too.
+/// - `dependency?/name` — the weak form, which Cargo applies only when
+///   something else enables the dependency.
+///
+/// Every construction path validates the entry, deserialization included
+/// (the type deserializes from a string through [`TryFrom<String>`]), so a
+/// `Feature` is always a single token Cargo reads as one feature and
+/// fixtures read as one `cfg`. An entry like `"a,b"` or `"a b"` is
+/// rejected: Cargo splits `--features` at commas and whitespace and would
+/// enable two features, while fixtures would see one `cfg` that matches
+/// neither.
+///
+/// ```
+/// use lihaaf::config::Feature;
+///
+/// let feature: Feature = "testing".parse().unwrap();
+/// assert_eq!(feature.as_str(), "testing");
+/// assert!("serde/derive".parse::<Feature>().is_ok());
+/// // One entry per feature: a list in one string is refused.
+/// assert!("testing,spatial".parse::<Feature>().is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Feature(String);
+
+/// What a [`Feature`] configures, relative to the package Cargo builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureTarget<'a> {
+    /// A feature of the package itself.
+    Package(&'a str),
+    /// `key/feature` (or, `weak`, `key?/feature`): a feature of the
+    /// package's dependency declared under `key`.
+    Dependency {
+        /// The dependency's key in the package's manifest.
+        key: &'a str,
+        /// The dependency's feature.
+        feature: &'a str,
+        /// The `key?/feature` form, which does not enable the dependency.
+        weak: bool,
+    },
+}
+
+impl Feature {
+    /// The entry as written (and as lihaaf passes it to Cargo).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// What this entry configures when Cargo builds the package named
+    /// `package`: `package/name` is the package's own feature `name`.
+    pub(crate) fn target<'a>(&'a self, package: &str) -> FeatureTarget<'a> {
+        match self.0.split_once('/') {
+            None => FeatureTarget::Package(&self.0),
+            Some((qualifier, feature)) => match qualifier.strip_suffix('?') {
+                Some(key) => FeatureTarget::Dependency {
+                    key,
+                    feature,
+                    weak: true,
+                },
+                None if qualifier == package => FeatureTarget::Package(feature),
+                None => FeatureTarget::Dependency {
+                    key: qualifier,
+                    feature,
+                    weak: false,
+                },
+            },
+        }
+    }
+
+    /// The `--features` value for a build that selects several packages
+    /// (the staged suite workspace builds the dylib package and its
+    /// dev-dependency collector together): a feature of the dylib package
+    /// is qualified with `package`, so Cargo applies it to that package
+    /// only; a dependency feature is already qualified by its dependency.
+    pub(crate) fn qualified_for(&self, package: &str) -> String {
+        match self.target(package) {
+            FeatureTarget::Package(name) => format!("{package}/{name}"),
+            FeatureTarget::Dependency { .. } => self.0.clone(),
+        }
+    }
+
+    /// The `feature="<name>"` cfg a fixture of the dylib package `package`
+    /// receives for this entry, or `None` for a dependency's feature.
+    pub(crate) fn fixture_cfg(&self, package: &str) -> Option<String> {
+        match self.target(package) {
+            FeatureTarget::Package(name) => Some(format!("feature=\"{name}\"")),
+            FeatureTarget::Dependency { .. } => None,
+        }
+    }
+}
+
+impl std::str::FromStr for Feature {
+    type Err = String;
+
+    /// Parse one `features` entry.
+    ///
+    /// # Errors
+    ///
+    /// A message saying why `token` is not one Cargo feature and what to
+    /// write instead.
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        match feature_problem(token) {
+            None => Ok(Feature(token.to_string())),
+            Some((problem, why, fix)) => Err(ConfigDiagnostic::new(
+                format!("features entry \"{}\" {problem}", token.escape_debug()),
+                why,
+                fix,
+            )
+            .message()),
+        }
+    }
+}
+
+impl TryFrom<String> for Feature {
+    type Error = String;
+
+    /// Validate `token` as one Cargo feature (see [`Feature`]).
+    ///
+    /// # Errors
+    ///
+    /// The message of [`Feature::from_str`](std::str::FromStr::from_str);
+    /// serde surfaces it as a deserialization error.
+    fn try_from(token: String) -> Result<Self, Self::Error> {
+        token.parse()
+    }
+}
+
+impl From<Feature> for String {
+    fn from(feature: Feature) -> String {
+        feature.0
+    }
+}
+
+impl std::fmt::Display for Feature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why `token` is not one Cargo feature — what is wrong with it (after
+/// `features entry "<token>" `), why that matters, and the fix — or `None`
+/// when it is one.
+///
+/// A feature name follows Cargo's rule: a letter, digit, or `_`, then
+/// letters, digits, `_`, `-`, `+`, or `.` (Cargo checks the letters
+/// against Unicode's identifier tables and reports a name it rejects when
+/// it builds). A dependency key is ASCII letters, digits, `-`, and `_`.
+fn feature_problem(token: &str) -> Option<(String, String, String)> {
+    let separated: Vec<&str> = token
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if token.contains(|c: char| c == ',' || c.is_whitespace()) {
+        let fix = if separated.is_empty() {
+            "remove the entry.".to_string()
+        } else {
+            format!(
+                "list each feature as its own entry: features = [{}].",
+                separated
+                    .iter()
+                    .map(|part| format!("\"{}\"", part.escape_debug()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Some((
+            "lists several features in one entry.".to_string(),
+            "Cargo splits `--features` at commas and whitespace, so it would enable each of \
+             them for the dylib, while fixtures would receive one `--cfg feature=\"...\"` that \
+             matches none of them: fixture code behind `#[cfg(feature = \"...\")]` would \
+             silently not compile."
+                .to_string(),
+            fix,
+        ));
+    }
+    let problem = |problem: String| {
+        Some((
+            problem,
+            "each entry becomes one `--features` value for Cargo and, for a feature of the \
+             dylib package, one `--cfg feature=\"...\"` for every fixture, so it must name \
+             exactly one Cargo feature."
+                .to_string(),
+            "write the name of one feature from the dylib package's `[features]` table \
+             (`testing`), or `<dependency>/<feature>` for a feature of one of its dependencies \
+             (`serde/derive`)."
+                .to_string(),
+        ))
+    };
+    if token.is_empty() {
+        return problem("is empty.".to_string());
+    }
+    if token.starts_with("dep:") {
+        return problem(
+            "uses `dep:`, which only a `[features]` table may use to name an optional \
+             dependency; Cargo rejects it in `--features`."
+                .to_string(),
+        );
+    }
+    let (feature, qualifier) = match token.split_once('/') {
+        None => (token, None),
+        Some((qualifier, feature)) => (feature, Some(qualifier)),
+    };
+    if let Some(qualifier) = qualifier {
+        let key = qualifier.strip_suffix('?').unwrap_or(qualifier);
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return problem("does not start with a dependency name before its `/`.".to_string());
+        }
+        if feature.contains('/') {
+            return problem("has more than one `/`.".to_string());
+        }
+    }
+    let mut chars = feature.chars();
+    match chars.next() {
+        None => problem("names no feature after its `/`.".to_string()),
+        Some(first) if !(first.is_alphanumeric() || first == '_') => problem(format!(
+            "starts its feature name with `{}`, which no Cargo feature name starts with.",
+            first.escape_debug()
+        )),
+        Some(_) => chars
+            .find(|&c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.')))
+            .and_then(|c| {
+                problem(format!(
+                    "contains `{}`, which no Cargo feature name contains.",
+                    c.escape_debug()
+                ))
+            }),
     }
 }
 
@@ -476,20 +876,21 @@ impl TryFrom<RawSubstitution> for Substitution {
     /// Validate a raw deserialized `extra_substitutions` entry and
     /// promote it to the typed [`Substitution`] value.
     ///
-    /// Enforces exactly the rules that [`validate_extra_substitutions`]
+    /// Enforces exactly the rules that `validate_extra_substitutions`
     /// applies on the TOML parse path, so every construction route —
     /// TOML manifest, direct serde JSON, or any other format — goes
     /// through the same guards.
     ///
-    /// Validation order mirrors [`finalize_substitutions`] →
-    /// [`validate_extra_substitutions`]: both presence checks fire first,
+    /// Validation order mirrors `finalize_substitutions` →
+    /// `validate_extra_substitutions`: both presence checks fire first,
     /// then shape checks, so multiply-invalid inputs produce the same
     /// first-error message on both paths.
     ///
     /// - `from` must be present.
     /// - `to` must be present (may be empty string).
     /// - `from` must be non-empty.
-    /// - `from` must pass [`is_path_like`].
+    /// - `from` must be path-shaped (`is_path_like`, see the specification's
+    ///   section 6.6).
     /// - `to` must not contain a newline character.
     ///
     /// # Errors
@@ -503,46 +904,17 @@ impl TryFrom<RawSubstitution> for Substitution {
         // validate_extra_substitutions): both presence checks fire before
         // either shape check, so multiply-invalid inputs produce the same
         // first error regardless of which deserialization path is taken.
-        let from = raw.from.ok_or_else(|| {
-            "extra_substitutions entry is missing the required `from` key. \
-             Every entry must specify which substring to match."
-                .to_string()
-        })?;
-        let to = raw.to.ok_or_else(|| {
-            "extra_substitutions entry is missing the required `to` key. \
-             Use an empty string `to = \"\"` to strip the match."
-                .to_string()
-        })?;
-        if from.is_empty() {
-            return Err("extra_substitutions entry `from` is empty. \
-                 An empty `from` would match the start of every byte and rewrite arbitrary \
-                 content. extra_substitutions is for path-shaped substitution only. \
-                 See docs/spec/lihaaf-v0.2.md §6.6."
-                .to_string());
+        let entry = "an extra_substitutions entry";
+        let from = raw
+            .from
+            .ok_or_else(|| missing_substitution_key(entry, "from").message())?;
+        let to = raw
+            .to
+            .ok_or_else(|| missing_substitution_key(entry, "to").message())?;
+        match substitution_problem(entry, &from, &to) {
+            Some(diagnostic) => Err(diagnostic.message()),
+            None => Ok(Substitution { from, to }),
         }
-        if !is_path_like(&from) {
-            return Err(format!(
-                "extra_substitutions `from` = \"{from}\" is not path-like \
-                 (must contain '/', '\\\\', or be a bare $X placeholder token \
-                 where X is an ASCII uppercase letter). \
-                 Patterns starting with '$' must have an ASCII uppercase letter \
-                 immediately after, regardless of path separators — \
-                 '$lowercase/path' is rejected. \
-                 Bare placeholder patterns are full-string anchored: \
-                 '$DIR-', '$RUST.', '$A!' are rejected; '$DIR/x' is accepted \
-                 via the path-separator branch. \
-                 extra_substitutions is for path-shaped substitution only, \
-                 not arbitrary text rewriting. See docs/spec/lihaaf-v0.2.md §6.6.",
-            ));
-        }
-        if to.contains('\n') {
-            return Err("extra_substitutions `to` contains a newline character; \
-                 replacements must be single-line. \
-                 A multi-line `to` would inject blank lines into normalized \
-                 stderr and break snapshot determinism."
-                .to_string());
-        }
-        Ok(Substitution { from, to })
     }
 }
 
@@ -582,33 +954,30 @@ pub fn parse(toml_text: &str, manifest_path: &Path) -> Result<Config, Error> {
         .and_then(|v| v.get("metadata"))
         .and_then(|v| v.get("lihaaf"))
         .cloned()
-        .ok_or_else(|| {
-            Error::Session(Outcome::ConfigInvalid {
-                message: missing_metadata_message(),
-            })
-        })?;
+        .ok_or_else(|| missing_metadata().into_error())?;
 
     let raw: RawMetadata =
         raw_metadata_value
             .clone()
             .try_into()
             .map_err(|e: toml::de::Error| {
-                Error::Session(Outcome::ConfigInvalid {
-                    message: format!(
-                        "[package.metadata.lihaaf] could not be parsed.\n  {e}\nWhy this matters: the harness needs typed values to dispatch fixtures."
-                    ),
-                })
+                ConfigDiagnostic::new(
+                    format!("[package.metadata.lihaaf] could not be parsed.\n  {e}"),
+                    "the harness needs typed values to dispatch fixtures.",
+                    "give the key the error names a value of the type the README's \
+                     configuration reference lists for it.",
+                )
+                .into_error()
             })?;
 
     let dylib_crate = raw.dylib_crate.clone().unwrap_or_default();
     if dylib_crate.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "dylib_crate",
-                "a non-empty workspace-member crate name",
-                "lihaaf needs to know which crate to build as the dylib",
-            ),
-        }));
+        return Err(invalid_key(
+            "dylib_crate",
+            "a non-empty workspace-member crate name",
+            "lihaaf needs to know which crate to build as the dylib",
+            "set dylib_crate to the package name of the crate to build, such as \"consumer\".",
+        ));
     }
     validate_dylib_crate(&dylib_crate)?;
 
@@ -633,6 +1002,7 @@ pub fn parse(toml_text: &str, manifest_path: &Path) -> Result<Config, Error> {
 
     // Cross-suite invariants.
     validate_unique_suite_names(&suites)?;
+    validate_suite_destinations(&suites)?;
     validate_disjoint_fixture_dirs(manifest_path, &suites)?;
     validate_build_targets_for_suites(&suites)?;
 
@@ -646,22 +1016,24 @@ pub fn parse(toml_text: &str, manifest_path: &Path) -> Result<Config, Error> {
 fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Error> {
     let extern_crates = raw.extern_crates.clone().unwrap_or_default();
     if extern_crates.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "extern_crates",
-                "a non-empty array of crate names; the first must equal `dylib_crate`",
-                "every fixture compiles with one --extern <name>=<path> per entry",
-            ),
-        }));
+        return Err(invalid_key(
+            "extern_crates",
+            "a non-empty array of crate names; the first must equal `dylib_crate`",
+            "every fixture compiles with one --extern <name>=<path> per entry",
+            &format!("start the list with \"{dylib_crate}\"."),
+        ));
     }
     if extern_crates[0] != dylib_crate {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.",
+                "extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.\nFix: start the list with \"{dylib_crate}\".",
                 extern_crates[0], dylib_crate
             ),
         }));
     }
+
+    let dev_deps = raw.dev_deps.clone().unwrap_or_default();
+    validate_crate_entries(DEFAULT_SUITE_NAME, &extern_crates, &dev_deps)?;
 
     let fixture_dirs: Vec<PathBuf> = raw
         .fixture_dirs
@@ -681,33 +1053,36 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         .fixture_timeout_secs
         .unwrap_or(DEFAULT_FIXTURE_TIMEOUT_SECS);
     if fixture_timeout_secs == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "fixture_timeout_secs",
-                "a positive integer (seconds of wall-clock per fixture)",
-                "a zero timeout would kill every fixture immediately",
+        return Err(invalid_key(
+            "fixture_timeout_secs",
+            "a positive integer (seconds of wall-clock per fixture)",
+            "a zero timeout would kill every fixture immediately",
+            &format!(
+                "set it to the seconds a fixture may take, or remove the key for the default \
+                 ({DEFAULT_FIXTURE_TIMEOUT_SECS})."
             ),
-        }));
+        ));
     }
 
     let per_fixture_memory_mb = raw
         .per_fixture_memory_mb
         .unwrap_or(DEFAULT_PER_FIXTURE_MEMORY_MB);
     if per_fixture_memory_mb == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format_invalid_key(
-                "per_fixture_memory_mb",
-                "a positive integer (megabytes per fixture)",
-                "a zero ceiling would kill every fixture instantly",
+        return Err(invalid_key(
+            "per_fixture_memory_mb",
+            "a positive integer (megabytes per fixture)",
+            "a zero ceiling would kill every fixture instantly",
+            &format!(
+                "set it to the megabytes a fixture's rustc may use, or remove the key for the \
+                 default ({DEFAULT_PER_FIXTURE_MEMORY_MB})."
             ),
-        }));
+        ));
     }
 
     let allow_lints = raw.allow_lints.clone().unwrap_or_default();
     validate_allow_lints(DEFAULT_SUITE_NAME, &allow_lints)?;
 
-    let features = raw.features.clone().unwrap_or_default();
-    validate_features(DEFAULT_SUITE_NAME, &features)?;
+    let features = finalize_features(DEFAULT_SUITE_NAME, raw.features.clone().unwrap_or_default())?;
 
     let extra_substitutions = finalize_substitutions(
         DEFAULT_SUITE_NAME,
@@ -740,17 +1115,21 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         fixture_dirs,
         features,
         edition,
-        dev_deps: raw.dev_deps.clone().unwrap_or_default(),
+        dev_deps,
         build_targets: raw
             .build_targets
             .clone()
             .unwrap_or_default()
             .try_into()
             .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))?,
-        compile_fail_marker: raw
-            .compile_fail_marker
-            .clone()
-            .unwrap_or_else(|| DEFAULT_COMPILE_FAIL_MARKER.to_string()),
+        compile_fail_marker: {
+            let marker = raw
+                .compile_fail_marker
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COMPILE_FAIL_MARKER.to_string());
+            validate_compile_fail_marker("[package.metadata.lihaaf].compile_fail_marker", &marker)?;
+            marker
+        },
         fixture_timeout_secs,
         per_fixture_memory_mb,
         allow_lints,
@@ -758,6 +1137,10 @@ fn build_default_suite(dylib_crate: &str, raw: &RawMetadata) -> Result<Suite, Er
         strip_lines,
         strip_line_prefixes,
         keep_foreign_span_bodies: raw.keep_foreign_span_bodies.unwrap_or(false),
+        inherited: InheritedKeys {
+            default_fixture_dirs: raw.fixture_dirs.is_none(),
+            ..InheritedKeys::default()
+        },
     })
 }
 
@@ -768,46 +1151,63 @@ fn finalize_named_suite(
     raw: RawSuite,
 ) -> Result<Suite, Error> {
     if raw.dylib_crate.is_some() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] entry #{index} sets `dylib_crate`, which is not a per-suite key.\nWhy this matters: lihaaf builds one consumer crate per session; the suite system varies the FEATURE SET passed to that crate, not the crate identity."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] entry #{index} sets `dylib_crate`, which is \
+                 not a per-suite key."
             ),
-        }));
+            "lihaaf builds one consumer crate per session; the suite system varies the \
+             FEATURE SET passed to that crate, not the crate identity.",
+            "remove dylib_crate from the suite; the top-level dylib_crate applies to every \
+             suite.",
+        )
+        .into_error());
     }
 
     let name = raw.name.unwrap_or_default();
     validate_named_suite_name(index, &name)?;
 
+    let inherited = InheritedKeys {
+        extern_crates: raw.extern_crates.is_none(),
+        dev_deps: raw.dev_deps.is_none(),
+        // A named suite must set `fixture_dirs` (checked below).
+        default_fixture_dirs: false,
+    };
     let extern_crates = raw
         .extern_crates
         .unwrap_or_else(|| default_suite.extern_crates.clone());
     if extern_crates.is_empty() {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".extern_crates is empty.\nWhy this matters: every fixture needs at least one --extern flag (the dylib_crate)."
+                "suite \"{name}\".extern_crates is empty.\nWhy this matters: every fixture needs at least one --extern flag (the dylib_crate).\nFix: start the list with \"{dylib_crate}\"."
             ),
         }));
     }
     if extern_crates[0] != dylib_crate {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.",
+                "suite \"{name}\".extern_crates[0] (\"{}\") must equal dylib_crate (\"{}\").\nWhy this matters: the dylib's `--extern` flag is the link the fixture takes back to the consumer crate.\nFix: start the list with \"{dylib_crate}\".",
                 extern_crates[0], dylib_crate
             ),
         }));
     }
 
+    let dev_deps = raw
+        .dev_deps
+        .unwrap_or_else(|| default_suite.dev_deps.clone());
+    validate_crate_entries(&name, &extern_crates, &dev_deps)?;
+
     let raw_dirs = raw.fixture_dirs.ok_or_else(|| {
         Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".fixture_dirs is required.\nWhy this matters: a named suite must declare its own fixture directories so its snapshot files don't collide with another suite's."
+                "suite \"{name}\".fixture_dirs is required.\nWhy this matters: a named suite must declare its own fixture directories so its snapshot files don't collide with another suite's.\nFix: list the suite's fixture directories, or remove the suite."
             ),
         })
     })?;
     if raw_dirs.is_empty() {
         return Err(Error::Session(Outcome::ConfigInvalid {
             message: format!(
-                "suite \"{name}\".fixture_dirs is an empty array.\nWhy this matters: a named suite that runs zero fixtures contributes no signal."
+                "suite \"{name}\".fixture_dirs is an empty array.\nWhy this matters: a named suite that runs zero fixtures contributes no signal.\nFix: list the suite's fixture directories, or remove the suite."
             ),
         }));
     }
@@ -820,22 +1220,26 @@ fn finalize_named_suite(
         .fixture_timeout_secs
         .unwrap_or(default_suite.fixture_timeout_secs);
     if fixture_timeout_secs == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "suite \"{name}\".fixture_timeout_secs must be a positive integer.\nWhy this matters: a zero timeout would kill every fixture immediately."
-            ),
-        }));
+        return Err(ConfigDiagnostic::new(
+            format!("suite \"{name}\".fixture_timeout_secs must be a positive integer."),
+            "a zero timeout would kill every fixture immediately.",
+            "set it to the seconds a fixture may take, or remove the key to inherit the \
+             top-level value.",
+        )
+        .into_error());
     }
 
     let per_fixture_memory_mb = raw
         .per_fixture_memory_mb
         .unwrap_or(default_suite.per_fixture_memory_mb);
     if per_fixture_memory_mb == 0 {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "suite \"{name}\".per_fixture_memory_mb must be a positive integer.\nWhy this matters: a zero ceiling would kill every fixture instantly."
-            ),
-        }));
+        return Err(ConfigDiagnostic::new(
+            format!("suite \"{name}\".per_fixture_memory_mb must be a positive integer."),
+            "a zero ceiling would kill every fixture instantly.",
+            "set it to the megabytes a fixture's rustc may use, or remove the key to inherit \
+             the top-level value.",
+        )
+        .into_error());
     }
 
     let allow_lints = raw
@@ -847,8 +1251,7 @@ fn finalize_named_suite(
     // shouldn't accidentally pull in the default suite's `testing`
     // feature. Adopters who want shared features must list them in
     // both places.
-    let features = raw.features.unwrap_or_default();
-    validate_features(&name, &features)?;
+    let features = finalize_features(&name, raw.features.unwrap_or_default())?;
 
     // Per-suite REPLACE semantics for the three custom normalizer keys
     // (extra_substitutions / strip_lines / strip_line_prefixes) —
@@ -877,23 +1280,27 @@ fn finalize_named_suite(
         .map(StripPattern)
         .collect();
 
+    let compile_fail_marker = raw
+        .compile_fail_marker
+        .unwrap_or_else(|| default_suite.compile_fail_marker.clone());
+    validate_compile_fail_marker(
+        &format!("suite \"{name}\".compile_fail_marker"),
+        &compile_fail_marker,
+    )?;
+
     Ok(Suite {
         name,
         extern_crates,
         fixture_dirs,
         features,
         edition,
-        dev_deps: raw
-            .dev_deps
-            .unwrap_or_else(|| default_suite.dev_deps.clone()),
+        dev_deps,
         build_targets: raw
             .build_targets
             .unwrap_or_default()
             .try_into()
             .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))?,
-        compile_fail_marker: raw
-            .compile_fail_marker
-            .unwrap_or_else(|| default_suite.compile_fail_marker.clone()),
+        compile_fail_marker,
         fixture_timeout_secs,
         per_fixture_memory_mb,
         allow_lints,
@@ -901,45 +1308,129 @@ fn finalize_named_suite(
         strip_lines,
         strip_line_prefixes,
         keep_foreign_span_bodies: raw.keep_foreign_span_bodies.unwrap_or(false),
+        inherited,
     })
 }
 
 fn validate_named_suite_name(index: usize, name: &str) -> Result<(), Error> {
     if name.is_empty() {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] entry #{index} is missing the required `name` key.\nWhy this matters: lihaaf addresses suites by name on the CLI (`--suite NAME`) and in per-suite manifest paths."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] entry #{index} is missing the required `name` \
+                 key."
             ),
-        }));
+            "lihaaf addresses suites by name on the CLI (`--suite NAME`) and in per-suite \
+             manifest paths.",
+            "add a name to the suite, such as name = \"spatial\".",
+        )
+        .into_error());
     }
     if name == DEFAULT_SUITE_NAME {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] name \"{DEFAULT_SUITE_NAME}\" is reserved for the implicit suite built from the top-level [package.metadata.lihaaf] table.\nWhy this matters: a CLI invocation `--suite default` would be ambiguous if a named suite also claimed the name."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] name \"{DEFAULT_SUITE_NAME}\" is reserved for \
+                 the implicit suite built from the top-level [package.metadata.lihaaf] table."
             ),
-        }));
+            "a CLI invocation `--suite default` would be ambiguous if a named suite also \
+             claimed the name.",
+            "give the suite another name; the top-level table is the default suite.",
+        )
+        .into_error());
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "[[package.metadata.lihaaf.suite]] name \"{name}\" must contain only ASCII alphanumeric characters, hyphens, or underscores.\nWhy this matters: the suite name is used in filesystem paths (`target/lihaaf/manifest-<name>.json`, `target/lihaaf-build-<name>/`) and on the CLI."
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "[[package.metadata.lihaaf.suite]] name \"{}\" must contain only ASCII \
+                 alphanumeric characters, hyphens, or underscores.",
+                name.escape_debug()
             ),
-        }));
+            "the suite name is used in filesystem paths \
+             (`target/lihaaf/manifest-<name>.json`, `target/lihaaf-build-<name>/`) and on the \
+             CLI.",
+            "rename the suite using only ASCII letters, digits, `-`, and `_`.",
+        )
+        .into_error());
     }
     Ok(())
 }
 
 fn validate_edition(suite_label: &str, edition: &str) -> Result<(), Error> {
     if !ALLOWED_EDITIONS.contains(&edition) {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: format!(
-                "{suite_label}.edition \"{edition}\" is not in the allowed set ({}).\nWhy this matters: rustc's `--edition` accepts only those values.",
-                ALLOWED_EDITIONS.join(", ")
+        let allowed = ALLOWED_EDITIONS.join(", ");
+        return Err(ConfigDiagnostic::new(
+            format!(
+                "{suite_label}.edition \"{}\" is not in the allowed set ({allowed}).",
+                edition.escape_debug()
             ),
-        }));
+            "rustc's `--edition` accepts only those values.",
+            format!(
+                "set edition to one of {allowed}, or remove the key for the default \
+                 ({DEFAULT_EDITION})."
+            ),
+        )
+        .into_error());
+    }
+    Ok(())
+}
+
+/// Require `marker` (configured as `key`) to be part of a directory name:
+/// not empty, and without a path separator.
+fn validate_compile_fail_marker(key: &str, marker: &str) -> Result<(), Error> {
+    validate_compile_fail_marker_for_serde(key, marker)
+        .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))
+}
+
+fn validate_compile_fail_marker_for_serde(key: &str, marker: &str) -> Result<(), String> {
+    let problem = if marker.is_empty() {
+        "must not be empty"
+    } else if marker.contains(['/', '\\']) {
+        "must not contain a path separator"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{key} \"{marker}\" {problem}.\n\
+         Why this matters: lihaaf classifies a fixture directory as compile_fail when its name \
+         contains the marker; an empty marker is part of every name, so every fixture would be \
+         expected to fail, and a marker with a separator is part of no directory name, so every \
+         fixture would be expected to pass.\n\
+         Fix: set compile_fail_marker to part of a directory name, such as \"compile_fail\", or \
+         remove it to use that default."
+    ))
+}
+
+/// Reject suites whose directories and manifests under the target
+/// directory would differ only in letter case.
+fn validate_suite_destinations(suites: &[Suite]) -> Result<(), Error> {
+    validate_suite_destinations_for_serde(suites)
+        .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))
+}
+
+fn validate_suite_destinations_for_serde(suites: &[Suite]) -> Result<(), String> {
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for suite in suites {
+        for destination in [
+            crate::manifest::manifest_file_name(&suite.name),
+            crate::dylib::build_dir_name(&suite.name),
+            crate::dylib::fixture_dependency_dir_name(&suite.name),
+        ] {
+            let folded = destination.to_ascii_lowercase();
+            if let Some((_, other)) = seen.iter().find(|(name, _)| *name == folded) {
+                return Err(format!(
+                    "suites \"{other}\" and \"{}\" differ only in letter case.\n\
+                     Why this matters: each suite has its own build directory, manifest, and \
+                     fixture dependency directory named after it (`{destination}`); on a \
+                     case-insensitive filesystem the two suites would share them and overwrite \
+                     each other's.\n\
+                     Fix: rename one of the suites.",
+                    suite.name
+                ));
+            }
+            seen.push((folded, &suite.name));
+        }
     }
     Ok(())
 }
@@ -955,7 +1446,9 @@ fn validate_build_targets_for_suites_for_serde(suites: &[Suite]) -> Result<(), S
             return Err(format!(
                 "suite \"{}\" sets build_targets = {:?} but has no final dev_deps.\n\
                      Why this matters: build_targets = [\"tests\"] asks lihaaf to collect \
-                     fixture-only dependency artifacts, but there is no dependency graph to collect.",
+                     fixture-only dependency artifacts, but there is no dependency graph to collect.\n\
+                     Fix: list the [dev-dependencies] its fixtures use in dev_deps, or remove \
+                     build_targets from the suite.",
                 suite.name,
                 suite.build_targets.as_slice()
             ));
@@ -964,96 +1457,96 @@ fn validate_build_targets_for_suites_for_serde(suites: &[Suite]) -> Result<(), S
     Ok(())
 }
 
-/// Validate every entry in `allow_lints` against the structural rules:
-/// no empty strings, no NUL bytes, no leading `-` (caller must not supply
-/// the `-A` prefix), and no whitespace / quote / backslash characters (would
-/// break argv tokenization or smuggle extra flags past rustc).
+/// Validate every entry in `allow_lints` as a lint name: one or more
+/// segments of ASCII letters, digits, `_`, and `-`, joined by `::` (a
+/// tool's lint, `clippy::needless_collect`). That rules out an empty
+/// entry, a NUL byte, a leading `-` (lihaaf supplies the `-A` itself), an
+/// `@` (rustc reads an argument that starts with it as a file of further
+/// arguments), and whitespace, quotes, or anything else that is not part
+/// of a lint name.
 ///
 /// Unknown lint names are NOT pre-validated; rustc surfaces
 /// `warning: unknown lint: X` itself.
 fn validate_allow_lints(suite_label: &str, lints: &[String]) -> Result<(), Error> {
+    let fix = "Fix: write the lint's name as `#[allow(...)]` takes it, such as \"dead_code\" or \
+               \"clippy::needless_collect\", or remove the entry.";
     for lint in lints {
-        if lint.is_empty() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints contains an empty string.\n\
-                     Why this matters: an empty string is not a valid lint name and would produce an unrecognized flag on the rustc argv."
-                ),
-            }));
-        }
-        if lint.contains('\0') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints entry contains a NUL byte.\n\
-                     Why this matters: an interior NUL byte cannot appear in a POSIX argv token; \
-                     spawn would reject the argv and the failure would surface as WORKER_CRASHED \
-                     instead of an actionable CONFIG_INVALID."
-                ),
-            }));
-        }
-        if lint.starts_with('-') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints entry \"{lint}\" starts with `-`.\n\
-                     Why this matters: lihaaf supplies the `-A` prefix itself; including it in the entry would produce `-A -A <lint>` on the rustc argv."
-                ),
-            }));
-        }
-        if lint
+        let shown = lint.escape_debug();
+        let problem = if lint.is_empty() {
+            "contains an empty string.\nWhy this matters: an empty string is not a lint name."
+                .to_string()
+        } else if lint.contains('\0') {
+            "entry contains a NUL byte.\nWhy this matters: an interior NUL byte cannot appear in \
+             a process argument; spawning rustc would fail for every fixture."
+                .to_string()
+        } else if lint.starts_with('-') {
+            format!(
+                "entry \"{shown}\" starts with `-`.\nWhy this matters: lihaaf supplies the `-A` \
+                 itself; the entry is the lint's name alone."
+            )
+        } else if lint.starts_with('@') {
+            format!(
+                "entry \"{shown}\" starts with `@`.\nWhy this matters: rustc reads an argument \
+                 that starts with `@` as a file of further compiler arguments, so the entry \
+                 would not name a lint."
+            )
+        } else if lint
             .chars()
             .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
         {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.allow_lints entry \"{lint}\" contains whitespace, quotes, or a backslash.\n\
-                     Why this matters: each entry must be a single argv token; whitespace or shell-meta characters would either break argv tokenization or smuggle extra flags past rustc's argument parser."
-                ),
-            }));
-        }
+            format!(
+                "entry \"{shown}\" contains whitespace, quotes, or a backslash.\nWhy this \
+                 matters: an entry is one lint name, never several or a fragment of shell \
+                 syntax."
+            )
+        } else if !lint.split("::").all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) {
+            format!(
+                "entry \"{shown}\" is not a lint name: a lint name is ASCII letters, digits, `_`, \
+                 and `-`, with `::` between a tool and its lint.\nWhy this matters: rustc would \
+                 only warn that it does not know the name, and the lint would stay on."
+            )
+        } else {
+            continue;
+        };
+        return Err(Error::Session(Outcome::ConfigInvalid {
+            message: format!("{suite_label}.allow_lints {problem}\n{fix}"),
+        }));
     }
     Ok(())
 }
 
-/// Validate every entry in `features` against the structural rules:
-/// no empty strings and no NUL bytes.
+/// Parse every entry of a suite's `features` into a [`Feature`]: one
+/// Cargo feature per entry.
 ///
-/// Each entry is forwarded as a single argv token to cargo (`--features <f>`)
-/// and to rustc (`--cfg feature="<f>"`). Empty strings and NUL bytes cannot
-/// appear in a POSIX argv token; an interior NUL would cause spawn to reject
-/// the argv and the failure would surface as WORKER_CRASHED instead of an
-/// actionable CONFIG_INVALID.
+/// Each entry becomes one `--features` value for Cargo and, for a feature
+/// of the dylib package, one `--cfg feature="<name>"` for every fixture.
+/// Both readings must name the same features, so an entry Cargo would
+/// split into several (`"a,b"`, `"a b"`) is rejected along with anything
+/// that is not a feature name (`""`, `dep:x`, quotes).
 ///
-/// Other character restrictions (whitespace, shell-meta) are intentionally
-/// out of scope here — Cargo itself validates feature-name syntax and will
-/// surface those errors with precise diagnostics.
-fn validate_features(suite_label: &str, features: &[String]) -> Result<(), Error> {
-    for feature in features {
-        if feature.is_empty() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.features contains an empty string.\n\
-                     Why this matters: each entry must be a single argv token forwarded as \
-                     `--features` to cargo and `--cfg feature=\"...\"` to rustc; an empty \
-                     string is not a valid feature name."
-                ),
-            }));
-        }
-        if feature.contains('\0') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.features entry contains a NUL byte.\n\
-                     Why this matters: each entry must be a single argv token forwarded as \
-                     `--features` to cargo and `--cfg feature=\"...\"` to rustc; an interior \
-                     NUL byte cannot appear in a POSIX argv token and spawn would reject it, \
-                     surfacing as WORKER_CRASHED instead of an actionable CONFIG_INVALID."
-                ),
-            }));
-        }
-    }
-    Ok(())
+/// # Errors
+///
+/// `CONFIG_INVALID` naming the suite and the first offending entry, with
+/// the corrected list when the entry listed several features.
+fn finalize_features(suite_label: &str, features: Vec<String>) -> Result<Vec<Feature>, Error> {
+    features
+        .into_iter()
+        .map(|feature| {
+            feature.parse().map_err(|message: String| {
+                Error::Session(Outcome::ConfigInvalid {
+                    message: format!("{suite_label}.{message}"),
+                })
+            })
+        })
+        .collect()
 }
 
-/// True iff `s` is path-shaped per `docs/spec/lihaaf-v0.2.md` §6.6:
+/// True iff `s` is path-shaped per `docs/spec/lihaaf.md` §6.6:
 ///
 /// 1. `s.len() >= 2` (bytes).
 /// 2. `s` contains no `\n` byte.
@@ -1161,10 +1654,9 @@ const BANNER_ANTI_PREFIXES: &[&str] = &[
 /// Covers the rustc-emitted banner trailers (#1–3) and the non-rustc
 /// tool-version banner shape (`info:`, `linker version:`). The
 /// shorter `"linker: "` prefix was removed because it admitted
-/// strings below the 20-byte length floor; see plan §3.3.2 (C.1).
+/// strings below the 20-byte length floor (rule C.1).
 ///
-/// This list is closed; a future release may add an adopter-extensible
-/// prefix list.
+/// This list is closed.
 const BANNER_PREFIXES: &[&str] = &[
     "For more information about this error",
     "error: aborting due to ",
@@ -1182,7 +1674,7 @@ const BANNER_PREFIXES: &[&str] = &[
 /// deprecation banners, and build-system migration banners. The
 /// uppercase-first-byte requirement carves the (C.2) alternative out
 /// from rustc's lowercase-first-byte convention (`error`, `warning`,
-/// `note`, `help`). See plan §3.3.2 (C.2) for the design rationale.
+/// `note`, `help`).
 const STRUCTURAL_BANNER_MARKERS: &[&str] = &[
     "deprecated",
     "deprecation",
@@ -1192,9 +1684,7 @@ const STRUCTURAL_BANNER_MARKERS: &[&str] = &[
     "end-of-life",
 ];
 
-/// True iff `s` is banner-shaped per `docs/spec/lihaaf-v0.2.md` §6.6
-/// (planner design from `docs/spec/extra-substitutions-plan-2026-05-19.md`
-/// §3.3.2):
+/// True iff `s` is banner-shaped per `docs/spec/lihaaf.md` §6.6:
 ///
 /// **(A) Shared preconditions — ALL must hold.**
 /// 1. `s.len() >= 20` (bytes).
@@ -1214,8 +1704,8 @@ const STRUCTURAL_BANNER_MARKERS: &[&str] = &[
 ///
 /// This predicate gates strip patterns alongside [`is_path_like`]
 /// (the strip-key validator is the disjunction
-/// `is_path_like || is_banner_shape`). See the plan for the
-/// defense-in-depth argument: `error: cannot find type` passes (A)
+/// `is_path_like || is_banner_shape`). Defense in depth:
+/// `error: cannot find type` passes (A)
 /// and (B) (no matching anti-prefix), then fails (C.1) (banner
 /// prefixes are anchored to specific tails) and (C.2) (lowercase
 /// first byte). Nothing resembling a rustc diagnostic message body
@@ -1265,42 +1755,76 @@ fn is_banner_shape(s: &str) -> bool {
 /// adopters can locate the offending entry in their `Cargo.toml`.
 fn validate_extra_substitutions(suite_label: &str, subs: &[Substitution]) -> Result<(), Error> {
     for (i, sub) in subs.iter().enumerate() {
-        if sub.from.is_empty() {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}].from is empty.\n\
-                     Why this matters: an empty `from` would match the start of every byte and rewrite arbitrary content.\n\
-                     extra_substitutions is for path-shaped substitution only. See docs/spec/lihaaf-v0.2.md §6.6."
-                ),
-            }));
-        }
-        if !is_path_like(&sub.from) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}].from = \"{from}\" is not path-like \
-                     (must contain '/', '\\\\', or be a bare $X placeholder token, \
-                     where X is an ASCII uppercase letter). \
-                     Patterns starting with '$' must have an ASCII uppercase letter \
-                     immediately after, regardless of path separators — '$lowercase/path' is rejected. \
-                     Bare placeholder patterns are full-string anchored: '$DIR-', '$RUST.', '$A!' \
-                     are rejected; '$DIR/x' is accepted via the path-separator branch. \
-                     extra_substitutions is for path-shaped substitution only, \
-                     not arbitrary text rewriting. See docs/spec/lihaaf-v0.2.md §6.6.",
-                    from = sub.from,
-                ),
-            }));
-        }
-        if sub.to.contains('\n') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}].to contains a newline character; \
-                     replacements must be single-line.\n\
-                     Why this matters: a multi-line `to` would inject blank lines into normalized stderr and break snapshot determinism."
-                ),
-            }));
+        let entry = format!("{suite_label}.extra_substitutions[{i}]");
+        if let Some(diagnostic) = substitution_problem(&entry, &sub.from, &sub.to) {
+            return Err(diagnostic.into_error());
         }
     }
     Ok(())
+}
+
+/// The diagnostic for an `extra_substitutions` entry (`entry` names it in
+/// the message) that lacks its `from` or `to` key (`key`).
+fn missing_substitution_key(entry: &str, key: &str) -> ConfigDiagnostic {
+    let (why, fix) = if key == "from" {
+        (
+            "every entry names the path-shaped text it replaces.",
+            "add from = \"...\" with the path-shaped text to replace, or remove the entry.",
+        )
+    } else {
+        (
+            "every entry names its replacement.",
+            "add to = \"...\" with the replacement, or to = \"\" to remove the matched text.",
+        )
+    };
+    ConfigDiagnostic::new(
+        format!("{entry} is missing the required `{key}` key."),
+        why,
+        fix,
+    )
+}
+
+/// Why `from` → `to` cannot be an `extra_substitutions` entry (`entry`
+/// names it in the message), or `None` when it can be one. The serde and
+/// TOML paths share it, so both apply the same rules in the same order.
+fn substitution_problem(entry: &str, from: &str, to: &str) -> Option<ConfigDiagnostic> {
+    if from.is_empty() {
+        return Some(ConfigDiagnostic::new(
+            format!("{entry}.from is empty."),
+            "an empty `from` would match at every position and rewrite arbitrary content; \
+             extra_substitutions replace path-shaped text only.",
+            "set from to the path-shaped text to replace, or remove the entry.",
+        ));
+    }
+    if !is_path_like(from) {
+        return Some(
+            ConfigDiagnostic::new(
+                format!(
+                    "{entry}.from = \"{}\" is not path-like.",
+                    from.escape_debug()
+                ),
+                "extra_substitutions replace path-shaped text only, never arbitrary text, so \
+                 they cannot rewrite a diagnostic itself.",
+                "write a `from` that contains '/' or '\\', or is a bare $X placeholder token \
+                 (X an ASCII uppercase letter, such as '$DIR'); or remove the entry.",
+            )
+            .note(
+                "a pattern starting with '$' needs an ASCII uppercase letter right after it, \
+                 whatever follows ('$lowercase/path' is rejected), and a bare placeholder \
+                 pattern is the whole token: '$DIR-', '$RUST.', and '$A!' are rejected, while \
+                 '$DIR/x' is accepted as a path.",
+            ),
+        );
+    }
+    if to.contains('\n') {
+        return Some(ConfigDiagnostic::new(
+            format!("{entry}.to contains a newline character; replacements must be single-line."),
+            "a multi-line `to` would inject lines into normalized stderr and break snapshot \
+             determinism.",
+            "write the replacement on one line.",
+        ));
+    }
+    None
 }
 
 /// Validate every entry in `strip_lines` / `strip_line_prefixes`:
@@ -1315,30 +1839,49 @@ fn validate_strip_patterns(
     patterns: &[String],
 ) -> Result<(), Error> {
     for (i, pat) in patterns.iter().enumerate() {
-        if pat.contains('\n') {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.{key_label}[{i}] contains a newline character; \
-                     strip patterns must be single-line."
-                ),
-            }));
-        }
-        if !is_path_like(pat) && !is_banner_shape(pat) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.{key_label}[{i}] = \"{pat}\" is neither path-shaped nor banner-shaped \
-                     (must contain '/', '\\\\', start with a $X placeholder token where X is an \
-                     ASCII uppercase letter, OR match the banner allowlist — see docs/spec/lihaaf-v0.2.md §6.6). \
-                     Patterns starting with '$' must have an ASCII uppercase letter immediately after, \
-                     regardless of path separators — '$lowercase/path' is rejected. \
-                     Bare placeholder patterns are full-string anchored: '$DIR-', '$RUST.', '$A!' \
-                     are rejected; '$DIR/x' is accepted via the path-separator branch. \
-                     Strip patterns target path-shaped environment noise OR known banner shapes only."
-                ),
-            }));
+        let subject = format!(
+            "{suite_label}.{key_label}[{i}] = \"{}\"",
+            pat.escape_debug()
+        );
+        if let Some(diagnostic) = strip_pattern_problem(&subject, pat) {
+            return Err(diagnostic.into_error());
         }
     }
     Ok(())
+}
+
+/// Why `pattern` cannot be a `strip_lines` / `strip_line_prefixes` entry,
+/// as a diagnostic about `subject` (how the message names the entry), or
+/// `None` when it can be one.
+fn strip_pattern_problem(subject: &str, pattern: &str) -> Option<ConfigDiagnostic> {
+    if pattern.contains('\n') {
+        return Some(ConfigDiagnostic::new(
+            format!("{subject} contains a newline character; strip patterns must be single-line."),
+            "lihaaf matches strip patterns against one line of rustc's output at a time, so a \
+             pattern holding a newline never matches.",
+            "split the pattern into one entry per line.",
+        ));
+    }
+    if !is_path_like(pattern) && !is_banner_shape(pattern) {
+        return Some(
+            ConfigDiagnostic::new(
+                format!("{subject} is neither path-shaped nor banner-shaped."),
+                "strip patterns remove environment noise — paths and known banner lines — \
+                 from rustc's output; a pattern of any other shape could remove a diagnostic \
+                 line and hide a change from the snapshot.",
+                "write a pattern that contains '/' or '\\', or starts with a $X placeholder \
+                 token (X an ASCII uppercase letter, as in '$DIR/x'), or one of the banner \
+                 shapes in section 6.6 of the specification; or remove the entry.",
+            )
+            .note(
+                "a pattern starting with '$' needs an ASCII uppercase letter right after it, \
+                 whatever follows ('$lowercase/path' is rejected), and a bare placeholder \
+                 pattern is the whole token: '$DIR-', '$RUST.', and '$A!' are rejected, while \
+                 '$DIR/x' is accepted as a path.",
+            ),
+        );
+    }
+    None
 }
 
 /// Promote raw substitution entries into validated [`Substitution`].
@@ -1352,48 +1895,230 @@ fn finalize_substitutions(
 ) -> Result<Vec<Substitution>, Error> {
     let mut out = Vec::with_capacity(raw.len());
     for (i, entry) in raw.into_iter().enumerate() {
-        let from = entry.from.ok_or_else(|| {
-            Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}] is missing the required `from` key.\n\
-                     Why this matters: every entry must specify which substring to match."
-                ),
-            })
-        })?;
-        let to = entry.to.ok_or_else(|| {
-            Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "{suite_label}.extra_substitutions[{i}] is missing the required `to` key.\n\
-                     Why this matters: every entry must specify the replacement string \
-                     (use an empty string `to = \"\"` to strip the match)."
-                ),
-            })
-        })?;
+        let label = || format!("{suite_label}.extra_substitutions[{i}]");
+        let from = entry
+            .from
+            .ok_or_else(|| missing_substitution_key(&label(), "from").into_error())?;
+        let to = entry
+            .to
+            .ok_or_else(|| missing_substitution_key(&label(), "to").into_error())?;
         out.push(Substitution { from, to });
     }
     Ok(out)
 }
 
-/// Validate the `dylib_crate` value after the empty-string check.
-///
-/// Currently rejects interior NUL bytes. The crate name is forwarded as a
-/// `-p` argv token to cargo; an interior NUL byte cannot appear in a POSIX
-/// argv token and spawn would reject it, surfacing as WORKER_CRASHED instead
-/// of an actionable CONFIG_INVALID.
+/// Validate the `dylib_crate` value after the empty-string check: it must
+/// be one package name (see [`validate_dylib_crate_for_serde`]). Whether a
+/// workspace member has that name is checked once Cargo describes the
+/// workspace, before anything is built.
 ///
 /// Factored out so it can be unit-tested directly — the TOML decoder already
 /// rejects NUL bytes before `parse` sees them, but programmatic construction
-/// paths (e.g., integration tests that build `Config` by hand) can still
-/// reach this validator.
+/// paths can still reach this validator.
 fn validate_dylib_crate(dylib_crate: &str) -> Result<(), Error> {
-    if dylib_crate.contains('\0') {
-        return Err(Error::Session(Outcome::ConfigInvalid {
-            message: "[package.metadata.lihaaf].dylib_crate contains a NUL byte.\n\
-                 Why this matters: the crate name is forwarded as a `-p` argv token to cargo; \
-                 an interior NUL byte cannot appear in a POSIX argv token and spawn would reject \
-                 it, surfacing as WORKER_CRASHED instead of an actionable CONFIG_INVALID."
-                .to_string(),
-        }));
+    validate_dylib_crate_for_serde(dylib_crate)
+        .map_err(|message| Error::Session(Outcome::ConfigInvalid { message }))
+}
+
+/// [`validate_dylib_crate`]'s rule and message: `dylib_crate` is one
+/// package name — ASCII letters, digits, `-`, and `_`, starting with a
+/// letter or `_`, the names `extern_crates` entries use — and nothing
+/// else: no `@<version>` (lihaaf builds the one workspace member of that
+/// name, whose version is its own), no package id spec, nothing Cargo
+/// could read as another `-p` argument.
+fn validate_dylib_crate_for_serde(dylib_crate: &str) -> Result<(), String> {
+    let shown = dylib_crate.escape_debug();
+    let problem = if dylib_crate.contains('\0') {
+        "contains a NUL byte".to_string()
+    } else if dylib_crate.contains('@') {
+        format!("\"{shown}\" carries a version")
+    } else if let Err(reason) = CrateSpec::parse(dylib_crate) {
+        format!("\"{shown}\" is not a package name: {reason}")
+    } else {
+        return Ok(());
+    };
+    Err(crate::error::ConfigDiagnostic::new(
+        format!("[package.metadata.lihaaf].dylib_crate {problem}."),
+        "lihaaf builds the workspace member with exactly this package name as the dylib \
+         (`cargo rustc -p <dylib_crate>`), and fixtures receive that one build.",
+        "set dylib_crate to the `name` in the [package] table of the crate to build, such as \
+         \"consumer\" — the same name extern_crates starts with.",
+    )
+    .message())
+}
+
+/// One `extern_crates` / `dev_deps` entry, parsed: a crate name with an
+/// optional `@<version>` selector (`"rand_core"`, `"rand_core@0.6"`).
+///
+/// The selector picks one of several versions of a crate in a suite's
+/// build graph; without one, an entry that matches several versions is
+/// rejected rather than resolved by a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateSpec {
+    /// The name as written (dashes kept).
+    pub(crate) name: String,
+    /// The `@<version>` part, if any.
+    pub(crate) version: Option<VersionSelector>,
+}
+
+impl CrateSpec {
+    /// Parse `name` or `name@version`.
+    ///
+    /// The name must be ASCII letters, digits, `-`, or `_`, starting with
+    /// a letter or `_` — the characters Cargo package and library names
+    /// use. The version is `MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
+    /// `MAJOR.MINOR.PATCH-PRE`, matched the way Cargo matches a partial
+    /// version in a package id spec.
+    ///
+    /// # Errors
+    ///
+    /// A human-readable reason when `entry` has neither shape.
+    pub(crate) fn parse(entry: &str) -> Result<Self, String> {
+        let (name, version) = match entry.split_once('@') {
+            Some((name, version)) => (name, Some(version)),
+            None => (entry, None),
+        };
+        let Some(first) = name.bytes().next() else {
+            return Err("the crate name is empty".to_string());
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return Err(format!(
+                "the crate name `{name}` must start with an ASCII letter or `_`"
+            ));
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "the crate name `{name}` may contain only ASCII letters, digits, `-`, and `_`"
+            ));
+        }
+        let version = version.map(VersionSelector::parse).transpose()?;
+        Ok(Self {
+            name: name.to_string(),
+            version,
+        })
+    }
+
+    /// The name in rustc's spelling (`-` replaced by `_`).
+    pub(crate) fn crate_name(&self) -> String {
+        self.name.replace('-', "_")
+    }
+}
+
+/// A partial semantic version from a `name@version` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VersionSelector {
+    major: u64,
+    minor: Option<u64>,
+    patch: Option<u64>,
+    pre: Option<String>,
+}
+
+impl VersionSelector {
+    fn parse(text: &str) -> Result<Self, String> {
+        let shape = "the version after `@` must be MAJOR, MAJOR.MINOR, MAJOR.MINOR.PATCH, or \
+                     MAJOR.MINOR.PATCH-PRE";
+        let (core, pre) = match text.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (text, None),
+        };
+        let mut numbers = Vec::new();
+        for part in core.split('.') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("{shape}; `{text}` is not"));
+            }
+            numbers.push(
+                part.parse::<u64>()
+                    .map_err(|_| format!("{shape}; `{part}` in `{text}` is too large"))?,
+            );
+        }
+        if numbers.len() > 3 {
+            return Err(format!("{shape}; `{text}` is not"));
+        }
+        if let Some(pre) = pre {
+            let valid = numbers.len() == 3
+                && !pre.is_empty()
+                && pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if !valid {
+                return Err(format!("{shape}; `{text}` is not"));
+            }
+        }
+        Ok(Self {
+            major: numbers[0],
+            minor: numbers.get(1).copied(),
+            patch: numbers.get(2).copied(),
+            pre: pre.map(str::to_string),
+        })
+    }
+
+    /// True when `version` (a full `MAJOR.MINOR.PATCH[-PRE][+BUILD]`, as
+    /// in a Cargo package id) matches this selector. Every component the
+    /// selector names must be equal; build metadata is ignored; and, as
+    /// in Cargo's package id specs, a pre-release version only matches a
+    /// selector that names its pre-release.
+    pub(crate) fn matches(&self, version: &str) -> bool {
+        let version = version.split('+').next().unwrap_or(version);
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
+        let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+        let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if pre.is_some() && self.pre.is_none() {
+            return false;
+        }
+        self.major == major
+            && self.minor.is_none_or(|m| m == minor)
+            && self.patch.is_none_or(|p| p == patch)
+            && self.pre.as_deref().is_none_or(|p| Some(p) == pre)
+    }
+}
+
+impl std::fmt::Display for VersionSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.major)?;
+        if let Some(minor) = self.minor {
+            write!(f, ".{minor}")?;
+        }
+        if let Some(patch) = self.patch {
+            write!(f, ".{patch}")?;
+        }
+        if let Some(pre) = &self.pre {
+            write!(f, "-{pre}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate the shape of every `extern_crates[1..]` and `dev_deps` entry.
+/// `extern_crates[0]` is checked separately (it must equal `dylib_crate`).
+fn validate_crate_entries(
+    suite_label: &str,
+    extern_crates: &[String],
+    dev_deps: &[String],
+) -> Result<(), Error> {
+    let entries = extern_crates
+        .iter()
+        .skip(1)
+        .map(|entry| ("extern_crates", entry))
+        .chain(dev_deps.iter().map(|entry| ("dev_deps", entry)));
+    for (key, entry) in entries {
+        if let Err(reason) = CrateSpec::parse(entry) {
+            return Err(crate::dylib::crate_entry_error(
+                suite_label,
+                key,
+                entry,
+                &reason,
+            ));
+        }
     }
     Ok(())
 }
@@ -1402,12 +2127,12 @@ fn validate_unique_suite_names(suites: &[Suite]) -> Result<(), Error> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for s in suites {
         if !seen.insert(s.name.as_str()) {
-            return Err(Error::Session(Outcome::ConfigInvalid {
-                message: format!(
-                    "duplicate suite name \"{}\".\nWhy this matters: suite names are how the CLI selects which suite to run.",
-                    s.name
-                ),
-            }));
+            return Err(ConfigDiagnostic::new(
+                format!("duplicate suite name \"{}\".", s.name),
+                "suite names are how the CLI selects which suite to run.",
+                "rename one of the suites; every suite needs its own name.",
+            )
+            .into_error());
         }
     }
     Ok(())
@@ -1419,7 +2144,11 @@ fn validate_disjoint_fixture_dirs(manifest_path: &Path, suites: &[Suite]) -> Res
     // also small. Compare lexical keys resolved against the manifest
     // root, not raw strings: `tests/foo`, `./tests/foo`, and
     // `/crate/tests/foo` all point at the same snapshot siblings and
-    // must not be accepted in different suites.
+    // must not be accepted in different suites. `..` is kept as written:
+    // after a symbolic link it climbs from the link's target, so folding
+    // it here could equate different directories. Directories that are
+    // the same on disk — through `..`, a symbolic link, or another
+    // spelling — are found when the session resolves them.
     let crate_root = derive_manifest_root(manifest_path);
     let mut seen: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
     for suite in suites {
@@ -1427,14 +2156,19 @@ fn validate_disjoint_fixture_dirs(manifest_path: &Path, suites: &[Suite]) -> Res
             let key = fixture_dir_key(&crate_root, dir);
             for (other_suite, other_dir, other_key) in &seen {
                 if *other_key == key {
-                    return Err(Error::Session(Outcome::ConfigInvalid {
-                        message: format!(
-                            "fixture_dirs path \"{}\" in suite \"{}\" resolves to the same directory as \"{}\" in suite \"{other_suite}\".\nWhy this matters: snapshot files (.stderr) live next to the .rs fixtures; two suites sharing a directory would write conflicting snapshots.",
+                    return Err(ConfigDiagnostic::new(
+                        format!(
+                            "fixture_dirs path \"{}\" in suite \"{}\" resolves to the same \
+                             directory as \"{}\" in suite \"{other_suite}\".",
                             dir.display(),
                             suite.name,
                             other_dir.display()
                         ),
-                    }));
+                        "snapshot files (.stderr) live next to the .rs fixtures; two suites \
+                         sharing a directory would write conflicting snapshots.",
+                        "give each suite its own fixture directories.",
+                    )
+                    .into_error());
                 }
             }
             seen.push((suite.name.as_str(), dir.clone(), key));
@@ -1464,12 +2198,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
+            Component::ParentDir
+            | Component::Normal(_)
+            | Component::RootDir
+            | Component::Prefix(_) => {
                 out.push(component.as_os_str());
             }
         }
@@ -1481,15 +2213,26 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
-fn format_invalid_key(key: &str, expected: &str, why: &str) -> String {
-    format!("[package.metadata.lihaaf].{key} must be {expected}.\nWhy this matters: {why}.")
+/// `CONFIG_INVALID` for a top-level key: `[package.metadata.lihaaf].<key>
+/// must be <expected>.`, then why (`why`, without its final period) and
+/// the fix.
+fn invalid_key(key: &str, expected: &str, why: &str, fix: &str) -> Error {
+    ConfigDiagnostic::new(
+        format!("[package.metadata.lihaaf].{key} must be {expected}."),
+        format!("{why}."),
+        fix,
+    )
+    .into_error()
 }
 
-fn missing_metadata_message() -> String {
-    "lihaaf needs `[package.metadata.lihaaf]` to know what to build.\n\
-       Add the table to your Cargo.toml. See the lihaaf README for the\n\
-       minimum required keys."
-        .to_string()
+/// The diagnostic for a manifest without `[package.metadata.lihaaf]`.
+fn missing_metadata() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        "lihaaf needs `[package.metadata.lihaaf]` to know what to build.",
+        "the table names the crate lihaaf builds (`dylib_crate`) and the crates fixtures \
+         receive (`extern_crates`).",
+        "add the table to your Cargo.toml; the lihaaf README lists the minimum required keys.",
+    )
 }
 
 #[cfg(test)]
@@ -1505,6 +2248,11 @@ mod tests {
             Error::Session(Outcome::ConfigInvalid { message }) => message,
             other => panic!("expected ConfigInvalid, got {other:?}"),
         }
+    }
+
+    /// The entries of a suite's `features`, as written.
+    fn feature_names(features: &[Feature]) -> Vec<&str> {
+        features.iter().map(Feature::as_str).collect()
     }
 
     /// Parse `toml`, assert it produces a `ConfigInvalid` outcome, and
@@ -1669,7 +2417,7 @@ mod tests {
         assert_eq!(cfg.suites.len(), 2);
         let spatial = &cfg.suites[1];
         assert_eq!(spatial.name, "spatial");
-        assert_eq!(spatial.features, vec!["spatial".to_string()]);
+        assert_eq!(feature_names(&spatial.features), ["spatial"]);
         assert_eq!(spatial.edition, "2024");
         assert_eq!(spatial.dev_deps, vec!["serde".to_string()]);
         assert_eq!(spatial.compile_fail_marker, "compile_fail");
@@ -1702,7 +2450,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert_eq!(cfg.suites[0].features, vec!["testing".to_string()]);
+        assert_eq!(feature_names(&cfg.suites[0].features), ["testing"]);
         assert!(cfg.suites[1].features.is_empty());
     }
 
@@ -1839,7 +2587,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert_eq!(cfg.suites[1].features, vec!["spatial".to_string()]);
+        assert_eq!(feature_names(&cfg.suites[1].features), ["spatial"]);
     }
 
     #[test]
@@ -1904,6 +2652,69 @@ mod tests {
         "#,
             &["ASCII alphanumeric"],
         );
+    }
+
+    /// Each configuration error with a fix: the message carries the `Fix:`
+    /// line, and the configuration with that fix applied parses.
+    #[test]
+    fn configuration_fixes_validate_when_followed() {
+        let table =
+            |body: &str| format!("[package.metadata.lihaaf]\ndylib_crate = \"consumer\"\n{body}");
+        let cases = [
+            // (broken, fix line, the same configuration fixed)
+            (
+                "extern_crates = []\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\"]\n",
+            ),
+            (
+                "extern_crates = [\"other\"]\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\", \"other\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = []\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = [\"consumer\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = [\"other\"]\n",
+                "Fix: start the list with \"consumer\".",
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\nextern_crates = [\"consumer\", \"other\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n",
+                "Fix: list the suite's fixture directories, or remove the suite.",
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = [\"x\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\n[[package.metadata.lihaaf.suite]]\nname = \"n\"\n\
+                 fixture_dirs = []\n",
+                "Fix: list the suite's fixture directories, or remove the suite.",
+                "extern_crates = [\"consumer\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\nbuild_targets = [\"tests\"]\n",
+                "Fix: list the [dev-dependencies] its fixtures use in dev_deps, or remove \
+                 build_targets from the suite.",
+                "extern_crates = [\"consumer\"]\nbuild_targets = [\"tests\"]\ndev_deps = [\"helper\"]\n",
+            ),
+            (
+                "extern_crates = [\"consumer\"]\nbuild_targets = [\"tests\"]\n",
+                "or remove build_targets from the suite",
+                "extern_crates = [\"consumer\"]\n",
+            ),
+        ];
+        for (broken, fix, fixed) in cases {
+            let message = unwrap_invalid(parse_str(&table(broken)).unwrap_err());
+            assert!(message.contains(fix), "{broken}\n{message}");
+            parse_str(&table(fixed)).unwrap_or_else(|e| panic!("{fixed}: {e}"));
+        }
     }
 
     #[test]
@@ -1990,6 +2801,119 @@ mod tests {
         "#,
             &["resolves to the same directory", "default", "spatial"],
         );
+    }
+
+    /// An empty marker is a substring of every directory name, so every
+    /// fixture silently became compile_fail; a marker holding a path
+    /// separator matches no directory name, so every fixture silently
+    /// became compile_pass.
+    #[test]
+    fn compile_fail_marker_must_be_a_nonempty_name_fragment() {
+        for (marker, problem) in [
+            ("", "must not be empty"),
+            ("compile/fail", "path separator"),
+            ("compile\\\\fail", "path separator"),
+        ] {
+            assert_parse_rejects_with(
+                &format!(
+                    r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            compile_fail_marker = "{marker}"
+        "#
+                ),
+                &["compile_fail_marker", problem, "Fix:"],
+            );
+            assert_parse_rejects_with(
+                &format!(
+                    r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/spatial"]
+            compile_fail_marker = "{marker}"
+        "#
+                ),
+                &["suite \"spatial\"", "compile_fail_marker", problem],
+            );
+        }
+        let ok = parse_str(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            compile_fail_marker = "fail"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(ok.suites[0].compile_fail_marker, "fail");
+    }
+
+    /// On a case-insensitive filesystem `target/lihaaf-build-Spatial` and
+    /// `target/lihaaf-build-spatial` (and the manifests and dependency
+    /// directories) are one path, so the two suites would share them.
+    #[test]
+    fn suite_names_must_differ_in_more_than_letter_case() {
+        assert_parse_rejects_with(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "Spatial"
+            fixture_dirs = ["tests/a"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/b"]
+        "#,
+            &["\"Spatial\"", "\"spatial\"", "letter case", "Fix:"],
+        );
+        // `Default` does not share a directory with the default suite,
+        // whose names carry no suffix.
+        let config = parse_str(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "Default"
+            fixture_dirs = ["tests/a"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial2"
+            fixture_dirs = ["tests/b"]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.suites.len(), 3);
+    }
+
+    /// `..` after a symbolic link climbs from the link's target, so folding
+    /// it lexically could equate two different directories; the session
+    /// compares directories by what they resolve to instead.
+    #[test]
+    fn fixture_dirs_with_parent_components_are_not_equated_lexically() {
+        let config = parse_str(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            fixture_dirs = ["tests/shared"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/link/../shared"]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.suites.len(), 2);
     }
 
     #[test]
@@ -2190,6 +3114,58 @@ mod tests {
         }
     }
 
+    /// rustc reads an argument starting with `@` as a file of further
+    /// arguments; such an entry would pass flags instead of naming a lint.
+    #[test]
+    fn allow_lints_rejects_an_argument_file() {
+        assert_parse_rejects_with(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+            allow_lints = ["@/tmp/flags"]
+        "#,
+            &[
+                "default.allow_lints entry \"@/tmp/flags\" starts with `@`",
+                "file of further compiler arguments",
+                "Fix: ",
+            ],
+        );
+    }
+
+    /// Anything but a lint name is refused; unknown but well-formed names
+    /// (rustc warns about those itself), tool lints, and hyphenated group
+    /// names are kept.
+    #[test]
+    fn allow_lints_entries_must_be_lint_names() {
+        for bad in [
+            "dead_code=1",
+            "a,b",
+            "clippy:pedantic",
+            "clippy::",
+            "::x",
+            "x/y",
+            "d.c",
+        ] {
+            let err = validate_allow_lints("default", &[bad.to_string()]).unwrap_err();
+            let msg = unwrap_invalid(err);
+            assert!(msg.contains("is not a lint name"), "{bad:?}: {msg}");
+            assert!(msg.contains("Fix: "), "{bad:?}: {msg}");
+        }
+        let good: Vec<String> = [
+            "dead_code",
+            "not_a_lint_rustc_knows",
+            "clippy::needless_collect",
+            "rustdoc::broken_intra_doc_links",
+            "rust-2018-idioms",
+            "UPPER",
+        ]
+        .iter()
+        .map(|lint| lint.to_string())
+        .collect();
+        validate_allow_lints("default", &good).unwrap();
+    }
+
     // ---- NUL-byte / argv-safety tests ----
 
     #[test]
@@ -2213,13 +3189,13 @@ mod tests {
     fn features_rejects_nul_byte() {
         // Same TOML-bypass rationale as allow_lints_rejects_nul_byte above.
         let features = vec![format!("bad{}feat", '\u{0}')];
-        let err = validate_features("default", &features).unwrap_err();
+        let err = finalize_features("default", features).unwrap_err();
         let msg = unwrap_invalid(err);
         assert!(
-            msg.contains("features"),
-            "error did not mention `features`: {msg}"
+            msg.starts_with("default.features entry \"bad\\0feat\" contains `\\0`"),
+            "{msg}"
         );
-        assert!(msg.contains("NUL"), "error did not mention `NUL`: {msg}");
+        assert!(msg.contains("\nFix: "), "{msg}");
     }
 
     #[test]
@@ -2231,8 +3207,446 @@ mod tests {
             extern_crates = ["consumer"]
             features = [""]
         "#,
-            &["features", "empty string"],
+            &["default.features entry \"\" is empty", "Fix: "],
         );
+    }
+
+    /// Cargo splits `--features "a,b"` into two features, while fixtures
+    /// used to get one `--cfg feature="a,b"` that matched neither: such an
+    /// entry is refused, and the fix lists the entries to write instead.
+    #[test]
+    fn a_features_entry_listing_several_features_is_config_invalid() {
+        for entry in ["a,b", "a b", "a, b", "a\tb", ",a,,b,"] {
+            let err = finalize_features("default", vec![entry.to_string()]).unwrap_err();
+            let msg = unwrap_invalid(err);
+            assert!(msg.contains("lists several features"), "{entry:?}: {msg}");
+            assert!(
+                msg.contains("Fix: list each feature as its own entry: features = [\"a\", \"b\"]."),
+                "{entry:?}: {msg}"
+            );
+        }
+        // A named suite is named, and its entry is checked like the default
+        // suite's.
+        assert_parse_rejects_with(
+            r#"
+            [package.metadata.lihaaf]
+            dylib_crate = "consumer"
+            extern_crates = ["consumer"]
+
+            [[package.metadata.lihaaf.suite]]
+            name = "spatial"
+            fixture_dirs = ["tests/spatial"]
+            features = ["spatial,extra"]
+        "#,
+            &[
+                "spatial.features entry \"spatial,extra\" lists several features",
+                "features = [\"spatial\", \"extra\"]",
+            ],
+        );
+    }
+
+    /// Anything that is not one feature in a form `--features` accepts is
+    /// refused with the reason.
+    #[test]
+    fn features_entries_must_be_cargo_feature_names() {
+        for (entry, reason) in [
+            ("dep:extra", "uses `dep:`"),
+            ("a/b/c", "more than one `/`"),
+            ("/x", "dependency name before its `/`"),
+            ("?/x", "dependency name before its `/`"),
+            ("x/", "names no feature after its `/`"),
+            ("a\"b", "contains `\\\"`"),
+            ("-a", "starts its feature name with `-`"),
+            ("a@b", "contains `@`"),
+            ("ser de/derive", "lists several features"),
+        ] {
+            let err = finalize_features("default", vec![entry.to_string()]).unwrap_err();
+            let msg = unwrap_invalid(err);
+            assert!(msg.contains(reason), "{entry:?}: {msg}");
+            assert!(msg.contains("Fix: "), "{entry:?}: {msg}");
+        }
+    }
+
+    /// Valid names and qualified forms are kept as written; what each one
+    /// configures decides the fixture cfg and the staged build's argument.
+    #[test]
+    fn features_entries_keep_their_cargo_meaning() {
+        let feature = |entry: &str| entry.parse::<Feature>().unwrap();
+        for entry in ["testing", "a-b", "a+b", "v1.2", "_x", "1x", "ünï"] {
+            let parsed = feature(entry);
+            assert_eq!(parsed.as_str(), entry);
+            assert_eq!(parsed.target("consumer"), FeatureTarget::Package(entry));
+            assert_eq!(
+                parsed.fixture_cfg("consumer"),
+                Some(format!("feature=\"{entry}\""))
+            );
+            assert_eq!(
+                parsed.qualified_for("consumer"),
+                format!("consumer/{entry}")
+            );
+        }
+        // The dylib package's own feature, qualified with its name.
+        let own = feature("consumer/testing");
+        assert_eq!(own.target("consumer"), FeatureTarget::Package("testing"));
+        assert_eq!(
+            own.fixture_cfg("consumer").as_deref(),
+            Some("feature=\"testing\"")
+        );
+        assert_eq!(own.qualified_for("consumer"), "consumer/testing");
+        // A dependency's feature: no fixture cfg, passed as written.
+        let dependency = feature("serde/derive");
+        assert_eq!(
+            dependency.target("consumer"),
+            FeatureTarget::Dependency {
+                key: "serde",
+                feature: "derive",
+                weak: false
+            }
+        );
+        assert_eq!(dependency.fixture_cfg("consumer"), None);
+        assert_eq!(dependency.qualified_for("consumer"), "serde/derive");
+        let weak = feature("serde?/std");
+        assert_eq!(
+            weak.target("consumer"),
+            FeatureTarget::Dependency {
+                key: "serde",
+                feature: "std",
+                weak: true
+            }
+        );
+        assert_eq!(weak.fixture_cfg("consumer"), None);
+        assert_eq!(weak.qualified_for("consumer"), "serde?/std");
+        // `consumer?/x` is still a weak dependency form, never the
+        // package's own feature.
+        assert!(matches!(
+            feature("consumer?/x").target("consumer"),
+            FeatureTarget::Dependency { weak: true, .. }
+        ));
+    }
+
+    /// Deserializing a suite validates its features like parsing does.
+    #[test]
+    fn features_are_validated_when_a_suite_is_deserialized() {
+        let suite = |features: serde_json::Value| {
+            serde_json::json!({
+                "name": "default",
+                "extern_crates": ["consumer"],
+                "fixture_dirs": [],
+                "features": features,
+                "edition": "2021",
+                "dev_deps": [],
+                "compile_fail_marker": "compile_fail",
+                "fixture_timeout_secs": 90,
+                "per_fixture_memory_mb": 1024,
+                "allow_lints": [],
+                "extra_substitutions": [],
+                "strip_lines": [],
+                "strip_line_prefixes": []
+            })
+        };
+        let error = serde_json::from_value::<Suite>(suite(serde_json::json!(["a,b"])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lists several features"), "{error}");
+        let parsed =
+            serde_json::from_value::<Suite>(suite(serde_json::json!(["serde/derive"]))).unwrap();
+        assert_eq!(feature_names(&parsed.features), ["serde/derive"]);
+        // And they serialize back as the strings they were written as.
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["features"],
+            serde_json::json!(["serde/derive"])
+        );
+    }
+
+    /// Every way `[package.metadata.lihaaf]` can be invalid is reported as
+    /// `CONFIG_INVALID` with what is wrong, why it matters, and the fix.
+    #[test]
+    fn every_configuration_error_says_why_and_how_to_fix_it() {
+        let manifest = |dylib: &str, externs: &str, extra: &str| {
+            format!(
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n\n\
+                 [package.metadata.lihaaf]\ndylib_crate = \"{dylib}\"\n\
+                 extern_crates = {externs}\n{extra}"
+            )
+        };
+        let top = |extra: &str| manifest("consumer", "[\"consumer\"]", extra);
+        let suite = |body: &str| top(&format!("\n[[package.metadata.lihaaf.suite]]\n{body}"));
+        let cases = [
+            (
+                "[package]\nname = \"consumer\"\n".to_string(),
+                "needs `[package.metadata.lihaaf]`",
+            ),
+            (
+                top("fixture_timeout_secs = \"soon\""),
+                "could not be parsed",
+            ),
+            (manifest("", "[\"consumer\"]", ""), "dylib_crate must be"),
+            (
+                manifest("consumer@1", "[\"consumer@1\"]", ""),
+                "carries a version",
+            ),
+            (manifest("consumer", "[]", ""), "extern_crates must be"),
+            (
+                manifest("consumer", "[\"other\"]", ""),
+                "must equal dylib_crate",
+            ),
+            (top("dev_deps = [\"no pe\"]"), "is not a crate name"),
+            (top("edition = \"2019\""), "is not in the allowed set"),
+            (
+                top("fixture_timeout_secs = 0"),
+                "fixture_timeout_secs must be",
+            ),
+            (
+                top("per_fixture_memory_mb = 0"),
+                "per_fixture_memory_mb must be",
+            ),
+            (top("allow_lints = [\"@flags\"]"), "starts with `@`"),
+            (top("features = [\"dep:serde\"]"), "uses `dep:`"),
+            (top("features = [\"a,b\"]"), "lists several features"),
+            (top("features = [\"\"]"), "is empty"),
+            (top("compile_fail_marker = \"\""), "must not be empty"),
+            (top("build_targets = [\"bench\"]"), "is not supported"),
+            (
+                top("build_targets = [\"tests\", \"tests\"]"),
+                "duplicate target",
+            ),
+            (top("build_targets = [\"tests\"]"), "has no final dev_deps"),
+            (
+                top("extra_substitutions = [{ to = \"\" }]"),
+                "required `from` key",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"/a\" }]"),
+                "required `to` key",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"\", to = \"\" }]"),
+                ".from is empty",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"plain\", to = \"\" }]"),
+                "is not path-like",
+            ),
+            (
+                top("extra_substitutions = [{ from = \"/a\", to = \"x\\ny\" }]"),
+                "contains a newline character",
+            ),
+            (
+                top("strip_lines = [\"/a\\nb\"]"),
+                "contains a newline character",
+            ),
+            (top("strip_lines = [\"plain\"]"), "neither path-shaped"),
+            (
+                top("strip_line_prefixes = [\"plain\"]"),
+                "neither path-shaped",
+            ),
+            (
+                suite("name = \"x\"\ndylib_crate = \"consumer\""),
+                "not a per-suite key",
+            ),
+            (suite("features = []"), "required `name` key"),
+            (suite("name = \"default\""), "is reserved"),
+            (suite("name = \"a b\""), "must contain only ASCII"),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/x\"]\nfixture_timeout_secs = 0"),
+                "fixture_timeout_secs must be",
+            ),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/x\"]\nper_fixture_memory_mb = 0"),
+                "per_fixture_memory_mb must be",
+            ),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/x\"]\nedition = \"2019\""),
+                "is not in the allowed set",
+            ),
+            (
+                suite(
+                    "name = \"x\"\nfixture_dirs = [\"tests/x\"]\n\n\
+                     [[package.metadata.lihaaf.suite]]\nname = \"x\"\nfixture_dirs = [\"tests/y\"]",
+                ),
+                "duplicate suite name",
+            ),
+            (
+                suite(
+                    "name = \"x\"\nfixture_dirs = [\"tests/x\"]\n\n\
+                     [[package.metadata.lihaaf.suite]]\nname = \"X\"\nfixture_dirs = [\"tests/y\"]",
+                ),
+                "differ only in letter case",
+            ),
+            (
+                suite("name = \"x\"\nfixture_dirs = [\"tests/lihaaf/compile_fail\"]"),
+                "resolves to the same directory",
+            ),
+        ];
+        for (text, expected) in cases {
+            let message = match parse_str(&text) {
+                Err(Error::Session(Outcome::ConfigInvalid { message })) => message,
+                other => panic!("{expected}: expected CONFIG_INVALID, got {other:?}\n{text}"),
+            };
+            assert!(message.contains(expected), "{expected}:\n{message}");
+            crate::error::assert_config_diagnostic(&message);
+        }
+    }
+
+    /// A deserialized suite is held to the rules a parsed one is: lint
+    /// names, a positive memory ceiling and timeout, the edition, the
+    /// entries' shape, and a non-empty `extern_crates`.
+    #[test]
+    fn a_deserialized_suite_runs_the_parse_checks() {
+        let suite = |patch: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "name": "default",
+                "extern_crates": ["consumer"],
+                "fixture_dirs": [],
+                "features": [],
+                "edition": "2021",
+                "dev_deps": [],
+                "compile_fail_marker": "compile_fail",
+                "fixture_timeout_secs": 90,
+                "per_fixture_memory_mb": 1024,
+                "allow_lints": [],
+                "extra_substitutions": [],
+                "strip_lines": [],
+                "strip_line_prefixes": []
+            });
+            for (key, field) in patch.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            serde_json::from_value::<Suite>(value).map_err(|e| e.to_string())
+        };
+        suite(serde_json::json!({})).unwrap();
+        for (patch, expected) in [
+            (
+                serde_json::json!({"allow_lints": ["@flags"]}),
+                "starts with `@`",
+            ),
+            (
+                serde_json::json!({"allow_lints": ["dead_code=1"]}),
+                "is not a lint name",
+            ),
+            (
+                serde_json::json!({"per_fixture_memory_mb": 0}),
+                "per_fixture_memory_mb must be",
+            ),
+            (
+                serde_json::json!({"fixture_timeout_secs": 0}),
+                "fixture_timeout_secs must be",
+            ),
+            (
+                serde_json::json!({"edition": "2019"}),
+                "is not in the allowed set",
+            ),
+            (
+                serde_json::json!({"dev_deps": ["no pe"]}),
+                "is not a crate name",
+            ),
+            (
+                serde_json::json!({"extern_crates": []}),
+                "extern_crates is empty",
+            ),
+            (
+                serde_json::json!({"name": "bad name"}),
+                "must contain only ASCII",
+            ),
+            (
+                serde_json::json!({"compile_fail_marker": ""}),
+                "must not be empty",
+            ),
+            (serde_json::json!({"features": ["dep:x"]}), "uses `dep:`"),
+            (
+                serde_json::json!({"build_targets": ["bench"]}),
+                "is not supported",
+            ),
+            (
+                serde_json::json!({"strip_lines": ["plain"]}),
+                "neither path-shaped",
+            ),
+            (
+                serde_json::json!({"strip_line_prefixes": ["/a\nb"]}),
+                "contains a newline",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"to": ""}]}),
+                "required `from` key",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "/a"}]}),
+                "required `to` key",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "", "to": ""}]}),
+                ".from is empty",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "plain", "to": ""}]}),
+                "is not path-like",
+            ),
+            (
+                serde_json::json!({"extra_substitutions": [{"from": "/a", "to": "x\ny"}]}),
+                "contains a newline",
+            ),
+        ] {
+            let error = suite(patch.clone()).unwrap_err();
+            assert!(error.contains(expected), "{patch}: {error}");
+            crate::error::assert_config_diagnostic(&error);
+        }
+    }
+
+    /// A deserialized configuration needs a valid `dylib_crate`, the
+    /// default suite first, every suite's `extern_crates` starting with the
+    /// dylib crate, and distinct suite names.
+    #[test]
+    fn a_deserialized_config_runs_the_parse_checks() {
+        let suite = |name: &str, first: &str| {
+            serde_json::json!({
+                "name": name, "extern_crates": [first], "fixture_dirs": [],
+                "features": [], "edition": "2021", "dev_deps": [],
+                "compile_fail_marker": "compile_fail", "fixture_timeout_secs": 90,
+                "per_fixture_memory_mb": 1024, "allow_lints": [],
+                "extra_substitutions": [], "strip_lines": [], "strip_line_prefixes": []
+            })
+        };
+        let config = |dylib: &str, suites: Vec<serde_json::Value>| {
+            serde_json::from_value::<Config>(serde_json::json!({
+                "dylib_crate": dylib, "suites": suites
+            }))
+            .map_err(|e| e.to_string())
+        };
+        config("consumer", vec![suite("default", "consumer")]).unwrap();
+        for (result, expected) in [
+            (config("", vec![]), "is not a package name"),
+            (
+                config("consumer", vec![]),
+                "first suite is the default suite",
+            ),
+            (
+                config("consumer@1", vec![suite("default", "consumer@1")]),
+                "carries a version",
+            ),
+            (
+                config("consumer", vec![suite("spatial", "consumer")]),
+                "first suite is the default suite",
+            ),
+            (
+                config("consumer", vec![suite("default", "other")]),
+                "must equal dylib_crate",
+            ),
+            (
+                config(
+                    "consumer",
+                    vec![
+                        suite("default", "consumer"),
+                        suite("spatial", "consumer"),
+                        suite("spatial", "consumer"),
+                    ],
+                ),
+                "duplicate suite name",
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            crate::error::assert_config_diagnostic(&error);
+        }
     }
 
     #[test]
@@ -2246,6 +3660,35 @@ mod tests {
             "error did not mention `dylib_crate`: {msg}"
         );
         assert!(msg.contains("NUL"), "error did not mention `NUL`: {msg}");
+    }
+
+    /// `dylib_crate` is one package name: no version (lihaaf builds the one
+    /// member of that name), nothing Cargo would read as another argument.
+    #[test]
+    fn dylib_crate_must_be_a_package_name() {
+        for bad in ["consumer@1.0", "1consumer", "con sumer", "-p", "a/b", "c:d"] {
+            let toml = format!(
+                "[package]\nname = \"x\"\n[package.metadata.lihaaf]\n\
+                 dylib_crate = \"{bad}\"\nextern_crates = [\"{bad}\"]\n"
+            );
+            let msg = unwrap_invalid(parse_str(&toml).unwrap_err());
+            assert!(
+                msg.starts_with("[package.metadata.lihaaf].dylib_crate "),
+                "{bad}: {msg}"
+            );
+            assert!(msg.contains("\nWhy this matters: "), "{bad}: {msg}");
+            assert!(
+                msg.contains("\nFix: set dylib_crate to the `name`"),
+                "{bad}: {msg}"
+            );
+        }
+        for good in ["consumer", "consumer-macros", "_private", "Consumer2"] {
+            let toml = format!(
+                "[package]\nname = \"x\"\n[package.metadata.lihaaf]\n\
+                 dylib_crate = \"{good}\"\nextern_crates = [\"{good}\"]\n"
+            );
+            parse_str(&toml).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
     }
 
     #[test]
@@ -2321,11 +3764,9 @@ mod tests {
 
     // ====================================================================
     // `extra_substitutions`, `strip_lines`, `strip_line_prefixes` tests
-    //
-    // Per plan §7.2 / §7.3 (`docs/spec/extra-substitutions-plan-2026-05-19.md`).
     // ====================================================================
 
-    // ---- §7.2 Config parse + per-suite REPLACE semantics ----
+    // ---- Config parse + per-suite REPLACE semantics ----
 
     #[test]
     fn build_targets_default_and_named_omission_parse_as_empty() {
@@ -2583,9 +4024,9 @@ mod tests {
         assert!(cfg.suites[1].strip_line_prefixes.is_empty());
     }
 
-    // ---- §7.3.1 `is_path_like` predicate-level tests ----
+    // ---- `is_path_like` predicate-level tests ----
     //
-    // Acceptance classes 1-9 + rejection classes A-K from plan §7.3.1.
+    // Acceptance classes 1-9 and rejection classes A-K.
 
     #[test]
     fn is_path_like_accepts_absolute_unix_path() {
@@ -2678,7 +4119,7 @@ mod tests {
     }
 
     #[test]
-    fn is_path_like_rejects_round2_block1_surface() {
+    fn is_path_like_rejects_diagnostic_body_text() {
         // Class B.
         for s in &[
             "  |",
@@ -2690,7 +4131,7 @@ mod tests {
     }
 
     #[test]
-    fn is_path_like_rejects_round2_block2_surface() {
+    fn is_path_like_rejects_diagnostic_header_prefixes() {
         // Class C.
         for s in &["error[", "warning[", "error: aborting due to"] {
             assert!(!is_path_like(s), "Class-C surface {s:?} must be rejected");
@@ -2794,7 +4235,7 @@ mod tests {
         assert!(!is_path_like("$DIR\n"));
     }
 
-    // ---- §7.3.2 `is_banner_shape` predicate-level tests ----
+    // ---- `is_banner_shape` predicate-level tests ----
 
     #[test]
     fn is_banner_shape_accepts_explain_footer() {
@@ -2985,7 +4426,7 @@ mod tests {
         );
     }
 
-    // ---- §7.3.3 Field-level wiring tests ----
+    // ---- Field-level wiring tests ----
     //
     // The strip-key validator is the disjunction
     // `is_path_like || is_banner_shape`. These tests exercise that
@@ -3370,12 +4811,12 @@ mod tests {
         );
     }
 
-    // ---- §7.3.4 Composition + interaction tests ----
+    // ---- Composition + interaction tests ----
 
     #[test]
     fn extra_substitutions_collision_with_builtin_placeholder() {
         // Adopter `{ from = "$DIR", to = "$NOT_DIR" }`. Pins
-        // composition order + non-reservation (OQ-3): built-in `$DIR`
+        // composition order and that `$DIR` is not reserved: built-in `$DIR`
         // fires first, then the adopter rule rewrites the resulting
         // `$DIR` literal to `$NOT_DIR`.
         let cfg = parse_str(
@@ -3396,7 +4837,7 @@ mod tests {
     #[test]
     fn extra_substitutions_per_suite_override_interaction() {
         // Default suite 2 entries, named suite 1 different entry;
-        // fixtures see only the 1 (REPLACE, OQ-1).
+        // fixtures see only the 1 (per-suite REPLACE semantics).
         let cfg = parse_str(
             r#"
             [package.metadata.lihaaf]
@@ -3808,5 +5249,149 @@ mod tests {
             !serde_msg.contains("not path-like"),
             "serde path fired is_path_like before reporting missing `to`: {serde_msg}",
         );
+    }
+
+    // ---- extern_crates / dev_deps entry syntax ----
+
+    #[test]
+    fn crate_specs_parse_names_and_partial_versions() {
+        let spec = CrateSpec::parse("serde_json").unwrap();
+        assert_eq!(spec.name, "serde_json");
+        assert!(spec.version.is_none());
+
+        let spec = CrateSpec::parse("rand-core@0.6").unwrap();
+        assert_eq!(spec.name, "rand-core");
+        assert_eq!(spec.crate_name(), "rand_core");
+        assert_eq!(spec.version.unwrap().to_string(), "0.6");
+
+        for (entry, shown) in [
+            ("x@1", "1"),
+            ("x@1.2", "1.2"),
+            ("x@1.2.3", "1.2.3"),
+            ("x@1.2.3-rc.1", "1.2.3-rc.1"),
+            ("_x@0.0.0", "0.0.0"),
+        ] {
+            let spec = CrateSpec::parse(entry).unwrap_or_else(|e| panic!("{entry}: {e}"));
+            assert_eq!(spec.version.unwrap().to_string(), shown, "{entry}");
+        }
+    }
+
+    #[test]
+    fn crate_specs_reject_malformed_entries() {
+        for entry in [
+            "",
+            "@1.0",
+            "1crate",
+            "-crate",
+            "has space",
+            "dot.ted",
+            "x@",
+            "x@v1",
+            "x@1.",
+            "x@1..2",
+            "x@1.2.3.4",
+            "x@1-rc",
+            "x@1.2-rc",
+            "x@1.2.3-",
+            "x@1.2.3+build",
+            "x@1.2.3-rc+1",
+            "x@99999999999999999999",
+        ] {
+            assert!(
+                CrateSpec::parse(entry).is_err(),
+                "{entry:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn version_selectors_match_like_cargo_partial_versions() {
+        let selector = |text: &str| {
+            CrateSpec::parse(&format!("x@{text}"))
+                .unwrap()
+                .version
+                .unwrap()
+        };
+        assert!(selector("0.6").matches("0.6.4"));
+        assert!(selector("0").matches("0.6.4"));
+        assert!(selector("0.6.4").matches("0.6.4"));
+        assert!(selector("0.6.4").matches("0.6.4+build.7"));
+        assert!(!selector("0.6").matches("0.10.1"));
+        assert!(!selector("0.6.4").matches("0.6.5"));
+        assert!(!selector("1").matches("0.6.4"));
+        // A pre-release only matches a selector that names it.
+        assert!(!selector("1.0.0").matches("1.0.0-rc.1"));
+        assert!(!selector("1").matches("1.0.0-rc.1"));
+        assert!(selector("1.0.0-rc.1").matches("1.0.0-rc.1"));
+        assert!(!selector("1.0.0-rc.1").matches("1.0.0-rc.2"));
+        assert!(!selector("1.0.0-rc.1").matches("1.0.0"));
+        // Not a full version: never matches.
+        assert!(!selector("1").matches("1.0"));
+        assert!(!selector("1").matches("garbage"));
+    }
+
+    #[test]
+    fn malformed_dev_deps_entries_are_config_invalid_at_parse_time() {
+        let text = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+dev_deps = ["serde@latest"]
+"#;
+        let err = parse(text, Path::new("/x/Cargo.toml")).unwrap_err();
+        let Error::Session(Outcome::ConfigInvalid { message }) = err else {
+            panic!("expected ConfigInvalid, got {err:?}");
+        };
+        assert!(
+            message.contains("suite \"default\": dev_deps entry \"serde@latest\""),
+            "{message}"
+        );
+        assert!(message.contains("MAJOR.MINOR"), "{message}");
+    }
+
+    #[test]
+    fn malformed_entries_on_named_suites_are_config_invalid_at_parse_time() {
+        let text = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer"]
+
+[[package.metadata.lihaaf.suite]]
+name = "spatial"
+fixture_dirs = ["tests/spatial"]
+extern_crates = ["consumer", "bad name"]
+"#;
+        let err = parse(text, Path::new("/x/Cargo.toml")).unwrap_err();
+        let Error::Session(Outcome::ConfigInvalid { message }) = err else {
+            panic!("expected ConfigInvalid, got {err:?}");
+        };
+        assert!(
+            message.contains("suite \"spatial\": extern_crates entry \"bad name\""),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn versioned_entries_are_accepted_at_parse_time() {
+        let text = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[package.metadata.lihaaf]
+dylib_crate = "consumer"
+extern_crates = ["consumer", "consumer-macros@0.1"]
+dev_deps = ["rand_core@0.6", "serde"]
+"#;
+        let config = parse(text, Path::new("/x/Cargo.toml")).unwrap();
+        assert_eq!(config.suites[0].dev_deps, ["rand_core@0.6", "serde"]);
     }
 }

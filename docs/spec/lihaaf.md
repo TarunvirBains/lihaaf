@@ -1,16 +1,20 @@
-# lihaaf v0.2 — design specification
+# lihaaf — design specification
 
 > **lihaaf** ("quilt", Urdu) — a Rust test harness purpose-built for fast,
 > parallel, non-flaky compile-fail and compile-pass testing of proc-macros
 > and macro-emitted code. Named after Ismat Chughtai's 1942 short story.
 
-Status: v0.2.0 implementation and release-gate spec. Target: a
-single-binary `cargo lihaaf` subcommand publishable to crates.io from
-v0.2.
+Status: the design specification of the current release line, shipped
+as a single-binary `cargo lihaaf` subcommand on crates.io; the changelog
+records what changed in each release. lihaaf builds with Rust 1.88 or
+later (its `rust-version`), and its Cargo-backed tests run on every Rust
+release from 1.88 through 1.100. It is developed and tested on Linux
+(x86_64); its macOS and Windows code paths are not exercised by its
+tests.
 
 This document stands alone. It does not require any prior conversation or
 internal note to be understood, and it is the authoritative design source
-for the v0.1 implementation.
+for the implementation.
 
 ---
 
@@ -56,7 +60,8 @@ right tool for that workload, not stretch lihaaf to fit.
   edge cases (rapid OOM where the OS kills before lihaaf's RSS
   sampling fires, OOMkiller targeting a sibling process) can produce
   environment-dependent verdicts that lihaaf cannot eliminate without
-  cgroups-level enforcement (v0.x). The promise is "no flake from
+  cgroups-level enforcement, which lihaaf does not implement. The
+  promise is "no flake from
   lihaaf's own machinery"; OS-level resource pressure remains an
   honest external variable.
 
@@ -162,8 +167,8 @@ user → cargo lihaaf
    │  1. Read [package.metadata.lihaaf]                   │
    │  2. Capture rustc --version, sysroot, host triple    │
    │  3. Build suite dylib (and collector if opted in)    │
-   │     Parse --message-format=json → dylib path         │
-   │  4. Copy dylib → target/lihaaf/lib<crate>-current-*  │
+   │     Parse Cargo's JSON messages → dylib path         │
+   │  4. Copy dylib + link libraries → target/lihaaf/deps │
    │     (--use-symlink: symlink instead; see §4.3)       │
    │  5. Refresh target/lihaaf/manifest.json              │
    │  6. Enumerate fixture .rs files                      │
@@ -213,7 +218,8 @@ user → cargo lihaaf
   page cache for the consumer's bytes on every link.
 
 The cost of going dynamic is a build-time `crate-type = "dylib"` flip
-and the spike property described next.
+and the registration property described next; Section 13 lists every
+prerequisite the design relies on.
 
 ### 2.4 The two-consumer dylib model
 
@@ -225,19 +231,14 @@ mechanisms (`inventory::submit!` and similar `dlopen`-friendly patterns)
 must propagate items registered inside the dylib to consumers that link
 the dylib.
 
-`cargo rustc --crate-type=dylib` validates the native path:
-registration propagates across the dylib boundary with no consumer-side
-`Cargo.toml` change required.
-
-Section 13 retains the full contingency catalog for revalidation
-cadence and for adopters whose consumer crates differ from the
-validated canonical adopter. None of the non-`GO_NATIVE` contingencies
-affect the rest of the spec as written; they expand the configuration
-surface or shift one step of the session lifecycle.
+`cargo rustc --crate-type=dylib` builds that dylib without a
+consumer-side `Cargo.toml` change, and registration propagates across
+the dylib boundary. Section 13 states these prerequisites, the linking
+rule that comes with them, and the platforms where they hold.
 
 ### 2.5 Disk footprint: lihaaf vs trybuild
 
-The disk arithmetic motivates several v0.1 decisions — copy-default
+The disk arithmetic motivates several design decisions — copy-default
 for the dylib (Section 4.3), and per-fixture artifact cleanup regardless
 of outcome (Section 5.3).
 
@@ -286,9 +287,10 @@ auto-discovery from heuristics. If the table is missing, lihaaf
 hard-errors:
 
 ```
-error: lihaaf needs `[package.metadata.lihaaf]` to know what to build.
-       Add the table to your Cargo.toml. See the lihaaf README for the
-       minimum required keys.
+lihaaf: configuration invalid:
+lihaaf needs `[package.metadata.lihaaf]` to know what to build.
+Why this matters: the table names the crate lihaaf builds (`dylib_crate`) and the crates fixtures receive (`extern_crates`).
+Fix: add the table to your Cargo.toml; the lihaaf README lists the minimum required keys.
 ```
 
 This is deliberate. Auto-discovery hides build-graph decisions in
@@ -301,7 +303,9 @@ configuration is the cost of the architectural simplifications elsewhere.
 ```toml
 [package.metadata.lihaaf]
 
-# REQUIRED. Workspace member crate to build as the dylib.
+# REQUIRED. Workspace member crate to build as the dylib, by its
+# package name. Fixtures import it under its library name (`[lib] name`,
+# or the package name with `-` written `_`), as a dependent crate would.
 dylib_crate = "consumer"
 
 # REQUIRED. Crate names fixtures may `use ...::*` from. One
@@ -311,11 +315,17 @@ extern_crates = ["consumer", "consumer-macros"]
 
 # DEFAULT: ["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pass"].
 # Directories scanned for *.rs fixtures (non-recursive within each).
+# Every listed directory must exist inside the crate root; only the
+# default directories, used when the key is omitted, may be absent.
 fixture_dirs = ["tests/lihaaf/compile_fail", "tests/lihaaf/compile_pass"]
 
 # DEFAULT: []. Cargo features enabled for both dylib build and per-
 # fixture rustc invocation. Unifies the test-helper-behind-feature
-# pattern (Section 3.5).
+# pattern (Section 3.5). One feature per entry: a feature of the dylib
+# package ("testing", or "<dylib_crate>/testing"), which fixtures see as
+# `--cfg feature="testing"`, or a feature of one of its dependencies
+# ("serde/derive", or the weak "serde?/derive"), which configures that
+# dependency and gives fixtures no cfg.
 features = ["testing"]
 
 # DEFAULT: "2021". Edition passed as `--edition <value>` to fixture
@@ -323,11 +333,17 @@ features = ["testing"]
 edition = "2021"
 
 # DEFAULT: []. Extra crates beyond extern_crates that fixtures import
-# directly (e.g., serde, serde_json). Resolved from the suite build's
-# deps dir and forwarded as `--extern` flags.
+# directly (e.g., serde, serde_json): a dependency the suite build
+# compiles, named by its key in Cargo.toml (or a renamed dependency's
+# package name), or any other crate of the build graph, named by
+# library or package name. Resolved against the dependency graph Cargo
+# reports for the suite build (Section 5.3) and forwarded as `--extern`
+# flags. An entry the graph does not contain, or an undeclared crate
+# that matches several versions, is CONFIG_INVALID; `name@version` (for
+# example "rand_core@0.6") picks one of several versions.
 dev_deps = ["serde", "serde_json"]
 
-# DEFAULT: []. v0.1.0 accepts only ["tests"]. Opts the suite into a
+# DEFAULT: []. The only supported value is ["tests"]. Opts the suite into a
 # staged suite workspace that prebuilds explicit dev_deps in the same
 # Cargo resolver graph as the dylib package. Named suites that omit
 # this key get [], even if the default suite opts in.
@@ -343,16 +359,16 @@ compile_fail_marker = "compile_fail"
 # Exceeded → TIMEOUT verdict (Section 10), no retry.
 fixture_timeout_secs = 90
 
-# DEFAULT: platform-derived (Section 5.4). Max RSS in MB any single
+# DEFAULT: 1024 (Section 5.4). Max RSS in MB any single
 # rustc worker may consume before being killed.
 per_fixture_memory_mb = 1024
 
-# DEFAULT: []. rustc lints to forward as `-A <lint>` on every per-
-# fixture invocation. Each entry becomes one `-A` argv flag.
-# Validation rejects empty strings, leading-dash entries (caller
-# should not supply `-A` prefix), and entries containing whitespace,
-# quotes, or backslashes. Unknown lint names are NOT pre-validated —
-# rustc surfaces `warning: unknown lint: X` on the per-fixture stderr.
+# DEFAULT: []. rustc lints to forward as `-A<lint>` on every per-
+# fixture invocation. Each entry becomes one `-A<lint>` argument.
+# Each entry must be a lint name: ASCII letters, digits, `_`, and `-`,
+# with `::` between a tool and its lint (`clippy::needless_collect`).
+# Unknown lint names are NOT pre-validated — rustc surfaces
+# `warning: unknown lint: X` on the per-fixture stderr.
 allow_lints = ["unexpected_cfgs", "dead_code"]
 
 # DEFAULT: []. Adopter-defined literal-substring substitutions applied
@@ -436,10 +452,117 @@ lihaaf: total wall-clock: 12.7s
 The harness validates `[package.metadata.lihaaf]` at startup before
 doing any work. Any of these conditions hard-error with a non-zero exit:
 
-- `dylib_crate` missing or empty.
-- `dylib_crate` does not name a workspace member or the current crate.
+- `dylib_crate` missing or empty, or not one package name (ASCII
+  letters, digits, `-`, `_`, starting with a letter or `_`; no
+  `@<version>`).
+- `dylib_crate` does not name a workspace member or the current crate:
+  a member of the workspace `cargo metadata` reports for the
+  configuration package. This is checked before anything is built.
 - `extern_crates` missing, empty, or `extern_crates[0] != dylib_crate`.
+- An entry of `extern_crates[1..]` or `dev_deps` is not a crate name
+  (ASCII letters, digits, `-`, `_`, starting with a letter or `_`)
+  optionally followed by `@` and a partial version (`MAJOR`,
+  `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-PRE`).
 - `fixture_dirs` resolves to zero existing directories.
+- A `fixture_dirs` entry does not exist, is not a directory, resolves
+  outside the crate root (through a symlink, `..`, or an absolute
+  path), or names a directory another entry of the suite already names.
+  The default directories, used when the default suite omits
+  `fixture_dirs`, may be absent as long as one of them exists; a
+  directory the configuration names must exist. Each offending entry is
+  named.
+- A fixture directory holds a `.rs` entry that is not a regular file (a
+  symlink, a directory) or whose name is not UTF-8, or a `.stderr`
+  snapshot with no `.rs` fixture of the same stem beside it — a fixture
+  renamed away from its snapshot, deleted, or given a mistyped
+  extension. Other files (a README, a `.gitkeep`) and subdirectories
+  (helper modules) are not fixtures and are left alone.
+- `compile_fail_marker` is empty or contains a path separator: an empty
+  marker is part of every directory name (every fixture would be
+  compile_fail) and one with a separator is part of none (every fixture
+  would be compile_pass).
+- Suite names that differ only in letter case (see Section 3.6).
+- A fixture directory reached through a symbolic link whose own name and
+  whose target's name disagree on containing `compile_fail_marker`, or a
+  `fixture_dirs` entry (also a default one) that is a symbolic link
+  whose target does not exist.
+- Two suites' fixture directories that are one directory on disk
+  (Section 3.6), or an input of the run inside one of the directories
+  lihaaf manages in the target directory (`target/lihaaf/`,
+  `target/lihaaf-build*/`, `target/lihaaf-session-*/`), which lihaaf
+  removes and recreates (`--no-cache` every suite's). The inputs are
+  every suite's existing fixture directories — selected or not, whatever
+  `--filter` keeps, holding fixtures, only helper modules, or nothing —
+  the directory of each selected fixture and of its snapshot, the
+  configuration package's directory, the package directory of every
+  member of its workspace (the dylib package among them), the directory
+  of every package outside the workspace that a path dependency names —
+  a member's, or in turn such a package's, in any dependency table
+  (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, and
+  their `[target.<platform>.*]` forms), optional or not, each read with
+  `cargo metadata --no-deps` on its manifest (one run per workspace
+  reached, never the full resolve graph, so no network is needed) —
+  and in compat mode every trybuild fixture discovery found — those
+  `--compat-filter` or an unsupported shape leaves out of the run too —
+  and the checkout's package directories. A package is its directory, as
+  Cargo builds it: two directories whose `Cargo.toml` is one file (one a
+  symbolic link to the other) are two packages, each read, with path
+  dependencies relative to its own directory, and each an input. lihaaf
+  removes and writes into only directories that hold its marker (Section
+  4.8), each with everything in it; this check is a best-effort second
+  safeguard against an input inside one of them, and covers what it can
+  read (below). It runs before lihaaf creates or removes anything,
+  and again under the session lock, and compares
+  where directories are rather than how they are spelled: by canonical
+  path, a name of lihaaf's in any letter case counting as lihaaf's
+  (lihaaf cannot tell whether the target directory's filesystem folds
+  case, where `LIHAAF-BUILD` is the directory it removes as
+  `lihaaf-build`), and where the platform reports identities, by the
+  identity of every directory on the way against lihaaf's directories as
+  they exist — each name lihaaf removes or recreates opened as lihaaf
+  spells it — so a mount or another letter case on a filesystem that
+  folds case is the same directory. A symbolic link at
+  one of lihaaf's names is no directory of lihaaf's (it is refused; see
+  Section 4.8). A missing fixture directory of a suite the run does
+  not select is no input; one lihaaf cannot inspect (a directory on its
+  way cannot be searched) is an error rather than a directory that is not
+  there, and so is a path dependency's manifest lihaaf cannot inspect. A
+  package `cargo metadata` cannot load on its own — Cargo loads its whole
+  workspace to read it, and a build reaching it as a dependency accepts
+  packages that fails for: one in a sparse checkout of its workspace,
+  whose `members` names a directory that is not there, or one inside
+  another workspace's directory that the workspace neither lists nor
+  excludes — does not stop the session. It is an input like any other,
+  lihaaf reads the path dependencies its own manifest declares (in every
+  dependency table and `[target.<platform>.*]` table, joined to its
+  directory as Cargo joins them) and walks on from them, and a
+  `lihaaf: warning:` line names the package, Cargo's error, and that the
+  dependencies it inherits from its workspace (`workspace = true`) — or,
+  for a manifest lihaaf cannot parse either, all it names — go
+  unchecked. A path dependency whose manifest is missing names nothing
+  further.
+- A `.stderr` entry in a fixture directory is not a regular file (a
+  symbolic link, a directory, a FIFO): lihaaf reads and blesses only
+  regular snapshot files, so a link could not redirect a comparison or a
+  write, and a FIFO could not stall the run.
+- A fixture's path from the crate root has a component that is not
+  UTF-8 or, on Unix, contains a backslash. Reports, `--filter`, and the
+  session identify a fixture by that path with `/` separators; a
+  component lihaaf could show only lossily, or a backslash it would read
+  as a separator, could give two fixtures one name (`a\b` and `a/b`), or
+  make a name look like a path that climbs out of its directory.
+- A selected suite's fixture directories hold no fixture.
+- `--filter` matches none of the selected suites' fixtures (a filter
+  that matches only some suites' fixtures is fine; the other suites run
+  none).
+- An entry of `features` is not one Cargo feature: empty, a list in one
+  string (`"a,b"` or `"a b"` — Cargo splits `--features` at commas and
+  whitespace and would enable both, while fixtures would get one cfg
+  matching neither; the message lists the entries to write instead), a
+  `dep:` name, or anything but a feature name (a letter, digit, or `_`,
+  then letters, digits, `_`, `-`, `+`, `.`) optionally preceded by a
+  dependency name and `/` (or `?/`). Deserializing a `Suite` applies the
+  same rule.
 - `edition` not in the allowed set.
 - `fixture_timeout_secs` not a positive integer.
 - `per_fixture_memory_mb` (if set) not a positive integer.
@@ -452,6 +575,11 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
   `-A` prefix; lihaaf supplies it).
 - An entry in `allow_lints` contains whitespace, double quotes, single
   quotes, or backslashes (would break argv tokenization).
+- An entry in that list starts with `@`: rustc reads an argument that
+  starts with `@` as a file of further compiler arguments.
+- An entry in that list is otherwise not a lint name: each entry is
+  ASCII letters, digits, `_`, and `-`, with `::` between a tool and its
+  lint (`clippy::needless_collect`).
 - An entry in `extra_substitutions` has a `from` value that is not
   path-shaped (must contain `/`, `\`, or be a bare `$X` placeholder
   token where `X` is an ASCII uppercase letter — see §6.6 for the
@@ -470,8 +598,14 @@ doing any work. Any of these conditions hard-error with a non-zero exit:
 Unknown lint names are NOT pre-validated — rustc surfaces
 `warning: unknown lint: X` on the per-fixture stderr.
 
-Validation messages name the offending key, the allowed shape, and a
-one-line "Why this matters" hint.
+Every `CONFIG_INVALID` message names what is wrong (the offending key
+and the shape it must have, for a configuration value), then a
+`Why this matters:` line and a `Fix:` line saying what to change, in that
+order; a `Note:` line may follow. A `Config` or `Suite` built by
+deserialization goes through the same checks: every rule above that
+concerns one suite, a valid `dylib_crate`, the default suite first, each
+suite's `extern_crates` starting with the dylib crate, and distinct suite
+names.
 
 ### 3.5 The `#[cfg(test)]` access pattern
 
@@ -563,7 +697,21 @@ at session startup with the list of valid names.
   an upstream-watch suite's body-preservation. See §6.6.
 - `extern_crates`, `dev_deps`, `edition`, `compile_fail_marker`,
   `fixture_timeout_secs`, `per_fixture_memory_mb`, and `allow_lints`
-  DO inherit from the default suite when omitted.
+  DO inherit from the default suite when omitted. Because `features`
+  does not, an inherited `extern_crates` / `dev_deps` entry can name a
+  crate the named suite's build never compiles (typically an optional
+  dependency the top-level features enable). That is `CONFIG_INVALID`
+  naming the inheritance, the enabling feature, and the two fixes —
+  give the suite its own list, or enable the feature — rather than a
+  silently skipped entry. The suggested list is one the configuration
+  accepts: `extern_crates = ["<dylib_crate>"]` for extern_crates (it
+  must start with the dylib crate), `dev_deps = []` for a plain suite's
+  dev_deps, and for a `build_targets = ["tests"]` suite the
+  `[dev-dependencies]` its fixtures use (at least one) or no
+  `build_targets` at all. Skipping
+  would hand that suite's fixtures an unresolved crate whose errors
+  `--bless` could record, and explicit per-suite lists keep what each
+  suite's fixtures see visible in the configuration.
 - The reserved name `default` cannot be claimed by a `[[suite]]` entry.
 - Suite names must contain only `[A-Za-z0-9_-]` (used in filesystem
   paths and on the CLI).
@@ -575,19 +723,29 @@ survive into the inner session. The synthesized block sets
 `allow_lints = ["unexpected_cfgs"]` as **forward-only insurance**: the
 `unexpected_cfgs` lint is `--check-cfg`-gated and lihaaf does not
 currently pass `--check-cfg` (verified at `src/worker.rs:916-919,
-929-972`), so this default is a no-op under v0.1.0 today. It will
+929-972`), so this default has no effect yet. It will
 start suppressing noise on the day lihaaf or rustc enables
 check-cfg-driven diagnostics. Adopters who want to surface
 `unexpected_cfgs` (e.g. to test diagnostic output of macros that emit
-`#[cfg]`) must drop out of compat mode and use the v0.1 TOML-driven
+`#[cfg]`) must drop out of compat mode and use the TOML-driven
 path with `allow_lints = []`.
 
 **Cross-suite invariants.** Fixture directories must be **disjoint**
-across suites — validated at config parse time. Two suites sharing a
-fixture directory would write conflicting `.stderr` snapshots from
-different feature sets, breaking determinism. Adopters who want to run
-the same fixture under two different feature sets must use two
-distinct directories.
+across suites. Configuration parsing compares the configured spellings
+(with `.` components and absolute paths resolved against the crate
+root, but `..` kept as written, since after a symbolic link it climbs
+from the link's target); before anything is built, the session also
+compares what every suite's directories resolve to on disk — canonical
+paths and, where the platform reports them, directory identities — so a
+symbolic link or `..` cannot make two suites share a directory. Every
+suite is compared, selected or not. Two suites sharing a fixture
+directory would write conflicting `.stderr` snapshots from different
+feature sets, breaking determinism. Adopters who want to run the same
+fixture under two different feature sets must use two distinct
+directories. Suite names must also differ in more than letter case: each
+suite's build directory, manifest, and fixture dependency directory are
+named after it, and on a case-insensitive filesystem `lihaaf-build-Spatial`
+and `lihaaf-build-spatial` are one directory.
 
 **Reporter shape.** Single-suite runs (adopters who never declare a
 `[[suite]]` entry) keep their default-suite output byte-identical: no header,
@@ -614,13 +772,36 @@ to link.
 ### 4.1 Stages
 
 A `cargo lihaaf` invocation runs these stages in order. Any stage's
-failure is terminal — lihaaf does not skip ahead.
+failure is terminal — lihaaf does not skip ahead. With several selected
+suites, the checks that need no build (fixture discovery, the staged
+suite workspace, the normalization root) run for every suite first, then
+stages 3–5 run for every suite, and only then does any suite's stage 7
+dispatch start, suite by suite in declared order. A configuration,
+build, or resolution error in any selected suite therefore stops the
+session before a single fixture runs or snapshot is blessed. Fixture
+discovery (stage 6) and `--filter` run before anything touches the
+target directory, so a run that would select no fixture stops first.
 
 1. **Configuration load** — read and validate
    `[package.metadata.lihaaf]` (Section 3).
 2. **Toolchain capture** — capture `rustc --version --verbose`:
    release string, host triple, sysroot path, commit hash. Persist
-   for cross-stage equality checks.
+   for cross-stage equality checks. The capture, and every later Cargo
+   and compiler run, starts in the root of the workspace Cargo reports
+   for the configuration package (a `cargo metadata --no-deps` run in
+   the package's own directory finds it), whatever directory lihaaf was
+   started in (see Section 4.2). Before the first build, lihaaf runs
+   `cargo metadata --no-deps` for the configuration package there (and
+   for each other workspace holding a package that path dependencies
+   name, Section 3.4) and builds under the `target_directory` Cargo
+   reports (`CARGO_TARGET_DIR`, `build.target-dir`, or the workspace
+   root's `target/`); every `target/` path in this specification is
+   relative to that directory. A failure for the configuration package
+   stops the session with `DYLIB_BUILD_FAILED` (exit 65) before any
+   build; one for a path dependency's package is a warning, and lihaaf
+   reads that package's own manifest instead (Section 3.4). `--list` stops
+   after fixture discovery (stage 6), before any of this: it runs no
+   Cargo or compiler command.
 3. **Suite Cargo build** — build the consumer crate as a release-mode
    Rust dynamic library. Suites with empty `build_targets` use the
    default dylib-only Cargo path. Suites with
@@ -628,23 +809,38 @@ failure is terminal — lihaaf does not skip ahead.
    and build the staged dylib package plus the synthetic dev-deps
    collector in one Cargo resolver graph. Both paths emit cargo's JSON
    message stream so `compiler-artifact` messages can be parsed to
-   recover the dylib path. See Section 4.2 for behavioral requirements;
-   Section 13 records the spike-validated default invocation.
-4. **Dylib copy** — copy the cargo-emitted dylib from the suite target
-   dir's `release/deps/lib<crate>-<hash>.*` artifact to a
-   lihaaf-managed stable path `target/lihaaf/lib<crate>-current-<hash>.so`.
-   See Section 4.3 for the full rationale and behavioral requirements.
-   All subsequent fixture workers reference the COPY, never the
-   cargo-managed original.
+   recover the dylib path and the library files of every unit in the
+   graph. lihaaf then resolves `extern_crates[1..]` and `dev_deps`
+   against that record (Section 5.3); an entry that resolves to no
+   library, or to several, is `CONFIG_INVALID`. Section 4.2 gives the
+   invocation and its behavioral requirements; Section 13 explains why
+   a dylib works.
+4. **Dylib copy and fixture dependency directory** — recreate the
+   suite's fixture dependency directory `target/lihaaf/deps` (named
+   suites: `deps-<suite>`), hard-link into it every library a fixture
+   may load, and copy the cargo-emitted dylib (the path its
+   `compiler-artifact` message names) into it. See Section 4.3 for the
+   full rationale and behavioral requirements. All subsequent fixture
+   workers reference the COPY and the links, never Cargo's own
+   directories.
 5. **Manifest refresh** — write `target/lihaaf/manifest.json`
-   atomically (write `.tmp`, rename) capturing both the cargo dylib
+   atomically (an exclusively created temporary file renamed into
+   place; see Section 7.4) capturing both the cargo dylib
    path and the lihaaf-managed copy path, SHA-256, mtime, rustc
    release, host triple, features, and a verbatim snapshot of
    `[package.metadata.lihaaf]`.
 6. **Fixture discovery** — walk `fixture_dirs` non-recursively,
    collect `*.rs`, classify via `compile_fail_marker`, sort
-   lexicographically for deterministic output.
-7. **Worker pool dispatch** — spawn per Section 5.
+   lexicographically for deterministic output, then apply `--filter`.
+   Nothing is skipped silently: the fixture-directory and selection
+   rules of Section 3.4 make a mistyped directory, a snapshot without
+   its fixture, an empty suite, or an empty selection `CONFIG_INVALID`.
+7. **Worker pool dispatch** — spawn per Section 5. Right before a
+   suite's fixtures dispatch, each must still be a regular file in the
+   directory discovery read (still that directory); a fixture deleted or
+   replaced during the builds stops the session with `CONFIG_INVALID`
+   (returned as an interrupted session when earlier suites ran) instead
+   of reaching rustc as a missing file.
 8. **Result aggregation** — collect verdicts, render the report.
 9. **Exit** — Section 10 dictates the code.
 
@@ -655,24 +851,158 @@ The suite build must satisfy these behavioral requirements:
 - The consumer crate is built in release profile as a Rust dynamic
   library (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows),
   without requiring any edit to the consumer's `Cargo.toml`.
-- Cargo's JSON message stream (`--message-format=json` or equivalent)
-  is captured so that `compiler-artifact` messages are available for
+- Cargo's JSON message stream (`--message-format=json-render-diagnostics`:
+  JSON messages on stdout, compiler diagnostics rendered to stderr) is
+  captured so that `compiler-artifact` messages are available for
   artifact-path recovery.
-- lihaaf finds the `compiler-artifact` message whose Cargo
-  `package_id` matches `dylib_crate`, whose `target.crate_types`
-  includes `"dylib"`, and whose `filenames` entry has the platform's
-  dynamic-library extension. If Cargo omits `package_id`, lihaaf falls
-  back to `target.name` for default/synthetic message streams only.
+- The build is a cross-compilation-shaped build for the host: lihaaf
+  passes `--target <host>` (the host triple `rustc -vV` reports) and
+  sets Cargo's build directory to `<suite target dir>/build`
+  (`CARGO_BUILD_BUILD_DIR`). Cargo then compiles every unit the dylib
+  links below `<dir>/<host>/` (for `<dir>` the suite target directory
+  or its build directory) and every build-time unit — proc macros,
+  build scripts, and their dependencies — below `<dir>/` but outside
+  `<host>/`. A crate both sides need is compiled twice, and the two
+  copies are told apart by path alone. This shape is why lihaaf
+  overrides an adopter's `build.target` and `build.build-dir` settings
+  for its own builds (the adopter's builds are unaffected), and why
+  compiler flags — `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` and the
+  configured `build.rustflags` / `target.*` `rustflags` alike, which
+  Cargo applies only to target units when `--target` is given — do not
+  reach proc macros or build scripts; a session whose environment sets
+  either variable prints one `lihaaf: warning:` line saying so (and that
+  configured flags are then ignored). Builds of the standard library
+  (`-Zbuild-std`) are not supported: fixtures always link the
+  toolchain's prebuilt standard library.
+- One compiler and one Cargo serve the whole session. lihaaf runs the
+  compiler `RUSTC` names — else `CARGO_BUILD_RUSTC`, else `rustc` on
+  `PATH`, the order Cargo uses — for toolchain capture, the drift
+  checks, and every fixture, and passes it to every Cargo run it starts
+  as `RUSTC`. It runs the Cargo `CARGO` names (Cargo sets it when it
+  runs `cargo lihaaf`), else `cargo` on `PATH`. A `build.rustc` in a
+  Cargo configuration file is therefore overridden for lihaaf's builds;
+  set `RUSTC` instead. Cargo applies `RUSTC_WRAPPER` and
+  `RUSTC_WORKSPACE_WRAPPER` to the suite build as usual, but lihaaf's
+  own compiler runs never go through a wrapper: a caching wrapper gains
+  nothing on one-off fixture compiles, and a wrapper that changed the
+  compiler's output would change snapshots. Cargo ignores a `RUSTC` that
+  is not valid Unicode and reads `CARGO_BUILD_RUSTC` only as Unicode, so
+  such a value is `CONFIG_INVALID` rather than a build on one compiler and
+  fixtures on another. The sysroot `rustc --print sysroot` reports is
+  read byte for byte.
+- Every Cargo and compiler run of a session starts in one directory: the
+  root of the workspace Cargo reports for the configuration package,
+  whatever directory lihaaf was started in (that directory only resolves
+  a relative `--manifest-path`, or the search for a `Cargo.toml` without
+  one). Cargo finds its configuration files from the directory it starts
+  in (the flags it resolves, its target directory), a rustup proxy the
+  toolchain it runs (`rust-toolchain.toml`), and a fixture's rustc the
+  sources of the crates it links, which Cargo records relative to the
+  workspace root and which rustc quotes in a diagnostic only when they
+  resolve from its own directory. So toolchain capture, the probe
+  described next, `cargo metadata`, the suite builds, the drift checks,
+  and every fixture's rustc all run there, and a session's verdicts and
+  snapshot bytes are the same from any starting directory. Configuration
+  files and toolchain files below the workspace root (in a member's
+  directory, say) therefore do not apply, and a relative
+  `CARGO_TARGET_DIR` is relative to the workspace root. The one Cargo run
+  before that directory is known — the `cargo metadata --no-deps` that
+  names it — starts in the configuration package's own directory.
+- `-C prefer-dynamic` joins the flags Cargo resolves for the target,
+  from whichever single source Cargo reads them: `CARGO_ENCODED_RUSTFLAGS`
+  (flags separated by `\x1f`) whenever it is set, then `RUSTFLAGS`, then
+  the matching `target.<triple>` / `target.<cfg>` `rustflags` (joined),
+  then `build.rustflags` — each configuration key an array or a
+  space-separated string. Stable Cargo has no command that prints the
+  result, but it tells every build script the flags it resolved
+  (`CARGO_ENCODED_RUSTFLAGS`) and the compiler it runs (`RUSTC`). So
+  once per session, from the directory the suite builds run from and for
+  the same `--target <host>`, lihaaf builds a dependency-free probe
+  package under `target/lihaaf/cargo-probe/` (an empty `[workspace]`, a
+  documented library, the 2018 edition, and only long-stable
+  standard-library APIs, so any toolchain that can build a suite builds
+  it) whose build script reports both, hex-encoded, as
+  `cargo:rustc-env` values, and reads them from Cargo's
+  `build-script-executed` message — also when the probe's library then
+  fails under those flags. No report from both builds described next is
+  `DYLIB_BUILD_FAILED` with the second build's invocation and both
+  builds' stderr. Every suite build (default and staged)
+  then sets `CARGO_ENCODED_RUSTFLAGS` to those flags plus
+  `-C prefer-dynamic` and removes `RUSTFLAGS` from its environment.
+  Configured flags reach the suite build only; fixtures are compiled
+  without the adopter's compiler flags.
+- The probe runs without the `RUSTC` lihaaf passes to its suite builds,
+  so the compiler it reports is the one plain `cargo` resolves there.
+  lihaaf compares it with its own by `rustc --version --verbose` identity
+  (release, host, commit hash — not path). Comparing the compilers and
+  choosing the flags are separate steps: the flags Cargo resolves can
+  depend on the compiler (a `target.'cfg(...)'.rustflags` table matches
+  the compiler's target configuration), and every suite build runs
+  lihaaf's compiler, so the flags come from a probe build with lihaaf's
+  compiler. When the two compilers are the same, the first build's flags
+  are those; otherwise lihaaf builds the probe once more with its own
+  compiler as `RUSTC`, as every suite build runs, and takes the flags
+  from that build. It prints one `lihaaf: warning:` line: naming both
+  compilers and saying to set `RUSTC` when they differ; saying the
+  compilers were not compared when Cargo named none; or, when the first
+  build reports nothing (the compiler Cargo resolves on its own cannot
+  build the probe — a broken `build.rustc`, say), saying so with the first
+  build's output.
+- Only the probe's own report counts: a `build-script-executed` message of
+  the package `lihaaf-cargo-probe` whose package id names the probe's own
+  directory (a package whose name merely contains the probe's, or a probe
+  elsewhere, is not it). A report that is there but malformed — a value
+  that is not hex, a missing or repeated value, flags that are not
+  Unicode, or two reports — is `DYLIB_BUILD_FAILED` naming the problem,
+  never taken for a build that reported nothing.
+- The crates lihaaf writes compile under the lints the adopter's target
+  flags deny. The probe's library and a staged suite's dev-dependency
+  collector each carry a crate doc; the collector, which names its
+  dependencies and never uses them, turns `unused_crate_dependencies`
+  off with a crate attribute; the probe has no dependencies, and its
+  build script is a host build, which target flags do not reach. A
+  forbid (`-F`) cannot be lifted by a crate attribute:
+  `-F unused-crate-dependencies` fails a staged suite's build (E0453 at
+  the collector's attribute). Deny that lint with `-D` instead.
+- lihaaf finds the `compiler-artifact` message for a target-side unit
+  whose package name (parsed from Cargo's `package_id`) equals
+  `dylib_crate` exactly, whose `target.crate_types` includes `"dylib"`,
+  and whose `filenames` entry has the platform's dynamic-library
+  extension. If Cargo omits `package_id`, lihaaf falls back to
+  `target.name` for default/synthetic message streams only. The
+  message's `target.name` is the library name fixtures write and the
+  name of the dylib's `--extern`.
 
-If multiple `compiler-artifact` messages match, the last one wins
-(cargo's normal "newest artifact" rule). If none match, lihaaf
-hard-errors, printing both the cargo invocation used and the JSON
-output verbatim so the adopter can reproduce the failure.
+If more than one message matches, lihaaf reports `DYLIB_NOT_FOUND`
+listing every match instead of guessing. If none match, lihaaf
+hard-errors, printing the cargo invocation used so the adopter can
+reproduce the failure.
+
+Every other `compiler-artifact` message in the same stream — Cargo
+emits one per unit, including units that were already fresh — is
+recorded as part of the suite's dependency graph: the `.rlib` of each
+`lib`/`rlib` unit and the platform dynamic library of each `proc-macro`
+or `dylib` unit, together with the unit's package id and its side
+(target or host, from its path). Fixture search paths and `--extern`
+files come only from this record (Section 5.3), never from scanning a
+directory. Cargo's on-disk layout is not a stable interface —
+toolchains before Rust 1.100 share one `<profile>/deps/` directory per
+side, and Cargo 1.100's build-dir layout gives each unit its own
+`<profile>/build/<package>/<hash>/out/` directory — while the messages
+describe every unit under any layout. A reported library file that is
+not a regular file (for example a symbolic link), or that lies outside
+the suite's target and build directories, is not recorded, nor is a unit
+whose files lie on both sides; the session prints a warning naming it. A
+line of the stream lihaaf cannot read — not JSON, or a
+`compiler-artifact` / `build-script-executed` message that does not have
+its expected shape — stops the session rather than being skipped, since
+it could be a unit or search path fixtures need.
 
 When `suite.build_targets` is empty, lihaaf uses the default
-`cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib`
-shape with the suite's feature set and `RUSTFLAGS="-C prefer-dynamic"`.
-This path remains byte-stable for adopters that omit `build_targets`.
+`cargo rustc -p <dylib_crate> --lib --release --crate-type=dylib
+--message-format=json-render-diagnostics --target <host>` shape with the
+suite's feature set and `-C prefer-dynamic` (see above); Section 13.1
+shows it in full.
 
 When `suite.build_targets == ["tests"]`, lihaaf synthesizes a temporary
 suite workspace under the suite target dir:
@@ -682,27 +1012,82 @@ suite workspace under the suite target dir:
   both `rlib` and `dylib`, and does not receive promoted `dev_deps`;
 - a synthetic collector package depends on the explicit metadata-side
   `dev_deps`, so their rlibs are present for per-fixture `--extern`
-  resolution;
+  resolution. Each `dev_deps` entry names a top-level
+  `[dev-dependencies]` entry by its key or, for renamed entries, by their
+  package name — read from `cargo metadata`, so a `{ workspace = true }`
+  entry that `[workspace.dependencies]` renames is known by its package;
+  the collector copies each entry an entry names, with its spec (renames
+  included): every alias of a package listed by its package name, since
+  the entry's `@<version>` can only choose among them once Cargo has
+  resolved their versions, by the rules of any declared dependency. A
+  package listed by name without a version, renamed under several keys,
+  is `CONFIG_INVALID` listing the keys. Fixtures import the crate under
+  the name Cargo would give it — the key of a renamed entry (however the entry spells it),
+  the library name otherwise (so `pkg-a` with `[lib] name = "liba"` is
+  listed as `pkg-a` and imported as `liba`). An entry naming no
+  `[dev-dependencies]` entry is `CONFIG_INVALID` before Cargo runs, and
+  an `@<version>` that the collected build does not have is
+  `CONFIG_INVALID` after it;
 - path dependencies and selected `{ workspace = true }` dependencies
-  that target the dylib crate are rewritten to the staged dylib member,
-  preserving one `dylib_crate` identity in the graph;
+  on the dylib package itself — its manifest, not merely its name — are
+  rewritten to the staged dylib member, preserving one `dylib_crate`
+  identity in the graph; each `[workspace.dependencies]` entry is
+  rewritten once, from the workspace root's own entry, however many
+  staged manifests refer to it;
+- every other path dependency is staged as a member in
+  `staged-path-deps/<name>-<hash>`, the hash taken from its manifest's
+  path, so no two packages share a directory, even on a filesystem that
+  folds letter case; staged packages keep no `[dev-dependencies]`, top
+  level or platform-specific;
+- a staged path dependency that is a member of the configuration
+  package's workspace inherits (`workspace = true`) from the tables the
+  staged root carries; one that is not belongs to another workspace, or
+  to none, and its inherited values — a `[package]` field, `[lints]`, or
+  a dependency of a table staging keeps — would resolve against the
+  wrong workspace's tables, so such a path dependency is
+  `CONFIG_INVALID`;
+- shapes the staged workspace cannot build as the adopter's graph are
+  `CONFIG_INVALID` with a fix, before Cargo runs: a staged package with
+  a build script, two path dependencies that are packages of one name, a
+  path dependency that is another package named like `dylib_crate`, a
+  registry or git dependency on the dylib package, and a package named
+  like the collector (`__lihaaf_dev_deps_collector`), whose own library is
+  left out by its manifest;
 - the build is one Cargo resolver graph per suite, never per fixture.
 
-The staged workspace copies the ancestor `Cargo.lock` into the temp
-workspace when one exists, but does not force `--offline`, `--frozen`,
-or `--locked`; ambient Cargo configuration remains the source of truth.
-Member-local `[patch.*]` and `[replace]` tables are rejected. Workspace
-root inheritance carries down `[workspace.dependencies]`,
-`[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`,
-`[workspace.resolver]`, `[replace]`, `[profile.*]`, and root
-`[patch.*]` tables with path fields absolutized. A root patch whose key
-or package names `dylib_crate` is rejected for v0.1.0 rather than
-rewritten through compat-mode self-patch policy.
+The staged workspace starts from the workspace Cargo reports for the
+configuration package (`cargo metadata --no-deps`): its root's
+`Cargo.lock`, when one exists, is copied into the temp workspace (it
+must be a regular file; a symbolic link to one is followed, since the
+lockfile is the adopter's), and a `dylib_crate` other than the
+configuration package is found among its members. The temp workspace is
+`target/lihaaf-build-<suite>/lihaaf-suite-workspace/`: it is removed and
+recreated, and every staged file written, through the suite's build
+directory without following a symbolic link, and removed only as a
+directory holding lihaaf's marker (Section 4.8). Paths written
+into the staged manifests must be valid UTF-8 — Cargo reads manifest
+paths as UTF-8 strings — so a project or path dependency at a path that
+is not is `CONFIG_INVALID` rather than written lossily. lihaaf does not force `--offline`, `--frozen`, or `--locked`;
+ambient Cargo configuration remains the source of truth. Member-local
+`[patch.*]` and `[replace]` tables are rejected. The staged root
+replaces the root manifest of that workspace — for a package outside any
+workspace, the package's own manifest, which is then its own root — and
+carries down `[workspace.dependencies]`, `[workspace.package]`,
+`[workspace.lints]`, `[workspace.metadata]`, `[replace]`,
+`[profile.*]`, and root `[patch.*]` tables with path fields absolutized.
+The staged root is a virtual workspace, whose default resolver would be
+`1`, so it names the resolver the workspace builds with: `[workspace]
+resolver`, else for a root that is a package its `[package] resolver`
+or its edition's (`1` for 2015 and 2018, `2` for 2021, `3` for 2024),
+else `1`; an edition whose resolver lihaaf does not know, with none
+named, is `CONFIG_INVALID`. A root patch whose key or package names
+`dylib_crate` is rejected rather than rewritten through compat-mode
+self-patch policy.
 
-Release profile is non-negotiable for v0.1. Debug-mode dylibs are
+Release profile is non-negotiable. Debug-mode dylibs are
 faster on first build but slower on every steady-state run because of
 larger size, longer initial linker step, and worse per-fixture rustc
-time. v0.1 optimizes steady-state.
+time. lihaaf optimizes steady-state.
 
 ### 4.3 The dylib copy — rationale and mechanics
 
@@ -721,13 +1106,59 @@ original gets a torn read or a load-time error. A copy isolates the
 session completely: lihaaf's fixture workers all reference the same
 stable bytes regardless of what cargo does to its own artifacts.
 
-**Copy mechanics.** The copy destination is
-`target/lihaaf/lib<crate>-current-<hash>.so` where `<hash>` is the
-filename hash cargo embedded in the artifact name. The destination
-directory is `target/lihaaf/`, created if absent. The copy is
-unconditional on every session start — lihaaf does not check whether
-the file at the destination is already identical. The implementer
-chooses the file-copy primitive.
+**Copy mechanics.** The copy destination is the suite's fixture
+dependency directory — `target/lihaaf/deps/` for the default suite,
+`target/lihaaf/deps-<suite>/` for a named suite — under the file name
+Cargo gave the dylib (for example `libconsumer.so`). Each suite has its
+own directory, so suites never overwrite each other's copy. The
+directory is recreated and the copy made unconditionally on every
+session start — lihaaf does not check whether the file at the
+destination is already identical. The managed dylib is placed before
+anything else: Cargo's file is opened once — it must be a regular file,
+and a symbolic link at its name is refused rather than followed — and
+copied from that open file into a new file in the freshly created
+directory. Its name is then taken in the filesystem's own terms, so a
+library that would need the same name, or (on a case-insensitive
+filesystem) one that differs only in letter case, is reported as a clash
+with it.
+
+**The fixture dependency directory.** Besides the managed dylib, the
+directory holds a hard link to every other library a fixture's rustc may
+load: every unit the dylib links (compiled for the target), every proc
+macro, and every Rust `dylib` without an rlib that a proc macro needs
+when rustc loads it. A build-time unit that has an rlib is left out: a
+proc macro or build script links such a dependency statically (lihaaf's
+host units never get `-C prefer-dynamic`), so no fixture loads it, and
+its dynamic library — when it also has the `dylib` crate type — would
+take the file name of the target-side build fixtures need. Where the
+filesystem cannot hard-link (another device, no hard-link support, the
+link-count limit), the file is copied instead and the session warns
+once; any other link failure stops the session. Each library file is
+opened once as a regular file before it is placed: on Unix a hard link
+is checked, by device and inode, to be that very file (a file replaced
+between the check and the link is caught, and the link removed), while
+elsewhere, where the platform reports no file identities, the link is
+made from the file's path and checked only to be a regular file; a copy
+is read from the open file into a new file, which is removed again when
+the copy fails — a failed copy never leaves a partial library behind.
+Nothing of Cargo's own
+builds of the dylib crate is linked in — neither the dylib build itself
+nor a build of the dylib package for a proc macro that depends on it —
+and neither is the staged workspace's dev-dependency collector. The
+directory is the fixtures' only dependency search path (Section 5.3), so
+every library rustc can find — including the dylib crate, when another
+library depends on it and rustc loads it as that library's dependency —
+is lihaaf's. Hard links also keep the session's files when Cargo
+replaces its own: a later Cargo build that writes a new file under the
+same name in its own directories (Cargo's normal way of updating an
+artifact) cannot change what the session links. A hard link is the same
+file, though, so a program that modified one of Cargo's files in place
+would change the session's copy too; Cargo does not do that, and a
+filesystem that cannot link gets a copy instead. A file name is never overwritten: two different libraries (or a
+library and the managed dylib) that would need the same file name in
+the directory stop the session with `CONFIG_INVALID`, naming both
+packages and the fix — an `rlib` crate type when one package is built
+twice, distinct library names otherwise.
 
 **Cost.** For a typical release dylib, the copy cost is on the order
 of a few hundred milliseconds on a laptop with a warm page cache, and
@@ -749,19 +1180,23 @@ on the caller: lihaaf will NOT detect concurrent cargo activity when
 `WORKER_CRASHED` or wrong verdicts. The flag documents this constraint
 explicitly. Never set in CI unless you can guarantee serial cargo access.
 
-**v0.2 optimization (not in v0.1).** CoW platforms (Linux on btrfs or
+**Copy-on-write clones (not used).** CoW platforms (Linux on btrfs or
 XFS with reflink support, macOS APFS, Windows ReFS) support clone
 operations via `ioctl(FICLONE)` / `clonefile()` /
 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` that give copy semantics at symlink
 cost — the kernel deduplicates physical pages until one side is
-modified. v0.1 uses a plain file copy for simplicity and broad platform support.
-v0.2 may detect CoW support and use it when available.
+modified. lihaaf uses a plain file copy for simplicity and broad
+platform support; detecting CoW support and cloning where it is
+available is an optimization it does not implement.
 
 **What lihaaf does NOT do.** It does not acquire an exclusive flock on
 the cargo-managed dylib, because cargo does not honor advisory flock
 for its output files on Linux. The copy-default architecture makes the
 lock approach unnecessary — the session's fixture workers never touch
-the cargo-managed original after the copy completes.
+the cargo-managed original after the copy completes: the fixture
+dependency directory is their only search path, so even a library that
+depends on the dylib crate resolves to the managed copy. (`--use-symlink`
+opts out: the managed entry is then a link to the original.)
 
 ### 4.4 Manifest schema
 
@@ -776,7 +1211,7 @@ the cargo-managed original after the copy completes.
   "sysroot": "/home/u/.rustup/toolchains/1.85.0-x86_64-unknown-linux-gnu",
   "dylib_crate": "consumer",
   "cargo_dylib_path": "/path/to/target/release/deps/libconsumer-abc123.so",
-  "managed_dylib_path": "/path/to/target/lihaaf/libconsumer-current-abc123.so",
+  "managed_dylib_path": "/path/to/target/lihaaf/deps/libconsumer.so",
   "dylib_sha256": "abc123...",
   "dylib_mtime_unix_secs": 1746883200,
   "use_symlink": false,
@@ -798,7 +1233,14 @@ Fixture workers always receive `managed_dylib_path`.
 Before each fixture worker dispatches, the harness re-checks four
 invariants against the in-memory manifest captured at startup:
 
-- The lihaaf-managed dylib file at `managed_dylib_path` exists.
+- The lihaaf-managed dylib file at `managed_dylib_path` exists and, by
+  default (a copy), is still the very file lihaaf placed there: a regular
+  file with the same identity (device and inode, where the platform
+  reports them), not another file — even one with the same bytes — and
+  not a symbolic link. The mtime and SHA-256 below are read from that
+  same open file. (With `--use-symlink` the entry is a link to Cargo's
+  file and is followed.) A replaced copy is reported under the
+  `managed_dylib_path` invariant.
 - Its mtime has not moved backward (a backward jump implies clock
   skew or external file replacement of the managed copy itself).
 - Its SHA-256 still matches `dylib_sha256` (defensive against
@@ -815,7 +1257,7 @@ Note: the freshness check covers the MANAGED copy, not the
 cargo-managed original. Cargo may freely replace its own artifact
 between fixture dispatches — that is the whole point of the copy.
 
-**v0.1 behavior on divergence: hard-fail.** Any of the four invariants
+**Behavior on divergence: hard-fail.** Any of the four invariants
 failing terminates the session with `TOOLCHAIN_DRIFT` (exit code 67,
 Section 10.3). The dispatch loop drains in-flight workers, refuses new
 work, and the diagnostic names which invariant fired and what the
@@ -823,7 +1265,7 @@ observed-vs-expected values were. This unifies all four §4.5
 invariants under the same hard-fail policy that §4.6 already applies
 to rustc-version drift specifically.
 
-The hard-fail policy is the right v0.1 default for two reasons. First,
+The hard-fail policy is the right default for two reasons. First,
 the four invariants cover the same blast radius as the rustc-drift
 case in §4.6: a stale or replaced dylib means the linked fixture
 binaries no longer reflect the consumer code under test, and "try
@@ -834,7 +1276,7 @@ without orphaning their child rustc processes requires either a
 coordinated drain-and-restart (suspends progress without telling the
 operator why) or a per-worker re-bind step (re-resolves the dylib
 path mid-session — significant new state machine in
-`worker::dispatch_pool`). v0.1 takes the conservative answer; an
+`worker::dispatch_pool`). lihaaf takes the conservative answer; an
 operator who hits drift re-runs the session and gets a clean rebuild
 through the normal stage 3 path.
 
@@ -849,7 +1291,9 @@ hard-fail and the eventual in-session rebuild.
 
 ### 4.6 Hard-fail on rustc drift
 
-If `rustc --version --verbose` at fixture-dispatch time differs from
+If `rustc --version --verbose` — run with the session's compiler
+(Section 4.2), whatever the environment says by then — at
+fixture-dispatch time differs from
 the version captured during dylib build (Section 4.1 stage 2), lihaaf
 MUST refuse to run any further fixtures and exit with the
 `TOOLCHAIN_DRIFT` failure mode (Section 10). The exit message names
@@ -875,6 +1319,129 @@ lihaaf does not cache:
 
 The single thing lihaaf caches across runs is the dylib (cargo's
 caching, not lihaaf's).
+
+### 4.8 Directories lihaaf manages
+
+lihaaf creates, writes, and removes entries only in directories it owns:
+`target/lihaaf/` (the session lock, the manifests, `cargo-probe/`, and the
+fixture dependency directories), `target/lihaaf-build[-<suite>]/`, the
+session temp dir `target/lihaaf-session-<random>/`, the snapshots beside
+each fixture (Section 7.3), and in compat mode its staged overlay. The
+target directory is the root: lihaaf opens it once — a symbolic link on
+the way to it, such as a `target` that points to another disk, is the
+adopter's choice and is followed — and reaches every directory it manages
+inside it by name from that open directory, without following a symbolic
+link.
+
+**Ownership marker.** Every directory lihaaf keeps between runs or
+removes on its own — `target/lihaaf/` and its `cargo-probe/` and
+`deps[-<suite>]/`, each `target/lihaaf-build[-<suite>]/` and the staged
+suite workspace in it, each session temp dir and each fixture's work
+directory in it, and in compat mode the staged overlay and the staged
+fixture tree — holds the file `.lihaaf-owned`, containing exactly the
+line
+
+```text
+lihaaf created this directory and may delete it, with everything in it.
+```
+
+The directories inside those — lihaaf's own, such as a session's
+per-suite directories and a fixture's `attempt-<n>/`, and whatever Cargo,
+rustc, or anything else creates there — hold no marker of their own: they
+belong to the marked directory that holds them and are removed with it.
+
+**The contract.** lihaaf never removes a directory with its contents,
+and never writes into one, at one of its names unless that directory
+holds the marker as a regular file with exactly that line, read through
+the directory as opened without following a link (on a filesystem that
+folds letter case, the check is on whichever directory the name opens);
+it refuses instead (below). That is all the marker establishes: whose a
+directory is, not where its contents came from. A marked directory is
+lihaaf's the way a target directory is Cargo's to `cargo clean`:
+everything inside it is removed with it, including files and directories
+someone placed there after lihaaf created it, and lihaaf does not record
+or check where the entries of its directories came from. The marker
+guards against accidents — a directory of the adopter's, or one an
+earlier release left, at one of lihaaf's names — not against a program
+that writes the marker into a directory of its own, or that renames or
+replaces directories at lihaaf's names while lihaaf works on them.
+
+**Creation.** lihaaf writes the marker into a new directory before the
+directory appears at its name: the directory is created under a temporary
+name, the marker written and flushed to the device, and the directory
+renamed into place, so a directory of lihaaf's is never seen without its
+marker, also by a session running at the same time. Where the platform
+and the filesystem have an exclusive rename (Linux's `RENAME_NOREPLACE`,
+macOS's `RENAME_EXCL`), the rename fails when anything is at the name. On
+a filesystem without one (NFS, for example) and on other platforms,
+lihaaf looks the name up first and then renames, so an entry that
+another program creates at the name between the two steps can be
+replaced. On Unix only an empty directory can be — renaming a directory
+never replaces a file, a symbolic link, or a directory that holds
+anything — and since a directory of lihaaf's is never empty, two lihaaf
+sessions never replace each other's; on other platforms it is up to the
+platform's rename. lihaaf keeps this fallback rather than refuse to run
+on such filesystems.
+
+**Removal.** A removal deletes every entry but the marker first (a name
+that spells the marker's in another letter case counts as the marker,
+which it is on a filesystem that folds case), then the marker, then the
+directory, after checking that the name still names the directory lihaaf
+opened. That check and the removal of the directory are two steps, so an
+empty directory swapped in at the name between them would be removed
+instead; nothing in it is lost. A removal that fails before the marker's
+turn leaves the marker in place; one that fails after it puts the marker
+back. Either way the directory stays lihaaf's, and the next removal
+finishes it. When the marker can be neither found nor written back, the
+error says so as well, since lihaaf refuses the directory from then on,
+and, while the directory is still at its name, that it must be deleted by
+hand; when looking the name up fails, so that lihaaf cannot tell whether
+the directory is still there, the error says that it could not verify
+that instead. A removal interrupted between the marker's
+removal and the directory's (the process killed) leaves an empty
+directory without the marker; a later session that reaches it refuses it
+like any directory without the marker, describing it as empty and as
+what an interrupted removal leaves, to be deleted by hand.
+
+- Anything else at the name of one of lihaaf's directories — a directory
+  without the marker (or whose marker is a link, a directory, or other
+  bytes), a symbolic link, a file — is never written into, followed, or
+  removed: the session stops with `CONFIG_INVALID` (exit 64) before it
+  writes into or removes any of them, naming every such entry at
+  `target/lihaaf`, at `target/lihaaf-build[-<suite>]` for every configured
+  suite, and at `target/lihaaf/{cargo-probe,deps[-<suite>]}`, and saying
+  that it is not marked as lihaaf's own; nothing in it or behind it
+  changes. `--no-cache` is no exception. `target/lihaaf/` is checked
+  before the session lock inside it is taken; the other names under the
+  lock, where no other session is halfway through removing one of its own
+  directories. Remove or rename the entry (keeping what you need from it)
+  and run again; lihaaf then creates its own directory there.
+- **Upgrading.** Releases before 0.3.0 wrote no marker, so the directories
+  one of them left — `target/lihaaf/`, `target/lihaaf-build*/`, and compat
+  mode's `target/lihaaf-overlay/` — stop the first run of 0.3.0 this way:
+  delete them once by hand. A CI cache that restores the target directory
+  from an earlier run restores them too: change the cache key, and any
+  restore-key prefix that still matches the old caches, once.
+- The inputs of a run (Section 3.4) are still checked first: an input
+  inside one of lihaaf's names is refused as such, whoever created the
+  directory, since removing that directory would remove the input. That
+  check is a best-effort second safeguard, not the contract: it covers
+  what it can read, and Section 3.4 says what it cannot.
+- The session lock file is created without following a link at its name
+  and is never truncated; a link there is refused.
+- Removal of a managed directory deletes its entries one by one, relative
+  to the directory itself, and removes a symbolic link inside it as a
+  link: nothing outside the directory is deleted.
+- Files are written through exclusively created temporary files
+  (Section 7.4).
+
+On Unix these operations act on directory handles, so a link swapped in
+after lihaaf opened a directory cannot redirect them either; elsewhere the
+same checks run on paths, so such a swap between a check and the
+operation is not detected. Cargo and rustc open the paths lihaaf passes
+them (`--target-dir`, `-o`) themselves: lihaaf checks those directories
+before it starts the program, and trusts the compilers and build scripts
+it runs (it does not sandbox them).
 
 ---
 
@@ -905,7 +1472,10 @@ diagnose. The CPU cap protects RAM-rich machines; the RAM cap
 protects RAM-poor machines.
 
 Adopters override with `-j <n>` on the CLI. `-j 0` is rejected (no
-implicit "cargo-style" "use all cores" semantics; explicit is better).
+implicit "cargo-style" "use all cores" semantics; explicit is better),
+and so is a `Cli` a Rust caller builds or changes with `jobs` set to 0:
+`run` returns a usage error before anything runs. The worker count is
+never 0.
 
 ### 5.3 Per-fixture invocation and artifact cleanup
 
@@ -914,19 +1484,31 @@ a behavioral requirement:
 
 ```
 rustc
-    --edition <edition>
-    --crate-type bin
+    --edition=<edition>
+    --crate-type=bin
+    [--crate-name=<name>]
     --error-format=json
-    -o <per_fixture_workdir>/<fixture_stem>
-    -L dependency=<deps_dir>
-    --extern <crate1>=<managed_dylib_path>
-    --extern <crate2>=<rlib_or_dylib_path>
-    [--cfg feature="<feat1>"]
-    [--cfg feature="<feat2>"]
-    [-A <lint1>]
-    [-A <lint2>]
+    -Cprefer-dynamic
+    -o<attempt_dir>/fixture
+    -Lnative=<sysroot_lib_dir>
+    --extern=<crate1>=<managed_dylib_path>
+    -Ldependency=<fixture_dependency_dir>
+    [-Lnative=<build_script_search_path>]
+    --extern=<crate2>=<rlib_or_dylib_path>
+    [--cfg=feature="<feat1>"]
+    [--cfg=feature="<feat2>"]
+    [-A<lint1>]
+    [-A<lint2>]
     <fixture.rs>
 ```
+
+Every flag and its value form one argument, and the fixture's path is
+absolute. rustc reads an argument that starts with `@` as a file of
+further compiler arguments — also when it is the value following a flag,
+as in `-A @flags` — so no argument lihaaf passes may start with `@`:
+whatever a value holds (a lint name, a search path a build script
+reported, a feature cfg), it reaches rustc as that value, never as more
+flags.
 
 Each flag carries a specific behavioral requirement that makes it
 non-negotiable: `--edition` matches the consumer's declared edition;
@@ -934,30 +1516,313 @@ non-negotiable: `--edition` matches the consumer's declared edition;
 performs full type-checking (not just syntax); `--error-format=json`
 is required so lihaaf receives structured diagnostics rather than
 plain text (see the "Where:" bullets below for the others). The
-implementer composes the invocation from these requirements — the
-block above is not a script to transcribe.
+invocation lihaaf builds follows these requirements; the listing above
+shows its shape, not its exact argument vector.
 
 Where:
 
+- `--crate-name=<name>` is passed only for a fixture whose file stem is
+  no crate name. Without it, rustc names the fixture's crate after the
+  stem (a `-` read as `_`) unless the source sets `#![crate_name]`, and
+  refuses a stem that is no crate name — one with a character other than
+  a letter or digit (of any script), `_`, or `-`, or that starts with
+  `-` (`a.b.rs`, `with space.rs`, `-x.rs`) — before it compiles a line,
+  so its error would describe the file name rather than the fixture.
+  `<name>` is the stem with every character other than a letter, a
+  digit, or `_` replaced by `_` (`a_b`, `with_space`, `_x`), the same on
+  every run. A stem rustc takes keeps rustc's choice, so such a fixture's
+  diagnostics are unchanged, and so does a source whose crate-root inner
+  attributes — the `#![...]` before its first item, after a shebang line,
+  comments, and inner doc comments — include `crate_name`, directly or in
+  a `cfg_attr`: that attribute names the crate, which a differing
+  `--crate-name` would contradict. lihaaf reads the source as Rust tokens
+  to tell, so a mention of `crate_name` in a comment, a string, or an
+  identifier, a module's inner attribute, or an attribute after an item
+  names nothing, and such a fixture gets a crate name of lihaaf's like
+  any other. A source that is not UTF-8 or does not lex is passed a name
+  too: rustc reports that first either way.
 - `<managed_dylib_path>` is the lihaaf-managed copy from Section 4.3,
   NOT the cargo-managed original. All fixture workers use the same
   stable copy; cargo can freely touch its own artifact without
   affecting any in-progress fixture.
-- `<per_fixture_workdir>` is a per-fixture subdirectory under a
-  per-session temporary directory, created before the rustc spawn.
-- `<deps_dir>` is the suite build output's `release/deps` directory.
-  On the default path this is the dylib build's deps dir. On
-  `build_targets = ["tests"]`, the staged suite workspace build also
-  compiles the collector package there, so explicit `dev_deps` have
-  rlibs available before fixture dispatch.
-- Each `--extern` after the first resolves by scanning `<deps_dir>` for
-  the matching compiled artifact name for each crate in
-  `extern_crates[1..] ++ dev_deps`. The dylib crate itself always uses
-  `<managed_dylib_path>` so fixture workers never link the cargo-managed
-  original.
-- `-A <lint>`: one flag pair per entry in the suite's `allow_lints`;
-  omitted when the list is empty; forwarded verbatim to rustc with no
-  shell expansion (lihaaf uses `Command::arg`, not a shell string).
+- `<attempt_dir>` is a new directory inside the fixture's work
+  directory, created before the rustc spawn: `attempt-1`, and
+  `attempt-2` for the retry after an OOM kill (Section 5.4). The work
+  directory is `<session temp>/<n>-<suite>/<NNNN>-<stem>`: the session's
+  temporary directory is `target/lihaaf-session-<random>`, `<n>` is the
+  suite's position in the metadata, `<NNNN>` the fixture's position in
+  the suite's dispatch, and `<stem>` the fixture's file stem with every
+  character other than an ASCII letter, digit, `-`, or `_` replaced by
+  `_` (cut to 48 characters; it only helps a reader). Each directory is
+  created exclusively, never reused, and the output file is always named
+  `fixture`, so no fixture name or path becomes part of a path lihaaf
+  creates or removes.
+- `-C prefer-dynamic` links the fixture against the toolchain's shared
+  standard library, as the dylib is (Section 13.3), and
+  `<sysroot_lib_dir>` is the sysroot's library directory for the host
+  triple `rustc -vV` reported, where that shared library lives.
+- `<fixture_dependency_dir>` is the suite's fixture dependency
+  directory (Section 4.3), the only `-L dependency=` search path. rustc
+  searches it for the transitive dependencies of the crates passed with
+  `--extern`; because it holds only lihaaf's copies, no Cargo directory —
+  and no Cargo-built copy of the dylib crate — is ever searched. One
+  directory also keeps the command line short however large the
+  dependency graph is. On `build_targets = ["tests"]`, the staged suite
+  workspace build also compiles the collector package into the same
+  graph, so explicit `dev_deps` have libraries before fixture dispatch.
+- Each `<build_script_search_path>` comes from a
+  `cargo:rustc-link-search` value (`[KIND=]PATH`) that the build script of
+  a crate the dylib links reported in its `build-script-executed`
+  message: Cargo passes these to every crate that links such a crate, and
+  a fixture links the dylib and its `--extern` crates, whose native
+  libraries (a `-sys` crate's `dylib=` library, say) the linker must find.
+  The fixture dependency directory stays the only place rustc searches
+  for Rust crates, so a path reaches fixtures native-only: `native=` and
+  `framework=` as reported, `all=` or an unqualified path (which rustc
+  would also search for crates) as `native=` — plus `framework=` on an
+  Apple host. A Rust-only kind (`dependency=`, `crate=`), a relative path
+  (relative to a directory lihaaf cannot know), and a path from a build
+  script whose output directory lies outside the build (lihaaf cannot
+  tell which side it is on) are not passed, and the session prints a
+  `lihaaf: warning:` line for each. Paths from build scripts of host-side
+  packages (proc-macro and build-script dependencies) are not passed.
+  They are deduplicated and ordered by package, each build script's own
+  order kept, so the command line is deterministic.
+- Each `--extern` after the first resolves one entry of
+  `extern_crates[1..] ++ dev_deps` (duplicates and the dylib crate
+  skipped) against the recorded graph, deterministically and never by
+  file timestamp. An entry is a crate name, optionally followed by
+  `@<version>` (`MAJOR`, `MAJOR.MINOR`, `MAJOR.MINOR.PATCH`, or
+  `MAJOR.MINOR.PATCH-PRE`, matched like a partial version in a Cargo
+  package id spec); `-` and `_` are interchangeable. The candidates
+  are the recorded libraries fixtures can use: proc macros, and
+  libraries compiled for the target. A library compiled only for the
+  host is a build-time dependency the dylib does not link, so it is
+  never a candidate; when a crate is compiled for both sides (one
+  package built for the dylib and for a proc macro), the target-side
+  copy is therefore the only candidate — the copy the dylib links, so
+  values crossing into the dylib keep their types. The name is tried,
+  in order, as:
+  1. a dependency the suite build compiles — a `[dependencies]` entry
+     of the dylib package, or for a `build_targets = ["tests"]` suite a
+     collected `[dev-dependencies]` entry — named by its key or, for a
+     renamed dependency, by its package name. The declarations come from
+     `cargo metadata --no-deps` (never the full resolve graph, which
+     needs the sources of every dependency, dev-dependencies included,
+     and so fails offline for a build that never compiles them); for a
+     staged suite they are read from the staged workspace, whose path
+     dependencies point at what Cargo built. A staged suite's `dev_deps`
+     entry looks at the collected entries first, every other entry at
+     the dylib's. A declaration is first checked to be one the build
+     compiles: an optional dependency must be turned on by the features
+     Cargo reports it enabled for the dylib package's build (`dep:<key>`,
+     `<key>`, `<key>/<feature>`, or a requested `<key>/<feature>`; a weak
+     `<key>?/<feature>` turns nothing on), and a
+     `[target.<platform>.*]` declaration's platform must match the target
+     — the host triple, for a triple name, or for `cfg(...)` the target
+     configuration `rustc --print cfg --target <host>` prints with the
+     suite builds' compiler flags, as Cargo matches it. A declaration the
+     build does not compile is an error naming why, whatever libraries of
+     its package the graph holds for other reasons. The candidates are
+     then the declaration's own build: for a path dependency, the package
+     built from its directory; for a registry or git dependency, the
+     package the suite build's `Cargo.lock` lists as that dependency of
+     the package declaring it (the staged dylib package or the
+     dev-dependency collector, for a staged suite). The lockfile lists a
+     package's dependencies merged over all of its declarations — every
+     table and platform, optional ones too — so the declaration's own is
+     told apart from what the package's other declarations of the same
+     package resolved to: each declaration resolved to exactly one listed
+     dependency of that package, a path declaration to a path package and
+     any other to a package its requirement accepts under Cargo's rules
+     (`*` accepts pre-releases too) from the source it names — its
+     registry, or its git repository and branch, tag, or revision,
+     compared as Cargo compares sources (a lockfile's pinned commit, a
+     trailing `/` or `.git`, and the percent-encoding of a reference do not
+     tell two apart) — or to the package a `[patch]` of that source in
+     the build's workspace root `Cargo.toml` builds instead (a path patch
+     names its directory, so its package must be built from there), and
+     each listed one came from a declaration. A listed dependency is the
+     declaration's when some such assignment of every declaration gives
+     it to it — the only one, unless two declarations of one source whose
+     requirements accept the same listed versions leave several
+     possible. The lockfile is Cargo's record of the resolution —
+     written by the build lihaaf just ran, readable offline — so a
+     `[patch]` or `[replace]` that builds the dependency from another
+     source gives fixtures the patched package or the replacement, and a
+     build of the crate that something else depends on, or another
+     declaration of the package resolved to — from another source, too —
+     is never taken for it. A declared dependency is therefore never
+     confused with another version of the same crate elsewhere in the
+     graph, or with another package of the same name and version, and
+     needs no version. Cargo reads `[patch]` from the root manifest and
+     from its configuration; lihaaf follows the root manifest's tables,
+     keyed `crates-io` or by a source's URL, and nothing else, so a
+     dependency a `[patch]` in Cargo configuration (or one keyed by an
+     alternate registry's name, which only configuration maps to a URL)
+     redirected matches no declaration. When lihaaf cannot tell whether
+     the build compiles a declaration — a platform it cannot read, a
+     target configuration rustc did not print — or which package it
+     resolved to — no lockfile, one whose dependencies no assignment
+     accounts for, a listed package from a source no declaration names
+     that no `[patch]` lihaaf follows redirects to, or two path packages
+     of one name and version in the graph — the entry is
+     `CONFIG_INVALID` rather than resolved by a guess. Fixtures receive it under the
+     name Cargo passes it to the declaring crate: a renamed dependency
+     (`alias = { package = "realpkg" }`) becomes
+     `--extern alias=<librealpkg>` whether the entry says `alias` or
+     `realpkg`; any other under its library name. An `@<version>` must
+     agree with the declaration's build — one that does not is
+     `CONFIG_INVALID` naming the declaration (and the declaration that
+     has that version, when there is one); only a declaration for which
+     the lockfile leaves several packages possible needs one, and it
+     chooses among those packages alone. A declaration the build compiles
+     without a library a fixture can link (a `cdylib` / `staticlib` only)
+     is an error naming that, rather than a match on some other library
+     of that name, and so is the key of a renamed dependency
+     the suite build does not compile (a `[dev-dependencies]` or
+     `[build-dependencies]` entry, or a dependency of a configuration
+     package other than the dylib's): a library called like that key
+     is a different crate;
+  2. otherwise a library name (`md5`);
+  3. otherwise a package name (`md-5`), passed under the library's
+     name.
+
+  For a crate the suite build does not declare, the version, when
+  given, keeps only matching packages. Exactly one library must remain:
+  none, several (for example two semver-incompatible versions — the
+  message lists them in version order and suggests `name@version`
+  entries), or a version no library has, are all `CONFIG_INVALID`, and
+  so are two entries passing different libraries under one name. Passing nothing, or a guess,
+  would leave fixtures failing on crate-resolution or type errors that
+  `--bless` could record. An entry that matches nothing is explained
+  from the declarations: a crate built only for the host, a
+  `[dev-dependencies]` or `[build-dependencies]` entry the suite build
+  does not link, a dependency of the configuration's package rather
+  than the dylib's, or no declaration at all — and when the entry came
+  to a named suite by inheritance (Section 3.6), the message says so
+  and how to give the suite its own list. Every fix a message suggests
+  validates when followed literally: an optional-dependency fix names
+  only features of the dylib package that enable the dependency (not a
+  weak `dep?/feature`), a dependency of a configuration package other
+  than the dylib gets the collection fix rather than a feature, and the
+  advice to set `build_targets = ["tests"]` also names the other
+  `dev_deps` entries that are dependencies of the dylib, which move to
+  `extern_crates`. When several undeclared builds match, the one a
+  declaration of the suite build names is marked and its version
+  suggested first; builds sharing a version, which no version can tell
+  apart, are explained instead of offered: each selector a message
+  offers is first resolved like the entry it would replace, and offered
+  only when it gives exactly the build it names (with two builds of
+  `1.0.0` and one of `1.1.0`, `x@1.1`, never `x@1`). The dylib crate itself always
+  uses `<managed_dylib_path>` so fixture workers never link the
+  cargo-managed original, and its name in fixtures — its library name —
+  is taken before any entry resolves: an entry naming the dylib crate
+  (by package or library name) passes nothing, but one whose
+  `@<version>` is not the dylib's, one that also names a dependency of
+  the suite build, and one that would pass another library under the
+  dylib's name are `CONFIG_INVALID`.
+- The dynamic-linker search path (`LD_LIBRARY_PATH`) holds the fixture
+  dependency directory (the managed dylib and every Rust `dylib`
+  dependency), then the build-script search directories that lie inside
+  the suite's target and build directories — on either side, as Cargo
+  adds them for its own rustc runs: the linker reads the managed dylib's
+  dependencies on those native libraries, and rustc loads proc macros
+  that need them — then the sysroot's library directory for the host
+  triple `rustc -vV` reported, then the entries the session started
+  with. It is joined once, when the suite resolves, and always set; a
+  directory that cannot be part of a search path (one holding `:` on
+  Unix) is `CONFIG_INVALID` rather than dropped, or replaced by the
+  inherited value.
+- **rustc's output is read completely, once.** lihaaf reads everything
+  rustc writes to stderr before it decides anything, and every step —
+  the verdict, the normalized text, the comparison, and `--bless` — uses
+  that one reading. A read that fails, or a pipe that a process rustc
+  started still holds open a few seconds after rustc exited, leaves no
+  complete account of the run: the verdict is `WORKER_CRASHED`. Each line
+  that starts with `{` must be one complete JSON diagnostic of rustc's: a
+  level and rendered text that are not blank (a diagnostic whose rendered
+  text is blank would add nothing to what a snapshot is compared with), a
+  code, when it has one, that is not blank, and for an error a message or
+  a span (only `compile_error!("")` has an empty message, and it points
+  at the macro call). Any other such line, or bytes that are not UTF-8,
+  make the verdict `MALFORMED_DIAGNOSTIC` with the byte offset (rather
+  than dropping a line a snapshot would then lack). Other lines — a proc
+  macro's own output — are kept as text.
+- **Runs rustc did not finish are `WORKER_CRASHED`.** An internal
+  compiler error (whatever the exit status, also beside ordinary
+  errors), an exit status other than 0 or 1, rustc refusing the crate
+  name of the invocation (an error with neither a code nor a span about a
+  crate name, or a `--crate-name` lihaaf passed that contradicts the
+  fixture's `#![crate_name]`), rustc reporting that it cannot read the
+  fixture (a fixture removed during the run — lihaaf also checks that
+  each fixture is still there right before its rustc starts), and a
+  successful exit that rustc contradicts (it also reported an error, its
+  closing "aborting due to" summary alone included) are never compared or
+  blessed. A successful exit counts only with the fixture binary it must
+  have written: a regular, non-empty `<attempt_dir>/fixture` in the
+  attempt directory lihaaf created empty for that run. A compile_fail
+  run whose errors normalization removes entirely (the suite's
+  `strip_lines` / `strip_line_prefixes` took every line) is
+  `WORKER_CRASHED` too: an empty snapshot would match every such failure.
+- **Environment failures are not fixture diagnostics.** lihaaf supplies
+  every crate a fixture can see. When a failed rustc run shows that
+  this environment is unusable, the fixture's output describes the
+  environment rather than the code under test: lihaaf never compares
+  that output with a snapshot or blesses it, stops dispatching new
+  fixtures, and ends the session with `CRATE_LOAD_FAILED` (Section 10.2).
+  The cases, each with its own cause and advice in the message:
+  - rustc cannot load a crate lihaaf supplies: E0463 naming the dylib
+    crate, a crate an `extern_crates` / `dev_deps` entry resolved to
+    (under the name its `--extern` carries, or its library name — not
+    the entry's spelling), or a standard-library crate, or naming two
+    crates (rustc's form for a missing dependency
+    of a supplied crate; reached through a `use` import, the same
+    missing dependency is reported against the supplied crate itself);
+    any other crate-locator error (E0460, E0461, E0462, E0464, E0514,
+    E0519, E0523, E0786); or rustc's `extern location for <crate> does
+    not exist: <path>` (or `is not a file`) for exactly a crate and path
+    lihaaf passed — the same words in a fixture's `compile_error!` name
+    no such pair;
+  - an error carries, directly, rustc's note that two different builds
+    of one crate met — exactly "there are multiple different versions
+    of crate `x` in the dependency graph", pointing at the two builds —
+    for an `x` lihaaf supplies (an entry, a library in the fixture
+    dependency directory, the dylib, or a standard-library crate),
+    whatever its error code. The phrase inside another message, in a
+    note that points at nothing (a fixture's own
+    `#[diagnostic::on_unimplemented]` note), or naming a crate lihaaf
+    does not supply, stays the fixture's own diagnostic. When an entry's
+    `@<version>` chose the build of `x` fixtures received among several,
+    the advice names that entry, the version it chose, and the other
+    versions to choose instead; otherwise it suggests a fresh build;
+  - an error about rustc's own invocation — one with neither a code nor
+    a span — that depends on the toolchain, the filesystem, or the
+    libraries lihaaf assembled: the linker failing, missing, or not
+    starting (also for a compile_pass fixture); an output rustc cannot
+    write into the fixture's work directory; or a crate available only
+    in a form rustc cannot link with the others (`cannot satisfy
+    dependencies so `std` only shows up once`, `crate `x` required to be
+    available in rlib format`);
+  - rustc exits with an error status without reporting any error-level
+    diagnostic besides its closing "aborting due to" summary: it failed
+    before compiling the fixture.
+
+  An E0463 for a crate lihaaf does not supply stays an ordinary
+  diagnostic: that is what a fixture's own `extern crate missing;`
+  produces. So do a codeless `compile_error!` (it points at the fixture)
+  and an error without a span that fixture code provokes on purpose
+  (`#![no_std]` without a `#[panic_handler]`).
+- **`--bless` writes the classified run.** The snapshot written for a
+  `SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` fixture is the normalized output
+  of the run that produced the verdict; rustc is not run a second time.
+- `-A<lint>`: one argument per lint the suite configures for `-A`
+  (Section 3.2); omitted when the list is empty; forwarded verbatim to
+  rustc with no shell expansion (lihaaf uses `Command::arg`, not a shell
+  string).
+- `--cfg=feature="<name>"`: one argument per entry of the suite's
+  `features` that names a feature of the dylib package (Section 3.2); a
+  dependency's feature gives fixtures no cfg.
 - `--error-format=json` is non-negotiable. It gives lihaaf structured
   diagnostics with stable spans, allowing normalization without text
   parsing. The plain-text rendering (which is what the snapshot stores)
@@ -978,8 +1843,13 @@ footprint as the trybuild model lihaaf exists to avoid. The verdict
 printed to stdout (and captured in any future `--report` output) is
 the persistent output. The binary is throwaway.
 
-**Cleanup-failure policy.** When the per-fixture `fs::remove_dir_all`
-call returns an error (permission denied, filesystem error, foreign
+Cleanup removes the work directory — created with lihaaf's ownership
+marker, and removed only while it holds it (Section 4.8) — entry by entry
+relative to its open parent, without following any symbolic link inside
+it.
+
+**Cleanup-failure policy.** When the per-fixture removal returns an
+error (permission denied, filesystem error, foreign
 process holding a file open, transient I/O failure), lihaaf:
 
 1. Records the cleanup error against that fixture's verdict slot — the
@@ -1007,16 +1877,21 @@ This is a local-development escape hatch for when an engineer needs to
 inspect a binary or re-invoke rustc with different flags on a specific
 fixture. Never set in CI — it defeats the disk footprint guarantee.
 The preserved directories live under the per-session temporary
-directory and are printed to stderr at session end so the engineer
+directory, `target/lihaaf-session-<random>/`, laid out as the start of
+this section describes; its path is printed to stderr at session end so the engineer
 knows where to look.
 
 The per-session temporary directory (parent of all per-fixture work
-directories) is removed unconditionally at session exit in all cases
-EXCEPT when `--keep-output` is set.
+directories) is removed when dispatch ends, however it ends (a session
+stopped by a drift or an environment failure included), EXCEPT when
+`--keep-output` is set or a fixture's work directory could not be
+removed: that residue stays visible as `CLEANUP_RESIDUE` (Section
+10.2). A failure to remove the session directory itself is
+`CLEANUP_RESIDUE` as well, reported with the path and the error.
 
-### 5.4 OOM containment (v0.1 requirement)
+### 5.4 OOM containment
 
-OOM containment is in v0.1 because deferring it would cause exactly
+OOM containment is required because leaving it out would cause exactly
 the cross-fixture flake Section 5.2 warns about, on the very runs
 where adopters set `-j` aggressively for throughput.
 
@@ -1025,22 +1900,32 @@ Mechanism:
 - After spawn, lihaaf samples each worker's per-process resident set
   size at a short interval suited to catching runaway allocation before
   the OS OOMkiller fires. The interval must be short enough to be
-  meaningful relative to Section 5.2's cross-fixture-flake threshold;
-  the implementer chooses the specific value and the platform API used
-  to read per-process RSS on each target OS. Per-platform API selection
-  requires care — for example, an API that returns only cumulative
+  meaningful relative to Section 5.2's cross-fixture-flake threshold:
+  lihaaf samples every 100 ms, reading per-process RSS with each
+  platform's own API. Per-platform API selection requires care — for example, an API that returns only cumulative
   statistics for already-terminated children rather than live per-child
   RSS would silently fail to enforce the ceiling (see KR-5). The
-  implementer is responsible for validating that the chosen API returns
-  live per-process RSS on each target platform.
+  Linux reader is verified against live rustc children; the macOS and
+  Windows readers compile, but no test runs them (KR-5).
 - If RSS exceeds `per_fixture_memory_mb`, the worker is terminated via
-  the platform's graceful-then-forceful signal pair (the implementer
-  picks the mechanism per platform). At the moment the termination
+  the platform's graceful-then-forceful pair (on Unix, `SIGTERM`, then
+  `SIGKILL` after a 2-second grace; elsewhere, an immediate kill). At the moment the termination
   signal is sent, lihaaf records a per-worker `harness_initiated_kill =
   true` flag — this flag is the load-bearing piece of attribution data
   for the verdict classification below.
-- The fixture is marked needs-retry; parallelism is dynamically reduced
-  (floor: 1); the fixture re-dispatches serially.
+- The fixture is marked needs-retry, and the session's parallelism
+  drops by one at once (floor: 1), before the retry is admitted. While
+  a retry waits, no new fixture starts: the runs already active finish,
+  and the retry then runs alone, in an attempt directory of its own
+  (Section 5.3). Afterwards dispatch continues at the reduced
+  parallelism. Two fixtures killed at about the same time retry one
+  after the other.
+- A retry is a new run: the freshness invariants (Section 4.5) are
+  checked right before it. A dispatch that stops while a retry waits
+  (Section 10.2), or a drift found right before it, gives the retry up:
+  the fixture has no verdict, is reported as an out-of-memory retry not
+  run, and its work directory is removed. A retry whose attempt
+  directory cannot be created is `WORKER_CRASHED`, naming the directory.
 - If the serial retry also OOMs (i.e., the harness sent a kill signal
   again), the verdict is `MEMORY_EXHAUSTED` (Section 10) and the run
   continues at the reduced parallelism.
@@ -1058,14 +1943,12 @@ sent the signal itself; everything else is crash territory whose root
 cause lihaaf cannot reliably attribute to memory pressure. KR-1
 documents the resulting gap (rapid OOM where the OS kills before
 lihaaf's 100 ms sampling can fire surfaces as `WORKER_CRASHED` with no
-lihaaf-side ceiling event); the v0.x cgroups-based memory limits on
-Linux are the path to closing it.
+lihaaf-side ceiling event); cgroups-based memory limits on Linux
+would close it, and lihaaf does not implement them.
 
-Default `per_fixture_memory_mb` is a platform-derived sane default
-for typical proc-macro fixtures (see Section 3.2). The implementer
-chooses a formula that scales appropriately with available RAM and the
-active parallelism level — for orientation, a value in the range of
-several hundred MB to a few GB is typical. Adopters override the
+Default `per_fixture_memory_mb` is 1024 MB, enough for typical
+proc-macro fixtures (see Section 3.2); the parallelism cap of Section
+5.2 divides the machine's RAM by it. Adopters override the
 config key when their fixtures legitimately need more (generic-heavy
 fixtures whose monomorphization expands hugely).
 
@@ -1124,9 +2007,26 @@ The categories the harness normalizes:
   prefix matching the fixture directory (the directory holding the
   fixture `.rs` file) becomes `$DIR/`.
 - **Workspace-root paths** → `$WORKSPACE`. Any path prefix matching
-  the consumer crate's workspace root.
+  the root the suite normalizes against: the directory of the package
+  that holds `[package.metadata.lihaaf]`, or for a staged suite
+  (`build_targets = ["tests"]`) the root of the workspace Cargo reports
+  for that package (`cargo metadata --no-deps`, `workspace_root`) —
+  which honors `package.workspace`, `[workspace] exclude`, and a package
+  that is its own workspace inside another, where the first ancestor
+  manifest with a `[workspace]` table would not.
 - **rustc sysroot paths** → `$RUST`. Any path prefix matching the
   captured sysroot (Section 4.1 stage 2).
+- **Standard-library sources rustc cannot read** →
+  `$RUST/lib/rustlib/src/rust/`. Official toolchains record their
+  standard library's source paths under the virtual prefix
+  `/rustc/<commit-hash>/`; rustc maps it to
+  `<sysroot>/lib/rustlib/src/rust/` only when the `rust-src` component is
+  installed. The virtual prefix — with exactly the commit hash
+  `rustc -vV` reports, so another toolchain's paths are left alone — is
+  rewritten to the form the installed path takes under the `$RUST` rule,
+  so a pointer into the standard library reads the same either way and
+  the commit hash, which changes with every toolchain, never reaches a
+  snapshot. A toolchain without a commit hash gets no such rule.
 - **Cargo registry paths** → `$CARGO/registry/`. Any path prefix
   matching `<CARGO_HOME>/registry/`. The volatile registry index hash
   segment (`<host>-<16hex>`) that follows the prefix is collapsed to the
@@ -1206,13 +2106,12 @@ and §6.3. The implementation must:
   rule is behavioral — it determines which placeholder appears in the
   output when prefix matchers overlap.
 - §6.2 and §6.3 are the contract for which substrings are rewritten
-  and which are not. The implementer chooses data structures,
-  iteration order, and matching strategy subject to these contracts.
+  and which are not. Data structures, iteration order, and matching
+  strategy are implementation details within these contracts.
 
 The TypeId rewrite must replace every occurrence of `#` followed by
 one or more ASCII digits on a given line with the literal `$TYPEID`.
-This is the required behavior; the implementer chooses the
-traversal.
+The traversal is an implementation detail.
 
 ### 6.5 Determinism contract
 
@@ -1229,13 +2128,30 @@ adopters with identical override TOML (and the same `keep_foreign_span_bodies`
 setting) produce identical normalized output for the same fixture, dylib,
 and toolchain.
 
+The `rust-src` component is part of the toolchain in this tuple. rustc
+lays out a diagnostic that points into the standard library differently
+when it cannot read that source: it quotes no source for the span, may
+choose another span or omit a label (a "doesn't satisfy" note on a
+standard-library type disappears), and sizes the line-number gutter —
+and so the indentation of the whole diagnostic, the fixture's own lines
+included — without that file. Section 6.2 makes the path agree;
+lihaaf does not normalize the layout, which would mean rewriting what
+existing snapshots record. Snapshots of such diagnostics therefore match
+only between runs with the same `rust-src` state; install the component
+everywhere lihaaf runs (or nowhere). When a run without `rust-src`
+compares or blesses a snapshot that points into the standard library,
+lihaaf prints one `lihaaf: warning:` line naming those fixtures. When a
+run with `rust-src` finds such snapshots differing, the line names them
+as possibly recorded without the component and says to re-bless them
+with it.
+
 The OS qualifier is honest: rustc messages can mention `\\` inside
 strings (a fixture containing `\\` in source) and the normalizer
 does NOT rewrite those — only path-shaped substrings on `--> ` /
-`::: ` lines. v0.1 documents this; v0.x adds per-platform snapshot
-files (`.stderr.linux`, `.stderr.macos`, `.stderr.windows`) if
-adopters need true cross-OS portability for fixtures that lean on
-paths inside strings.
+`::: ` lines. This is a documented limit: per-platform snapshot files
+(`.stderr.linux`, `.stderr.macos`, `.stderr.windows`) would give
+fixtures that lean on paths inside strings true cross-OS portability,
+and lihaaf does not implement them.
 
 ### 6.6 Adopter-extensible normalization
 
@@ -1261,14 +2177,14 @@ path substitutions (`$DIR`, `$WORKSPACE`, `$RUST`, `$CARGO/registry`)
 length-sorted longest-first — in NON-COMPAT mode the `$CARGO/registry`
 prefix substitution ALSO collapses the volatile registry index hash that
 follows it (the `<host>-<16hex>` segment, for the `index.crates.io` and
-`github.com` hosts) to the stable placeholder token `$CARGO_HASH`
-(Class K-fix). In compat mode step (4) does NOT push the `$CARGO/registry`
+`github.com` hosts) to the stable placeholder token `$CARGO_HASH`.
+In compat mode step (4) does NOT push the `$CARGO/registry`
 prefix at all (it is gated off), so the raw `<cargo_registry>/src/<host>-<hash>/`
 segment survives step (4) untouched and is collapsed instead by the
 short-CARGO post-pass in step (5); (5) compat-mode short-CARGO post-pass
 (when compat mode is on) — strips the whole raw
 `<cargo_registry>/src/<host>-<hash>/` segment to `$CARGO/<crate>-<ver>/...`,
-which is why `$CARGO_HASH` never appears in compat output (the K-fix's
+which is why `$CARGO_HASH` never appears in compat output (the
 retained-shell `$CARGO/registry/src/$CARGO_HASH/...` form is the NON-COMPAT
 shape); (6) `extra_substitutions` in declared
 order; (7) foreign-span source-body suppression (default-on; on a
@@ -1527,9 +2443,11 @@ inner version-stamped sub-tree to bare `$RUST`).
 `strip_lines`, `strip_line_prefixes`, `keep_foreign_span_bodies`) are
 unsupported in compat mode. The compat driver (`cargo lihaaf --compat`)
 synthesizes `[package.metadata.lihaaf]` and does not carry adopter TOML into
-the inner session, so all four keys have no effect there. Adopters who need
-extra-substitution or strip behavior must run the direct lihaaf path without
-`--compat`. Note that foreign-span source-body suppression IS active in compat
+the inner session, so all four keys have no effect there; when the upstream
+manifest sets any of them (top-level or in a suite), compat mode prints one
+`lihaaf: warning:` line naming them rather than ignoring them silently.
+Adopters who need extra-substitution or strip behavior must run the direct
+lihaaf path without `--compat`. Note that foreign-span source-body suppression IS active in compat
 mode as a core normalization behavior; because `keep_foreign_span_bodies` is
 stripped along with the other three keys, compat-mode foreign-span suppression
 is non-optional (it cannot be disabled from inside a `--compat` run). This is
@@ -1548,8 +2466,8 @@ Each compile_fail fixture has a sibling `.stderr` file with the
 expected normalized stderr. Compile_pass fixtures have no `.stderr`
 sibling; the assertion is "rustc exits 0" and the rendered diagnostics
 (if any — warnings) are not compared against a snapshot. Compile_pass
-fixtures with warnings still pass; warning-aware compile_pass is a
-v0.x extension (Section 11).
+fixtures with warnings still pass; warning-aware compile_pass is not
+implemented (Section 7.5).
 
 A missing `.stderr` for a compile_fail fixture is treated as
 "snapshot empty"; the diff will produce a full insertion and the
@@ -1576,10 +2494,9 @@ The diff algorithm must satisfy these behavioral requirements:
 - **Worst-case runtime bounded** per the §7.2 complexity ceiling
   (10K soft / 100K hard line ceilings, specified below).
 
-The algorithm choice is the implementer's. A hand-rolled Myers diff
-(Eugene W. Myers, 1986) is likely to remain the right pick given the
-line-count range of typical proc-macro stderr, but the spec does not
-foreclose simpler approaches that meet the contracts above.
+lihaaf uses a hand-rolled Myers diff (Eugene W. Myers, 1986), which
+suits the line counts of typical proc-macro stderr; any algorithm that
+meets the contracts above would do.
 
 **Complexity ceiling.** Myers diff worst-case time is O(N·D) where N
 is the total line count and D is the edit distance. For typical
@@ -1600,14 +2517,27 @@ side and a hard ceiling of 100,000 lines:
   legitimate use for snapshots that large should split the fixture
   rather than tune lihaaf to handle them.
 
+The ceilings apply to the fixture's normalized output and its snapshot
+before anything else is decided, so they hold equally when the snapshot
+matches, differs, or is missing: output past the hard ceiling is never
+blessed into a missing snapshot, and output between the ceilings carries
+the warning whatever the comparison finds.
+
+The diff's memory is bounded as well as its input. The search for the
+shortest edit script stops after 2,000 edits and keeps only the positions
+each round of the search can reach; two sides further apart than that are
+reported with every line between their common first and last lines
+replaced, which is still a correct unified diff, just not a minimal one.
+
 **Non-UTF-8 / binary-content handling.** Rustc's `--error-format=json`
 emits well-formed UTF-8 strings for the `rendered` field; the
 upstream invariant is that diagnostic text is UTF-8 with the BOM
-stripped. Lihaaf treats any byte sequence in the `rendered` field
-that fails UTF-8 validation as a fixture-side anomaly: the verdict is
+stripped. Lihaaf treats any byte sequence in rustc's output that fails
+UTF-8 validation, and any line that starts like a JSON diagnostic but
+is not a complete one (Section 5.3), as an anomaly: the verdict is
 `MALFORMED_DIAGNOSTIC` (Section 10), the diff step is skipped, and
-the raw byte count + first invalid byte offset are included in the
-diagnostic. The same policy applies to the snapshot file — if it
+the raw byte count + the offset of the first invalid byte (or of the
+line) are included in the diagnostic. The same policy applies to the snapshot file — if it
 fails to parse as UTF-8 (e.g., a stray control byte was committed),
 lihaaf rejects the comparison rather than silently doing a byte-wise
 diff that would produce nonsense output. Mixed line endings
@@ -1635,6 +2565,29 @@ CI-side scripts that prefer injecting env to rewriting invocations.
 without confirmation. The harness assumes adopters have version
 control and review diffs before committing.
 
+A snapshot lihaaf does not write despite `--bless` is reported on its own
+line, `lihaaf: warning: <fixture>: the snapshot was not blessed: <why>
+(<snapshot>)`, whatever `--quiet` says, and the fixture keeps its
+`SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` verdict; a Rust caller finds the
+reason in the result's `bless_failure`. Output that is no account of the
+fixture's source (Section 5.3) or past the hard ceiling (Section 7.2) is
+never blessable in the first place.
+
+A snapshot is written only into the fixture's own directory, and only
+while that is still the directory discovery read (a directory replaced
+during the run, for example by a symbolic link to another place, is
+never written into). The write holds an exclusive advisory lock on the
+fixture directory, so lihaaf sessions blessing in the same directory —
+also sessions that use different target directories — take turns. Under
+that lock lihaaf checks that the fixture is still a regular file there
+(a snapshot never outlives its fixture) and that the snapshot is still
+what the comparison read: a snapshot that another writer changed or
+created after the comparison is left as it is, and the fixture keeps its
+`SNAPSHOT_DIFF` or `SNAPSHOT_MISSING` verdict, to be compared again on
+the next run. A missing snapshot is then created only if nothing exists
+at its path; an existing one is replaced through a temporary file
+(Section 7.4).
+
 ### 7.4 Snapshot byte-determinism
 
 Snapshots are written with LF line endings on every platform and a
@@ -1643,18 +2596,28 @@ edit). This guarantees adopter `.stderr` files are byte-identical
 across reruns and across OS, making them safe to commit and review in
 PRs without git's CRLF normalization fighting back.
 
+Every file lihaaf writes — snapshots, `manifest.json`, generated
+manifests, compat reports — is written to a new temporary file in the
+destination's directory and renamed onto the destination. The temporary
+is created exclusively under a random, hidden name without an extension
+(`.lihaaf-tmp-<16 hex digits>`, which fixture discovery never reads), so a
+file, symbolic link, or hard link that already exists in that directory is
+never opened for writing or truncated. A symbolic link or hard link at the
+destination itself is replaced as a directory entry: the file it points
+at, or the file's other names, keep their bytes.
+
 ### 7.5 What about compile_pass diagnostics?
 
-Compile_pass fixtures may emit warnings. v0.1 ignores these — the
-verdict is purely "rustc exited 0". v0.1 omits warning-aware
+Compile_pass fixtures may emit warnings. lihaaf ignores these — the
+verdict is purely "rustc exited 0". lihaaf omits warning-aware
 compile_pass because the dominant macro-testing workload is "macro
 emits valid Rust that type-checks," and adopters who want to pin
 warning text today can write a compile_fail fixture with
 `#![deny(...)]` at the top.
 
-If demand surfaces, v0.x adds a `compile_pass_warnings_*` directory
-convention parallel to compile_fail with the same snapshot-and-bless
-flow.
+If demand surfaces, a `compile_pass_warnings_*` directory convention
+parallel to compile_fail, with the same snapshot-and-bless flow, is the
+natural extension.
 
 ---
 
@@ -1670,16 +2633,14 @@ cargo passes `lihaaf` as the first argument; the binary strips it).
 cargo lihaaf [OPTIONS]
 ```
 
-There are no subcommands in v0.1. Every operation is a flag on the
-single top-level invocation. This keeps the surface small and the
-semver story simple: a flag may be added across minor versions; a
-flag may be deprecated (with warning) but not removed across minor
-versions; semantics of a flag may change only across major versions.
+There are no subcommands. Every operation is a flag on the single
+top-level invocation. This keeps the surface small and the semver story
+simple (Section 8.5): a flag may be added in any release, and removing a
+flag or changing its meaning requires a minor-version bump before 1.0.
 
 ### 8.2 Flags
 
-Each flag below is part of the v0.1 stable surface and follows the
-semver discipline above.
+Each flag below is part of the semver-covered surface (Section 8.5).
 
 #### `--bless`
 
@@ -1691,8 +2652,11 @@ disk. See Section 7.3. Equivalent env: `LIHAAF_OVERWRITE=1`.
 Run only fixtures whose relative path (from crate root) contains the
 literal substring. Multiple `--filter` flags are OR'd. Substring
 match (not glob, not regex), case-sensitive. The match is against the
-full relative path, not just the file stem — `--filter phase7/`
-selects a phase directory, `--filter phase7_jsonb` selects a subset.
+full relative path, not just the file stem — `--filter derive/`
+selects a directory, `--filter derive_enum` the fixtures whose names
+contain it.
+A filter that matches none of the selected suites' fixtures is
+`CONFIG_INVALID` (exit 64): a run that tests nothing must not pass.
 
 #### `-j <n>`, `--jobs <n>`
 
@@ -1703,8 +2667,14 @@ headroom should raise `per_fixture_memory_mb`, which lifts the cap.
 
 #### `--no-cache`
 
-Force a fresh dylib build, ignoring any existing manifest. Equivalent
-to deleting `target/lihaaf/manifest.json` before invocation.
+Force a fresh build of every suite. Before any build, lihaaf removes, for
+every suite in the configuration (not only the selected ones), the
+manifest (`target/lihaaf/manifest[-<suite>].json`), the lihaaf build
+directory (`target/lihaaf-build[-<suite>]`, which holds Cargo's
+incremental state for the suite), and the fixture dependency directory
+(`target/lihaaf/deps[-<suite>]`). Each directory is removed, with
+everything in it, only when it holds lihaaf's marker (Section 4.8);
+anything else at its name stops the session first.
 
 #### `-p <package>`, `--package <package>` (compat mode only)
 
@@ -1738,11 +2708,11 @@ supplies an explicit manifest path, bypassing the resolver). Mirrors
 cargo's `-p` convention; multi-valued is rejected at parse time
 (single package per invocation).
 
-**v0.1.0 scope.** Only virtual workspaces are supported (workspace
+**Supported shape.** Only virtual workspaces are supported (workspace
 root declares `[workspace]` WITHOUT `[package]`). The package+workspace
 shape (root declares both `[package]` and `[workspace]`, treating the
 root as both a workspace coordinator AND a publishable package) is
-left to v0.2 / v1.0; the resolver REJECTs that shape with a directed
+not supported; the resolver REJECTs that shape with a directed
 diagnostic.
 
 Example invocation for axum-macros:
@@ -1766,18 +2736,30 @@ normal "current directory + parent walk" lookup. Useful in CI.
 #### `--list`
 
 Print the fixtures the harness would run, one relative path per line,
-and exit 0. Does not build the dylib, does not invoke rustc.
-Composable with `--filter`. For CI-side sharding.
+and exit 0. Does not build the dylib or compile a fixture. Composable
+with `--filter`. For CI-side sharding. The fixture-directory and
+selection checks of Section 3.4 apply, so a mistyped directory or a
+filter that matches nothing exits 64 here too.
 
 #### `--quiet`, `-q`
 
-Suppress per-fixture progress. Only the aggregate report and
-non-`OK` verdict lines print.
+Suppress per-fixture progress. Only the aggregate report, non-`OK`
+verdict lines (`BLESSED` included, naming each snapshot `--bless`
+rewrote), and warnings (`LARGE_SNAPSHOT` and `lihaaf: warning:`
+lines, each describing a snapshot or dependency condition the adopter
+cannot otherwise see) print.
 
 #### `--verbose`, `-v`
 
 Print each fixture's rustc command before running it, plus captured
-stderr regardless of normalization outcome.
+stderr regardless of normalization outcome. The command is one line for
+a POSIX shell, rendered from the command lihaaf runs: `cd` to the
+directory it runs in, the environment it sets (`LD_LIBRARY_PATH`,
+`CARGO_MANIFEST_DIR`), the compiler, and every argument, each word quoted
+so that pasting the line reruns that compile while the session's
+directories exist. Words that are not Unicode or hold a control character
+use ANSI-C quoting (`$'...'`), which `bash`, `zsh`, and `ksh` read. The
+`invocation:` lines of Cargo failures are rendered the same way.
 
 #### `--use-symlink`
 
@@ -1825,32 +2807,53 @@ These are conscious omissions, not oversights:
 
 - **No `--watch` mode.** Section 11.4.
 - **No `--coverage` flag.** Section 11.2.
-- **No `--report html|json|junit` flag.** Section 11.3. v0.1 emits
+- **No `--report html|json|junit` flag.** Section 11.3. lihaaf emits
   text only.
 - **No interactive bless.** Section 7.3.
-- **No `--target <triple>` flag.** Section 11.1. v0.1 always uses the
-  host triple.
-- **No `--profile <name>` flag.** v0.1 always uses release. The
+- **No `--target <triple>` flag.** Section 11.1. lihaaf always builds
+  and compiles fixtures for the host triple `rustc -vV` reports.
+- **No `--profile <name>` flag.** lihaaf always uses release. The
   decision (Section 4.2) is conscious.
 
 ### 8.5 Semver commitment
 
-For v0.1.x, lihaaf commits to:
+lihaaf follows Cargo's semver rules. Before 1.0 the minor version is the
+compatibility boundary: every `0.N.x` release is compatible with `0.N.0`,
+and a release that breaks compatibility bumps the minor version and lists
+the break in the changelog. Within a minor series lihaaf commits to:
 
 - **Flag stability.** No flag listed in 8.2 disappears or changes
-  semantics across patches or minor versions.
-- **Exit-code stability.** The codes in Section 10 are part of the
-  stable surface. Adding a new failure mode produces a new code; an
-  existing code's meaning does not change.
+  semantics.
+- **Exit-code stability.** The codes in Section 10 keep their meaning.
+  Adding a new failure mode produces a new code.
+- **Configuration stability.** Every accepted `[package.metadata.lihaaf]`
+  key keeps its meaning; new keys may appear.
 - **Snapshot format stability.** Normalized `.stderr` snapshot bytes
-  produced by lihaaf 0.1.x are also acceptable to lihaaf 0.1.y for
-  any y ≥ x, modulo new normalization rules added in y that an
-  adopter explicitly opts into. (The default normalization set is
-  fixed across minor versions.)
+  produced by lihaaf `0.N.x` are also produced by lihaaf `0.N.y` for any
+  `y ≥ x`, modulo normalization rules an adopter explicitly opts into.
+  A change to the default normalization set changes snapshot bytes, so it
+  ships in a new minor version.
+- **Rust API stability.** The crate-root re-exports and the `cli`,
+  `config`, `exit`, and `verdict` modules follow the same rules.
+  `#[doc(hidden)]` items are excluded. Public enums, their struct-like
+  variants, and public structs are `#[non_exhaustive]`, so added
+  variants and fields are compatible changes (a pattern naming a
+  variant's fields needs `..`). The one tuple variant,
+  `Error::Session(Outcome)`, is frozen: it holds exactly one `Outcome`,
+  and more about a session-level failure goes into the `Outcome`.
+  `Error::process_exit_status` is the status the binary exits with for
+  an error (Section 10.3).
 
-A v0.2 release may add flags, add normalization rules, and add
-verdicts/exit codes. It MUST NOT remove flags or change existing exit
-codes; that requires a v1.0.
+A minor-version bump may remove or change any of the above; the changelog
+entry for that release lists each such change with upgrade guidance.
+
+Compat mode (`cargo lihaaf --compat`, see `docs/compatibility-plan.md`) is
+experimental and outside these commitments until it is declared stable:
+`--compat` and the flags only compat mode reads, its report schema and
+contents, its messages and exit statuses, and its gate and pilot tooling
+may change in any release. Every compat run starts with the line
+`lihaaf: warning: compat mode is experimental` on stderr, outside the
+report.
 
 ---
 
@@ -1858,7 +2861,7 @@ codes; that requires a v1.0.
 
 ### 9.1 Side-by-side parity with the prior art
 
-Before lihaaf v0.1 ships, the harness MUST be validated against the
+Before a release ships, the harness MUST be validated against the
 canonical adopter's existing trybuild corpus by running the two
 side-by-side and diffing outputs. The "canonical adopter" here is the
 framework crate that drove lihaaf's design: a Rust ORM/framework with
@@ -1876,7 +2879,7 @@ The validation procedure:
    files. Capture per-fixture pass/fail and total wall-clock.
 4. For each fixture, compare verdicts. Each disagreement resolves to
    one of:
-   - lihaaf is wrong → fix lihaaf before v0.1 ships.
+   - lihaaf is wrong → fix lihaaf before the release ships.
    - trybuild is wrong → record, file the trybuild issue, document.
    - Fixture is ambiguous (relies on undocumented diagnostic wording)
      → fix the fixture.
@@ -1945,7 +2948,7 @@ For the validation report:
 - Number of cargo invocations (trybuild: one per per-phase test fn ×
   one per fixture; lihaaf: one per session).
 
-The numbers are reported in the v0.1 release notes, not in the spec
+The numbers are reported in release notes, not in the spec
 itself (the spec describes the validation procedure, not the
 results).
 
@@ -1976,25 +2979,46 @@ authoritative result for that fixture in the run.
 | `BLESSED` | `--bless` was set and the snapshot was overwritten. (Treated as OK for exit-code purposes.) |
 | `TIMEOUT` | Worker exceeded `fixture_timeout_secs`. |
 | `MEMORY_EXHAUSTED` | Worker exceeded `per_fixture_memory_mb` on both initial and serial retry. |
-| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill. The verdict line names the signal/code. |
+| `WORKER_CRASHED` | Worker exited via signal or non-rustc exit code (e.g., SIGSEGV in rustc, ICE) without lihaaf-initiated kill, rustc did not finish the fixture (an internal compiler error with any exit status, a fixture it could not read, a successful exit with errors or without the fixture binary), lihaaf could not read rustc's whole output, or lihaaf's own handling of the fixture panicked (Section 5.3). The verdict line names the signal/code, the cause, or the panic message. A panic never aborts the session or loses a fixture: the other fixtures run, and the panicking worker gives back its place. A fixture whose verdict lihaaf lost (its worker failed outside the run, before handing the verdict on), or that no worker reached while dispatch went on, is `WORKER_CRASHED` too, saying so. Every selected fixture ends exactly once: with a verdict, or in the list of fixtures without one (Section 10.2). |
 | `SNAPSHOT_DIFF_TOO_LARGE` | compile_fail fixture, normalized stderr or snapshot exceeds the 100,000-line hard ceiling (Section 7.2). Diff is skipped; the verdict line includes both line counts and the first 100 lines of each side. |
-| `MALFORMED_DIAGNOSTIC` | Non-UTF-8 bytes detected in the rustc `--error-format=json` output's `rendered` field, or in the snapshot file. Diff is skipped; the verdict line names the byte offset where validation failed (Section 7.2). |
+| `MALFORMED_DIAGNOSTIC` | Non-UTF-8 bytes in rustc's `--error-format=json` output or in the snapshot file, or a line of rustc's output that starts like a JSON diagnostic but is not a complete one. Diff is skipped; the verdict carries the byte offset where validation failed and the byte count (Section 7.2). |
 | `CLEANUP_FAILED` | The fixture's pass/fail outcome is captured normally, but the per-fixture work directory could not be removed (filesystem error, permission denied, foreign process holding a file open). Appended to the fixture's verdict slot rather than replacing it; surfaces at session end as the `CLEANUP_RESIDUE` session outcome. |
 
 ### 10.2 Session-level outcomes
 
-Independent of per-fixture verdicts, the session itself can fail
-before fixtures run. These are sticky — a session-level failure means
-no per-fixture verdicts are reported.
+Independent of per-fixture verdicts, the session itself can fail.
+`CONFIG_INVALID`, `DYLIB_BUILD_FAILED`, and `DYLIB_NOT_FOUND` happen
+before any fixture runs (Section 4.1): no verdict exists and no snapshot
+was written. `TOOLCHAIN_DRIFT` and `CRATE_LOAD_FAILED` can happen while
+fixtures run. Dispatch then starts no further fixture (none of a later
+suite either) and gives up any out-of-memory retry still waiting; the
+runs already active finish with their verdicts. lihaaf prints the
+aggregate of the verdicts reached plus a line naming the interrupted
+suite, the suites that finished, how many snapshots were blessed before
+the failure, and how many selected fixtures have no verdict, by reason:
+not started, an environment failure, or an out-of-memory retry not run.
+A Rust caller receives the same partial report in the error; its
+`unfinished` list names each fixture without a verdict with the reason,
+so the verdicts and that list account for every selected fixture
+exactly once. The outcome's exit code applies either way.
+
+When one dispatch sees both — a run that shows an environment failure
+and a freshness check that finds a drift — the outcome is the more
+severe `CRATE_LOAD_FAILED` (exit 68), naming the first fixture in
+dispatch order that hit it, and the message continues with the drift: a
+changed dylib is often why crates stopped loading, so neither is
+dropped. A Rust caller finds the drift as the error's `concurrent`
+outcome.
 
 | Outcome | Meaning |
 |---|---|
-| `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid (Section 3.4). |
-| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero. lihaaf prints the cargo invocation and the captured stderr verbatim. |
-| `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib. |
-| `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build (Section 4.6). |
+| `CONFIG_INVALID` | `[package.metadata.lihaaf]` missing or invalid, or the run would test less than configured: a fixture directory that does not exist, a snapshot without its fixture, an empty suite, or a `--filter` that matches nothing (Section 3.4). |
+| `DYLIB_BUILD_FAILED` | The dylib build (Section 4.2) returned non-zero, or a `cargo metadata --no-deps` run failed: the one before the first build that finds the package's workspace and target directory (Section 4.1), one that reads a package outside the workspace that a path dependency names (Section 3.4), or the one that reads the suite's dependency declarations (Section 5.3). lihaaf prints what it was reading, the cargo invocation, and the captured stderr verbatim. |
+| `DYLIB_NOT_FOUND` | cargo succeeded but no `compiler-artifact` message named the dylib, or several did (lihaaf lists them instead of guessing). |
+| `TOOLCHAIN_DRIFT` | rustc version at fixture-dispatch differs from the version at dylib-build, or the managed dylib copy changed (Section 4.6). Can stop a session while fixtures run. |
+| `CRATE_LOAD_FAILED` | A fixture's rustc showed that the fixture environment is unusable: it could not load a crate lihaaf supplies (the dylib crate, an `extern_crates` / `dev_deps` entry, one of their dependencies, or a standard-library crate), saw two different builds of one crate, could not link the fixture or write its output, could not link one copy of a crate, or failed without reporting any diagnostic (Section 5.3). Dispatch stops at the first occurrence (runs already active finish), and the output is never compared against a snapshot or blessed, so an environment failure cannot pass as `OK` even when a snapshot recorded it. lihaaf prints the suite, the fixture, the cause with matching advice, and the rustc output. |
 | `MANIFEST_CORRUPT` | `target/lihaaf/manifest.json` is unreadable or schema-invalid. lihaaf treats this as a stale-cache event and rebuilds the dylib without further error. |
-| `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. |
+| `CLEANUP_RESIDUE` | One or more fixtures had `CLEANUP_FAILED` diagnostics. The session's per-fixture verdicts still determine pass/fail; this outcome is OR'd into the exit code so CI can flag the residue without confusing it with a fixture-verdict failure. The session-temp parent directory is NOT removed at session end if `CLEANUP_FAILED` residue exists — leaving it visible is more useful than silently retrying a removal that already failed. A session-temp directory lihaaf cannot remove at the end is `CLEANUP_RESIDUE` too; lihaaf prints its path and the error. |
 
 ### 10.3 Exit codes
 
@@ -2012,11 +3036,12 @@ no per-fixture verdicts are reported.
 65  DYLIB_BUILD_FAILED
 66  DYLIB_NOT_FOUND
 67  TOOLCHAIN_DRIFT
+68  CRATE_LOAD_FAILED
 ```
 
 When multiple verdicts are present in a single run, the exit code is
 the maximum (most severe) one (1 < 2 < 3 < 4 < 5 < 6 < 7 < 8 < 64 <
-65 < 66 < 67). `CLEANUP_RESIDUE` (8) sits between fixture failures
+65 < 66 < 67 < 68). `CLEANUP_RESIDUE` (8) sits between fixture failures
 and session-level "couldn't even start" outcomes — disk hygiene is
 worse than a normal fixture failure but doesn't invalidate the
 verdict signal. The exact ordering is part of the stable surface
@@ -2025,6 +3050,18 @@ verdict signal. The exact ordering is part of the stable surface
 The 64+ block uses `<sysexits.h>` numbering for session-level "couldn't
 even start" failures, by analogy with the convention. The 1–5 block is
 ad-hoc but stable.
+
+A command line lihaaf cannot use exits before anything runs with clap's
+usage status, 2, after printing its error: an unknown flag or a missing
+value, a combination Section 8.2 rejects (a `--compat*` flag without
+`--compat`), or a compat-mode value lihaaf finds unusable later
+(`--package` naming no workspace member, an empty
+`--compat-cargo-test-argv`). `--help` and `--version` exit 0. The 2
+overlaps `SNAPSHOT_MISSING`; a usage error runs no fixture and prints no
+summary. A Rust caller gets such an error as `Error::Cli`, whose
+`Error::exit_code` stays `CONFIG_INVALID` (nothing ran) while
+`Error::process_exit_status` is the status the binary exits with, for
+this error and every other (`Error::exit_code` for those).
 
 ### 10.4 What lihaaf does NOT do on failure
 
@@ -2062,9 +3099,9 @@ truly waiting for a concrete signal.
 
 ### 11.1 Multi-target / cross-compilation
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** The set of adopter targets driving v0.1 is
+**Anchor:** The set of adopter targets driving the design is
 host-Linux + host-macOS. Cross-compiling proc-macros for testing has
 the additional complication that the target dylib must be loadable on
 the host (proc-macro resolution happens on the host, not the target).
@@ -2077,7 +3114,7 @@ machinery.
 
 ### 11.2 Coverage instrumentation
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
 **Anchor:** `cargo-llvm-cov` drives cargo invocations end-to-end;
 lihaaf bypasses cargo for the fixture path. Integration would require
@@ -2091,9 +3128,9 @@ per-fixture RUSTFLAGS and emits profiles into `target/lihaaf/coverage/`.
 
 ### 11.3 HTML / JSON / JUnit reporters
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 emits text + exit codes. CI parses text logs fine
+**Anchor:** lihaaf emits text + exit codes. CI parses text logs fine
 for compile-fail/compile-pass; JUnit XML is over-spec'd for
 "fixture passed/failed" granularity.
 
@@ -2151,7 +3188,7 @@ cargo subcommand.
 
 ### 11.6 `.rhai` fixture support
 
-**Status:** deferred to v0.x with a strong "probably never" lean.
+**Status:** not supported, with a strong "probably never" lean.
 
 **Anchor:** A different consumer (the Rhai-based interactive shell
 mentioned in Section 2.4) has its own thin test harness for `.rhai`
@@ -2166,9 +3203,9 @@ is the right shape, not a flag on this one.
 
 ### 11.7 Workspace-scope invocation
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 is per-crate (`cargo lihaaf` from inside the consumer
+**Anchor:** lihaaf is per-crate (`cargo lihaaf` from inside the consumer
 crate, or `--manifest-path` pointing to it). Workspaces with multiple
 crates each carrying `[package.metadata.lihaaf]` would need traversal.
 
@@ -2179,22 +3216,22 @@ that point, lihaaf adds `--workspace`, `--exclude <pkg>`, and
 
 ### 11.8 IDE integration
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
 **Anchor:** IDEs hook into `cargo test` and rust-analyzer's test
 discovery. lihaaf-as-subcommand doesn't fit that machinery. The CLI
 surface (Section 8) needs to stabilize before IDE-plugin work.
 
-**Future trigger:** the v0.1 CLI ships, real adopters use it, and an
+**Future trigger:** real adopters use the CLI, and an
 IDE-integration request lands with a concrete protocol (LSP
 diagnostics, Test Explorer adapter). The hook gets designed with
 knowledge of which IDE and which protocol — not speculatively.
 
 ### 11.9 Per-fixture result caching across runs
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 re-runs every selected fixture on every invocation.
+**Anchor:** lihaaf re-runs every selected fixture on every invocation.
 With the dylib cached, a 200-fixture sweep finishes in seconds.
 Caching requires fingerprinting `(fixture content, dylib SHA-256,
 rustc release)` and the bookkeeping is not free.
@@ -2206,9 +3243,9 @@ adds a fingerprint-keyed verdict cache under
 
 ### 11.10 Built-in shard splitter
 
-**Status:** deferred to v0.x.
+**Status:** not supported.
 
-**Anchor:** v0.1 supports CI-side sharding via `--list` + external
+**Anchor:** lihaaf supports CI-side sharding via `--list` + external
 `split` + `--filter`. A native `--shard <i>/<n>` is convenient, not
 load-bearing.
 
@@ -2276,14 +3313,14 @@ two reasons:
   changed" signal would file a bug against lihaaf for what is
   actually a toolchain transition.
 
-The friction is real. v0.x can soften with a `--rebuild-on-drift`
-opt-in that does the rebuild loudly. The default stays hard-fail.
+The friction is real. An opt-in `--rebuild-on-drift` that rebuilds
+loudly could soften it; the default stays hard-fail.
 
-### 12.3 "RAM-aware parallelism with OOM containment is over-engineered for v0.1"
+### 12.3 "RAM-aware parallelism with OOM containment is over-engineered"
 
 **The challenge.** Per-rustc RSS sampling, OOM containment, back-off,
-and serial-retry logic in v0.1 add code volume and edge-case surface.
-A simpler v0.1 (no sampling, fixed `-j num_cpus / 4`) would ship
+and serial-retry logic add code volume and edge-case surface.
+A simpler harness (no sampling, fixed `-j num_cpus / 4`) would ship
 faster and stress-test the architecture sooner.
 
 **The response.** The over-engineering charge is fair on volume, but
@@ -2301,7 +3338,7 @@ the inclusion is justified by the failure mode prevented:
   Both features are small relative to the rest of the harness.
 
 If validation (Section 9) shows the OOM path never triggers on real
-adopters, v0.x can simplify. The v0.1 default ships the defense and
+adopters, it can be simplified. The default ships the defense and
 observes.
 
 ### 12.4 "Refusing to support `#[test]` integration locks out real adopters"
@@ -2317,10 +3354,10 @@ compromise parallelism, OOM containment, and drift detection) is
 load-bearing on the architectural commitments. The lens prioritizes
 scalability + stability over adopter ergonomics here.
 
-If the wrapper snippet turns out to be unacceptable in practice, v0.x
-can ship a `lihaaf-test` shim crate whose sole purpose is a
-`#[test]`-friendly entry point that subprocess-spawns `cargo lihaaf`
-— smallest possible footprint without compromising the architecture.
+If the wrapper snippet turns out to be unacceptable in practice, a
+`lihaaf-test` shim crate whose sole purpose is a `#[test]`-friendly
+entry point that subprocess-spawns `cargo lihaaf` is the smallest
+possible footprint that does not compromise the architecture.
 
 ### 12.5 "No regex is purist; it'll cost you a clean implementation"
 
@@ -2350,8 +3387,8 @@ invocation. Even with cargo's incremental cache hot, that's a
 multi-second cost. A smarter design would skip stage 3 when
 `dylib_sha256` matches the on-disk artifact.
 
-**The response.** Fair optimization opportunity, deferred to v0.x.
-v0.1's posture is:
+**The response.** Fair optimization opportunity, not taken. lihaaf's
+posture is:
 
 - Always run cargo. cargo itself decides whether anything needs
   rebuilding; if nothing does, the invocation is fast (a few hundred
@@ -2359,192 +3396,88 @@ v0.1's posture is:
 - The freshness check (Section 4.5) re-checks SHA-256 cheaply.
 
 Skipping cargo entirely requires verifying lihaaf's freshness model
-is strictly conservative versus cargo's. v0.1 errs toward "let cargo
+is strictly conservative versus cargo's. lihaaf errs toward "let cargo
 handle it" to avoid shipping a stale-cache bug. The overhead is real;
-the v0.1 budget accepts it.
+the time budget accepts it.
 
 ---
 
-## 13. Spike contingency appendix
+## 13. Why a dylib: prerequisites
 
-### 13.1 Spike scope and resolution status
+The dylib-per-session design (Section 2.3) relies on two properties of
+the toolchain, one linking rule that follows from them, and the host's
+dynamic loader. This section states each and where it holds.
 
-The spike validated end-to-end whether:
+### 13.1 Cargo builds a dylib without a manifest change
 
-- (a) `cargo rustc --crate-type=dylib` can override the consumer
-  crate's `[lib]` declaration to produce a dylib without requiring
-  any change to the consumer's `Cargo.toml`.
-- (b) `inventory::submit!` registrations defined inside the dylib
-  propagate to consumers that link the dylib at runtime, with no
-  consumer-side workaround.
+`cargo rustc --crate-type=dylib` overrides the `crate-type` of the
+package's `[lib]` for that one build, so an adopter's `Cargo.toml`
+stays as it is. A suite without `build_targets` builds its dylib with
 
-**Spike status: resolved 2026-05-10 with outcome `GO_NATIVE`.**
-
-Both (a) and (b) succeed. `cargo rustc -p <consumer> --lib --release
---crate-type=dylib` works, and inventory submissions propagate across
-the dylib boundary natively. The spec's main body holds verbatim.
-
-This appendix retains the full contingency catalog for two purposes:
-(1) revalidation cadence — if the dylib ABI or inventory behavior
-changes in a future Rust release, the team has a reference for which
-outcome applies; (2) completeness for adopters whose consumer crates
-differ from the validated canonical adopter.
-
-### 13.2 Outcome 1 — `GO_NATIVE`
-
-(a) and (b) both succeed natively.
-
-**No changes.** The spec's main body holds verbatim. Stage 3's cargo
-invocation is `cargo rustc -p <dylib_crate> --lib --release
---crate-type=dylib --message-format=json`. Adopters do not edit their
-`Cargo.toml`'s `[lib]` table.
-
-**This is the confirmed outcome as of 2026-05-10.**
-
-**Linking-mode prerequisites the spike validated.** GO_NATIVE depends
-on two consumer-side build properties beyond (a) and (b). The spike
-artifact validated both for the canonical adopter; lihaaf MUST
-re-validate for each new adopter the same way:
-
-- **`-C prefer-dynamic` for compile-time-link consumers.** When lihaaf
-  invokes the dylib build, it sets `RUSTFLAGS="-C prefer-dynamic"` so
-  the resulting dylib links its own dependencies dynamically rather
-  than statically baking them in. Without this flag the dylib is
-  self-contained (~1.5 MB larger per the spike's measurements) and
-  compile-time-link consumers (lihaaf's own per-fixture rustc
-  invocations) end up with duplicate copies of stdlib-adjacent
-  crates. With this flag the dylib is smaller and consumers must have
-  the same dynamic dependencies available at link time. Lihaaf
-  accepts this — the harness controls both sides of the link.
-- **Platform loader compatibility.** The dylib's `.init_array` (Linux),
-  module initializers (macOS), or DllMain entry points (Windows) must
-  successfully run when the dylib is loaded. The spike validated this
-  on Linux x86_64 via `libloading::Library::new`. macOS and Windows
-  inherit the inventory-crate guarantees but have NOT been validated
-  by the spike directly; an adopter targeting those platforms MUST
-  re-run the spike's runtime smoke test before relying on
-  GO_NATIVE.
-
-A spike outcome that fails ONLY one of these prerequisites — say,
-self-contained dylib works for runtime-load consumers (Phase 9 shell)
-but `-C prefer-dynamic` produces a dylib that compile-time-link
-consumers (lihaaf) can't use — sits between GO_NATIVE and
-RUNTIME_INCOMPATIBLE. The honest classification is: the dylib is
-valid for SOME consumer styles but not others. Lihaaf's per-fixture
-path requires compile-time-link to work; if `-C prefer-dynamic` fails,
-lihaaf falls back to the self-contained dylib (~1.5 MB tax per
-fixture link, no functional change) and notes the cost in the
-manifest. The Phase 9 shell, which uses runtime `dlopen`, is unaffected
-by this prerequisite.
-
-### 13.3 Outcome 2 — `GO_WITH_MANIFEST`
-
-(a) fails: `cargo rustc --crate-type=dylib` does NOT override
-`[lib]`'s `crate-type`. Adopters must declare `crate-type = ["lib",
-"dylib"]` in the consumer's `Cargo.toml`.
-
-(b) succeeds: with the manifest declaration in place, inventory
-propagates natively.
-
-**Changes required:**
-
-- Section 3 documents an adopter-side requirement: the consumer's
-  `[lib]` table must declare `crate-type = ["lib", "dylib"]`. The
-  `lib` entry preserves the default rlib build for normal `cargo
-  build`; the `dylib` entry is what lihaaf consumes.
-- Section 4.2 simplifies to `cargo build -p <dylib_crate> --lib
-  --release --message-format=json`. lihaaf still parses
-  `compiler-artifact` messages but now selects the `target.kind`
-  containing `"dylib"` (the build produces both an rlib and a dylib).
-- Section 3.4 adds a validation: if the consumer's `[lib]` does NOT
-  include `"dylib"` in `crate-type`, lihaaf hard-errors with a clear
-  "add this to your Cargo.toml" remediation hint.
-
-Adopter-friction cost: one line of Cargo.toml. Acceptable.
-
-### 13.4 Outcome 3 — `GO_WITH_WORKAROUND`
-
-(a) fails OR succeeds (irrelevant — workaround applies regardless).
-
-(b) fails: inventory does not propagate across the dylib boundary
-without help. Items registered inside the dylib are not visible to
-consumers that link the dylib at runtime.
-
-**v0.1 scope reduction.** If this outcome applies on revalidation,
-v0.1 ships WITHOUT inventory propagation support — the architectural
-simplification doesn't survive the workaround. Fixtures whose macros
-emit `inventory::submit!` calls won't observe those registrations at
-runtime. This is acceptable for v0.1 because the dominant fixture
-workload is "compile and type-check," not "run and observe registered
-items." Adopters whose fixtures DO need runtime inventory inspection
-fall back to the prior art (trybuild) until v0.x ships a workaround.
-
-**v0.x workaround sketch.** Before locking in any
-`lihaaf_inventory_collect_<T>()` workaround, the implementation team
-must evaluate alternate registration mechanisms (`linkme`, `ctor`,
-manual init) to determine whether one provides cleaner propagation
-semantics across the dylib boundary. Only if none does should the
-explicit collector pattern be adopted:
-
-```rust
-// In the consumer crate, behind a `lihaaf` (or similarly-named) flag:
-#[cfg(feature = "lihaaf")]
-pub fn lihaaf_inventory_collect_<T>() -> Vec<&'static T> {
-    inventory::iter::<T>().collect()
-}
+```text
+CARGO_ENCODED_RUSTFLAGS=$'<resolved flags>\x1f-C\x1fprefer-dynamic' \
+CARGO_BUILD_BUILD_DIR=<suite target dir>/build \
+RUSTC=<compiler> cargo rustc -p <dylib_crate> --lib --release \
+    --crate-type=dylib --message-format=json-render-diagnostics \
+    --manifest-path <manifest> --target-dir <suite target dir> \
+    --target <host> [--features <suite features>]
 ```
 
-A required `inventory_collectors: ["fn1", "fn2"]` config key names
-each collector. lihaaf invokes them at fixture-build time via a
-generated thunk and re-emits registrations in a generated stub the
-fixture pulls in.
+which is also the line lihaaf prints when the build fails. Section 4.2
+gives the requirement behind each part: the resolved flags and the
+compiler come from Cargo's own resolution, `--target <host>` and the
+build directory fix where Cargo places every unit, and the JSON
+messages name the artifacts lihaaf copies. A `build_targets = ["tests"]`
+suite builds a synthesized workspace with `cargo build` instead; the
+staged copy of the dylib package declares the `dylib` crate type itself
+(Section 4.2).
 
-The adopter-friction cost is significant; the spec doesn't pretend
-this outcome is a clean degradation. If revalidation returns it, the
-orchestrator gets a clear "v0.1 scope narrows; amend before
-implementation" signal.
+### 13.2 Registrations cross the dylib boundary
 
-### 13.5 Outcome 4 — `RUNTIME_INCOMPATIBLE`
+Registration patterns built on linker sections — `inventory::submit!`
+and its kin — register their items when the dylib that defines them is
+loaded, so code that loads the dylib sees every item registered inside
+it, with no consumer-side workaround. lihaaf itself never runs a
+fixture binary (Section 12.1); this is the property a runtime consumer
+of the same dylib relies on (Section 2.4), and the reason one dylib
+form serves both consumers.
 
-(a) succeeds: the dylib builds successfully.
+### 13.3 One standard library: `-C prefer-dynamic`
 
-(b) partially fails: the dylib builds and links, but fails at runtime
-due to TLS initialization races, dynamic loader compatibility issues,
-or global-initialization ordering problems when the fixture binary
-`dlopen`s the dylib. The failure manifests as a runtime crash or a
-hang during dylib loading rather than a compile-time error.
+A crate that links the dylib must link the standard library the way the
+dylib does. A dylib built without `-C prefer-dynamic` carries its own
+copy of `std`, and rustc rejects any crate that links it together with
+another copy ("cannot satisfy dependencies so `std` only shows up
+once"), whatever that crate's own flags. lihaaf therefore builds the
+dylib with `-C prefer-dynamic`, so it links the toolchain's shared
+`libstd-<hash>`, and compiles every fixture with `-C prefer-dynamic`
+against the same library (Section 5.3). A dylib with the standard
+library inside it is not an option for a compile-time consumer such as
+a fixture. The flag joins the compiler flags Cargo resolves for the
+target, so the adopter's own flags still apply (Section 4.2).
 
-This outcome is distinct from `GO_WITH_WORKAROUND`: the mechanism
-(inventory propagation) may actually work in isolation, but the dylib
-cannot be loaded reliably at all. The spike's API smoke step —
-actually loading the dylib and invoking a registered item — is the
-test that distinguishes `RUNTIME_INCOMPATIBLE` from `GO_NATIVE` or
-`GO_WITH_WORKAROUND`.
+### 13.4 Platform status
 
-**Changes required.** The remediation mirrors `NO_GO` in scope: the
-dylib-per-session architecture needs to be evaluated for a fallback
-that does not rely on runtime loading. Alternate approaches include
-`linkme` or `ctor` for registration, or a compile-only harness that
-never executes fixture binaries (acceptable if the workload is purely
-"does this compile" rather than "does this run with correct registered
-items"). The orchestrator should dispatch a focused spike on the
-specific loader failure before choosing a remediation path.
+On Linux x86_64 the dylib builds, loads, and runs its initializers, and
+registrations made inside it are visible to the code that loads it;
+lihaaf's CI and test suite run there.
+macOS and Windows differ in how their loaders run initializers (module
+initializers, `DllMain`), in dynamic-library names, and in search-path
+variables. lihaaf has code paths for them, but neither is validated;
+issue #101 tracks that work. Until then, treat lihaaf on those hosts as
+unverified, as the README says.
 
-### 13.6 Outcome 5 — `NO_GO`
+### 13.5 Alternatives considered
 
-(a) and (b) both fail in ways that cannot be worked around without
-upstream changes to either cargo or the inventory crate.
-
-**Changes required:** lihaaf cannot ship in the form this spec
-describes. The dylib architecture is the load-bearing choice; without
-it, the harness has no advantage over trybuild and the spec's main
-body needs to be substantially redrafted.
-
-The spike is unlikely to return `NO_GO` — both `cargo rustc` and
-`inventory` have load-bearing public APIs that strongly suggest the
-property holds at least in the `GO_WITH_MANIFEST` shape. But the spec
-acknowledges the possibility for honesty, and `NO_GO` is what the
-orchestrator gets if neither (a) nor (b) survives investigation.
+- **Linking the consumer as an rlib into every fixture**, as trybuild
+  does: every fixture re-links the consumer and its dependency graph,
+  which costs time, RAM, and disk on every fixture (Sections 2.3 and
+  2.5).
+- **Asking adopters to declare `crate-type = ["lib", "dylib"]`**: it
+  works, but costs every adopter a manifest edit that `cargo rustc
+  --crate-type=dylib` makes unnecessary.
+- **A dylib with the standard library inside it**: rustc rejects a
+  fixture that links it (Section 13.3).
 
 ---
 
@@ -2560,8 +3493,9 @@ a fixture whose memory footprint balloons in the milliseconds between
 spawn and OOM. The mitigation is the OS-level OOMkiller (which still
 exists as a backstop), but lihaaf's verdict in that case will be
 `WORKER_CRASHED`, not `MEMORY_EXHAUSTED`. Adopters reading the report
-may mis-classify the cause. v0.x can move to `cgroups`-based memory
-limits on Linux for accurate enforcement; v0.1 documents this gap.
+may mis-classify the cause. `cgroups`-based memory limits on Linux
+would enforce the ceiling accurately; lihaaf documents this gap
+instead.
 
 ### KR-2 — Atomicity of the manifest rewrite
 
@@ -2602,9 +3536,9 @@ Section 7.3's `--bless` overwrites `.stderr` files in the working
 copy. If an adopter has the `.stderr` open in an editor that auto-saves
 (VS Code's autosave, vim's `autowriteall`, etc.), a `--bless` mid-edit
 can produce conflicting writes. lihaaf does not coordinate with editors;
-the convention is "bless is destructive; close editors first." v0.x
+the convention is "bless is destructive; close editors first." lihaaf
 could write to a sibling `.stderr.new` and require the user to confirm,
-but this is a workflow issue rather than a correctness issue and v0.1
+but this is a workflow issue rather than a correctness issue and lihaaf
 opts for the simpler "overwrite, trust git" path.
 
 ### KR-5 — Per-platform RSS sampling API selection
@@ -2626,14 +3560,13 @@ enforce the Section 5.4 ceiling on macOS — the sampler would report
 the wrong value for live workers and the ceiling check would never
 fire.
 
-**Mitigation requirement.** The implementer is expected to validate,
-before shipping v0.1, that the chosen per-platform API actually returns
-live per-process RSS for a running child on each target OS. Validation
-must be confirmed against at least one fixture corpus that exercises
-the ceiling on each target OS (i.e., a fixture that actually exceeds
-`per_fixture_memory_mb` must produce `MEMORY_EXHAUSTED`, not
-`WORKER_CRASHED`). v0.1 does not ship until this per-platform
-sampling has been verified.
+**Mitigation and status.** Each platform's reader must return live
+per-process RSS for a running child, which a fixture corpus that
+exceeds `per_fixture_memory_mb` confirms (it must produce
+`MEMORY_EXHAUSTED`, not `WORKER_CRASHED`). lihaaf's CI runs such a
+corpus on Linux. The macOS and Windows readers compile, but no test
+runs them, so their ceiling is unverified (see the README's platform
+support).
 
 ---
 

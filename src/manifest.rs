@@ -1,7 +1,8 @@
 //! `target/lihaaf/manifest.json` schema + atomic refresh.
 //!
-//! The manifest is written atomically (`.tmp` + rename), then re-read on each
-//! fixture dispatch so stale cache state is detected before linking continues.
+//! The manifest is written atomically (an exclusively created temporary file
+//! renamed into place), then re-read on each fixture dispatch so stale cache
+//! state is detected before linking continues.
 //!
 //! ## Why JSON, not TOML
 //!
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::util;
+use crate::managed_fs::ManagedDir;
 
 /// `target/lihaaf/manifest.json` shape.
 ///
@@ -66,9 +67,10 @@ pub struct Manifest {
     /// may freely replace this between fixture dispatches.
     pub cargo_dylib_path: PathBuf,
 
-    /// The lihaaf-managed copy path
-    /// (`target/lihaaf/lib<crate>-current-<hash>.so`). Fixture workers
-    /// link against this, never the cargo-managed original.
+    /// The lihaaf-managed copy path, in the suite's fixture dependency
+    /// directory (`target/lihaaf/deps[-<suite>]/<cargo's file name>`).
+    /// Fixture workers link against this, never the cargo-managed
+    /// original.
     pub managed_dylib_path: PathBuf,
 
     /// SHA-256 of the managed dylib at the moment of copy. The freshness
@@ -106,8 +108,7 @@ fn default_suite_name_field() -> String {
     crate::config::DEFAULT_SUITE_NAME.to_string()
 }
 
-/// Compute the on-disk path for a per-suite manifest under
-/// `<workspace_target>/lihaaf/`.
+/// The file name of a suite's manifest in `<workspace_target>/lihaaf/`.
 ///
 /// The default suite uses the unsuffixed name (`manifest.json`) for
 /// cache-key stability; named suites get a `manifest-<name>.json`
@@ -115,12 +116,11 @@ fn default_suite_name_field() -> String {
 /// is validated by [`crate::config::parse`] to contain only ASCII
 /// alphanumerics, hyphens, and underscores, so this string substitution
 /// is safe to use as a filename component on every supported platform.
-pub fn manifest_path_for_suite(workspace_target: &Path, suite_name: &str) -> PathBuf {
-    let lihaaf_dir = workspace_target.join("lihaaf");
+pub fn manifest_file_name(suite_name: &str) -> String {
     if suite_name == crate::config::DEFAULT_SUITE_NAME {
-        lihaaf_dir.join("manifest.json")
+        "manifest.json".to_string()
     } else {
-        lihaaf_dir.join(format!("manifest-{suite_name}.json"))
+        format!("manifest-{suite_name}.json")
     }
 }
 
@@ -133,8 +133,10 @@ impl Manifest {
         serde_json::from_str(&text).ok()
     }
 
-    /// Write the manifest atomically.
-    pub fn write(&self, path: &Path) -> Result<(), Error> {
+    /// Write the manifest atomically as `name` in `lihaaf_dir`, the target
+    /// directory's `lihaaf/` directory (see
+    /// [`ManagedDir::write_file_atomic`]).
+    pub fn write_in(&self, lihaaf_dir: &ManagedDir, name: &str) -> Result<(), Error> {
         let text = serde_json::to_vec_pretty(self).map_err(|e| Error::JsonParse {
             context: "serializing manifest".into(),
             message: e.to_string(),
@@ -142,7 +144,9 @@ impl Manifest {
         let mut text = text;
         // Final newline so `cat` output stays readable.
         text.push(b'\n');
-        util::write_file_atomic(path, &text)
+        lihaaf_dir
+            .write_file_atomic(std::ffi::OsStr::new(name), &text)
+            .map_err(|e| Error::io(e, "writing manifest", Some(lihaaf_dir.path().join(name))))
     }
 }
 
@@ -162,7 +166,7 @@ mod tests {
             sysroot: PathBuf::from("/home/u/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"),
             dylib_crate: "consumer".into(),
             cargo_dylib_path: PathBuf::from("/p/target/release/deps/libconsumer-abc.so"),
-            managed_dylib_path: PathBuf::from("/p/target/lihaaf/libconsumer-current-abc.so"),
+            managed_dylib_path: PathBuf::from("/p/target/lihaaf/deps/libconsumer.so"),
             dylib_sha256: "deadbeef".into(),
             dylib_mtime_unix_secs: 1746883200,
             use_symlink: false,
@@ -178,7 +182,8 @@ mod tests {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("manifest.json");
         let m = sample();
-        m.write(&path).unwrap();
+        m.write_in(&ManagedDir::open_root(tmp.path()).unwrap(), "manifest.json")
+            .unwrap();
         let read = Manifest::try_read(&path).unwrap();
         assert_eq!(read, m);
     }
@@ -212,7 +217,7 @@ mod tests {
             "sysroot": "/r",
             "dylib_crate": "consumer",
             "cargo_dylib_path": "/p/target/release/deps/libconsumer-abc.so",
-            "managed_dylib_path": "/p/target/lihaaf/libconsumer-current-abc.so",
+            "managed_dylib_path": "/p/target/lihaaf/deps/libconsumer.so",
             "dylib_sha256": "deadbeef",
             "dylib_mtime_unix_secs": 1746883200,
             "use_symlink": false,
@@ -227,14 +232,15 @@ mod tests {
     }
 
     #[test]
-    fn manifest_path_for_default_suite_uses_default_name() {
-        let p = manifest_path_for_suite(Path::new("/p/target"), crate::config::DEFAULT_SUITE_NAME);
-        assert_eq!(p, PathBuf::from("/p/target/lihaaf/manifest.json"));
+    fn manifest_name_for_default_suite_uses_default_name() {
+        assert_eq!(
+            manifest_file_name(crate::config::DEFAULT_SUITE_NAME),
+            "manifest.json"
+        );
     }
 
     #[test]
-    fn manifest_path_for_named_suite_includes_name() {
-        let p = manifest_path_for_suite(Path::new("/p/target"), "spatial");
-        assert_eq!(p, PathBuf::from("/p/target/lihaaf/manifest-spatial.json"));
+    fn manifest_name_for_named_suite_includes_name() {
+        assert_eq!(manifest_file_name("spatial"), "manifest-spatial.json");
     }
 }

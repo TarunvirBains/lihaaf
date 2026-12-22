@@ -8,7 +8,8 @@
 //!   driver calls with the `--compat-root` path. Invokes `rustup show
 //!   active-toolchain` with cwd set to the pilot fork so resolution
 //!   honors the fork's `rust-toolchain.toml`, returns the trimmed first
-//!   line, or falls back to the rustc release line on rustup absence /
+//!   line, or falls back to the release line of the compiler the inner
+//!   session runs (identified in the same directory) on rustup absence /
 //!   subprocess error.
 //! - [`parse_active_toolchain`] — `pub(crate)` byte-level parser that
 //!   isolates the "first line, trim at first ASCII space" rule from the
@@ -36,7 +37,7 @@
 //! Adopters who run lihaaf
 //! without rustup installed (e.g. distro rustc, custom CI images) must
 //! still produce a parseable envelope. The rustc release line is what
-//! the v0.1 freshness machinery already captures (see
+//! the freshness machinery already captures (see
 //! `crate::toolchain::Toolchain::release_line`), so the fallback adds
 //! zero new subprocess shape.
 
@@ -50,8 +51,9 @@ use crate::error::Error;
 /// Returns the trimmed first line of rustup's stdout with any trailing
 /// ` (default)` suffix dropped — e.g. `"stable-x86_64-unknown-linux-gnu
 /// (default)"` becomes `"stable-x86_64-unknown-linux-gnu"`. On rustup
-/// absence (spawn error) or a non-zero exit, falls back to the rustc
-/// release line via `crate::toolchain::capture` so the §3.3 envelope's
+/// absence (spawn error) or a non-zero exit, falls back to the release
+/// line of the compiler the inner session runs, identified in
+/// `compat_root` as the session identifies it, so the §3.3 envelope's
 /// `results.lihaaf.toolchain` field is always non-empty.
 ///
 /// ## cwd contract
@@ -65,10 +67,10 @@ use crate::error::Error;
 ///
 /// ## Errors
 ///
-/// Returns the propagated [`Error`] from `crate::toolchain::capture`
+/// Returns the propagated [`Error`] of the compiler's identification
 /// only when BOTH rustup subprocess and rustc subprocess fail — the
 /// caller's environment has neither toolchain manager available, which
-/// is fatal at the v0.1 freshness layer regardless of compat mode.
+/// is fatal at the freshness layer regardless of compat mode.
 pub fn capture_active_toolchain(compat_root: &Path) -> Result<String, Error> {
     capture_with_program("rustup", compat_root)
 }
@@ -79,9 +81,10 @@ pub fn capture_active_toolchain(compat_root: &Path) -> Result<String, Error> {
 /// exist to exercise the fallback path without mutating `PATH`.
 ///
 /// `compat_root` is forwarded to the subprocess as its working
-/// directory — the same cwd contract as the public entry. The fallback
-/// `crate::toolchain::capture` reads no manifest and is unaffected by
-/// cwd.
+/// directory — the same cwd contract as the public entry — and the
+/// fallback identifies the compiler there too: the inner session runs
+/// every Cargo and compiler command in `compat_root`, and a rustup proxy
+/// picks its toolchain from the directory it starts in.
 pub fn capture_with_program(program: &str, compat_root: &Path) -> Result<String, Error> {
     let output = Command::new(program)
         .args(["show", "active-toolchain"])
@@ -92,9 +95,9 @@ pub fn capture_with_program(program: &str, compat_root: &Path) -> Result<String,
             if let Some(parsed) = parse_active_toolchain(&out.stdout) {
                 return Ok(parsed);
             }
-            fallback_release_line()
+            fallback_release_line(compat_root)
         }
-        _ => fallback_release_line(),
+        _ => fallback_release_line(compat_root),
     }
 }
 
@@ -125,14 +128,51 @@ pub fn parse_active_toolchain(stdout: &[u8]) -> Option<String> {
     None
 }
 
-fn fallback_release_line() -> Result<String, Error> {
-    let toolchain = crate::toolchain::capture()?;
-    Ok(toolchain.release_line)
+/// The release line of the compiler the inner session runs: the one the
+/// environment selects (see `crate::toolchain::programs_from_env`),
+/// identified in `compat_root`.
+fn fallback_release_line(compat_root: &Path) -> Result<String, Error> {
+    let (rustc, cargo) = crate::toolchain::programs_from_env()?;
+    release_line_of(rustc, cargo, compat_root)
+}
+
+/// The release line of the compiler `rustc`, identified as the inner
+/// session identifies it: run in `compat_root`, the directory every Cargo
+/// and compiler run of the inner session starts in, where a rustup proxy
+/// picks its toolchain.
+fn release_line_of(
+    rustc: std::ffi::OsString,
+    cargo: std::ffi::OsString,
+    compat_root: &Path,
+) -> Result<String, Error> {
+    Ok(crate::toolchain::capture_with(rustc, cargo, compat_root.to_path_buf())?.release_line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without rustup, the recorded toolchain is the release line of the
+    /// compiler the inner session runs — identified in the compat root,
+    /// where the session's Cargo and compiler runs start (a rustup proxy
+    /// picks its toolchain there), not in the directory lihaaf was started
+    /// in.
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_identifies_the_compiler_in_the_compat_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-rustc");
+        crate::util::test_support::write_executable(
+            &fake,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'rustc 9.9.9 (%s)\\nhost: h\\n\
+             release: 9.9.9\\n' \"$PWD\" ;;\n  --print) echo /fake/sysroot ;;\nesac\n",
+        );
+        let compat_root = tmp.path().join("checkout");
+        std::fs::create_dir(&compat_root).unwrap();
+
+        let line = release_line_of(fake.into_os_string(), "cargo".into(), &compat_root).unwrap();
+        assert_eq!(line, format!("rustc 9.9.9 ({})", compat_root.display()));
+    }
 
     #[test]
     fn parse_strips_default_suffix() {

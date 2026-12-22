@@ -1,34 +1,74 @@
-//! Phase 6 of compat mode — fixture-invocation discovery via syn AST.
+//! Compat mode's fixture-invocation discovery, via a syn AST walk.
 //!
 //! Implements `docs/compatibility-plan.md` §3.2.1: static AST analysis of
-//! every `tests/*.rs` file in the adopter's checkout, surfacing one of
+//! every `tests/*.rs` file in the adopter's package, surfacing one of
 //! three recognized invocation patterns or, when the shape is outside
-//! the v0.1 recognized set, a typed `discovery_unrecognized` entry that
+//! the recognized set, a typed `discovery_unrecognized` entry that
 //! the §3.3 envelope will carry verbatim.
+//!
+//! The output is one entry per fixture file, named as the report names
+//! it, with the paths trybuild prints for it and every registration that
+//! named it. A fixture compat cannot run one-to-one is still listed, with
+//! the reason (see [`DiscoveredFixture::unsupported`]), so the report can
+//! account for it.
 //!
 //! ## Recognized patterns (spec §3.2.1)
 //!
 //! 1. **Direct `TestCases` calls.** A method-call chain rooted at
 //!    `trybuild::TestCases::new()` whose terminal method is `pass` or
 //!    `compile_fail`, with a single string-literal argument. The argument
-//!    is the fixture path (treated relative to the `tests/*.rs` file's
-//!    directory when relative, used verbatim when absolute).
-//! 2. **Glob arguments.** When the literal contains `*`, `?`, or `[abc]`
-//!    character classes the discovery pass expands it via stdlib
-//!    `std::fs` traversal — no `glob` crate dependency. The result is
-//!    sorted deterministically by ASCII byte order before being added
-//!    to the output. `**` is NOT supported in v0.1 and produces a
-//!    `discovery_unrecognized` entry.
+//!    is the fixture path.
+//! 2. **Glob arguments.** A literal containing `*` is a glob, expanded as
+//!    trybuild expands it (see "Paths and globs" below).
 //! 3. **`#[test]`-wrapped invocations.** `#[test] fn name() { let t =
 //!    trybuild::TestCases::new(); t.compile_fail(<lit>); }`. The
-//!    visitor descends into the test function body, tracks single-scope
-//!    `let` bindings of `TestCases::new()` (or a custom-macro alias),
-//!    and applies pattern 1 to subsequent `.pass()` / `.compile_fail()`
-//!    calls on that binding.
+//!    visitor descends into the test function body, tracks `let`
+//!    bindings of `TestCases::new()` (or a custom-macro alias) with
+//!    Rust's scoping, and applies pattern 1 to subsequent `.pass()` /
+//!    `.compile_fail()` calls on that binding.
+//!
+//! ## Paths and globs
+//!
+//! trybuild resolves a registered path against the directory `cargo test`
+//! runs it in — the package root — and only a path containing `*` is a
+//! glob, expanded with the `glob` crate's rules: `?` matches one
+//! character, `*` any run of characters (a leading `.` included), and
+//! `[...]` / `[!...]` a character from (or not from) a set of characters
+//! and ranges (`[a-z]`); a literal without `*` names one file even when it
+//! contains `?` or `[`. Discovery follows the same rules, so it names
+//! exactly the files trybuild runs: a relative path is never looked for
+//! beside the test file instead, and a glob is matched against the
+//! package root alone. `**` is not supported and is reported as
+//! unrecognized, as is a pattern the `glob` crate rejects. Expansion
+//! follows symbolic links to directories as `glob` does; matched entries
+//! that are not files stay in the output, unsupported.
+//!
+//! ## Registration rules
+//!
+//! Each `TestCases` value (one `TestCases::new()` call) is one trybuild
+//! run with its own list of tests, applied in source order as trybuild
+//! applies it: registering a path a glob of the same value already
+//! produced changes that test's kind (the idiom `t.pass("tests/ui/*.rs");
+//! t.compile_fail("tests/ui/bad.rs");`); registering it again otherwise
+//! adds a second test for it. A file trybuild would therefore run more
+//! than once — twice in one value, or in two values — is listed once,
+//! unsupported: the report has one result per fixture.
+//!
+//! ## Fixture identity
+//!
+//! A fixture is the file trybuild compiles: its directory resolved
+//! through symbolic links and `..`, its own name kept. Its report name
+//! ([`DiscoveredFixture::relative_path`]) is that path relative to the
+//! repository root (`--compat-root`), in forward-slash form; two
+//! spellings of one file are one fixture. A fixture outside the
+//! repository root, one that is itself a symbolic link or not a regular
+//! file, one whose path cannot be named unambiguously (not UTF-8, or on
+//! Unix a backslash in a name), and two fixtures sharing one snapshot
+//! file are unsupported.
 //!
 //! ## Custom-macro escape hatch
 //!
-//! `--compat-trybuild-macro <PATH>` (Phase 1 flag, plumbed through
+//! `--compat-trybuild-macro <PATH>` (a command-line flag, plumbed through
 //! [`crate::compat::cli::CompatArgs::compat_trybuild_macro`]) accepts a
 //! fully-qualified path that the visitor treats as an alias for
 //! `trybuild::TestCases::new()`. Multiple flags are OR'd. The constraint
@@ -38,8 +78,8 @@
 //!
 //! `use trybuild::TestCases as Foo;` aliases ARE detected at the
 //! `ItemUse` level: the visitor records every rename whose source
-//! ident is `TestCases` into a per-file `aliased_testcases` set. When
-//! a subsequent `Foo::new()` (or `let t = Foo::new(); t.<method>(...)`)
+//! ident is `TestCases` in the scope the `use` appears in. When a
+//! subsequent `Foo::new()` (or `let t = Foo::new(); t.<method>(...)`)
 //! call site uses the alias, the visitor emits a
 //! `discovery_unrecognized` entry naming the file/line so the operator
 //! sees the misconfiguration. The emission only fires when the local
@@ -59,15 +99,16 @@
 //! the macro path + file + line; discovery does not abort and
 //! continues with the rest of the file. Macros at expression positions
 //! inside function bodies are NOT flagged — `assert_eq!`, `println!`,
-//! and similar are pervasive and would produce noise; adopters with
-//! macro-wrapped trybuild constructors at expression position register
-//! the wrapper via `--compat-trybuild-macro` instead.
+//! and similar are pervasive and would produce noise. A fixture
+//! registered where discovery cannot see it still shows up: the
+//! baseline names every fixture trybuild ran, and one discovery did not
+//! recognize is reported (see [`crate::compat::baseline`]).
 //!
 //! ## Determinism
 //!
 //! For the enumerated patterns two runs from clean state produce the
-//! same fixture vector: paths are canonicalized to repo-relative
-//! forward-slash strings and sorted by ASCII byte order. Unrecognized
+//! same fixture vector: fixtures are named by repo-relative
+//! forward-slash paths and sorted by ASCII byte order. Unrecognized
 //! entries are sorted by `(file, line)` ASCII. The test suite asserts
 //! byte-equal `Debug` output across runs.
 //!
@@ -78,29 +119,38 @@
 //!
 //! - `trybuild::TestCases::new()` (canonical form).
 //! - `TestCases::new()` at the call site WHEN paired with a
-//!   `use trybuild::TestCases;` (no-rename) import in the same file.
-//!   The `ItemUse` walker records the local name into a per-file
-//!   `imported_testcases` set, then `is_testcases_constructor_path`
-//!   accepts the 2-segment `<local>::new` form. Strict prefix match
-//!   (`["trybuild"]` only): a `use somelib::TestCases;` is NOT
-//!   recognized because the visitor cannot prove the re-export
+//!   `use trybuild::TestCases;` (no-rename) import in scope. Strict
+//!   prefix match (`["trybuild"]` only): a `use somelib::TestCases;` is
+//!   NOT recognized because the visitor cannot prove the re-export
 //!   points at trybuild's `TestCases`.
 //! - `<alias>::new()` for any `alias` registered via
 //!   `--compat-trybuild-macro`. The alias must be the literal path
 //!   string passed on the flag; segment-by-segment equality is required.
 //! - The leading `::` form (`::trybuild::TestCases::new()`) is NOT
-//!   recognized in v0.1. The spec's canonical form omits the leading
+//!   recognized. The spec's canonical form omits the leading
 //!   separator and accepting it would broaden the match surface without
 //!   improving determinism. There is no `--compat-trybuild-macro`
-//!   workaround for this in v0.1: alias-flag values are parsed by
+//!   workaround for this: alias-flag values are parsed by
 //!   splitting on `::` and dropping empty segments, and the matcher
 //!   itself rejects every path whose `leading_colon` is set — so even
 //!   a `--compat-trybuild-macro ::trybuild::TestCases` registration
 //!   would not match a leading-`::` call site. Adopters writing the
 //!   absolute form must rewrite the call site to the canonical form
-//!   (or open a v0.2 spec discussion).
+//!   (or open a spec discussion).
 //! - `crate::TestCases::new()` (re-exported locally) is NOT recognized;
 //!   register via `--compat-trybuild-macro`.
+//!
+//! ## Scoping
+//!
+//! Bindings follow Rust's scopes: a block, a closure, a `match` arm, a
+//! `for` loop, and the body of an `if let` / `while let` each open one, a
+//! `let` or a pattern binds from the point it appears, and a binding in an
+//! inner scope shadows the outer one only inside it. A function, method,
+//! or module starts without the bindings around it; a `use` applies to
+//! its scope and those nested in it, up to the enclosing module. A
+//! `.pass()` / `.compile_fail()` call on a `TestCases` a function receives
+//! as a parameter is reported as unrecognized: which value it is depends
+//! on the caller.
 //!
 //! ## `#[cfg]` / `#[cfg_attr]` gates
 //!
@@ -112,73 +162,12 @@
 //! phantom fixture whenever the feature is disabled. Under-discovery
 //! (with operator visibility through the `discovery_unrecognized`
 //! emission) is the safe failure mode.
-//!
-//! ## Known limitations (v0.1)
-//!
-//! ### Block-scoped shadowing inside a `#[test]` body
-//!
-//! `local_bindings` and `aliased_bindings` are FLAT `BTreeSet`s
-//! per-function — they do NOT model lexical block scope. So:
-//!
-//! - A nested `{ let t = 1; }` (where `t` was previously a trybuild
-//!   receiver in the enclosing scope) permanently REMOVES `t` from
-//!   `local_bindings` for the rest of the function. Subsequent
-//!   `t.compile_fail(...)` calls on the original outer `t` are no
-//!   longer recognized.
-//! - Conversely, a binding inserted in a nested block leaks back to
-//!   the outer scope after the block ends. The visitor cannot tell
-//!   the block boundary from a same-scope statement sequence, so the
-//!   inner `let` is treated as a same-scope rebind.
-//!
-//! **Workaround:** keep trybuild bindings at the function's top-level
-//! scope and avoid shadowing the binding ident inside nested blocks.
-//! Use distinct identifiers (e.g. `let t = TestCases::new();` at the
-//! top and `let unrelated = 1;` inside any nested block) so the
-//! visitor's flat set tracks the right shape.
-//!
-//! ### Pattern-3 binders: only `let`
-//!
-//! The pattern-3 visitor tracks `let <ident> = <constructor>;`
-//! exclusively. Other binders are NOT modeled:
-//!
-//! - `for t in ... { /* t.compile_fail(...) */ }` (loop binder) —
-//!   the iteration variable is not recognized as a trybuild receiver.
-//! - `match value { Some(t) => ... }` (pattern binder) — pattern-
-//!   destructured idents are not tracked.
-//! - `if let Some(t) = ...` (irrefutable-pattern binder) — same as
-//!   `match`.
-//! - `|t| { t.compile_fail(...) }` (closure parameter) — closure
-//!   params are not tracked.
-//!
-//! Trybuild calls in any of these contexts may produce false negatives
-//! (silently dropped) when the binder is the trybuild receiver, or
-//! false positives if the ident collides with an outer-scope binding
-//! that the flat set is tracking.
-//!
-//! **Workaround:** keep trybuild calls at the function's top-level
-//! scope; do not bind a `TestCases::new()` constructor through a
-//! `for` / `match` / `if let` / closure parameter. The canonical
-//! shapes (top-level `let t = TestCases::new(); t.compile_fail(...)`
-//! and direct-chain `TestCases::new().compile_fail(...)`) are what
-//! trybuild-style adopters use in practice and are what v0.1 covers.
-//!
-//! ### Why this isn't fixed in v0.1
-//!
-//! The proper fix is a per-function scope-stack data structure
-//! (`Vec<BTreeSet<String>>` with push/pop on every `Block`,
-//! `ExprBlock`, `ExprClosure`, `ExprMatch` arm, `ExprForLoop`,
-//! `ExprIfLet`, etc.). That is a substantial Phase 6 architectural
-//! expansion — non-trivial both to implement and to test
-//! exhaustively across every binder variant — and the trybuild-style
-//! call patterns the v0.1 spec scopes against do not exercise these
-//! shapes. The flat set is a deliberately conservative v0.1 contract;
-//! the limitation is documented here and revisited in a v0.2 spec
-//! discussion if real-world adopter code surfaces the false-negative
-//! case.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::error::Error;
@@ -202,6 +191,17 @@ pub enum FixtureKind {
     CompileFail,
 }
 
+impl FixtureKind {
+    /// The `TestCases` method that registers this kind: `pass` or
+    /// `compile_fail`. The report names a fixture's kind by it.
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::CompileFail => "compile_fail",
+        }
+    }
+}
+
 impl From<crate::discovery::FixtureKind> for FixtureKind {
     fn from(k: crate::discovery::FixtureKind) -> Self {
         match k {
@@ -211,20 +211,40 @@ impl From<crate::discovery::FixtureKind> for FixtureKind {
     }
 }
 
-/// One discovered Trybuild fixture call. `pub` for the same reason as
-/// [`FixtureKind`] — the `#[doc(hidden)]` re-export at the crate root.
+/// One fixture file trybuild runs, as compat names and runs it. `pub` for
+/// the same reason as [`FixtureKind`] — the `#[doc(hidden)]` re-export at
+/// the crate root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredFixture {
-    /// Absolute path to the `.rs` fixture file.
+    /// The fixture file as compat compiles it, where it lives: its
+    /// directory resolved through symbolic links and `..`, its own name
+    /// kept. For an unsupported fixture whose directory cannot be
+    /// resolved, the path trybuild opens, unresolved.
     pub fixture_path: PathBuf,
-    /// Repo-relative, forward-slash form. Used as the §3.3 envelope
-    /// key and as the sort key for cross-run determinism.
+    /// The fixture's name in the report: its path relative to the
+    /// repository root, forward-slash form. The §3.3 envelope key, the
+    /// sort key, and what `--compat-filter` matches. A fixture outside
+    /// the root is named `outside-base/<path>`.
     pub relative_path: String,
-    /// Pass or compile_fail, derived from which `TestCases` method was
-    /// invoked at the call site.
+    /// Pass or compile_fail: what trybuild runs it as, after its
+    /// registration rules (see the module docs).
     pub kind: FixtureKind,
-    /// The test file the trybuild call appeared in.
+    /// The first registration that named the fixture.
     pub call_site: CallSite,
+    /// Every registration that named it, in source order (a glob that
+    /// matched it counts).
+    pub registrations: Vec<CallSite>,
+    /// The paths trybuild prints for the fixture's tests — a registered
+    /// literal, or a path a glob expanded to — sorted. The baseline
+    /// matches trybuild's result lines by these exactly.
+    pub trybuild_paths: Vec<String>,
+    /// Why compat cannot run the fixture one-to-one, or `None` when it
+    /// can: trybuild runs it more than once, it lies outside the
+    /// repository root, it is a symbolic link or not a regular file, its
+    /// path cannot be named unambiguously, or it shares a snapshot file
+    /// with another fixture. Such a fixture is excluded from the run with
+    /// this reason, and the report cannot score clean.
+    pub unsupported: Option<String>,
 }
 
 /// Source citation for a discovered call. `pub` for the same reason as
@@ -240,7 +260,7 @@ pub struct CallSite {
     pub enclosing_test_fn: Option<String>,
 }
 
-/// One AST node that did not match the v0.1 recognized set. `pub` for
+/// One AST node that did not match the recognized set. `pub` for
 /// the same reason as [`FixtureKind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryUnrecognized {
@@ -250,7 +270,7 @@ pub struct DiscoveryUnrecognized {
     pub line: usize,
     /// Short human-readable description of why the node was
     /// unrecognized (e.g. `non-literal argument to .pass()`,
-    /// `parse_failed`, `glob ** not supported in v0.1`).
+    /// `parse_failed`, `glob ** not supported`).
     pub detail: String,
 }
 
@@ -258,21 +278,34 @@ pub struct DiscoveryUnrecognized {
 /// [`FixtureKind`].
 #[derive(Debug, Clone)]
 pub struct DiscoveryOutput {
-    /// Fixtures found, sorted by `relative_path` ASCII byte order.
+    /// One entry per fixture file, sorted by `relative_path` ASCII byte
+    /// order.
     pub fixtures: Vec<DiscoveredFixture>,
     /// Unrecognized AST shapes, sorted by `(file, line)` ASCII.
     pub unrecognized: Vec<DiscoveryUnrecognized>,
 }
 
-/// Walk every `tests/*.rs` file in `crate_root/tests/` (flat — no
-/// recursion into `tests/<subdir>/`) and run the AST visitor.
+/// [`discover_in`] a package that is its own repository root.
+///
+/// # Errors
+///
+/// As [`discover_in`].
+pub fn discover(crate_root: &Path, custom_macros: &[String]) -> Result<DiscoveryOutput, Error> {
+    discover_in(crate_root, crate_root, custom_macros)
+}
+
+/// Walk every `tests/*.rs` file in `package_root/tests/` (flat — no
+/// recursion into `tests/<subdir>/`) and run the AST visitor; resolve
+/// what each registration names as trybuild run from `package_root`
+/// would, and name each fixture relative to `repo_root` (the
+/// `--compat-root` checkout, which holds the package).
 ///
 /// `custom_macros` is the parsed `--compat-trybuild-macro` arguments: a
 /// list of fully-qualified paths the visitor treats as aliases for
 /// `trybuild::TestCases::new()`. Order is irrelevant; duplicates are
 /// idempotent.
 ///
-/// When `crate_root/tests/` does not exist (a target crate with no
+/// When `package_root/tests/` does not exist (a target crate with no
 /// integration tests at all), the result is an empty output — neither
 /// fixtures nor unrecognized entries. This matches the spec's
 /// "discovery does not abort on the empty case" invariant.
@@ -281,10 +314,27 @@ pub struct DiscoveryOutput {
 /// `discovery_unrecognized` entry with `detail = "parse_failed: <msg>"`
 /// and the walk continues to the next file. The §3.2.1 contract is
 /// that discovery is best-effort across files; one malformed file does
-/// not stop the rest.
-pub fn discover(crate_root: &Path, custom_macros: &[String]) -> Result<DiscoveryOutput, Error> {
-    let tests_dir = crate_root.join("tests");
-    let mut fixtures: Vec<DiscoveredFixture> = Vec::new();
+/// not stop the rest. A registration whose path names no file, and a
+/// glob that matches none, is unrecognized too.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the repository root cannot be resolved or a test
+/// file or the `tests/` directory cannot be read.
+pub fn discover_in(
+    package_root: &Path,
+    repo_root: &Path,
+    custom_macros: &[String],
+) -> Result<DiscoveryOutput, Error> {
+    let canonical_repo = std::fs::canonicalize(repo_root).map_err(|e| {
+        Error::io(
+            e,
+            "resolving the repository root for compat discovery",
+            Some(repo_root.to_path_buf()),
+        )
+    })?;
+    let tests_dir = package_root.join("tests");
+    let mut registrations: Vec<Registration> = Vec::new();
     let mut unrecognized: Vec<DiscoveryUnrecognized> = Vec::new();
 
     let test_files = match list_top_level_test_files(&tests_dir) {
@@ -333,12 +383,6 @@ pub fn discover(crate_root: &Path, custom_macros: &[String]) -> Result<Discovery
         // this check the visitor would descend through the file as if
         // it were compiled on every platform, surfacing phantom
         // fixtures on the disabled cfg arm.
-        //
-        // Emission shape: one `discovery_unrecognized` entry at line 1
-        // (inner-attr `#![...]` spans typically start at the file's
-        // first content line; using `min 1` keeps the line valid even
-        // for empty-attr edge cases). Detail mentions both "file" and
-        // "cfg" so the operator can grep.
         if let Some(cfg_attr) = find_cfg_attribute(&ast.attrs) {
             let attr_kind = if cfg_attr.meta.path().is_ident("cfg_attr") {
                 "cfg_attr"
@@ -361,34 +405,38 @@ pub fn discover(crate_root: &Path, custom_macros: &[String]) -> Result<Discovery
         let mut visitor = DiscoveryVisitor::new(&test_file, &alias_set);
         visitor.visit_file(&ast);
 
-        // Pattern 2 expansion: each visitor hit carries a (kind,
-        // literal, call_site) triple. Resolve to one-or-more concrete
-        // fixture paths. Glob errors surface as unrecognized entries
-        // rather than aborting discovery.
+        // Each hit names one path (a literal) or several (a glob),
+        // resolved as trybuild resolves them.
         for hit in visitor.hits {
-            match resolve_literal_to_fixtures(crate_root, &test_file, &hit.literal) {
+            match registered_paths(package_root, &hit.literal) {
+                Ok(paths) if paths.is_empty() => {
+                    // A literal naming nothing (trybuild reports it as a
+                    // failing test) or a glob matching nothing: either
+                    // is a divergence the operator should see.
+                    let detail = if hit.literal.contains('*') {
+                        format!(
+                            "glob `{}` matches no file under the package root",
+                            hit.literal
+                        )
+                    } else {
+                        format!(
+                            "`{}` names no file: trybuild resolves a registered path against \
+                             the package root",
+                            hit.literal
+                        )
+                    };
+                    unrecognized.push(DiscoveryUnrecognized {
+                        file: hit.call_site.file.clone(),
+                        line: hit.call_site.line,
+                        detail,
+                    });
+                }
                 Ok(paths) => {
-                    if paths.is_empty() {
-                        // A literal that resolves to zero matches —
-                        // either a missing file (literal) or a glob
-                        // with no matches. Surface as unrecognized so
-                        // the operator sees the divergence; discovery
-                        // does not abort.
-                        unrecognized.push(DiscoveryUnrecognized {
-                            file: hit.call_site.file.clone(),
-                            line: hit.call_site.line,
-                            detail: format!(
-                                "literal `{}` resolved to zero fixture paths",
-                                hit.literal
-                            ),
-                        });
-                    }
                     for path in paths {
-                        let relative_path = relative_repo_path(crate_root, &path);
-                        fixtures.push(DiscoveredFixture {
-                            fixture_path: path,
-                            relative_path,
+                        registrations.push(Registration {
+                            runner: hit.runner.clone(),
                             kind: hit.kind,
+                            path,
                             call_site: hit.call_site.clone(),
                         });
                     }
@@ -405,10 +453,7 @@ pub fn discover(crate_root: &Path, custom_macros: &[String]) -> Result<Discovery
         unrecognized.extend(visitor.unrecognized);
     }
 
-    fixtures.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
-    fixtures.dedup_by(|a, b| {
-        a.relative_path == b.relative_path && a.kind == b.kind && a.call_site == b.call_site
-    });
+    let fixtures = resolve_fixtures(merge_registrations(registrations), &canonical_repo);
 
     unrecognized.sort_by(|a, b| {
         let af = a.file.as_os_str().as_encoded_bytes();
@@ -424,17 +469,8 @@ pub fn discover(crate_root: &Path, custom_macros: &[String]) -> Result<Discovery
     })
 }
 
-/// Repo-relative forward-slash form. If the fixture lives outside the
-/// crate root (the user passed an absolute literal pointing elsewhere
-/// — rare), render an explicit non-absolute diagnostic path instead of
-/// leaking the old `util::relative_to` absolute fallback into
-/// `mismatch_examples[].fixture`.
-fn relative_repo_path(crate_root: &Path, absolute: &Path) -> String {
-    util::relative_to(absolute, crate_root).unwrap_or_else(|err| err.non_absolute_path())
-}
-
 /// Outcome of the tests-directory listing helper. `DoesNotExist` is
-/// significant in its own right — Phase 6 treats "no `tests/`" as a
+/// significant in its own right — discovery treats "no `tests/`" as a
 /// well-defined empty discovery, not an error.
 enum ListError {
     DoesNotExist,
@@ -493,11 +529,360 @@ fn list_top_level_test_files(tests_dir: &Path) -> Result<Vec<PathBuf>, ListError
     Ok(files)
 }
 
-/// One recognized visitor hit before glob expansion.
+/// Which `TestCases` value a registration was made on: the position of
+/// the `TestCases::new()` call that created it. Each value is one trybuild
+/// run with its own list of tests.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RunnerKey {
+    file: PathBuf,
+    line: usize,
+    column: usize,
+}
+
+/// One recognized visitor hit before its literal is resolved.
 struct VisitorHit {
     kind: FixtureKind,
     literal: String,
     call_site: CallSite,
+    runner: RunnerKey,
+}
+
+/// One path a registration names, as trybuild has it.
+#[derive(Debug, Clone)]
+struct RegisteredPath {
+    /// The path trybuild keys its tests by and prints: the literal, or a
+    /// path a glob expanded to.
+    shown: PathBuf,
+    /// Where it is: `shown` joined to the package root when relative.
+    on_disk: PathBuf,
+    /// Whether a glob produced it: a later registration of the same path
+    /// on the same value changes such a test's kind rather than adding a
+    /// test.
+    from_glob: bool,
+}
+
+/// One path a recognized call registered on a `TestCases` value.
+struct Registration {
+    runner: RunnerKey,
+    kind: FixtureKind,
+    path: RegisteredPath,
+    call_site: CallSite,
+}
+
+/// One test a trybuild run holds after its registrations.
+struct RunnerTest {
+    path: RegisteredPath,
+    kind: FixtureKind,
+    registrations: Vec<CallSite>,
+}
+
+/// The tests trybuild runs for `registrations`: per `TestCases` value, in
+/// source order, a path a glob of the same value already produced takes
+/// the later registration's kind; any other registration adds a test.
+/// trybuild keys tests by path, comparing paths component by component
+/// (`tests/./a.rs` is `tests/a.rs`; `./tests/a.rs` is another path).
+fn merge_registrations(registrations: Vec<Registration>) -> Vec<RunnerTest> {
+    struct Runner {
+        key: RunnerKey,
+        tests: Vec<RunnerTest>,
+        latest: BTreeMap<PathBuf, usize>,
+    }
+    let mut runners: Vec<Runner> = Vec::new();
+    for registration in registrations {
+        let index = match runners.iter().position(|r| r.key == registration.runner) {
+            Some(index) => index,
+            None => {
+                runners.push(Runner {
+                    key: registration.runner.clone(),
+                    tests: Vec::new(),
+                    latest: BTreeMap::new(),
+                });
+                runners.len() - 1
+            }
+        };
+        let runner = &mut runners[index];
+        if let Some(&existing) = runner.latest.get(&registration.path.shown)
+            && runner.tests[existing].path.from_glob
+        {
+            let test = &mut runner.tests[existing];
+            test.kind = registration.kind;
+            test.registrations.push(registration.call_site);
+            continue;
+        }
+        runner
+            .latest
+            .insert(registration.path.shown.clone(), runner.tests.len());
+        runner.tests.push(RunnerTest {
+            path: registration.path,
+            kind: registration.kind,
+            registrations: vec![registration.call_site],
+        });
+    }
+    runners.into_iter().flat_map(|r| r.tests).collect()
+}
+
+/// Where a test's file is: its directory resolved, and its name.
+struct ResolvedFile {
+    /// The fixture as compat compiles it (resolved directory and name).
+    source: PathBuf,
+    /// The report name.
+    name: String,
+    /// The file's identity for grouping: its resolved directory and name.
+    /// `None` when the directory cannot be resolved.
+    key: Option<(PathBuf, OsString)>,
+    /// Why it cannot run, when it cannot.
+    problem: Option<String>,
+}
+
+/// Resolve the file `on_disk` names: its directory through symbolic
+/// links and `..`, its name as it is.
+fn resolve_file(on_disk: &Path, canonical_repo: &Path) -> ResolvedFile {
+    let lexical = || util::to_forward_slash(&on_disk.to_string_lossy());
+    let unresolved = |problem: String| ResolvedFile {
+        source: on_disk.to_path_buf(),
+        name: util::relative_to(on_disk, canonical_repo).unwrap_or_else(|e| e.non_absolute_path()),
+        key: None,
+        problem: Some(problem),
+    };
+    let Some(name) = on_disk.file_name() else {
+        return unresolved(format!(
+            "`{}` names a directory, not a fixture file",
+            lexical()
+        ));
+    };
+    let parent = match on_disk.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = match std::fs::canonicalize(parent) {
+        Ok(directory) => directory,
+        Err(e) => {
+            return unresolved(format!(
+                "the directory of `{}` cannot be resolved: {e}",
+                lexical()
+            ));
+        }
+    };
+    let source = directory.join(name);
+    let key = Some((directory.clone(), name.to_os_string()));
+    let (report_name, mut problem) = match source.strip_prefix(canonical_repo) {
+        Ok(relative) => match crate::discovery::report_name(relative, "fixture") {
+            Ok(report_name) => (report_name, None),
+            Err(problem) => (
+                util::to_forward_slash(&relative.to_string_lossy()),
+                Some(format!(
+                    "{problem}, so the report cannot name it unambiguously"
+                )),
+            ),
+        },
+        Err(_) => (
+            util::non_absolute_outside_base_path(&source),
+            Some(
+                "it lies outside the repository root (`--compat-root`), so the report has no \
+                 stable name for it"
+                    .to_string(),
+            ),
+        ),
+    };
+    if problem.is_none() {
+        problem = match std::fs::symlink_metadata(&source) {
+            Ok(metadata) if metadata.file_type().is_file() => None,
+            Ok(metadata) if metadata.file_type().is_symlink() => Some(
+                "it is a symbolic link; compat compiles each fixture where it lives and keeps \
+                 its snapshot beside the file itself"
+                    .to_string(),
+            ),
+            Ok(metadata) if metadata.is_dir() => {
+                Some("it is a directory, not a fixture file".to_string())
+            }
+            Ok(_) => Some("it is not a regular file".to_string()),
+            Err(e) => Some(format!("it cannot be inspected: {e}")),
+        };
+    }
+    ResolvedFile {
+        source,
+        name: report_name,
+        key,
+        problem,
+    }
+}
+
+/// Where `call_site` is, for a message: `file:line`, relative to the
+/// repository root when inside it.
+fn call_site_label(call_site: &CallSite, canonical_repo: &Path) -> String {
+    let file = util::relative_to(&call_site.file, canonical_repo)
+        .unwrap_or_else(|_| util::to_forward_slash(&call_site.file.to_string_lossy()));
+    format!("{file}:{}", call_site.line)
+}
+
+/// One fixture per file the tests name, with the reason it cannot run
+/// one-to-one where there is one.
+fn resolve_fixtures(tests: Vec<RunnerTest>, canonical_repo: &Path) -> Vec<DiscoveredFixture> {
+    // Tests per file, in first-registration order; a test whose file
+    // cannot be resolved stands alone.
+    let mut groups: Vec<(ResolvedFile, Vec<RunnerTest>)> = Vec::new();
+    for test in tests {
+        let resolved = resolve_file(&test.path.on_disk, canonical_repo);
+        let found = resolved.key.as_ref().and_then(|key| {
+            groups
+                .iter()
+                .position(|(other, _)| other.key.as_ref() == Some(key))
+        });
+        match found {
+            Some(index) => groups[index].1.push(test),
+            None => groups.push((resolved, vec![test])),
+        }
+    }
+
+    let mut fixtures: Vec<DiscoveredFixture> = groups
+        .into_iter()
+        .filter_map(|(resolved, tests)| {
+            let first = tests.first()?;
+            let mut unsupported = resolved.problem;
+            if tests.len() > 1 && unsupported.is_none() {
+                let names = tests
+                    .iter()
+                    .map(|test| {
+                        format!(
+                            "`{}` registered at {}",
+                            test.path.shown.display(),
+                            test.registrations
+                                .iter()
+                                .map(|site| call_site_label(site, canonical_repo))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                unsupported = Some(format!(
+                    "trybuild runs it {} times ({names}); the report has one result per fixture",
+                    tests.len()
+                ));
+            }
+            let call_site = first.registrations.first()?.clone();
+            let mut trybuild_paths: Vec<String> = tests
+                .iter()
+                .map(|test| test.path.shown.to_string_lossy().into_owned())
+                .collect();
+            trybuild_paths.sort();
+            trybuild_paths.dedup();
+            Some(DiscoveredFixture {
+                fixture_path: resolved.source,
+                relative_path: resolved.name,
+                kind: first.kind,
+                call_site,
+                registrations: tests
+                    .iter()
+                    .flat_map(|test| test.registrations.iter().cloned())
+                    .collect(),
+                trybuild_paths,
+                unsupported,
+            })
+        })
+        .collect();
+
+    reject_shared_snapshots(&mut fixtures);
+    fixtures.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
+    fixtures
+}
+
+/// Mark every fixture whose snapshot file is also another fixture's — the
+/// file named by swapping its extension for `stderr` (`foo.rs` and `foo`
+/// both use `foo.stderr`), or itself (`foo.stderr`) — as unsupported:
+/// trybuild compares both against one file, and compat could not keep
+/// their results apart.
+fn reject_shared_snapshots(fixtures: &mut [DiscoveredFixture]) {
+    let snapshot =
+        |fixture: &DiscoveredFixture| crate::snapshot::snapshot_path(&fixture.fixture_path);
+    let mut by_snapshot: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (index, fixture) in fixtures.iter().enumerate() {
+        if fixture.unsupported.is_none() {
+            by_snapshot
+                .entry(snapshot(fixture))
+                .or_default()
+                .push(index);
+        }
+    }
+    for (snapshot_path, indexes) in by_snapshot {
+        let names: Vec<String> = indexes
+            .iter()
+            .map(|&index| fixtures[index].relative_path.clone())
+            .collect();
+        for &index in &indexes {
+            let fixture = &mut fixtures[index];
+            if fixture.fixture_path == snapshot_path {
+                fixture.unsupported = Some(
+                    "its own name is its snapshot's (`.stderr`), so it would be compared with \
+                     itself"
+                        .to_string(),
+                );
+            } else if indexes.len() > 1 {
+                fixture.unsupported = Some(format!(
+                    "it shares its snapshot `{}` with {}",
+                    snapshot_path
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    names
+                        .iter()
+                        .filter(|name| **name != fixture.relative_path)
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    }
+}
+
+/// What a binding in scope is, for the purpose of recognizing calls.
+#[derive(Debug, Clone)]
+enum Binding {
+    /// A `TestCases` value made at `RunnerKey`.
+    Receiver(RunnerKey),
+    /// A value made with an unregistered `use ... as` alias of
+    /// `TestCases`.
+    Aliased,
+    /// A `TestCases` received as a function parameter: which value it is
+    /// depends on the caller.
+    Parameter,
+    /// Anything else (a later binding of the same name shadows).
+    Other,
+}
+
+/// What opens a scope, which decides how far lookups reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    /// A block, closure, `match` arm, loop body, or `if let` body:
+    /// bindings and imports of enclosing scopes are visible.
+    Block,
+    /// A function or method body: the locals around it are not visible;
+    /// imports are.
+    Item,
+    /// A file or inline module: nothing around it is visible.
+    Module,
+}
+
+/// One scope's bindings and imports.
+#[derive(Debug)]
+struct Scope {
+    kind: ScopeKind,
+    bindings: BTreeMap<String, Binding>,
+    /// Local names of `use trybuild::TestCases;` (no rename) imports.
+    imported: BTreeSet<String>,
+    /// Local names of `use ... TestCases as <name>;` renames.
+    aliased: BTreeSet<String>,
+}
+
+impl Scope {
+    fn new(kind: ScopeKind) -> Self {
+        Self {
+            kind,
+            bindings: BTreeMap::new(),
+            imported: BTreeSet::new(),
+            aliased: BTreeSet::new(),
+        }
+    }
 }
 
 /// Single-pass AST visitor. State mutates through `&mut self`; the
@@ -518,44 +903,10 @@ struct DiscoveryVisitor<'a> {
     /// Name of the enclosing `#[test]` function, or `None` for
     /// top-level / non-`#[test]` calls.
     enclosing_test_fn: Option<String>,
-    /// Per-function bindings: each entry records an identifier `t`
-    /// from `let t = trybuild::TestCases::new();` (or an alias's
-    /// `new()`) seen inside the current `#[test]` body. Cleared on
-    /// function exit so cross-function tracking is impossible by
-    /// construction.
-    local_bindings: BTreeSet<String>,
+    /// The scopes from the file inward (see [`ScopeKind`]).
+    scopes: Vec<Scope>,
 
-    /// File-scope: local names introduced by
-    /// `use trybuild::TestCases as <name>;` (or `use <registered-alias-path> as <name>;`)
-    /// where the local `<name>` is NOT itself registered via
-    /// `--compat-trybuild-macro`. The visitor uses this set to flag
-    /// `<name>::new()` / `let t = <name>::new(); t.compile_fail(...)`
-    /// call shapes as `discovery_unrecognized` so adopters know to
-    /// register the alias.
-    aliased_testcases: BTreeSet<String>,
-    /// Per-function bindings rooted in an `aliased_testcases` entry.
-    /// `let t = Foo::new();` populates this when `Foo` is in
-    /// `aliased_testcases`. Tracked separately from `local_bindings`
-    /// so the terminal-call path can distinguish "recognized alias
-    /// binding" from "unregistered alias binding".
-    aliased_bindings: BTreeSet<String>,
-
-    /// File-scope: local names introduced by `use trybuild::TestCases;`
-    /// (the no-rename form). The local name equals `TestCases` in the
-    /// canonical case — `use trybuild::{TestCases};` and
-    /// `use trybuild::TestCases;` both produce `"TestCases"` here. The
-    /// `<local_name>::new()` call at the use site is then RECOGNIZED
-    /// (not flagged as unrecognized) — this is the most common
-    /// trybuild import idiom and silently dropping it would be a
-    /// pervasive false negative.
-    ///
-    /// Only the strict `prefix == ["trybuild"]` shape feeds this set —
-    /// a hypothetical `use somelib::TestCases;` is intentionally NOT
-    /// recognized because the visitor cannot prove the re-export points
-    /// at trybuild's `TestCases`.
-    imported_testcases: BTreeSet<String>,
-
-    /// Recognized hits, awaiting glob expansion.
+    /// Recognized hits, awaiting path resolution.
     hits: Vec<VisitorHit>,
     /// Unrecognized AST nodes (e.g. `t.pass(format!(...))`).
     unrecognized: Vec<DiscoveryUnrecognized>,
@@ -586,57 +937,131 @@ impl<'a> DiscoveryVisitor<'a> {
             alias_segments,
             alias_with_new_segments,
             enclosing_test_fn: None,
-            local_bindings: BTreeSet::new(),
-            aliased_testcases: BTreeSet::new(),
-            aliased_bindings: BTreeSet::new(),
-            imported_testcases: BTreeSet::new(),
+            scopes: vec![Scope::new(ScopeKind::Module)],
             hits: Vec::new(),
             unrecognized: Vec::new(),
         }
     }
 
-    /// Match `expr` against the recognized "this is a TestCases receiver"
-    /// shape. Returns `true` for:
-    ///
-    /// - `trybuild::TestCases::new()` (canonical literal form).
-    /// - `<alias>::new()` for any alias registered via `custom_macros`.
-    /// - An `ExprMethodCall` whose receiver chain ultimately roots at
-    ///   one of the above (chained `.pass(...).compile_fail(...)`).
-    /// - An `ExprPath` naming a local binding recorded by
-    ///   [`Self::local_bindings`] (pattern 3, `#[test]`-wrapped).
-    fn receiver_is_testcases(&self, expr: &syn::Expr) -> bool {
-        match expr {
-            // `trybuild::TestCases::new()` and aliases.
-            syn::Expr::Call(call) => {
-                let func = &*call.func;
-                self.is_testcases_constructor_path(func) && call.args.is_empty()
+    /// Run `walk` inside a new scope of `kind`.
+    fn scoped(&mut self, kind: ScopeKind, walk: impl FnOnce(&mut Self)) {
+        self.scopes.push(Scope::new(kind));
+        walk(self);
+        self.scopes.pop();
+    }
+
+    /// The innermost scope (the file's, at least).
+    fn innermost(&mut self) -> &mut Scope {
+        if self.scopes.is_empty() {
+            self.scopes.push(Scope::new(ScopeKind::Module));
+        }
+        let last = self.scopes.len() - 1;
+        &mut self.scopes[last]
+    }
+
+    /// Bind `name` in the innermost scope.
+    fn bind(&mut self, name: String, binding: Binding) {
+        self.innermost().bindings.insert(name, binding);
+    }
+
+    /// Bind every name `pat` introduces as [`Binding::Other`]: a pattern
+    /// binder (a closure parameter, a `match` arm, a `for` loop, an
+    /// `if let`) never makes a `TestCases` value discovery can name.
+    fn bind_pattern(&mut self, pat: &syn::Pat) {
+        for name in pattern_names(pat) {
+            self.bind(name, Binding::Other);
+        }
+    }
+
+    /// The binding `name` resolves to: the innermost scope that binds it,
+    /// looking no further out than the nearest function or module.
+    fn binding(&self, name: &str) -> Option<&Binding> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.bindings.get(name) {
+                return Some(binding);
             }
+            if scope.kind != ScopeKind::Block {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether `name` is a `use trybuild::TestCases;` import (`aliased:
+    /// false`) or a `use ... TestCases as <name>;` rename (`aliased:
+    /// true`) in scope: looking no further out than the nearest module.
+    fn imports(&self, name: &str, aliased: bool) -> bool {
+        for scope in self.scopes.iter().rev() {
+            let set = if aliased {
+                &scope.aliased
+            } else {
+                &scope.imported
+            };
+            if set.contains(name) {
+                return true;
+            }
+            if scope.kind == ScopeKind::Module {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// The `TestCases` value `expr` refers to: a recognized constructor
+    /// call (its own value), a binding of one, or a method chain rooted
+    /// at either.
+    fn receiver_runner(&self, expr: &syn::Expr) -> Option<RunnerKey> {
+        match expr {
+            syn::Expr::Call(_) => self.constructor_runner(expr),
             // Chained method calls: receiver is itself a `.foo()` call;
             // descend to the leftmost root.
-            syn::Expr::MethodCall(inner) => self.receiver_is_testcases(&inner.receiver),
-            // Local binding from `let t = TestCases::new();`.
-            syn::Expr::Path(path_expr) => {
-                if path_expr.attrs.is_empty()
-                    && path_expr.qself.is_none()
-                    && let Some(ident) = path_expr.path.get_ident()
-                {
-                    return self.local_bindings.contains(&ident.to_string());
-                }
-                false
-            }
+            syn::Expr::MethodCall(inner) => self.receiver_runner(&inner.receiver),
+            syn::Expr::Path(path_expr) => match self.path_binding(path_expr) {
+                Some(Binding::Receiver(runner)) => Some(runner.clone()),
+                _ => None,
+            },
             // Reference (`&t.pass(...)`), parenthesized expression,
             // group — descend through transparent wrappers.
-            syn::Expr::Reference(r) => self.receiver_is_testcases(&r.expr),
-            syn::Expr::Paren(p) => self.receiver_is_testcases(&p.expr),
-            syn::Expr::Group(g) => self.receiver_is_testcases(&g.expr),
-            _ => false,
+            syn::Expr::Reference(r) => self.receiver_runner(&r.expr),
+            syn::Expr::Paren(p) => self.receiver_runner(&p.expr),
+            syn::Expr::Group(g) => self.receiver_runner(&g.expr),
+            _ => None,
+        }
+    }
+
+    /// The binding a plain identifier expression names.
+    fn path_binding(&self, path_expr: &syn::ExprPath) -> Option<&Binding> {
+        if !path_expr.attrs.is_empty() || path_expr.qself.is_some() {
+            return None;
+        }
+        let ident = path_expr.path.get_ident()?;
+        self.binding(&ident.to_string())
+    }
+
+    /// The value a recognized no-argument constructor call `expr` makes,
+    /// identified by the call's position.
+    fn constructor_runner(&self, expr: &syn::Expr) -> Option<RunnerKey> {
+        match expr {
+            syn::Expr::Call(call)
+                if call.args.is_empty() && self.is_testcases_constructor_path(&call.func) =>
+            {
+                let start = call.span().start();
+                Some(RunnerKey {
+                    file: self.current_file.to_path_buf(),
+                    line: start.line,
+                    column: start.column,
+                })
+            }
+            syn::Expr::Paren(p) => self.constructor_runner(&p.expr),
+            syn::Expr::Group(g) => self.constructor_runner(&g.expr),
+            _ => None,
         }
     }
 
     /// Returns `true` when `expr` is a path call to
     /// `trybuild::TestCases::new` or `<alias>::new` (custom-macro
-    /// alias's `::new` form), or to a no-rename-imported
-    /// `<local>::new` recorded by [`Self::imported_testcases`].
+    /// alias's `::new` form), or to a no-rename-imported `<local>::new`
+    /// in scope.
     fn is_testcases_constructor_path(&self, expr: &syn::Expr) -> bool {
         let syn::Expr::Path(p) = expr else {
             return false;
@@ -647,7 +1072,7 @@ impl<'a> DiscoveryVisitor<'a> {
             return false;
         }
         // Canonical form. Leading `::` is rejected — `path_matches_segments`
-        // enforces `leading_colon.is_none()` to mirror the v0.1 spec.
+        // enforces `leading_colon.is_none()` to mirror the spec.
         if path_matches_segments(&p.path, &["trybuild", "TestCases", "new"]) {
             return true;
         }
@@ -657,7 +1082,7 @@ impl<'a> DiscoveryVisitor<'a> {
         // type. `<local>::new()` at the call site is a 2-segment path.
         if p.path.leading_colon.is_none() && p.path.segments.len() == 2 {
             let first = p.path.segments[0].ident.to_string();
-            if self.imported_testcases.contains(&first) && p.path.segments[1].ident == "new" {
+            if p.path.segments[1].ident == "new" && self.imports(&first, false) {
                 return true;
             }
         }
@@ -678,6 +1103,63 @@ impl<'a> DiscoveryVisitor<'a> {
             }
         }
         false
+    }
+
+    /// Whether `path` is the unregistered-alias constructor shape.
+    /// Accepts both forms — `<aliased>::new()` (the canonical
+    /// constructor-suffix idiom) AND `<aliased>()` (the
+    /// no-`::new` form a registered alias would also accept via
+    /// [`Self::is_testcases_constructor_path`]'s `alias_segs` arm).
+    fn is_aliased_testcases_constructor(&self, expr: &syn::Expr) -> bool {
+        let syn::Expr::Path(p) = expr else {
+            return false;
+        };
+        if p.qself.is_some() || !p.attrs.is_empty() || p.path.leading_colon.is_some() {
+            return false;
+        }
+        match p.path.segments.len() {
+            // `Foo::new()` — `<alias>::new`.
+            2 => {
+                let first = p.path.segments[0].ident.to_string();
+                p.path.segments[1].ident == "new" && self.imports(&first, true)
+            }
+            // `Foo()` — single-segment alias path.
+            1 => self.imports(&p.path.segments[0].ident.to_string(), true),
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` is `<aliased>::new()` (no args) — the alias-case
+    /// counterpart to [`Self::constructor_runner`].
+    fn is_aliased_testcases_constructor_expr(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Call(call) => {
+                self.is_aliased_testcases_constructor(&call.func) && call.args.is_empty()
+            }
+            syn::Expr::Paren(p) => self.is_aliased_testcases_constructor_expr(&p.expr),
+            syn::Expr::Group(g) => self.is_aliased_testcases_constructor_expr(&g.expr),
+            _ => false,
+        }
+    }
+
+    /// What the receiver chain of a terminal call roots at when it is not
+    /// a recognized `TestCases` value: an unregistered alias, a
+    /// parameter, or neither (`None`).
+    fn unrecognized_receiver(&self, expr: &syn::Expr) -> Option<Binding> {
+        match expr {
+            syn::Expr::Call(call) => (self.is_aliased_testcases_constructor(&call.func)
+                && call.args.is_empty())
+            .then_some(Binding::Aliased),
+            syn::Expr::MethodCall(inner) => self.unrecognized_receiver(&inner.receiver),
+            syn::Expr::Path(path_expr) => match self.path_binding(path_expr) {
+                Some(binding @ (Binding::Aliased | Binding::Parameter)) => Some(binding.clone()),
+                _ => None,
+            },
+            syn::Expr::Reference(r) => self.unrecognized_receiver(&r.expr),
+            syn::Expr::Paren(p) => self.unrecognized_receiver(&p.expr),
+            syn::Expr::Group(g) => self.unrecognized_receiver(&g.expr),
+            _ => None,
+        }
     }
 
     /// Pull the call-site span line off the method ident.
@@ -707,37 +1189,41 @@ impl<'a> DiscoveryVisitor<'a> {
     }
 
     /// Try to record one of the recognized terminal method calls
-    /// (`.pass` / `.compile_fail`). Returns whether the node was
-    /// consumed (either as a hit or as an unrecognized entry); the
-    /// `visit_*` callers use this to decide whether to keep descending.
-    fn try_record_terminal_call(&mut self, node: &syn::ExprMethodCall) -> bool {
+    /// (`.pass` / `.compile_fail`).
+    fn try_record_terminal_call(&mut self, node: &syn::ExprMethodCall) {
         let method_str = node.method.to_string();
         let kind = match method_str.as_str() {
             "pass" => FixtureKind::Pass,
             "compile_fail" => FixtureKind::CompileFail,
-            _ => return false,
+            _ => return,
         };
-        if !self.receiver_is_testcases(&node.receiver) {
-            // The receiver isn't registered, but it MAY be an
-            // unregistered `use trybuild::TestCases as Foo;` alias.
-            // Surface that case as `discovery_unrecognized` rather than
-            // silently dropping the call — adopters need to know to
-            // register the alias via `--compat-trybuild-macro`.
-            if self.receiver_is_aliased_testcases(&node.receiver) {
-                let call_site = self.make_call_site(&node.method);
-                self.unrecognized.push(DiscoveryUnrecognized {
-                    file: call_site.file,
-                    line: call_site.line,
-                    detail: format!(
-                        ".{method_str}() called via an unregistered `use ... as` alias — \
-                         register the originating constructor path via \
-                         --compat-trybuild-macro so discovery can match the call site"
-                    ),
-                });
-                return true;
-            }
-            return false;
-        }
+        let Some(runner) = self.receiver_runner(&node.receiver) else {
+            // The receiver isn't a recognized value, but it MAY be an
+            // unregistered `use trybuild::TestCases as Foo;` alias, or a
+            // `TestCases` the function receives. Surface those as
+            // `discovery_unrecognized` rather than silently dropping the
+            // call.
+            let detail = match self.unrecognized_receiver(&node.receiver) {
+                Some(Binding::Aliased) => format!(
+                    ".{method_str}() called via an unregistered `use ... as` alias — \
+                     register the originating constructor path via \
+                     --compat-trybuild-macro so discovery can match the call site"
+                ),
+                Some(Binding::Parameter) => format!(
+                    ".{method_str}() called on a `TestCases` this function receives as a \
+                     parameter — which value it is depends on the caller, so discovery \
+                     cannot tell which trybuild run registers the fixture"
+                ),
+                _ => return,
+            };
+            let call_site = self.make_call_site(&node.method);
+            self.unrecognized.push(DiscoveryUnrecognized {
+                file: call_site.file,
+                line: call_site.line,
+                detail,
+            });
+            return;
+        };
         let call_site = self.make_call_site(&node.method);
         match Self::extract_string_literal_arg(node) {
             Some(literal) => {
@@ -745,6 +1231,7 @@ impl<'a> DiscoveryVisitor<'a> {
                     kind,
                     literal,
                     call_site,
+                    runner,
                 });
             }
             None => {
@@ -753,12 +1240,107 @@ impl<'a> DiscoveryVisitor<'a> {
                     line: call_site.line,
                     detail: format!(
                         "non-literal or multi-argument call to .{method_str}() — \
-                         only `<TestCases>.{method_str}(\"<path>\")` is recognized in v0.1"
+                         only `<TestCases>.{method_str}(\"<path>\")` is recognized"
                     ),
                 });
             }
         }
+    }
+
+    /// Record `node` (an item gated by `#[cfg]` / `#[cfg_attr]`) as
+    /// unrecognized; returns whether it was gated.
+    fn skip_cfg_gated(&mut self, attrs: &[syn::Attribute], what: &str, ident: &syn::Ident) -> bool {
+        let Some(cfg_attr) = find_cfg_attribute(attrs) else {
+            return false;
+        };
+        let attr_kind = if cfg_attr.meta.path().is_ident("cfg_attr") {
+            "cfg_attr"
+        } else {
+            "cfg"
+        };
+        self.unrecognized.push(DiscoveryUnrecognized {
+            file: self.current_file.to_path_buf(),
+            line: ident.span().start().line.max(1),
+            detail: format!(
+                "{what} `{ident}` is cfg-gated (`#[{attr_kind}(...)]`); trybuild discovery \
+                 cannot evaluate the cfg without resolution. Treat as unrecognized."
+            ),
+        });
         true
+    }
+
+    /// Walk a function or method: `#[test]` marks its calls, its
+    /// parameters are bound (a `TestCases` parameter as
+    /// [`Binding::Parameter`]), and the locals around it are not visible.
+    fn visit_function(
+        &mut self,
+        attrs: &[syn::Attribute],
+        sig: &syn::Signature,
+        walk: impl FnOnce(&mut Self),
+    ) {
+        let saved_enclosing = self.enclosing_test_fn.take();
+        if is_test_attribute(attrs) {
+            self.enclosing_test_fn = Some(sig.ident.to_string());
+        }
+        self.scoped(ScopeKind::Item, |visitor| {
+            for input in &sig.inputs {
+                if let syn::FnArg::Typed(typed) = input {
+                    let binding = if type_is_testcases(&typed.ty) {
+                        Binding::Parameter
+                    } else {
+                        Binding::Other
+                    };
+                    for name in pattern_names(&typed.pat) {
+                        visitor.bind(name, binding.clone());
+                    }
+                }
+            }
+            walk(visitor);
+        });
+        self.enclosing_test_fn = saved_enclosing;
+    }
+}
+
+/// Every name `pat` binds.
+fn pattern_names(pat: &syn::Pat) -> Vec<String> {
+    struct Names(Vec<String>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            self.0.push(node.ident.to_string());
+            syn::visit::visit_pat_ident(self, node);
+        }
+    }
+    let mut names = Names(Vec::new());
+    names.visit_pat(pat);
+    names.0
+}
+
+/// Whether `ty`, through references, is a path ending in `TestCases`.
+fn type_is_testcases(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(reference) => type_is_testcases(&reference.elem),
+        syn::Type::Paren(paren) => type_is_testcases(&paren.elem),
+        syn::Type::Group(group) => type_is_testcases(&group.elem),
+        syn::Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "TestCases"),
+        _ => false,
+    }
+}
+
+/// Whether `expr` (an `if` or `while` condition) contains a `let`, whose
+/// bindings are visible in the body only.
+fn condition_binds(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Let(_) => true,
+        syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+            condition_binds(&binary.left) || condition_binds(&binary.right)
+        }
+        syn::Expr::Paren(paren) => condition_binds(&paren.expr),
+        syn::Expr::Group(group) => condition_binds(&group.expr),
+        _ => false,
     }
 }
 
@@ -773,114 +1355,154 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
         // failure mode: a feature-disabled trybuild call would
         // otherwise produce a phantom fixture in the discovery output
         // that the dispatch run could never match.
-        if let Some(cfg_attr) = find_cfg_attribute(&node.attrs) {
-            let attr_kind = if cfg_attr.meta.path().is_ident("cfg_attr") {
-                "cfg_attr"
-            } else {
-                "cfg"
-            };
-            let line = node.sig.ident.span().start().line.max(1);
-            let fn_name = node.sig.ident.to_string();
-            self.unrecognized.push(DiscoveryUnrecognized {
-                file: self.current_file.to_path_buf(),
-                line,
-                detail: format!(
-                    "function `{fn_name}` is cfg-gated (`#[{attr_kind}(...)]`); \
-                     trybuild discovery cannot evaluate the cfg without resolution. \
-                     Treat as unrecognized."
-                ),
-            });
-            // Do NOT descend into the body — recording a binding or
-            // hit from a gated function would silently introduce a
-            // phantom fixture when the feature is disabled at build
-            // time.
+        if self.skip_cfg_gated(&node.attrs, "function", &node.sig.ident) {
             return;
         }
+        self.visit_function(&node.attrs, &node.sig, move |visitor| {
+            visitor.visit_block(&node.block);
+        });
+    }
 
-        // Save and reset both the enclosing-test marker and the
-        // per-function bindings so cross-function leakage is
-        // impossible.
-        //
-        // `use` declarations inside a function body are LOCAL to that
-        // function in Rust — they do NOT leak to sibling functions in
-        // the same file. The visitor must therefore save and RESTORE
-        // `imported_testcases` and `aliased_testcases` after the body
-        // walk. Unlike `visit_item_mod` (which clears the sets on entry
-        // so the inner module starts from an empty file-scope set),
-        // functions INHERIT the enclosing file's imports — a file-level
-        // `use trybuild::TestCases;` IS visible inside every function
-        // in that file. Any body-local `use` additions are observed
-        // during the walk but rolled back on exit so they cannot leak
-        // to siblings.
-        //
-        // Implementation: snapshot via `.clone()` (the sets are
-        // typically empty or small — a handful of imports per file),
-        // walk, then overwrite the live set with the snapshot. We
-        // cannot use `std::mem::take` because that would empty the live
-        // set BEFORE the walk, defeating inheritance from the file
-        // scope.
-        let saved_enclosing = self.enclosing_test_fn.take();
-        let saved_bindings = std::mem::take(&mut self.local_bindings);
-        let saved_aliased_bindings = std::mem::take(&mut self.aliased_bindings);
-        let saved_imported = self.imported_testcases.clone();
-        let saved_aliased = self.aliased_testcases.clone();
-
-        if is_test_attribute(&node.attrs) {
-            self.enclosing_test_fn = Some(node.sig.ident.to_string());
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        // A `#[cfg(...)]`-gated impl method cannot be evaluated at AST
+        // time. Surface as `discovery_unrecognized` and skip the body.
+        if self.skip_cfg_gated(&node.attrs, "function", &node.sig.ident) {
+            return;
         }
-        syn::visit::visit_item_fn(self, node);
+        self.visit_function(&node.attrs, &node.sig, move |visitor| {
+            visitor.visit_block(&node.block);
+        });
+    }
 
-        self.enclosing_test_fn = saved_enclosing;
-        self.local_bindings = saved_bindings;
-        self.aliased_bindings = saved_aliased_bindings;
-        self.imported_testcases = saved_imported;
-        self.aliased_testcases = saved_aliased;
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        if self.skip_cfg_gated(&node.attrs, "function", &node.sig.ident) {
+            return;
+        }
+        self.visit_function(&node.attrs, &node.sig, move |visitor| {
+            if let Some(block) = &node.default {
+                visitor.visit_block(block);
+            }
+        });
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        // `#[cfg(...)]` / `#[cfg_attr(...)]` on the module itself gates
+        // the ENTIRE inline body — every `use`, every `#[test] fn`,
+        // every nested module. Without resolving the cfg we cannot
+        // descend safely: a `#[cfg(unix)] mod tests { ... }` on Windows
+        // must NOT contribute fixtures, and vice-versa.
+        if self.skip_cfg_gated(&node.attrs, "module", &node.ident) {
+            return;
+        }
+        // A module sees nothing of the scopes around it: neither their
+        // bindings nor their imports.
+        self.scoped(ScopeKind::Module, move |visitor| {
+            syn::visit::visit_item_mod(visitor, node);
+        });
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.scoped(ScopeKind::Block, move |visitor| {
+            syn::visit::visit_block(visitor, node);
+        });
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        // Pattern 3 binding tracker. We only watch for the shape
-        // `let <ident> = <TestCases::new()-or-alias>;`. Anything else
-        // (typed pattern, destructured tuple, ref binding) is left
-        // alone — the binding tracker is strictly opt-in.
-        //
-        // Shadow-invalidation: a later `let t = something_else();` in
-        // the same scope must REMOVE any previous `t` from
-        // `local_bindings` / `aliased_bindings` so a downstream
-        // `t.compile_fail(...)` is not treated as a trybuild receiver.
-        // Without the removal the visitor would silently surface a
-        // fixture from the shadowed identifier — a false positive that
-        // would survive every snapshot check until a human noticed.
-        if let (syn::Pat::Ident(pat_ident), Some(init)) = (&node.pat, &node.init)
+        // The initializer runs before the binding exists: `let t = t;`
+        // reads the outer `t`, and a `let ... else` block cannot see the
+        // new names.
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(init) = &node.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        // Pattern 3 binding tracker: `let <ident> = <TestCases::new()>;`
+        // binds a value discovery can name; `let <ident> = <alias>::new();`
+        // one it flags; any other binding shadows.
+        if let syn::Pat::Ident(pat_ident) = &node.pat
             && pat_ident.attrs.is_empty()
             && pat_ident.by_ref.is_none()
             && pat_ident.subpat.is_none()
         {
-            let ident = pat_ident.ident.to_string();
-            if self.is_testcases_constructor_expr(&init.expr) {
-                self.local_bindings.insert(ident.clone());
-                // A `let t = TestCases::new();` shadows a previous
-                // `let t = Foo::new();` (where `Foo` is an unregistered
-                // alias) just as much as the converse — drop the
-                // aliased-binding entry so the receiver classifier does
-                // not flag a now-recognized binding as unrecognized.
-                self.aliased_bindings.remove(&ident);
-            } else if self.is_aliased_testcases_constructor_expr(&init.expr) {
-                // Pattern 3 for an unregistered `use ... as Foo;` alias:
-                // record the binding so a subsequent
-                // `t.compile_fail(...)` call can be flagged as
-                // unrecognized rather than silently dropped.
-                self.aliased_bindings.insert(ident.clone());
-                self.local_bindings.remove(&ident);
-            } else {
-                // A `let t = <non-trybuild>;` rebinds the name to a
-                // non-receiver. Drop both possible entries so the
-                // subsequent terminal-call dispatcher does not pick
-                // up the stale binding.
-                self.local_bindings.remove(&ident);
-                self.aliased_bindings.remove(&ident);
-            }
+            let binding = match &node.init {
+                Some(init) => match self.constructor_runner(&init.expr) {
+                    Some(runner) => Binding::Receiver(runner),
+                    None if self.is_aliased_testcases_constructor_expr(&init.expr) => {
+                        Binding::Aliased
+                    }
+                    None => Binding::Other,
+                },
+                None => Binding::Other,
+            };
+            self.bind(pat_ident.ident.to_string(), binding);
+        } else {
+            self.bind_pattern(&node.pat);
         }
-        syn::visit::visit_local(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        self.scoped(ScopeKind::Block, move |visitor| {
+            for input in &node.inputs {
+                visitor.bind_pattern(input);
+            }
+            visitor.visit_expr(&node.body);
+        });
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.scoped(ScopeKind::Block, move |visitor| {
+            visitor.bind_pattern(&node.pat);
+            if let Some((_, guard)) = &node.guard {
+                visitor.visit_expr(guard);
+            }
+            visitor.visit_expr(&node.body);
+        });
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        // The iterator is evaluated outside the loop's bindings.
+        self.visit_expr(&node.expr);
+        self.scoped(ScopeKind::Block, move |visitor| {
+            visitor.bind_pattern(&node.pat);
+            visitor.visit_block(&node.body);
+        });
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if !condition_binds(&node.cond) {
+            syn::visit::visit_expr_if(self, node);
+            return;
+        }
+        // `if let` bindings are visible in the `then` block only.
+        self.scoped(ScopeKind::Block, move |visitor| {
+            visitor.visit_expr(&node.cond);
+            visitor.visit_block(&node.then_branch);
+        });
+        if let Some((_, else_branch)) = &node.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if !condition_binds(&node.cond) {
+            syn::visit::visit_expr_while(self, node);
+            return;
+        }
+        self.scoped(ScopeKind::Block, move |visitor| {
+            visitor.visit_expr(&node.cond);
+            visitor.visit_block(&node.body);
+        });
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        // Inside an `if` / `while` condition: the scrutinee first, then
+        // the pattern's names, in the scope the caller opened.
+        self.visit_expr(&node.expr);
+        self.bind_pattern(&node.pat);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
@@ -891,124 +1513,6 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
         // `t.pass("a").compile_fail("b")`) still surface every
         // terminal.
         syn::visit::visit_expr_method_call(self, node);
-    }
-
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        // A `#[cfg(...)]`-gated impl method cannot be evaluated at AST
-        // time. Surface as `discovery_unrecognized` and skip the body.
-        if let Some(cfg_attr) = find_cfg_attribute(&node.attrs) {
-            let attr_kind = if cfg_attr.meta.path().is_ident("cfg_attr") {
-                "cfg_attr"
-            } else {
-                "cfg"
-            };
-            let line = node.sig.ident.span().start().line.max(1);
-            let fn_name = node.sig.ident.to_string();
-            self.unrecognized.push(DiscoveryUnrecognized {
-                file: self.current_file.to_path_buf(),
-                line,
-                detail: format!(
-                    "function `{fn_name}` is cfg-gated (`#[{attr_kind}(...)]`); \
-                     trybuild discovery cannot evaluate the cfg without resolution. \
-                     Treat as unrecognized."
-                ),
-            });
-            return;
-        }
-
-        // Methods inside `impl Foo { fn bar() { ... } }` get walked
-        // via syn's default visitor when this override is absent — and
-        // the default visitor does NOT scope `local_bindings`, so a
-        // `let t = TestCases::new();` inside an impl method would leak
-        // into the enclosing scope's bindings table (or vice-versa).
-        // Mirror the save/restore pattern from `visit_item_fn` so each
-        // impl method gets its own fresh bindings scope; `#[test]` on
-        // impl methods is exceedingly rare but supported uniformly
-        // (the same `is_test_attribute` filter applies).
-        //
-        // Also snapshot/restore `imported_testcases` and
-        // `aliased_testcases` because `use` declarations inside an impl
-        // method body are local to that method in Rust. Use `.clone()`
-        // (snapshot) rather than `mem::take` so the method INHERITS
-        // file-scope imports during the walk but body-local additions
-        // roll back on exit.
-        let saved_enclosing = self.enclosing_test_fn.take();
-        let saved_bindings = std::mem::take(&mut self.local_bindings);
-        let saved_aliased_bindings = std::mem::take(&mut self.aliased_bindings);
-        let saved_imported = self.imported_testcases.clone();
-        let saved_aliased = self.aliased_testcases.clone();
-
-        if is_test_attribute(&node.attrs) {
-            self.enclosing_test_fn = Some(node.sig.ident.to_string());
-        }
-        syn::visit::visit_impl_item_fn(self, node);
-
-        self.enclosing_test_fn = saved_enclosing;
-        self.local_bindings = saved_bindings;
-        self.aliased_bindings = saved_aliased_bindings;
-        self.imported_testcases = saved_imported;
-        self.aliased_testcases = saved_aliased;
-    }
-
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        // `#[cfg(...)]` / `#[cfg_attr(...)]` on the module itself gates
-        // the ENTIRE inline body — every `use`, every `#[test] fn`,
-        // every nested module. Without resolving the cfg (which depends
-        // on `--features` at `cargo build` time) we cannot descend
-        // safely: a `#[cfg(unix)] mod tests { ... }` on Windows must
-        // NOT contribute fixtures, and vice-versa.
-        //
-        // Mirror the `visit_item_fn` / `visit_impl_item_fn` pattern:
-        // emit one `discovery_unrecognized` entry naming the module,
-        // then skip the walk (do NOT descend into `node.content`).
-        // Under-discovery with operator visibility is the safe failure
-        // mode — descending silently would produce a phantom fixture
-        // whenever the cfg is disabled at adopter build time.
-        if let Some(cfg_attr) = find_cfg_attribute(&node.attrs) {
-            let attr_kind = if cfg_attr.meta.path().is_ident("cfg_attr") {
-                "cfg_attr"
-            } else {
-                "cfg"
-            };
-            let line = node.ident.span().start().line.max(1);
-            let mod_name = node.ident.to_string();
-            self.unrecognized.push(DiscoveryUnrecognized {
-                file: self.current_file.to_path_buf(),
-                line,
-                detail: format!(
-                    "module `{mod_name}` is cfg-gated (`#[{attr_kind}(...)]`); \
-                     trybuild discovery cannot evaluate the cfg without resolution. \
-                     Treat as unrecognized."
-                ),
-            });
-            return;
-        }
-
-        // `imported_testcases` and `aliased_testcases` are FILE-scope
-        // sets populated by `visit_item_use` from `use` statements at
-        // file top-level. But inline modules (`mod a { ... }`) can ALSO
-        // carry `use` statements; those uses must NOT leak into:
-        //   - the enclosing file's scope (siblings of `mod a` should
-        //     not see `mod a`'s imports), or
-        //   - sibling modules (`mod b { ... }` after `mod a { ... }`).
-        //
-        // The save/restore pattern mirrors `visit_item_fn`'s scoping
-        // of `local_bindings` / `aliased_bindings`. File-level `use`s
-        // observed before any `mod` block are preserved across the
-        // walk because the saved sets carry them in.
-        //
-        // syn's default `visit_item_mod` recurses into `node.content`
-        // (the inline body, if any) — we let it do the descent after
-        // we've cleared the use-import sets to the empty set so the
-        // inner `visit_item_use` calls populate this scope only. After
-        // the recursion the saved sets are restored.
-        let saved_imported = std::mem::take(&mut self.imported_testcases);
-        let saved_aliased = std::mem::take(&mut self.aliased_testcases);
-
-        syn::visit::visit_item_mod(self, node);
-
-        self.imported_testcases = saved_imported;
-        self.aliased_testcases = saved_aliased;
     }
 
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
@@ -1034,14 +1538,13 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
         // `--compat-trybuild-macro`.
         let path_str = path_segments_string(&node.mac.path);
         // The bang token (`!`) is the most precise span for the macro
-        // invocation; `node.mac.path` would need the `Spanned` trait
-        // imported, and the bang sits right next to the macro name.
+        // invocation; it sits right next to the macro name.
         let line = node.mac.bang_token.span.start().line.max(1);
         self.unrecognized.push(DiscoveryUnrecognized {
             file: self.current_file.to_path_buf(),
             line,
             detail: format!(
-                "macro invocation `{path_str}!` at module level is not a recognized v0.1 \
+                "macro invocation `{path_str}!` at module level is not a recognized \
                  trybuild shape (discovery operates on the source AST, not on \
                  post-expansion tokens)"
             ),
@@ -1054,31 +1557,16 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
         // when the cfg is disabled at adopter build time. Surfacing
         // `discovery_unrecognized` for an item that does not exist in
         // the compiled crate is noise — the operator cannot act on it.
-        // Skip processing entirely; downstream `<alias>::new()` calls
-        // inside the same (gated) context will also be silently dropped
-        // by the visitor's unknown-shape policy, and a non-gated call
-        // to a gated alias would have failed to compile in the first
-        // place.
         if find_cfg_attribute(&node.attrs).is_some() {
             return;
         }
 
-        // `type Foo = trybuild::TestCases;` — a type alias is a v0.1
-        // scope-out: type resolution is non-syntactic and the visitor
+        // `type Foo = trybuild::TestCases;` — a type alias is out of
+        // scope: type resolution is non-syntactic and the visitor
         // operates on the source AST. If the adopter writes a type
         // alias whose RHS ends in `TestCases`, surface a
         // `discovery_unrecognized` entry so the operator knows the
-        // 'Foo::new()' call site will be silently dropped. We do NOT
-        // auto-recognize the alias (the spec scope is conservative);
-        // adopters silence the warning by registering the originating
-        // path via `--compat-trybuild-macro` or by avoiding the alias
-        // and writing the canonical `trybuild::TestCases::new()` form
-        // at the call site.
-        //
-        // Match shape: the RHS must be a `Type::Path` whose trailing
-        // segment is `TestCases`. The prefix is not constrained — the
-        // user explicitly wrote `TestCases` so the emission is
-        // actionable regardless of the upstream path.
+        // 'Foo::new()' call site will be silently dropped.
         if let syn::Type::Path(p) = &*node.ty
             && p.qself.is_none()
             && let Some(last) = p.path.segments.last()
@@ -1102,23 +1590,10 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         // A `#[cfg(...)]`-gated `use` declaration is NOT in scope at
-        // adopter build time when the cfg is disabled. Adding the local
-        // name to `imported_testcases` / `aliased_testcases` would
-        // cause a downstream `TestCases::new()` call (gated under the
-        // SAME cfg and disabled together — or gated under a DIFFERENT
-        // cfg and potentially enabled in the wrong half) to be
-        // incorrectly recognized or incorrectly flagged.
-        //
-        // The conservative choice: skip processing the `use` entirely.
-        // If the call is gated under the same cfg, it shares the use's
-        // disabled-at-build-time fate and is correctly ignored. If the
-        // call is in a different cfg arm, the visitor cannot know
-        // either way — letting the call through as an unknown-shape
-        // silent-drop is the safe under-discovery outcome (operator
-        // visibility for the unrecognized cfg-gated CALL still happens
-        // via `visit_item_fn`'s cfg check). Adopters with cfg-gated
-        // imports who want recognition register the canonical path via
-        // `--compat-trybuild-macro` (which side-steps the use entirely).
+        // adopter build time when the cfg is disabled. Recording it
+        // could recognize (or flag) a call gated under another cfg arm;
+        // skipping it leaves such a call unrecognized, the safe
+        // under-discovery outcome.
         if find_cfg_attribute(&node.attrs).is_some() {
             return;
         }
@@ -1126,22 +1601,15 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
         // Two flavors of `use` are interesting here:
         //
         // 1. `use trybuild::TestCases as <name>;` (or any path ending
-        //    in `TestCases as <name>;`). The rename's source ident is
-        //    `TestCases`; the local name `<name>` is NOT registered
-        //    via `--compat-trybuild-macro` (the registration check is
-        //    deferred to the call site). Recorded in
-        //    `aliased_testcases`; the terminal-call dispatcher emits
-        //    `discovery_unrecognized` so the adopter knows to register
-        //    the alias.
-        // 2. `use trybuild::TestCases;` (no rename). The strict
-        //    `prefix == ["trybuild"]` shape feeds `imported_testcases`,
-        //    making `TestCases::new()` at the use site a recognized
-        //    canonical constructor (treated identically to a literal
-        //    `trybuild::TestCases::new()`). This is the most common
-        //    trybuild import idiom.
+        //    in `TestCases as <name>;`): recorded as an alias, so a
+        //    call through it is flagged unless the adopter registers it.
+        // 2. `use trybuild::TestCases;` (no rename): the strict
+        //    `prefix == ["trybuild"]` shape makes `TestCases::new()` in
+        //    scope a recognized constructor.
+        let scope = self.innermost();
         let mut sink = UseTreeSink {
-            renamed: &mut self.aliased_testcases,
-            imported: &mut self.imported_testcases,
+            renamed: &mut scope.aliased,
+            imported: &mut scope.imported,
         };
         collect_use_for_testcases(
             &node.tree,
@@ -1150,103 +1618,6 @@ impl<'ast, 'a> Visit<'ast> for DiscoveryVisitor<'a> {
             &mut sink,
         );
         syn::visit::visit_item_use(self, node);
-    }
-}
-
-impl<'a> DiscoveryVisitor<'a> {
-    /// Whether `path` is the unregistered-alias constructor shape.
-    /// Accepts both forms — `<aliased>::new()` (the canonical
-    /// constructor-suffix idiom) AND `<aliased>()` (the
-    /// no-`::new` form a registered alias would also accept via
-    /// [`Self::is_testcases_constructor_path`]'s `alias_segs` arm).
-    /// The unregistered-alias diagnostic recognizes both constructor
-    /// shapes so `use trybuild::TestCases as Foo; Foo()` emits
-    /// `discovery_unrecognized` at the terminal call site instead of
-    /// silently dropping. The registered-alias matcher already
-    /// recognizes both shapes; mirroring that parity here keeps the
-    /// unregistered-alias diagnostic surface aligned.
-    fn is_aliased_testcases_constructor(&self, expr: &syn::Expr) -> bool {
-        let syn::Expr::Path(p) = expr else {
-            return false;
-        };
-        if p.qself.is_some() || !p.attrs.is_empty() || p.path.leading_colon.is_some() {
-            return false;
-        }
-        match p.path.segments.len() {
-            // `Foo::new()` — `<alias>::new`.
-            2 => {
-                let first = p.path.segments[0].ident.to_string();
-                let second = p.path.segments[1].ident.to_string();
-                second == "new" && self.aliased_testcases.contains(&first)
-            }
-            // `Foo()` — single-segment alias path; the registered-alias
-            // matcher already accepts this via the `alias_segs` arm in
-            // `is_testcases_constructor_path`, and the unregistered
-            // alias should mirror it so the diagnostic surface stays
-            // consistent.
-            1 => {
-                let first = p.path.segments[0].ident.to_string();
-                self.aliased_testcases.contains(&first)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether the receiver chain ultimately roots at an
-    /// `aliased_testcases` constructor or an `aliased_bindings`
-    /// binding. Mirrors [`Self::receiver_is_testcases`] for the
-    /// alias case so the terminal-call dispatcher can distinguish
-    /// "recognized" from "unregistered alias" receivers.
-    fn receiver_is_aliased_testcases(&self, expr: &syn::Expr) -> bool {
-        match expr {
-            syn::Expr::Call(call) => {
-                self.is_aliased_testcases_constructor(&call.func) && call.args.is_empty()
-            }
-            syn::Expr::MethodCall(inner) => self.receiver_is_aliased_testcases(&inner.receiver),
-            syn::Expr::Path(path_expr) => {
-                if path_expr.attrs.is_empty()
-                    && path_expr.qself.is_none()
-                    && let Some(ident) = path_expr.path.get_ident()
-                {
-                    return self.aliased_bindings.contains(&ident.to_string());
-                }
-                false
-            }
-            syn::Expr::Reference(r) => self.receiver_is_aliased_testcases(&r.expr),
-            syn::Expr::Paren(p) => self.receiver_is_aliased_testcases(&p.expr),
-            syn::Expr::Group(g) => self.receiver_is_aliased_testcases(&g.expr),
-            _ => false,
-        }
-    }
-
-    /// Whether `expr` is the no-arg constructor expression
-    /// `trybuild::TestCases::new()` or an alias's `::new()`. Used by
-    /// the pattern-3 `let` tracker.
-    fn is_testcases_constructor_expr(&self, expr: &syn::Expr) -> bool {
-        match expr {
-            syn::Expr::Call(call) => {
-                self.is_testcases_constructor_path(&call.func) && call.args.is_empty()
-            }
-            syn::Expr::Paren(p) => self.is_testcases_constructor_expr(&p.expr),
-            syn::Expr::Group(g) => self.is_testcases_constructor_expr(&g.expr),
-            _ => false,
-        }
-    }
-
-    /// Whether `expr` is `<aliased>::new()` (no args) — the alias-case
-    /// counterpart to [`Self::is_testcases_constructor_expr`]. Used by
-    /// the pattern-3 `let` tracker so `let t = Foo::new();` (where
-    /// `Foo` is an unregistered `use trybuild::TestCases as Foo;`
-    /// alias) populates [`Self::aliased_bindings`].
-    fn is_aliased_testcases_constructor_expr(&self, expr: &syn::Expr) -> bool {
-        match expr {
-            syn::Expr::Call(call) => {
-                self.is_aliased_testcases_constructor(&call.func) && call.args.is_empty()
-            }
-            syn::Expr::Paren(p) => self.is_aliased_testcases_constructor_expr(&p.expr),
-            syn::Expr::Group(g) => self.is_aliased_testcases_constructor_expr(&g.expr),
-            _ => false,
-        }
     }
 }
 
@@ -1273,7 +1644,7 @@ fn is_test_attribute(attrs: &[syn::Attribute]) -> bool {
 /// expected in user code — `cfg` is a built-in attribute, not a
 /// re-exported item — and would not trigger here, but if a downstream
 /// adopter writes one the under-discovery cost is the same as the
-/// unguarded body walk (the existing v0.1 behavior).
+/// unguarded body walk.
 ///
 /// Returned reference points into `attrs` so the caller can render the
 /// attribute's textual form into the `discovery_unrecognized` detail.
@@ -1350,8 +1721,8 @@ struct UseTreeSink<'a> {
 /// Walk a `syn::UseTree` and record:
 ///
 /// - `<path-ending-in-TestCases> as <local>` renames into
-///   `sink.renamed` (Q6's alias-detection path; later flagged as
-///   `discovery_unrecognized` at the terminal-call site).
+///   `sink.renamed` (later flagged as `discovery_unrecognized` at the
+///   terminal-call site).
 /// - `trybuild::TestCases` no-rename imports into `sink.imported`
 ///   (the canonical idiom; the local `<name>::new()` call site is
 ///   then RECOGNIZED as a fixture).
@@ -1360,7 +1731,7 @@ struct UseTreeSink<'a> {
 /// descends so `use trybuild::TestCases;` produces `prefix =
 /// ["trybuild"]` at the `UseTree::Name { ident: "TestCases" }` leaf.
 /// `_leading_colon` is reserved for future absolute-path variants
-/// (`use ::trybuild::TestCases;`); v0.1 records either shape
+/// (`use ::trybuild::TestCases;`); discovery records either shape
 /// indiscriminately because the spec's signal is the trailing
 /// `TestCases` segment.
 fn collect_use_for_testcases(
@@ -1377,13 +1748,9 @@ fn collect_use_for_testcases(
         }
         syn::UseTree::Rename(rename) => {
             // `use <prefix>::<rename.ident> as <rename.rename>;`
-            // We only record renames whose source ident is `TestCases`.
-            // A `use trybuild::TestCases as Foo;` produces `prefix =
-            // ["trybuild"]`, `rename.ident = TestCases`, `rename.rename =
-            // Foo`. The prefix shape is not constrained here — the
-            // adopter may have a re-export chain — but the trailing
-            // ident must be `TestCases` for the discovery surface to
-            // flag the alias.
+            // Only renames whose source ident is `TestCases` are
+            // recorded; the prefix is not constrained (the adopter may
+            // have a re-export chain).
             if rename.ident == "TestCases" && !prefix.is_empty() {
                 sink.renamed.insert(rename.rename.to_string());
             }
@@ -1394,14 +1761,9 @@ fn collect_use_for_testcases(
             }
         }
         syn::UseTree::Name(name) => {
-            // `use <prefix>::<name>;` — the local name equals
-            // `<name>`. Recognize the canonical-form import strictly:
-            // the trailing ident must be `TestCases` AND the prefix
-            // must be exactly `["trybuild"]`. A re-exported
-            // `use crate::TestCases;` or a third-party `use somelib::TestCases;`
-            // is NOT recognized; the visitor cannot prove the
-            // re-export points at trybuild's `TestCases` so we err on
-            // the side of false negatives over false positives.
+            // `use <prefix>::<name>;` — recognized strictly: the
+            // trailing ident must be `TestCases` AND the prefix must be
+            // exactly `["trybuild"]`.
             if name.ident == "TestCases" && prefix.as_slice() == ["trybuild"] {
                 sink.imported.insert(name.ident.to_string());
             }
@@ -1413,284 +1775,494 @@ fn collect_use_for_testcases(
 }
 
 // -----------------------------------------------------------------
-// Glob expansion (no regex, no `glob` crate)
+// Paths and globs, resolved as trybuild resolves them (no regex, no
+// `glob` crate)
 // -----------------------------------------------------------------
 
-/// Map a string-literal argument to one-or-more concrete fixture
-/// paths.
+/// `shown` as it is on disk: joined to the package root when relative.
+fn on_disk(package_root: &Path, shown: &Path) -> PathBuf {
+    if shown.is_absolute() {
+        shown.to_path_buf()
+    } else {
+        package_root.join(shown)
+    }
+}
+
+/// The paths a registered `literal` names, as trybuild resolves it run
+/// from `package_root`: a literal containing `*` is a glob (see
+/// [`expand_glob`]); any other names one path, when something is there.
+/// An empty vector when nothing matches.
 ///
-/// The literal is treated as relative to the parent directory of
-/// `test_file` when relative, used verbatim when absolute. If the
-/// literal contains any of `*`, `?`, `[`, it is treated as a glob
-/// pattern and expanded via stdlib `std::fs::read_dir` traversal —
-/// no `glob` crate is pulled in.
+/// # Errors
 ///
-/// Returns an `Err(String)` for unrecognized glob shapes (e.g.
-/// `**`) so the caller can surface a `discovery_unrecognized` entry
-/// with file + line citation.
-fn resolve_literal_to_fixtures(
-    crate_root: &Path,
-    test_file: &Path,
-    literal: &str,
-) -> Result<Vec<PathBuf>, String> {
-    // `**` is not supported in v0.1 — surface as unrecognized.
-    if literal.contains("**") {
+/// A description, for a `discovery_unrecognized` entry, of a glob compat
+/// cannot expand (`**`, a pattern the `glob` crate rejects, a path it
+/// cannot inspect), or of a literal whose path compat cannot inspect (an
+/// error that does not say nothing is there: what is there, if anything,
+/// is unknown, so neither its presence nor its absence is taken for
+/// granted).
+fn registered_paths(package_root: &Path, literal: &str) -> Result<Vec<RegisteredPath>, String> {
+    if literal.contains('*') {
+        return Ok(expand_glob(package_root, literal)?
+            .into_iter()
+            .map(|shown| RegisteredPath {
+                on_disk: on_disk(package_root, &shown),
+                shown,
+                from_glob: true,
+            })
+            .collect());
+    }
+    let shown = PathBuf::from(literal);
+    let path = on_disk(package_root, &shown);
+    // Anything there — even a link to nothing — is what trybuild would
+    // try to compile; whether compat can run it is decided later.
+    if !entry_exists(&path).map_err(|e| {
+        format!(
+            "compat cannot inspect `{}`, which `{literal}` names: {e}",
+            path.display()
+        )
+    })? {
+        return Ok(Vec::new());
+    }
+    Ok(vec![RegisteredPath {
+        on_disk: path,
+        shown,
+        from_glob: false,
+    }])
+}
+
+/// Whether an inspection error says nothing is there: not found, or a
+/// path through something that is not a directory (`a.rs/x.rs`).
+fn nothing_there(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether anything — a file, a directory, a link even to nothing — is
+/// at `path`.
+///
+/// # Errors
+///
+/// The error of inspecting `path` when it does not say nothing is there
+/// (see [`nothing_there`]): whether something is there is then unknown.
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if nothing_there(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `path` is a directory, following a link at it.
+///
+/// # Errors
+///
+/// The error of inspecting it when it does not say nothing is there
+/// (nothing there, or a link to nothing, is no directory).
+fn is_directory(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(e) if nothing_there(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Expand the glob `pattern` from `package_root` as the `glob` crate
+/// (which trybuild uses) expands it from the current directory, and as
+/// trybuild orders the result: the paths, sorted, spelled as `glob`
+/// spells them (`./tests/*.rs` gives `tests/a.rs`).
+///
+/// # Errors
+///
+/// A description, for a `discovery_unrecognized` entry, of a pattern the
+/// `glob` crate rejects, one with `**` (recursive directories, which
+/// compat does not expand), one ending in a separator (it matches only
+/// directories), a directory that cannot be read, a path that cannot be
+/// inspected (an error that does not say nothing is there), or an entry the pattern
+/// would match whose name is not UTF-8. `glob` passes over the last two
+/// without a word — as if nothing were there, and so does trybuild — so
+/// compat reports them rather than leave a fixture out of the comparison
+/// silently.
+fn expand_glob(package_root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
+    GlobPattern::parse(pattern)
+        .map_err(|msg| format!("glob `{pattern}` is not a pattern trybuild can expand: {msg}"))?;
+    if pattern.ends_with(std::path::is_separator) {
         return Err(format!(
-            "glob `{literal}` uses `**` which is not supported in v0.1"
+            "glob `{pattern}` ends in a separator, so it matches only directories, never a \
+             fixture file"
         ));
     }
 
-    if has_glob_chars(literal) {
-        let mut paths = expand_glob(crate_root, test_file, literal)?;
-        paths.sort_by(|a, b| {
-            a.as_os_str()
-                .as_encoded_bytes()
-                .cmp(b.as_os_str().as_encoded_bytes())
-        });
-        Ok(paths)
+    // The root, as `glob` finds it: a leading root (and, on Windows, a
+    // prefix), if any; the components after it are matched one by one.
+    let mut components = Path::new(pattern).components().peekable();
+    while matches!(
+        components.peek(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    ) {
+        components.next();
+    }
+    let rest: PathBuf = components.map(|c| c.as_os_str()).collect();
+    let normalized: PathBuf = Path::new(pattern).iter().collect();
+    let root_len = normalized
+        .as_os_str()
+        .len()
+        .saturating_sub(rest.as_os_str().len());
+    let (scope, tail) = if root_len > 0 {
+        (
+            PathBuf::from(pattern.get(..root_len).unwrap_or(pattern)),
+            pattern.get(root_len..).unwrap_or(""),
+        )
     } else {
-        let absolute = resolve_literal_path(crate_root, test_file, literal);
-        if absolute.is_file() {
-            Ok(vec![absolute])
-        } else {
-            Ok(Vec::new())
-        }
+        (PathBuf::from("."), pattern)
+    };
+    let segments = tail
+        .split_terminator(std::path::is_separator)
+        .map(GlobPattern::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|msg| format!("glob `{pattern}` is not a pattern trybuild can expand: {msg}"))?;
+    if segments.iter().any(|segment| segment.is_recursive) {
+        return Err(format!(
+            "glob `{pattern}` uses `**`, which compat discovery does not support"
+        ));
     }
-}
-
-/// Resolve a literal (non-glob) path argument against the conventional
-/// trybuild base directory. Trybuild's convention is that fixture
-/// paths are relative to the crate root (the directory containing the
-/// crate's `Cargo.toml`); on relative literals we resolve there first
-/// and fall back to the `tests/*.rs` directory.
-fn resolve_literal_path(crate_root: &Path, test_file: &Path, literal: &str) -> PathBuf {
-    let literal_path = Path::new(literal);
-    if literal_path.is_absolute() {
-        return literal_path.to_path_buf();
-    }
-    let candidate = crate_root.join(literal_path);
-    if candidate.exists() {
-        return candidate;
-    }
-    // Fall back to the `tests/*.rs` directory's parent — this matches
-    // trybuild's "relative to the test file" expectation for adopters
-    // who write `t.compile_fail("ui/foo.rs")` from inside
-    // `tests/trybuild.rs`.
-    let test_dir = test_file.parent().unwrap_or(crate_root);
-    test_dir.join(literal_path)
-}
-
-/// Returns `true` when `s` contains any v0.1 glob metacharacter.
-fn has_glob_chars(s: &str) -> bool {
-    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
-}
-
-/// Expand a glob literal into a deterministic list of concrete fixture
-/// paths.
-///
-/// The pattern is split on `/` and each segment is matched separately.
-/// Segments without metacharacters extend the path verbatim; segments
-/// with metacharacters drive a `read_dir` enumeration of the parent
-/// and a per-entry `glob_segment_matches` check.
-///
-/// Only file entries are returned; the discovery pass does not surface
-/// subdirectories. Hidden files (entries whose name begins with `.`)
-/// are skipped — trybuild fixtures conventionally live as plain
-/// `.rs` files.
-fn expand_glob(crate_root: &Path, test_file: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
-    let pattern_path = Path::new(pattern);
-    let is_absolute = pattern_path.is_absolute();
-
-    let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-
     if segments.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Anchor selection. For relative globs we walk both the crate-root
-    // resolution and the test-file-directory resolution and OR the
-    // results. Real-world trybuild adopters pick one or the other
-    // convention; we tolerate either to keep discovery robust.
-    let mut anchors: Vec<PathBuf> = Vec::new();
-    if is_absolute {
-        anchors.push(PathBuf::from("/"));
-    } else {
-        anchors.push(crate_root.to_path_buf());
-        if let Some(test_dir) = test_file.parent()
-            && test_dir != crate_root
-        {
-            anchors.push(test_dir.to_path_buf());
-        }
-    }
-
-    let mut results_seen: BTreeMap<Vec<u8>, PathBuf> = BTreeMap::new();
-    for anchor in anchors {
-        let resolved = walk_glob_segments(&anchor, &segments, 0)?;
-        for path in resolved {
-            results_seen.insert(path.as_os_str().as_encoded_bytes().to_vec(), path);
-        }
-    }
-    Ok(results_seen.into_values().collect())
+    let mut found: Vec<PathBuf> = Vec::new();
+    walk_glob(package_root, &segments, 0, &scope, &mut found)
+        .map_err(|problem| format!("glob `{pattern}`: {problem}"))?;
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
-/// Recursive helper for [`expand_glob`]. Walks `segments[idx..]` from
-/// `current`. The last segment must resolve to a file; intermediate
-/// segments must resolve to directories.
-fn walk_glob_segments(
-    current: &Path,
-    segments: &[&str],
-    idx: usize,
-) -> Result<Vec<PathBuf>, String> {
-    let Some(segment) = segments.get(idx).copied() else {
-        if current.is_file() {
-            return Ok(vec![current.to_path_buf()]);
-        }
-        return Ok(Vec::new());
+/// One step of [`expand_glob`]: match `segments[index]` under `path` (as
+/// `glob` spells it) and record what the last segment matches.
+fn walk_glob(
+    package_root: &Path,
+    segments: &[GlobPattern],
+    index: usize,
+    path: &Path,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let Some(segment) = segments.get(index) else {
+        return Ok(());
     };
-    let is_last = idx + 1 == segments.len();
-
-    if has_glob_chars(segment) {
-        let pattern_bytes = segment.as_bytes();
-        let entries = match std::fs::read_dir(current) {
-            Ok(it) => it,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(format!("glob walk error in `{}`: {e}", current.display()));
-            }
-        };
-        let mut sorted_entries: Vec<PathBuf> = Vec::new();
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| format!("glob walk entry error in `{}`: {e}", current.display()))?;
-            let name_os = entry.file_name();
-            // Skip hidden entries — trybuild fixtures are not dot-files.
-            let name_bytes = name_os.as_encoded_bytes();
-            if name_bytes.first() == Some(&b'.') {
-                continue;
-            }
-            if !glob_segment_matches(pattern_bytes, name_bytes) {
-                continue;
-            }
-            sorted_entries.push(entry.path());
-        }
-        sorted_entries.sort_by(|a, b| {
-            a.as_os_str()
-                .as_encoded_bytes()
-                .cmp(b.as_os_str().as_encoded_bytes())
-        });
-
-        let mut results: Vec<PathBuf> = Vec::new();
-        for path in sorted_entries {
-            if is_last {
-                if path.is_file() {
-                    results.push(path);
-                }
-            } else if path.is_dir() {
-                results.extend(walk_glob_segments(&path, segments, idx + 1)?);
-            }
-        }
-        Ok(results)
-    } else {
-        // Literal segment — extend the path and recurse.
-        let next = current.join(segment);
-        if is_last {
-            if next.is_file() {
-                Ok(vec![next])
-            } else {
-                Ok(Vec::new())
-            }
-        } else if next.is_dir() {
-            walk_glob_segments(&next, segments, idx + 1)
+    let last = index + 1 == segments.len();
+    let here = on_disk(package_root, path);
+    let is_dir = is_directory(&here)
+        .map_err(|e| format!("compat cannot inspect `{}`: {e}", here.display()))?;
+    let current = path == Path::new(".");
+    let next = |found: &mut Vec<PathBuf>, next_path: PathBuf| -> Result<(), String> {
+        if last {
+            found.push(next_path);
+            Ok(())
         } else {
-            Ok(Vec::new())
+            walk_glob(package_root, segments, index + 1, &next_path, found)
+        }
+    };
+
+    if !segment.has_metachars {
+        // A literal segment: no directory listing, just the entry.
+        let literal = segment.original.as_str();
+        let special = literal == "." || literal == "..";
+        let next_path = if current {
+            PathBuf::from(literal)
+        } else {
+            path.join(literal)
+        };
+        let target = on_disk(package_root, &next_path);
+        let exists = if special {
+            is_dir
+        } else {
+            entry_exists(&target)
+                .map_err(|e| format!("compat cannot inspect `{}`: {e}", target.display()))?
+        };
+        if exists {
+            next(found, next_path)?;
+        }
+        return Ok(());
+    }
+    if !is_dir {
+        return Ok(());
+    }
+    let entries =
+        std::fs::read_dir(&here).map_err(|e| format!("walk error in `{}`: {e}", here.display()))?;
+    let mut names: Vec<OsString> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("walk entry error in `{}`: {e}", here.display()))?;
+        names.push(entry.file_name());
+    }
+    names.sort();
+    for name in names {
+        // `glob` never matches a name that is not UTF-8 (nor, so, does
+        // trybuild run it); one the pattern would match is reported, not
+        // left out silently.
+        let Some(text) = name.to_str() else {
+            if segment.matches(&name.to_string_lossy()) {
+                return Err(format!(
+                    "it would match `{}`, whose name is not UTF-8, which glob expansion (and so \
+                     trybuild) passes over; rename the entry",
+                    here.join(&name).display()
+                ));
+            }
+            continue;
+        };
+        if segment.matches(text) {
+            let next_path = if current {
+                PathBuf::from(&name)
+            } else {
+                path.join(&name)
+            };
+            next(found, next_path)?;
+        }
+    }
+    // `.` and `..` match only a segment that starts with a literal `.`.
+    if segment.tokens.first() == Some(&GlobToken::Char('.')) {
+        for special in [".", ".."] {
+            if segment.matches(special) {
+                next(found, path.join(special))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One token of a glob pattern, as the `glob` crate reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobToken {
+    Char(char),
+    AnyChar,
+    AnySequence,
+    AnyRecursiveSequence,
+    AnyWithin(Vec<CharSpecifier>),
+    AnyExcept(Vec<CharSpecifier>),
+}
+
+/// One member of a `[...]` set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharSpecifier {
+    Single(char),
+    Range(char, char),
+}
+
+/// How a (sub)pattern fared against a name, as in the `glob` crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchResult {
+    Match,
+    SubPatternDoesntMatch,
+    EntirePatternDoesntMatch,
+}
+
+/// A glob pattern, parsed with the `glob` crate's rules and matched with
+/// the options trybuild uses (its defaults: case-sensitive, `*` and `?`
+/// match a leading `.`). trybuild expands globs with that crate; compat
+/// reimplements its matching so it names exactly the files trybuild runs
+/// without depending on it.
+#[derive(Debug, Clone)]
+struct GlobPattern {
+    original: String,
+    tokens: Vec<GlobToken>,
+    is_recursive: bool,
+    has_metachars: bool,
+}
+
+impl GlobPattern {
+    /// Parse `pattern` as `glob::Pattern::new` does.
+    ///
+    /// # Errors
+    ///
+    /// The `glob` crate's message for `***` (or longer), a `**` that is
+    /// not a whole path component, or a `[` that opens no valid set.
+    fn parse(pattern: &str) -> Result<Self, String> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut tokens = Vec::new();
+        let mut is_recursive = false;
+        let mut has_metachars = false;
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '?' => {
+                    has_metachars = true;
+                    tokens.push(GlobToken::AnyChar);
+                    i += 1;
+                }
+                '*' => {
+                    has_metachars = true;
+                    let old = i;
+                    while i < chars.len() && chars[i] == '*' {
+                        i += 1;
+                    }
+                    let count = i - old;
+                    if count > 2 {
+                        return Err("wildcards are either regular `*` or recursive `**`".into());
+                    }
+                    if count == 2 {
+                        // `**` must be a whole path component.
+                        let starts_component = old == 0 || std::path::is_separator(chars[old - 1]);
+                        if !starts_component {
+                            return Err(
+                                "recursive wildcards must form a single path component".into()
+                            );
+                        }
+                        if i < chars.len() && std::path::is_separator(chars[i]) {
+                            i += 1;
+                        } else if i != chars.len() {
+                            return Err(
+                                "recursive wildcards must form a single path component".into()
+                            );
+                        }
+                        if tokens.last() != Some(&GlobToken::AnyRecursiveSequence) {
+                            is_recursive = true;
+                            tokens.push(GlobToken::AnyRecursiveSequence);
+                        }
+                    } else {
+                        tokens.push(GlobToken::AnySequence);
+                    }
+                }
+                '[' => {
+                    has_metachars = true;
+                    if i + 4 <= chars.len() && chars[i + 1] == '!' {
+                        if let Some(j) = chars[i + 3..].iter().position(|c| *c == ']') {
+                            let set = &chars[i + 2..i + 3 + j];
+                            tokens.push(GlobToken::AnyExcept(parse_char_specifiers(set)));
+                            i += j + 4;
+                            continue;
+                        }
+                    } else if i + 3 <= chars.len()
+                        && chars[i + 1] != '!'
+                        && let Some(j) = chars[i + 2..].iter().position(|c| *c == ']')
+                    {
+                        let set = &chars[i + 1..i + 2 + j];
+                        tokens.push(GlobToken::AnyWithin(parse_char_specifiers(set)));
+                        i += j + 3;
+                        continue;
+                    }
+                    return Err("invalid range pattern".into());
+                }
+                c => {
+                    tokens.push(GlobToken::Char(c));
+                    i += 1;
+                }
+            }
+        }
+        Ok(Self {
+            original: pattern.to_string(),
+            tokens,
+            is_recursive,
+            has_metachars,
+        })
+    }
+
+    /// Whether `name` (one path component) matches the whole pattern.
+    fn matches(&self, name: &str) -> bool {
+        self.matches_from(true, name.chars(), 0) == MatchResult::Match
+    }
+
+    /// `glob::Pattern::matches_from`, with trybuild's options.
+    fn matches_from(
+        &self,
+        mut follows_separator: bool,
+        mut file: std::str::Chars<'_>,
+        i: usize,
+    ) -> MatchResult {
+        for (ti, token) in self.tokens[i..].iter().enumerate() {
+            if matches!(
+                token,
+                GlobToken::AnySequence | GlobToken::AnyRecursiveSequence
+            ) {
+                // The empty match first, then one more character at a
+                // time.
+                match self.matches_from(follows_separator, file.clone(), i + ti + 1) {
+                    MatchResult::SubPatternDoesntMatch => {}
+                    m => return m,
+                }
+                while let Some(c) = file.next() {
+                    follows_separator = std::path::is_separator(c);
+                    if *token == GlobToken::AnyRecursiveSequence && !follows_separator {
+                        continue;
+                    }
+                    match self.matches_from(follows_separator, file.clone(), i + ti + 1) {
+                        MatchResult::SubPatternDoesntMatch => {}
+                        m => return m,
+                    }
+                }
+                // As in `glob`, an exhausted name moves on to the next
+                // token, which then fails or matches the empty rest.
+                continue;
+            }
+            let Some(c) = file.next() else {
+                return MatchResult::EntirePatternDoesntMatch;
+            };
+            let matched = match token {
+                GlobToken::AnyChar => true,
+                GlobToken::AnyWithin(set) => in_char_specifiers(set, c),
+                GlobToken::AnyExcept(set) => !in_char_specifiers(set, c),
+                GlobToken::Char(expected) => chars_eq(c, *expected),
+                // Handled above.
+                GlobToken::AnySequence | GlobToken::AnyRecursiveSequence => false,
+            };
+            if !matched {
+                return MatchResult::SubPatternDoesntMatch;
+            }
+            follows_separator = std::path::is_separator(c);
+        }
+        if file.next().is_none() {
+            MatchResult::Match
+        } else {
+            MatchResult::SubPatternDoesntMatch
         }
     }
 }
 
-/// Match a single path-name byte sequence against a single-segment
-/// glob pattern.
-///
-/// Metacharacters:
-///   - `*` — any (possibly empty) sequence of non-`/` bytes.
-///   - `?` — exactly one non-`/` byte.
-///   - `[abc]` — any single byte from the character class. Ranges
-///     are NOT supported in v0.1; `[a-z]` matches the three literal
-///     bytes `a`, `-`, `z`. Escapes are NOT supported.
-///
-/// The matcher is a backtracking walk — the patterns we accept are
-/// small (one file-name segment, no nested wildcards) so the
-/// worst-case cost is bounded by `pattern.len() * name.len()`.
-///
-/// `pub(super)` so the workspace-member resolver in `overlay.rs` (issue
-/// #53) can reuse the same matcher for `[workspace.members]` glob
-/// expansion without duplicating the implementation. The pattern shape
-/// the resolver feeds in is identical (single path segment; no
-/// metacharacters in the parent segment of a `crates/*` pattern, which
-/// the resolver pre-splits on `/` and routes only the LAST segment
-/// here).
-pub(super) fn glob_segment_matches(pattern: &[u8], name: &[u8]) -> bool {
-    fn rec(p: &[u8], n: &[u8]) -> bool {
-        let mut pi = 0;
-        let mut ni = 0;
-        let mut star_idx: Option<(usize, usize)> = None;
-        while ni < n.len() {
-            match p.get(pi).copied() {
-                Some(b'*') => {
-                    star_idx = Some((pi, ni));
-                    pi += 1;
-                }
-                Some(b'?') => {
-                    pi += 1;
-                    ni += 1;
-                }
-                Some(b'[') => {
-                    // Find the matching `]`.
-                    let close = match p.iter().skip(pi + 1).position(|c| *c == b']') {
-                        Some(off) => pi + 1 + off,
-                        None => return false,
-                    };
-                    let class = &p[pi + 1..close];
-                    if class.contains(&n[ni]) {
-                        pi = close + 1;
-                        ni += 1;
-                    } else if let Some((sp, sn)) = star_idx {
-                        pi = sp + 1;
-                        ni = sn + 1;
-                        star_idx = Some((sp, sn + 1));
-                    } else {
-                        return false;
-                    }
-                }
-                Some(byte) => {
-                    if byte == n[ni] {
-                        pi += 1;
-                        ni += 1;
-                    } else if let Some((sp, sn)) = star_idx {
-                        pi = sp + 1;
-                        ni = sn + 1;
-                        star_idx = Some((sp, sn + 1));
-                    } else {
-                        return false;
-                    }
-                }
-                None => {
-                    if let Some((sp, sn)) = star_idx {
-                        pi = sp + 1;
-                        ni = sn + 1;
-                        star_idx = Some((sp, sn + 1));
-                    } else {
-                        return false;
-                    }
-                }
-            }
+/// The members of a `[...]` set, as `glob` reads them: `a-z` is a range,
+/// anything else one character.
+fn parse_char_specifiers(chars: &[char]) -> Vec<CharSpecifier> {
+    let mut specifiers = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 3 <= chars.len() && chars[i + 1] == '-' {
+            specifiers.push(CharSpecifier::Range(chars[i], chars[i + 2]));
+            i += 3;
+        } else {
+            specifiers.push(CharSpecifier::Single(chars[i]));
+            i += 1;
         }
-        // Consume any trailing `*` in the pattern.
-        while p.get(pi) == Some(&b'*') {
-            pi += 1;
-        }
-        pi == p.len()
     }
-    rec(pattern, name)
+    specifiers
+}
+
+/// Whether `c` is in the set `specifiers`.
+fn in_char_specifiers(specifiers: &[CharSpecifier], c: char) -> bool {
+    specifiers.iter().any(|specifier| match *specifier {
+        CharSpecifier::Single(single) => chars_eq(c, single),
+        CharSpecifier::Range(start, end) => start <= c && c <= end,
+    })
+}
+
+/// Case-sensitive character equality, as `glob` compares; on Windows any
+/// two separators are equal.
+fn chars_eq(a: char, b: char) -> bool {
+    (cfg!(windows) && std::path::is_separator(a) && std::path::is_separator(b)) || a == b
+}
+
+/// Whether the single path segment `name` matches the glob segment
+/// `pattern`, with the `glob` crate's rules (see [`GlobPattern`]): `?`,
+/// `*`, and `[...]` / `[!...]` sets with ranges. A pattern `glob` rejects,
+/// or bytes that are not UTF-8, match nothing.
+///
+/// `pub(super)` so the workspace-member resolver in `overlay.rs` matches
+/// `[workspace.members]` globs (which Cargo expands with the same crate)
+/// by the same rules.
+pub(super) fn glob_segment_matches(pattern: &[u8], name: &[u8]) -> bool {
+    let (Ok(pattern), Ok(name)) = (std::str::from_utf8(pattern), std::str::from_utf8(name)) else {
+        return false;
+    };
+    GlobPattern::parse(pattern).is_ok_and(|pattern| pattern.matches(name))
 }
 
 #[cfg(test)]
@@ -1737,17 +2309,39 @@ mod tests {
         assert!(!glob_segment_matches(b"*[xy].rs", b"fooz.rs"));
     }
 
+    /// Sets are read as the `glob` crate reads them: ranges, negation, a
+    /// `]` right after the opening bracket, and `-` at either end.
     #[test]
-    fn has_glob_chars_negative() {
-        assert!(!has_glob_chars("tests/ui/foo.rs"));
-        assert!(!has_glob_chars(""));
+    fn glob_sets_follow_the_glob_crate() {
+        assert!(glob_segment_matches(b"fix[a-c].rs", b"fixb.rs"));
+        assert!(!glob_segment_matches(b"fix[a-c].rs", b"fix-.rs"));
+        assert!(!glob_segment_matches(b"fix[a-c].rs", b"fixd.rs"));
+        assert!(glob_segment_matches(b"fix[!a].rs", b"fixb.rs"));
+        assert!(!glob_segment_matches(b"fix[!a].rs", b"fixa.rs"));
+        assert!(glob_segment_matches(b"[]]x", b"]x"));
+        assert!(glob_segment_matches(b"[!]]x", b"ax"));
+        assert!(!glob_segment_matches(b"[!]]x", b"]x"));
+        assert!(glob_segment_matches(b"x[a-]", b"x-"));
     }
 
+    /// `*` and `?` match a leading `.` (trybuild uses the crate's default
+    /// options), and matching is by character, not byte.
     #[test]
-    fn has_glob_chars_positive() {
-        assert!(has_glob_chars("tests/ui/*.rs"));
-        assert!(has_glob_chars("tests/ui/f?o.rs"));
-        assert!(has_glob_chars("tests/ui/f[abc].rs"));
+    fn glob_wildcards_match_leading_dots_and_characters() {
+        assert!(glob_segment_matches(b"*.rs", b".hidden.rs"));
+        assert!(glob_segment_matches(b"?a.rs", b".a.rs"));
+        assert!(glob_segment_matches("?.rs".as_bytes(), "é.rs".as_bytes()));
+    }
+
+    /// Patterns the `glob` crate rejects are rejected, and match nothing.
+    #[test]
+    fn glob_patterns_the_crate_rejects_are_errors() {
+        for pattern in ["***", "a**", "**b", "x[", "x[!]", "x[]"] {
+            assert!(GlobPattern::parse(pattern).is_err(), "{pattern}");
+            assert!(!glob_segment_matches(pattern.as_bytes(), b"x"), "{pattern}");
+        }
+        assert!(GlobPattern::parse("**").unwrap().is_recursive);
+        assert!(!GlobPattern::parse("plain.rs").unwrap().has_metachars);
     }
 
     #[test]
@@ -1821,6 +2415,7 @@ mod tests {
                 upstream_already_has_dylib: false,
             },
             toolchain: "rustc 1.95.0 (abc 2026-01-01)".into(),
+            fixtures: Vec::new(),
         }
     }
 
@@ -1849,6 +2444,14 @@ fn ui() {{
 
         let output = discover(crate_root.path(), &[]).unwrap();
         assert_eq!(output.fixtures.len(), 1);
+        assert!(
+            output.fixtures[0]
+                .unsupported
+                .as_deref()
+                .is_some_and(|why| why.contains("outside the repository root")),
+            "{:?}",
+            output.fixtures[0]
+        );
         let fixture = output.fixtures[0].relative_path.clone();
         assert!(
             !Path::new(&fixture).is_absolute(),

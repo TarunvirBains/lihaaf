@@ -1,10 +1,17 @@
-# v0.1 Compatibility Plan: Trybuild-derived Real-World Validation
+# Compatibility Plan: Trybuild-derived Real-World Validation
 
-Goal: reach v0.1 with confidence before release by proving lihaaf in the same fixture ecosystems that already validate against trybuild.
+**Status: experimental.** Compat mode (`cargo lihaaf --compat`), the §3.3 report
+schema, and the gate and pilot tooling this plan describes are outside lihaaf's
+stability guarantees until compat mode is declared stable: any release may
+change them. Every compat run prints `lihaaf: warning: compat mode is
+experimental` on stderr first; the report itself does not change. Known open
+compat items are tracked in the issue tracker.
+
+Goal: build confidence before release by proving lihaaf in the same fixture ecosystems that already validate against trybuild.
 
 This plan starts with deterministic, repeatable checks and grows into a CI matrix.
 
-For dev-dep-heavy fixture suites, the normal v0.1 adopter path is
+For dev-dep-heavy fixture suites, the normal adopter path is
 `build_targets = ["tests"]`, not the compat overlay mechanism below.
 That path synthesizes one isolated
 suite workspace per opted-in suite, builds the staged dylib package and
@@ -26,7 +33,7 @@ The compat driver runs both halves:
 
 The two formats stay distinct on disk (libtest output is structurally different from lihaaf's verdict catalog), and the aggregation step is the only translator. That keeps the design honest: lihaaf owns its own report, and the baseline comparison is bounded to the fields §3.3 names.
 
-Baseline extraction is intentionally conservative. Compat mode records the original `cargo test` command result as the coarse baseline. Fixture-level baseline status may only be reported when it is derived from explicitly recognized trybuild invocations and stable path matches; otherwise the fixture baseline is `unknown` and the report must say why. The v0.1 §5 pilot gate enforces the §3.3 envelope's mismatch ceiling and per-side exit-code rule; it does NOT enforce `unknown_count == 0` (the libtest wrapper line alone produces `unknown_count >= 1` on every adopter run). `results.baseline.unknown_count` remains a diagnostic field operators can inspect; the implementation must not infer fixture-level truth from arbitrary libtest output.
+Baseline extraction is intentionally conservative. Compat mode records the original `cargo test` command result as the coarse baseline. Fixture-level baseline status may only be reported when it is derived from explicitly recognized trybuild invocations and stable path matches; otherwise the fixture baseline is `unknown` and the report must say why. Concretely, a fixture's baseline result is the result line trybuild prints for it to stderr (`test tests/ui/foo.rs ... ok`, with ` [should pass]` / ` [should fail to compile]` when a run holds both kinds): exactly one line naming a path the fixture was registered (or a glob expanded it) as, matched exactly, whose verdict is the whole rest of the line. `ok` passes; `error`, `mismatch`, and `wip` fail. No such line (the baseline did not run the fixture), several (duplicate evidence), a line naming the other kind, an unknown verdict, or a path printed for two recognized fixtures leaves the result unknown, with the reason. Both streams are read alike, as bytes: a line that is not UTF-8 decides nothing, only libtest's summary line (`test result: ok. ...`) is skipped as one, and a line naming a path discovery did not recognize, with a trybuild verdict, on either stream, is a `baseline_fixture_unrecognized` error (libtest's names for its own tests, Rust paths and doc tests, are not). The §5 pilot gate enforces the §3.3 envelope's mismatch ceiling and per-side exit-code rule; it does NOT enforce `unknown_count == 0` (the libtest wrapper line alone produces `unknown_count >= 1` on every adopter run). `results.baseline.unknown_count` remains a diagnostic field operators can inspect; the implementation must not infer fixture-level truth from arbitrary libtest output.
 
 ## 2) What we want to validate
 
@@ -49,7 +56,7 @@ For each target crate, validate all of the following:
 
 5. Performance envelope
    - Capture wall-clock and worker utilization.
-   - Keep a before/after note so v0.1 can claim real speedups.
+   - Keep a before/after note so speedup claims rest on measurements.
 
 6. Upstream PR check
    - Prepare changes in a fork of the target crate:
@@ -75,41 +82,43 @@ cargo lihaaf --compat \
 Required options when `--compat` is set:
 
 - `--compat-root <dir>` — target crate checkout path
-- `--compat-report <path>` — §3.3 envelope output path
+- `--compat-report <path>` — §3.3 envelope output path, which the run replaces when the comparison ends. It must be a path of its own: one naming a recognized fixture, a fixture's snapshot (also one trybuild has yet to write), the package or workspace manifest, a `Cargo.lock`, the baseline sidecar, or a compat run lock, or lying inside `target/lihaaf-overlay/`, stops the run with exit 64 before anything is written. Paths are compared where they are (through symbolic links and `..`, by directory identity where the platform reports one), and file names ignoring letter case.
 
 Optional options when `--compat` is set:
 
-- `--compat-cargo-test-argv <json-array>` — baseline command (default: `cargo test`)
+- `--compat-cargo-test-argv <json-array>` — baseline command (default: `cargo test`, run with the Cargo that runs lihaaf — `CARGO`, else `cargo` on `PATH`)
 
   The argv value is a JSON array of command arguments, for example `["cargo", "test", "--test", "ui"]`. Compat mode must not execute this value through a shell. This keeps fork CI reproducible and avoids shell quoting or injection differences across platforms.
+
+  The baseline inherits the run's environment except `TRYBUILD`: with `TRYBUILD=overwrite` or `TRYBUILD=wip` set, trybuild writes snapshots into the checkout instead of comparing against them, so a comparison would change the files it compares. Compat removes the variable from the baseline's environment, whatever its value.
 - `--compat-manifest <path>` — override the target crate's `Cargo.toml` (see §3.2.3)
 - `--package <pkg>` / `-p <pkg>` — workspace-member package selector. Required when `--compat-root` points at a workspace root (a `Cargo.toml` declaring `[workspace]` without `[package]`); see §3.2.3 ("Workspace-member entry via `--package`") for the resolver semantics. Mutually exclusive with `--compat-manifest` (which supplies an explicit manifest path, bypassing the resolver).
 - `--compat-commit <sha>` — recorded in envelope for traceability
-- `--compat-filter <substr>` — substring filter on fixture paths (compat-mode equivalent of `--filter`)
+- `--compat-filter <substr>` — substring filter on the fixtures' paths in the checkout, the names the report uses (compat-mode equivalent of `--filter`); a fixture no filter selects is listed in `excluded_fixtures` with the reason `not selected by --compat-filter`
 - `--compat-trybuild-macro <path>` — additional discovery patterns for crates that wrap Trybuild in custom macros (see §3.2.1)
 
-**Flag-shadowing rule.** When `--compat` is set, the compat-prefixed flags shadow the standard v0.1 flags:
+**Flag-shadowing rule.** When `--compat` is set, the compat-prefixed flags shadow the standard flags:
 
 - `--compat-filter` shadows `--filter` (in compat mode, the standard `--filter` is a mode error)
 - `--compat-manifest` shadows `--manifest-path` (same shadowing rule)
 
-When `--compat` is unset, every `--compat-*` flag is rejected as a mode error. This preserves the v0.1 stable contract (`docs/spec/lihaaf-v0.2.md` §8.5): existing scripts that use `--filter` and `--manifest-path` continue to work, and new compat-mode users learn the compat-prefixed surface without polluting it from non-compat flags.
+When `--compat` is unset, every `--compat-*` flag is rejected as a mode error. This preserves the stable command-line contract (`docs/spec/lihaaf.md` §8.5): existing scripts that use `--filter` and `--manifest-path` continue to work, and new compat-mode users learn the compat-prefixed surface without polluting it from non-compat flags.
 
-**Compat-mode interactions with other v0.1 flags.** The remaining v0.1 stable flags (`docs/spec/lihaaf-v0.2.md` §8.2) carry the same semantics in compat mode unless explicitly shadowed above. The table below records the policy for every v0.1 stable flag so adopters do not have to guess:
+**Compat-mode interactions with other flags.** The remaining stable flags (`docs/spec/lihaaf.md` §8.2) carry the same semantics in compat mode unless explicitly shadowed above. The table below records the policy for every stable flag so adopters do not have to guess:
 
-| v0.1 flag | Compat-mode policy | Rationale |
+| Flag | Compat-mode policy | Rationale |
 |---|---|---|
 | `--filter <substr>` | shadowed by `--compat-filter` (parse error if used) | filter target is fixture path; compat run owns the surface |
 | `--manifest-path <path>` | shadowed by `--compat-manifest` (parse error if used) | user-facing manifest surface is compat-prefixed |
-| `--bless` | pass-through, meaningful | compat mode runs the same comparison; re-blessing a Trybuild fixture is the natural way to record an accepted divergence; resulting bless writes still land in the §3.3 envelope as `blessed` outcomes |
+| `--bless` | pass-through, staged copies only | a differing fixture's output is written to its staged snapshot copy (§3.2), never the checkout's `.stderr`, so the operator can compare the two; the fixture's verdict is `BLESSED`, which counts as a lihaaf pass but, against a trybuild pass, as a `snapshot_mismatch` (§3.3) — blessing cannot turn a divergence into a match, and the next run stages fresh copies |
 | `--no-cache` | pass-through | stage-3 dylib build runs the same way; useful when pilot crate changes between runs |
-| `--list` | pass-through | useful for sharding pilot runs across CI workers |
+| `--list` | pass-through, unscoreable | the inner session lists the fixtures it would run and compiles none; the envelope is still written, with every fixture `incomplete` and a `lihaaf_list_mode` error, so it cannot pass for a comparison |
 | `--quiet` / `-q` | pass-through | formatting only |
 | `--verbose` / `-v` | pass-through | formatting only |
 | `--use-symlink` | pass-through | runner-internal dylib placement; orthogonal to compat |
 | `--keep-output` | pass-through | runner-internal residue control; orthogonal to compat |
 | `-j <n>` / `--jobs <n>` | pass-through | worker parallelism; orthogonal to compat |
-| `--help` / `-h`, `--version` / `-V` | pre-mode (no compat interaction) | clap exits before compat-mode argument parsing runs; behavior is the v0.1 default |
+| `--help` / `-h`, `--version` / `-V` | pre-mode (no compat interaction) | clap exits before compat-mode argument parsing runs; behavior is the same as without `--compat` |
 | `-p <pkg>` / `--package <pkg>` | compat-mode-only, required when `--compat-root` is a workspace root | resolves the member manifest; see §3.2.3 |
 
 No compat-prefixed flag in §3.1 collides with any pass-through flag above; the only shadowings are the two named in the flag-shadowing rule.
@@ -118,26 +127,31 @@ No compat-prefixed flag in §3.1 collides with any pass-through flag above; the 
 
 For each crate in compat mode, do one deterministic transform pass:
 
-- Discover Trybuild fixture invocations in crate test code (§3.2.1).
-- Map Trybuild fixture categories:
-  - `pass` files → `tests/lihaaf/compile_pass/`
-  - `compile_fail` files → `tests/lihaaf/compile_fail/`
-- Copy fixture `.rs` files and matching `.stderr` snapshots. Snapshot vocabulary alignment is handled by a compat-mode normalizer flag (§3.2.2); no separate translation pass is needed.
+- Discover Trybuild fixture invocations in crate test code (§3.2.1): one entry per fixture file trybuild runs, with its kind and the paths trybuild prints for it. Discovery reads only the checkout and runs before compat writes anything: a recognized fixture, its snapshot, or a manifest inside `target/lihaaf-overlay/` — which the run regenerates, converted fixtures included — stops the run with exit 64, as does a `--compat-report` that would replace an input (§3.1).
+- Build the conversion manifest: every recognized fixture is either run or excluded with a reason — unsupported (§3.2.1), or not selected by `--compat-filter`. The manifest is the one list the driver hands to the inner session, joins with the baseline, and reports.
+- Run each fixture where it lives: the inner session is given exactly the manifest's run fixtures and compiles each from its own path (its directory resolved), so its `mod` declarations, `include!` / `include_str!` files, and `#[path]` modules resolve as they do under trybuild, and `$DIR` in its normalized output is that directory.
+- Stage the snapshots: each run fixture's `.stderr` snapshot (when it has one) is copied, beside a copy of the fixture, to `<member>/target/lihaaf-overlay/target/lihaaf-compat-converted/<report path>`. The comparison reads that copy and `--bless` writes it; the checkout's `.stderr` files are never written. The staged tree is recreated on every run. Snapshot vocabulary alignment is handled by a compat-mode normalizer flag (§3.2.2); no separate translation pass is needed.
 - Ensure the target crate can emit a dylib via the manifest overlay mechanism (§3.2.3).
-- Preserve one-to-one fixture identity in the report via stable IDs: fixture path canonicalized to repo-relative forward-slash form, ASCII byte order.
+- Preserve one-to-one fixture identity in the report via stable IDs: fixture path relative to the repository root, forward-slash form, ASCII byte order. Two fixtures with one file name in different directories are two fixtures with their own snapshots.
 - Do **not** mutate unrelated crate source in ways that could affect behavior.
 
 ### 3.2.1 Fixture invocation discovery
 
 Discovery uses static AST analysis via `syn`. Implementing this as a string-scan would produce non-deterministic matches across crate styles; AST analysis bounds the set of recognized shapes and produces the same result on every run from clean state.
 
-**Recognized invocation patterns (v0.1).** The discovery pass walks every `tests/*.rs` file in the target crate and recognizes:
+**Recognized invocation patterns.** The discovery pass walks every `tests/*.rs` file in the target crate and recognizes:
 
-1. **Direct `TestCases` calls** — `trybuild::TestCases::new()` followed by `.pass(<lit>)` or `.compile_fail(<lit>)` chained terminators. The literal argument is the fixture path (absolute or repo-relative).
-2. **Glob arguments** — when the literal contains an asterisk, question mark, or a square-bracket character class (e.g. `[abc]`), the discovery pass resolves the glob from the test file's directory using stdlib `std::fs` traversal (no `glob` crate dependency).
-3. **`#[test]`-wrapped invocations** — `#[test] fn <name>() { let t = trybuild::TestCases::new(); t.compile_fail(...); ... }`. The discovery pass descends into `#[test]` bodies and applies pattern 1 inside.
+1. **Direct `TestCases` calls** — `trybuild::TestCases::new()` followed by `.pass(<lit>)` or `.compile_fail(<lit>)` chained terminators. The literal argument is the fixture path, absolute or relative to the package root: trybuild resolves it from the directory `cargo test` runs it in, and discovery resolves it the same way — never from the test file's directory.
+2. **Glob arguments** — a literal containing an asterisk is a glob, expanded as trybuild expands it with the `glob` crate: from the package root, `?` matching one character, `*` any run of characters (a leading `.` included), `[...]` / `[!...]` a character from (or not from) a set of characters and ranges such as `[a-z]`. A literal without an asterisk names one file even when it contains `?` or `[`. Discovery reimplements the crate's matching (no `glob` dependency). `**` and patterns the crate rejects are unrecognized.
+3. **`#[test]`-wrapped invocations** — `#[test] fn <name>() { let t = trybuild::TestCases::new(); t.compile_fail(...); ... }`. The discovery pass descends into `#[test]` bodies and applies pattern 1 inside. Bindings follow Rust's scopes: a binding in an inner `{ ... }` scope, closure, `match` arm, `for` loop, or `if let` / `while let` body shadows an outer one only there, and a function or module starts without the bindings around it.
 
-**Unrecognized shapes.** Anything that does not match the patterns above (dynamically-built fixture lists, macro-expansion-time generation, custom wrapper macros without `--compat-trybuild-macro` registration) produces an `errors` entry of type `discovery_unrecognized` in the §3.3 envelope, naming the file and line of the unrecognized AST node. Fixture-set discovery continues; unrecognized shapes do not abort.
+**Registration rules.** Each `TestCases` value is one trybuild run with its own test list, built in source order as trybuild builds it: a path a glob of the same value already produced takes the kind of a later registration (`t.pass("tests/ui/*.rs"); t.compile_fail("tests/ui/bad.rs");` makes `bad.rs` compile_fail), and any other registration adds a test. A file trybuild would run more than once — registered twice, before a glob that also matches it, under two spellings, or in two `TestCases` values — is one fixture that compat cannot run one-to-one.
+
+**Fixture identity.** A fixture is the file trybuild compiles, its directory resolved through symbolic links and `..`. The report names it by its path relative to the repository root (`--compat-root`; for `--package`, the workspace root, so a member's fixture is `<member-dir>/tests/ui/foo.rs`), forward-slash. Two spellings of one file are one fixture; two files with one name in different directories are two.
+
+**Unsupported fixtures.** A recognized fixture compat cannot run one-to-one — one trybuild runs more than once, one outside the repository root, one that is itself a symbolic link or not a regular file (a directory a glob matched), one whose path cannot be named unambiguously (not UTF-8, or a backslash in a name on Unix), and two fixtures sharing one snapshot file (`foo.rs` and `foo` both use `foo.stderr`) — is not run: it is listed in `excluded_fixtures` with the reason, and — when `--compat-filter` selects it — reported as an `errors` entry of type `fixture_unsupported` naming the fixture and why.
+
+**Unrecognized shapes.** Anything that does not match the patterns above (dynamically-built fixture lists, macro-expansion-time generation, custom wrapper macros without `--compat-trybuild-macro` registration, a `TestCases` a function receives as a parameter, a literal naming no file, a glob matching none, a path discovery cannot inspect — an error other than its absence, such as a link loop — and a glob that would match an entry whose name is not UTF-8, which glob expansion, and so trybuild, passes over) produces an `errors` entry of type `discovery_unrecognized` in the §3.3 envelope, naming the file and line of the unrecognized AST node. Fixture-set discovery continues; unrecognized shapes do not abort.
 
 **Custom wrapper escape hatch.** `--compat-trybuild-macro <path>` accepts a fully-qualified macro path (e.g. `mycrate::ui_tests`) that the AST walk treats as an alias for `trybuild::TestCases::new()`. The argument is a path, not a regex or substring. Multiple `--compat-trybuild-macro` flags are allowed and OR'd.
 
@@ -145,16 +159,20 @@ Discovery uses static AST analysis via `syn`. Implementing this as a string-scan
 
 ### 3.2.2 Snapshot vocabulary alignment
 
-Trybuild's checked-in `.stderr` snapshots use the same four placeholder names lihaaf does: `$DIR`, `$WORKSPACE`, `$RUST`, `$CARGO`. The first three rewrite to the same forms in both normalizers. The fourth diverges:
+Trybuild's checked-in `.stderr` snapshots use the same four placeholder names lihaaf does: `$DIR`, `$WORKSPACE`, `$RUST`, `$CARGO`. `$WORKSPACE` and `$RUST` rewrite to the same forms in both normalizers. The other two diverge.
+
+**The fixture's own directory.** Trybuild's current normalization (`RelativeToDir` and later, in trybuild 1.0.116's `src/normalize.rs`) names the fixture's directory on `-->` / `:::` lines relative to the package trybuild runs in — `--> tests/ui/foo.rs:3:5` — and that is the form `TRYBUILD=overwrite` writes. Snapshots older trybuild versions wrote use `$DIR/tests/ui/foo.rs` or `$DIR/foo.rs`, and trybuild still accepts all three, because it compares a snapshot against every one of its normalizations. lihaaf compiles each compat fixture where it lives and names that directory `$DIR` (`--> $DIR/foo.rs:3:5`), as in a normal session. So that a snapshot trybuild accepts compares equal to lihaaf's output of the same diagnostic, the compat driver rewrites the first two forms to `$DIR/foo.rs` in the staged copy of each snapshot (`fixture_convert::name_fixture_dir_as_lihaaf`); the adopter's snapshot is never changed, and nothing else in the copy is. The staged copies, and what `--bless` writes into them, are therefore in lihaaf's form — what the adopter's snapshots will say after migrating.
+
+**`$CARGO`.**
 
 - Trybuild emits `$CARGO/<crate>-<ver>/<rest>` — registry host directory and 16-byte index hash stripped (see `trybuild/src/normalize.rs:304-317`). Trybuild recognizes both `/registry/src/github.com-<hash>/` (cargo ≤ 1.69 layouts and `[source]` overrides) and `/registry/src/index.crates.io-<hash>/` (cargo ≥ 1.70 sparse registry) via a two-branch `find().or_else()` (`trybuild/src/normalize.rs:305-306`).
 - Lihaaf emits `$CARGO/registry/src/index.crates.io-<hash>/<crate>-<ver>/<rest>` — full registry layout preserved via a literal-prefix substitution (see `lihaaf/src/normalize.rs:83`, which does `push_path(reg, "$CARGO/registry")`).
 
 A direct first-run comparison would diff on any fixture that references a dep's source path.
 
-**Resolution: compat-mode normalization convergence.** Lihaaf's normalizer gains a compat-mode flag (`NormalizationContext::compat_short_cargo`) that emits Trybuild's shorter `$CARGO/<crate>-<ver>/<rest>` form. The compat driver sets the flag. Non-compat lihaaf ALSO collapses the registry index hash (the `<host>-<16hex>` segment, for the `index.crates.io` and `github.com` hosts) to the stable placeholder token `$CARGO_HASH` so registry-path snapshots are portable across machines — the non-compat output keeps the `$CARGO/registry/src/.../` shape but with the volatile per-machine hash replaced (`$CARGO/registry/src/$CARGO_HASH/<crate>-<ver>/<rest>`). It is therefore no longer byte-identical to the prior v0.1 normalizer on registry paths that carried a hash; that one-time change is called out in the CHANGELOG. With the compat flag set, all four placeholders converge on the same **shape** between the two normalizers, and the comparison is direct — no translation table, no runtime lookup of the registry index hash, no compat-only translator module. Ordering note: in compat mode the `compat_short_cargo` rewrite (composition step 5) runs BEFORE foreign-span suppression (composition step 7), so a shortened `$CARGO/<crate>-<ver>/src/lib.rs:3:1` pointer is correctly detected as a `$CARGO/` foreign pointer by the suppression stage and has its `:LINE:COL` tail stripped and any following body suppressed per the standard rule. The two stages compose cleanly because suppression keys on the already-shortened `$CARGO/` prefix.
+**Resolution: compat-mode normalization convergence.** Lihaaf's normalizer gains a compat-mode flag (`NormalizationContext::compat_short_cargo`) that emits Trybuild's shorter `$CARGO/<crate>-<ver>/<rest>` form. The compat driver sets the flag. Non-compat lihaaf ALSO collapses the registry index hash (the `<host>-<16hex>` segment, for the `index.crates.io` and `github.com` hosts) to the stable placeholder token `$CARGO_HASH` so registry-path snapshots are portable across machines — the non-compat output keeps the `$CARGO/registry/src/.../` shape but with the volatile per-machine hash replaced (`$CARGO/registry/src/$CARGO_HASH/<crate>-<ver>/<rest>`). It is therefore no longer byte-identical to the earlier normalizer, which kept the hash, on registry paths that carried one; that one-time change is called out in the CHANGELOG. With the compat flag set, all four placeholders converge on the same **shape** between the two normalizers, and the comparison is direct — no translation table, no runtime lookup of the registry index hash, no compat-only translator module. Ordering note: in compat mode the `compat_short_cargo` rewrite (composition step 5) runs BEFORE foreign-span suppression (composition step 7), so a shortened `$CARGO/<crate>-<ver>/src/lib.rs:3:1` pointer is correctly detected as a `$CARGO/` foreign pointer by the suppression stage and has its `:LINE:COL` tail stripped and any following body suppressed per the standard rule. The two stages compose cleanly because suppression keys on the already-shortened `$CARGO/` prefix.
 
-**Scope-asymmetry caveat.** Trybuild gates all four placeholder rewrites to lines whose prefix is `--> ` or `::: ` (the `if prefix.is_some()` block at `trybuild/src/normalize.rs:190`). Lihaaf's substitution loop applies on every line (`lihaaf/src/normalize.rs:100,117-124`). On real rustc output the gap is small — rustc almost always emits absolute paths on span lines only — but a path embedded inside a `note:` body, a panic message, or other inline diagnostic text will be rewritten by lihaaf and left verbatim by Trybuild. That divergence surfaces in the §3.3 envelope as a `snapshot_mismatch` entry of subtype `non_span_path_rewrite` and counts toward `mismatch_count` against the §5 gate. The compat driver does not narrow lihaaf's substitution scope to match Trybuild — narrowing would silently change non-compat lihaaf's contract on the same line shapes and is a v0.2 conversation; instead, the asymmetry is surfaced and accepted as part of `N_<crate>`.
+**Scope-asymmetry caveat.** Trybuild gates all four placeholder rewrites to lines whose prefix is `--> ` or `::: ` (the `if prefix.is_some()` branch at `trybuild/src/normalize.rs:190`). Lihaaf's substitution loop applies on every line (`lihaaf/src/normalize.rs:100,117-124`). On real rustc output the gap is small — rustc almost always emits absolute paths on span lines only — but a path embedded inside a `note:` body, a panic message, or other inline diagnostic text will be rewritten by lihaaf and left verbatim by Trybuild. That divergence surfaces in the §3.3 envelope as a `snapshot_mismatch` entry of subtype `non_span_path_rewrite` and counts toward `mismatch_count` against the §5 gate. The compat driver does not narrow lihaaf's substitution scope to match Trybuild — narrowing would silently change non-compat lihaaf's contract on the same line shapes and is a separate design decision; instead, the asymmetry is surfaced and accepted as part of `N_<crate>`.
 
 **Foreign-span body suppression is a deliberate lihaaf-only normalization in compat mode.** In compat mode, lihaaf suppresses foreign span bodies — for BOTH primary `-->` and secondary `:::` spans whose pointer resolves to a non-fixture placeholder (`$RUST` / `$CARGO` / `$WORKSPACE`) — to a kind-matched `$*_SRC` placeholder, and strips the foreign pointer's `:LINE:COL` tail (also on both marker kinds), as a core behavior; but trybuild does NOT — trybuild only blanks the gutter line numbers and keeps the source text. So for any fixture that triggers a foreign span (primary OR secondary), the compat comparison envelope will show a trybuild-vs-lihaaf difference (a `snapshot_mismatch` entry). This is INTENTIONAL: the compat report correctly surfaces the new normalization behavior as a diff rather than hiding it. Adopters migrating from trybuild who see `$RUST_SRC` / `$CARGO_SRC` / `$WORKSPACE_SRC` (or a tail-stripped foreign pointer, on either a `-->` or `:::` line) in the lihaaf column of the compat report can confirm these are normalized foreign span bodies, not regressions. (Cross-ref: the §9.2 "What 'agreement' means" carve-out.)
 
@@ -162,14 +180,14 @@ A direct first-run comparison would diff on any fixture that references a dep's 
 
 | Placeholder | Trybuild source | lihaaf source | Status |
 |---|---|---|---|
-| `$DIR` | `trybuild/src/normalize.rs:185, 247, 460` | `lihaaf/src/normalize.rs:79` | identity |
+| `$DIR` | `trybuild/src/normalize.rs:185, 247, 460` (and the package-relative form of `RelativeToDir`) | `lihaaf/src/normalize.rs:79` | trybuild's package-relative and `$DIR/<dir>/` forms are rewritten to `$DIR/` in the staged snapshot (see above) |
 | `$WORKSPACE` | `trybuild/src/normalize.rs:261, 464` | `lihaaf/src/normalize.rs:80` | identity |
 | `$RUST` | `trybuild/src/normalize.rs:284, 289, 299` | `lihaaf/src/normalize.rs:81` | identity (Trybuild has three branches for different rustup layouts; all converge on `$RUST`) |
 | `$CARGO` | `trybuild/src/normalize.rs:317` | `lihaaf/src/normalize.rs:83` | resolved via the compat-mode normalization flag above |
 
 **Implementation surface.** Lihaaf's existing normalizer (`src/normalize.rs`) substitutes `$CARGO/registry` via a literal-prefix `push_path` call (line 83) executed inside the `replace_advancing` loop (line 116). In NON-COMPAT mode the literal-prefix substitution is retained for the `$CARGO/registry` PREFIX, and the registry index hash that follows it (the `<host>-<16hex>` segment) is collapsed to the stable placeholder token `$CARGO_HASH`, leaving `$CARGO/registry/src/$CARGO_HASH/<crate>-<ver>/<rest>` (see the secondary-span normalization work). In COMPAT mode the `$CARGO/registry` literal prefix is NOT pushed (it is gated off); the existing `rewrite_cargo_short` post-pass instead matches the RAW `<cargo_registry>/src/<host>-<hash>/` segment and strips it entirely to the short form `$CARGO/<crate>-<ver>/<rest>`, so `$CARGO_HASH` does NOT appear in compat output. The two modes do NOT scan the same input bytes — compat operates on the raw filesystem registry path as a post-pass, non-compat operates within the `$CARGO/registry` prefix substitution — but they share the same hash-RECOGNITION shape (`<host>-<16 lowercase hex>` followed by `/`, for the `index.crates.io` and `github.com` hosts) and the same structural rejection rules; they differ only in whether the `registry/src/.../` shell is kept (non-compat) or stripped (compat). Compat-mode adds:
 
-1. A new `compat_short_cargo: bool` field on `NormalizationContext`, default `false`. Non-compat callers leave it `false`; their registry-path output keeps the `$CARGO/registry/src/.../` shape but with the volatile `<host>-<16hex>` index hash collapsed to the stable placeholder token `$CARGO_HASH` (the cross-machine-portability fix), so it is byte-identical to other machines' non-compat output but NOT to the prior v0.1 normalizer on paths that contained a registry hash.
+1. A new `compat_short_cargo: bool` field on `NormalizationContext`, default `false`. Non-compat callers leave it `false`; their registry-path output keeps the `$CARGO/registry/src/.../` shape but with the volatile `<host>-<16hex>` index hash collapsed to the stable placeholder token `$CARGO_HASH` (the cross-machine-portability fix), so it is byte-identical to other machines' non-compat output but NOT to the output of the earlier normalizer, which kept the hash, on paths that contained a registry hash.
 2. A new compat-mode helper alongside `push_path` (call it `push_cargo_short` or similar) that does **structural** hash-shape recognition rather than a literal-prefix replace. The helper walks the line bytes looking for `/registry/src/github.com-` or `/registry/src/index.crates.io-`; on a match, it checks that the next 16 bytes are ASCII lowercase hex (using stdlib `u8::is_ascii_hexdigit` filtered to lowercase, plus explicit byte-range comparison — no regex per §6.1) and the byte after the hash is `/`. When all three conditions hold, the helper strips `/registry/src/<host>-<hash>` and emits `$CARGO/<crate>-<ver>/<rest>`. The byte-walker style mirrors Trybuild's own logic at `trybuild/src/normalize.rs:304-317` and stays inside lihaaf's "no regex" rule.
 3. Selection logic: when `compat_short_cargo` is `true`, the compat helper runs in place of the literal-prefix `$CARGO/registry` substitution. When `false`, the existing `push_path("$CARGO/registry")` substitution runs as before.
 
@@ -199,7 +217,7 @@ When the upstream Cargo.toml contains `[patch.crates-io]` entries relevant to th
 
 - **Rule 3 (no action by self-patch policy):** If your upstream has `[patch.crates-io.<other>]` entries for crates OTHER than the crate-under-test (e.g., cxx's `[patch.crates-io.cxx-build] = { path = "gen/build" }`), lihaaf preserves them untouched (the existing path-absolutization scheme applies). These entries are orthogonal to the self-patch policy.
 
-- **Rule 4 (REJECT):** If your upstream has `[patch.crates-io.<crate>]` pointing somewhere else — a vendored fork, a git source, a non-root path — lihaaf rejects with a clear error. An explicit override policy is outside the v0.1 scope.
+- **Rule 4 (REJECT):** If your upstream has `[patch.crates-io.<crate>]` pointing somewhere else — a vendored fork, a git source, a non-root path — lihaaf rejects with a clear error. An explicit override policy is not supported.
 
 **Emission form.** Both Rule 1 (INJECT) and Rule 2 (REMAP) emit `[patch.crates-io.<crate>] = { path = "<absolutized-staged-overlay-dir>" }` — the same absolute-path form used everywhere else in the overlay for determinism. This matches the §3.2.3 byte-determinism guarantee: two compat-mode runs from clean state against the same upstream, using the same lihaaf binary, produce a byte-identical overlay.
 
@@ -216,19 +234,21 @@ When the upstream Cargo.toml contains `[patch.crates-io]` entries relevant to th
 4. Table key order sorted in cargo's canonical order (`package`, `lib`, `bin`, `dependencies`, `dev-dependencies`, `build-dependencies`, `features`, `workspace`, then alphabetical for the long tail).
 5. No comments — upstream `Cargo.toml` comments are dropped in the overlay. If a comment carries load-bearing meaning (e.g. a `[patch]` rationale), the overlay records the comment text in the §3.3 envelope under `overlay.dropped_comments` rather than preserving it in the TOML. No trailing whitespace, line endings `\n`.
 
-**Serializer choice.** The compat driver serializes the overlay through the existing `toml` crate dependency (`Cargo.toml:39`, currently `toml = "1"`), pinned to the same major version lihaaf itself depends on. Adopting `toml_edit` or any other serializer is outside the v0.1 scope because it would change the byte-determinism surface across lihaaf versions. Two lihaaf binaries built against the same `toml` 1.x patch level produce byte-identical overlays; two binaries built against different `toml` 1.x patch levels are expected to match in practice but are only guaranteed by the test below.
+**Serializer choice.** The compat driver serializes the overlay through the existing `toml` crate dependency (`Cargo.toml:39`, currently `toml = "1"`), pinned to the same major version lihaaf itself depends on. Adopting `toml_edit` or any other serializer is out of scope because it would change the byte-determinism surface across lihaaf versions. Two lihaaf binaries built against the same `toml` 1.x patch level produce byte-identical overlays; two binaries built against different `toml` 1.x patch levels are expected to match in practice but are only guaranteed by the test below.
 
 **Determinism guarantee.** Two compat-mode runs from clean state against the same upstream `Cargo.toml`, run by the same lihaaf binary, produce a byte-identical `target/lihaaf-overlay/Cargo.toml`. A test asserting this lives at `tests/compat/overlay_determinism.rs`. Cross-binary determinism (across `toml` 1.x patch upgrades) is asserted by a second test against a small fixture corpus checked into `tests/compat/overlay_corpus/`; the corpus is regenerated whenever the `toml` dependency is bumped, and divergence triggers an `overlay_serializer_drift` error in the §3.3 envelope rather than silently changing the overlay bytes.
 
 **Determinism caveat: absolutized paths bake in the upstream crate dir.** Because the path-absolutization step writes the upstream crate's absolute path into the overlay TOML, two runs from clean state against the **same** crate dir produce byte-identical overlays; two runs from clean state against **different** crate dirs (e.g. CI runners with different checkout paths) produce overlays that differ in the absolutized-path fields but match in every other byte. The §3.3 envelope's determinism contract (`mismatch_count`, `errors`, `crate_name`, etc.) is unaffected because the envelope never embeds the overlay's path fields verbatim — `commands.lihaaf` contains the overlay manifest path only as a shell-friendly hint, not as a determinism input.
 
-**Dirty-worktree rule.** Generated overlays, copied fixture trees, and generated Lihaaf snapshots must either live under an ignored compat output directory or be deliberately included in the PR payload. A compat run must not leave ambiguous untracked files in the fork. The report must list every generated path and classify it as `committed`, `ignored`, or `cleaned`. The staged overlay at `target/lihaaf-overlay/Cargo.toml` always classifies as `ignored` via the cleanup classifier's `<target_root>/target/` short-circuit, regardless of the fork's `.gitignore` state.
+**Dirty-worktree rule.** Generated overlays, staged fixture and snapshot copies, and generated Lihaaf snapshots must either live under an ignored compat output directory or be deliberately included in the PR payload. A compat run must not leave ambiguous untracked files in the fork. The report must list every generated path and classify it as `committed`, `ignored`, or `cleaned`. The staged overlay at `target/lihaaf-overlay/Cargo.toml` always classifies as `ignored` via the cleanup classifier's `<target_root>/target/` short-circuit, regardless of the fork's `.gitignore` state.
 
-**Cleanup.** The staged overlay lives under `target/lihaaf-overlay/`, which the cleanup classifier's `<target_root>/target/` short-circuit treats as implicitly ignored — the file is preserved across runs by design (cargo owns the `target/` subtree). Cleanup runs on normal exit and on panic via `std::panic::set_hook` — the panic hook fires during stack unwinding and `Drop` covers panic / early-return paths, so the cleanup itself is guaranteed across the normal-exit, error-return, and panic axes for the OTHER generated artifacts (converted fixtures, sidecar files). **SIGINT/SIGTERM cleanup is OUT OF SCOPE for v0.1** — installing a signal handler would either pull in a new crate (`ctrlc` / `signal-hook`) or hand-roll cross-platform FFI; both expand the dependency surface for marginal gain. If the driver is interrupted by signal mid-run, generated paths may remain in the worktree; `--keep-output` is the supported recovery surface for inspecting that residue, and re-running `cargo lihaaf --compat` (without `--keep-output`) cleans up next time. The single exception is `--keep-output`, which preserves all generated paths for local debugging (§8.2 of the v0.1 spec); the report records the residue paths and classifies them `kept` instead of `cleaned`. A panic during overlay generation itself (i.e. before the exit hook is registered) is treated as a defect and the panic message names the partial path so the operator can remove it manually.
+**Cleanup.** The staged overlay lives under `target/lihaaf-overlay/`, which the cleanup classifier's `<target_root>/target/` short-circuit treats as implicitly ignored — the file is preserved across runs by design (cargo owns the `target/` subtree). Cleanup runs on normal exit and on panic via `std::panic::set_hook` — the panic hook fires during stack unwinding and `Drop` covers panic / early-return paths, so the cleanup itself is guaranteed across the normal-exit, error-return, and panic axes for the OTHER generated artifacts (converted fixtures, sidecar files). **SIGINT/SIGTERM cleanup is OUT OF SCOPE** — installing a signal handler would either pull in a new crate (`ctrlc` / `signal-hook`) or hand-roll cross-platform FFI; both expand the dependency surface for marginal gain. If the driver is interrupted by signal mid-run, generated paths may remain in the worktree; `--keep-output` is the supported recovery surface for inspecting that residue, and re-running `cargo lihaaf --compat` (without `--keep-output`) cleans up next time. The single exception is `--keep-output`, which preserves all generated paths for local debugging (§8.2 of the spec); the report records the residue paths and classifies them `kept` instead of `cleaned`. A panic during overlay generation itself (i.e. before the exit hook is registered) is treated as a defect and the panic message names the partial path so the operator can remove it manually.
+
+**Cleanup never guesses and never leaves its root.** A generated path is removed only when that is provably safe: outside a git work tree nothing can be committed, and inside one git must answer that the path is neither tracked nor ignored. When git cannot answer (it is missing, or fails — for example on a repository it refuses to read), the path is kept, the report classifies it `kept`, and an `errors[]` entry of type `cleanup_kept` names it and says why. A removal opens the root the path was generated under and every directory below it without following a symbolic link: a path behind a link is kept the same way, and a directory is removed with its contents — never what a link inside it points at — only when it holds lihaaf's `.lihaaf-owned` marker, which lihaaf writes into the directories it creates (one without it is kept the same way; everything in a marked directory goes with it). The staged overlay (`target/lihaaf-overlay/`) and everything compat writes inside it are reached the same way, and are lihaaf's own directories with that marker: a symbolic link at `target/lihaaf-overlay`, or a directory there without the marker, stops the run rather than redirecting or pruning the overlay, its mirror, or the stale-entry pass — and each fixture's snapshot is staged at the fixture's own report path, so no fixture's copy can replace another's.
 
 **Workspace-member entry via `--package`.** When the adopter's target crate is a workspace MEMBER (e.g. axum-macros inside the tokio-rs/axum workspace), compat mode resolves the entry shape via `--compat-root <workspace-root>` + `--package <member-pkg>`. The resolver reads the workspace root's `[workspace.members]` array, expands globs against the workspace-root directory (`crates/*`, `axum-*`, explicit nested literals like `crates/foo`; deep globs `**` and parent traversal `..` are rejected with directed diagnostics), and matches a member by its declared `[package].name`.
 
-The staged overlay is built at `<workspace-root>/<member-dir>/target/lihaaf-overlay/Cargo.toml` (the per-member staging dir, not the workspace-root's `target/`). The workspace root's `[workspace.dependencies]`, `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`, `[workspace.resolver]`, `[replace]`, and `[profile.*]` tables are carried down into the staged overlay's `[workspace]` and top-level tables, along with ALL `[patch.<registry>]` subtables (crates-io, vendored aliases, named alt registries), so `{ workspace = true }` inheritance references in the member's manifest resolve, and the dependency-graph + patch resolution match baseline cargo's behavior at the workspace-root level. Path-bearing keys (`[workspace.dependencies.<name>].path`, `[workspace.package.readme]`, `[workspace.package.license-file]`, `[patch.<registry>.<name>].path`, `[replace.<id>].path`) are absolutized against the WORKSPACE ROOT directory before write so cargo at overlay build time resolves them correctly from the deeper staging dir.
+The staged overlay is built at `<workspace-root>/<member-dir>/target/lihaaf-overlay/Cargo.toml` (the per-member staging dir, not the workspace-root's `target/`). The workspace root's `[workspace.dependencies]`, `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`, `[workspace.resolver]`, `[replace]`, and `[profile.*]` tables are carried down into the staged overlay's `[workspace]` and top-level tables — the root naming no resolver builds with resolver `1`, the default of a virtual workspace, which the overlay (a package with a `[workspace]` of its own, whose default would be the member's edition's) writes out, and the member's own `[profile.*]`, `[replace]`, and `[package] resolver`, which Cargo ignores outside the root, are dropped — along with ALL `[patch.<registry>]` subtables (crates-io, vendored aliases, named alt registries), so `{ workspace = true }` inheritance references in the member's manifest resolve, and the dependency-graph + patch resolution match baseline cargo's behavior at the workspace-root level. Path-bearing keys (`[workspace.dependencies.<name>].path`, `[workspace.package.readme]`, `[workspace.package.license-file]`, `[patch.<registry>.<name>].path`, `[replace.<id>].path`) are absolutized against the WORKSPACE ROOT directory before write so cargo at overlay build time resolves them correctly from the deeper staging dir.
 
 The over-broad implicit-ancestor REJECT is suppressed when `--package` is supplied: the adopter has explicitly named the target, so the "accidental member entry" hypothesis no longer applies and the carry-down closes the divergent-dependency-graph risk the REJECT was designed to catch. Without `--package`, the REJECT continues to fire for workspace-member subdirectory entries — that case remains the "accidental entry" guard, and the augmented diagnostic suggests `--compat-root <ws-root> --package <pkg-name>` as the actionable fix.
 
@@ -238,7 +258,7 @@ The Option H 4-rule self-patch policy composes with the carry-down in **root-fir
 
 The baseline `cargo test` invocation runs at the workspace ROOT, not the member dir; cargo writes `Cargo.lock` at the workspace root and the baseline must find it there. Adopters who want to compare only the target member's pass/fail must override the baseline argv: `--compat-cargo-test-argv '["cargo","test","-p","<pkg>"]'` — the compat driver does NOT inject `-p <pkg>` automatically (so adopters can choose a workspace-wide baseline if they prefer).
 
-**v0.1.0 scope: virtual workspaces only.** The workspace root manifest must declare `[workspace]` WITHOUT `[package]`. The package+workspace shape (root carries both `[package]` and `[workspace]`, e.g. some smaller multi-crate repos) is left to v0.2 / v1.0 — the resolver REJECTs that shape with a directed diagnostic naming the v0.1.0 scope.
+**Scope: virtual workspaces only.** The workspace root manifest must declare `[workspace]` WITHOUT `[package]`. The package+workspace shape (root carries both `[package]` and `[workspace]`, e.g. some smaller multi-crate repos) is not supported — the resolver REJECTs that shape with a directed diagnostic that names the supported shape.
 
 ### 3.3 Report format
 
@@ -248,72 +268,107 @@ Write one deterministic JSON envelope:
 {
   "schema_version": 1,
   "mode": "compat",
-  "crate": "serde-json",
+  "crate_name": "serde-json",
   "commit": "abcdef123",
   "commands": {
     "baseline": "cargo test --test trybuild_tests",
     "lihaaf": "cargo lihaaf --compat --compat-root ."
   },
   "results": {
-    "baseline": {"pass": 120, "fail": 5, "exit_code": 0, "dur_ms": 42000},
-    "lihaaf": {"pass": 120, "fail": 5, "exit_code": 0, "dur_ms": 9000, "toolchain": "stable-x86_64-unknown-linux-gnu"},
-    "mismatch_count": 0
+    "baseline": {"pass": 125, "fail": 0, "unknown_count": 1, "exit_code": 0, "dur_ms": 42000},
+    "lihaaf": {"pass": 123, "fail": 1, "exit_code": 1, "dur_ms": 9000, "toolchain": "stable-x86_64-unknown-linux-gnu"},
+    "mismatch_count": 1
   },
   "mismatch_examples": [
     {
-      "fixture": "tests/trybuild/compile_fail/foo.rs",
-      "type": "baseline_only_fail|lihaaf_only_fail|verdict_mismatch|snapshot_mismatch|infra_error",
-      "notes": "..."
+      "fixture": "tests/ui/bar.rs",
+      "mismatch_type": "snapshot_mismatch",
+      "notes": "baseline: pass, lihaaf: SNAPSHOT_DIFF"
     }
   ],
-  "errors": [
-    {
-      "type": "discovery_unrecognized|toolchain_drift|manifest_overlay_failed|...",
-      "fixture": "tests/...",
-      "file": "tests/foo.rs",
-      "line": 42,
-      "detail": "..."
-    }
-  ],
+  "errors": [],
   "excluded_fixtures": [
-    {"fixture": "tests/...", "reason": "..."}
+    {"fixture": "tests/ui/skip.rs", "reason": "not selected by --compat-filter"}
+  ],
+  "generated_paths": [
+    {"path": "target/lihaaf-overlay", "class": "generated_dir"}
+  ],
+  "overlay": {"generated": true, "dropped_comments": [], "upstream_already_has_dylib": false},
+  "toolchain": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "fixtures": [
+    {"fixture": "tests/ui/bar.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "SNAPSHOT_DIFF", "outcome": "mismatch", "detail": "baseline: pass, lihaaf: SNAPSHOT_DIFF"},
+    {"fixture": "tests/ui/foo.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "OK", "outcome": "match"},
+    {"fixture": "tests/ui/skip.rs", "kind": "compile_fail", "baseline": "pass", "lihaaf": "not_run", "outcome": "excluded", "detail": "not selected by --compat-filter"}
   ]
 }
 ```
 
+(The example is abridged: its counts stand for more fixtures than it lists.)
+
+**One comparison, per fixture.** Every recognized fixture has one `fixtures` entry, and every other field is derived from those entries:
+
+- `baseline` is the fixture's trybuild result (§1): `pass`, `fail`, or `unknown` when trybuild printed no result for it, or more than one, or one compat cannot read.
+- `lihaaf` is the fixture's lihaaf verdict label, `unfinished` when the session reported it without a verdict (it stopped first, or the fixture's compiler found its environment unusable), or `not_run` when it is excluded or no session reported it.
+- `outcome` is `excluded` for a fixture compat did not run (it is listed in `excluded_fixtures` with the same reason in `detail`); `incomplete` when either side has no result (an `errors` entry says why); otherwise `match` or `mismatch` (listed in `mismatch_examples`). An infrastructure verdict (`TIMEOUT`, `MEMORY_EXHAUSTED`, `WORKER_CRASHED`, `MALFORMED_DIAGNOSTIC`) is a mismatch of type `infra_error`. Otherwise lihaaf `OK` against a trybuild pass is a match, and against a trybuild failure a `baseline_only_fail` mismatch; any other lihaaf verdict against a trybuild failure is a match, and against a trybuild pass a mismatch: `snapshot_mismatch` (`SNAPSHOT_DIFF`, `SNAPSHOT_DIFF_TOO_LARGE`, `BLESSED`), `verdict_mismatch` (`EXPECTED_FAIL_BUT_PASSED`, `EXPECTED_PASS_BUT_FAILED`), or `lihaaf_only_fail` (`SNAPSHOT_MISSING`). `BLESSED` means the output differed from the snapshot, so a run with `--bless` cannot turn a divergence into a match.
+- `results.baseline.pass` / `fail` count the fixtures, excluded ones included, whose `baseline` is `pass` / `fail`; `results.lihaaf.pass` counts the run fixtures whose verdict passes (`OK`, `BLESSED`) and `results.lihaaf.fail` those with any other verdict; `mismatch_count` counts the `mismatch` outcomes. Two fixtures whose results swapped therefore show as two mismatches, even though every total agrees.
+- `results.baseline.unknown_count` is diagnostic only: the result lines compat could not assign to a recognized fixture (the trybuild `#[test]` wrapper's own line among them) plus recognized fixtures without a single result.
+- `results.lihaaf.exit_code` is the exit code the inner session ended with, as `cargo lihaaf` would exit for it: the most severe verdict (`SNAPSHOT_MISSING` exits 2, a snapshot diff 1), an unfinished fixture as `WORKER_CRASHED`, cleanup residue, or the session outcome that stopped it. It is `64` when compat had no fixture to run.
+
+**What makes a report unscoreable.** Each of these adds an `errors` entry, so the §5 gate refuses the report:
+
+- `fixture_unsupported`: a selected fixture compat cannot run one-to-one (§3.2.1).
+- `discovery_unrecognized`: a registration discovery cannot read.
+- `baseline_fixture_unknown`: a run fixture without one readable trybuild result.
+- `baseline_fixture_unrecognized`: trybuild ran a fixture discovery did not recognize.
+- `lihaaf_fixture_unfinished` / `lihaaf_fixture_missing`: a run fixture without a lihaaf verdict (the session stopped, was interrupted, or did not report it).
+- `lihaaf_result_unexpected`: the session reported a fixture compat did not give it (or excluded), or reported one fixture more than once — two verdicts, a verdict and a record without one, or two records without one. A record without a verdict is accounted for like a result.
+- `lihaaf_list_mode`: `--list` lists the fixtures and compiles none, so nothing was compared.
+- `lihaaf_session_failed`: the session did not run (for example, compat recognized no fixture to run), or stopped.
+- `baseline_terminated`: the baseline did not exit with a status of its own — it was terminated by a signal (`results.baseline.exit_code` is then `-1`) or, on Windows, ended with an abnormal (negative) status — so trybuild may not have printed every result.
+- `toolchain_capture_failed`, `cleanup_kept`, `cleanup_failed`.
+
+`cargo lihaaf --compat` exits 0 whenever it writes the envelope, whatever the comparison found; the envelope is the result. A consumer must therefore read the envelope it just wrote (delete any earlier one first) and judge it by its fields, as the §5 gate does.
+
 **Stability rules.**
 
-- `schema_version` is the integer envelope schema version (currently `1`). A breaking change to the envelope shape increments this; additive fields do not.
-- `mismatch_examples` is sorted by `fixture` (repo-relative, forward-slash, ASCII byte order). `errors` is sorted by `file` then `line`. `excluded_fixtures` is sorted by `fixture`.
+- `schema_version` is the integer envelope schema version (currently `1`). A breaking change to the envelope shape increments this; additive fields do not. `fixtures` is such an addition: an envelope without it reads back with no evidence, which the §5 gate refuses to score.
+- `mismatch_examples` is sorted by `fixture` (repo-relative, forward-slash, ASCII byte order). `errors` is sorted by `file` then `line`. `excluded_fixtures` and `fixtures` are sorted by `fixture`.
 - All `fixture` and `file` paths are repo-relative, forward-slash, never absolute. The target crate's repo root is the relative root. Structured path conversion uses a fallible prefix strip; an out-of-root absolute trybuild literal is rendered with an explicit non-absolute `outside-base/...` diagnostic prefix rather than serializing the runner's absolute path.
-- `errors[].detail` free-text strings are normalized: the absolute `compat_root` prefix is stripped from any embedded path before serialization. Infrastructure errors (e.g. `DylibBuildFailed`) embed the cargo invocation, which uses absolute `--manifest-path` and `--target-dir` values. The normalization is applied at the envelope write boundary via the same prefix-stripping mechanism as `commands.lihaaf`. Local terminal output from `cargo lihaaf --compat` still shows absolute paths; only the §3.3 envelope artifact is normalized.
+- Free-text strings (`errors[].detail`, `excluded_fixtures[].reason`, `mismatch_examples[].notes`, `fixtures[].detail`) are normalized: the absolute `compat_root` prefix is stripped from any embedded path before serialization. Infrastructure errors (e.g. `DylibBuildFailed`) embed the cargo invocation, which uses absolute `--manifest-path` and `--target-dir` values. The normalization is applied at the envelope write boundary via the same prefix-stripping mechanism as `commands.lihaaf`. Local terminal output from `cargo lihaaf --compat` still shows absolute paths; only the §3.3 envelope artifact is normalized.
+- `commands` is for reading, one line per side with every word quoted for a POSIX shell: `commands.baseline` is the baseline argv that ran (pasted in the compat root, without `TRYBUILD` in the environment, it runs again; tooling should read the argv the baseline sidecar records), and `commands.lihaaf` describes the inner session as a `cargo lihaaf` command line with a repo-relative `--manifest-path` — not a command to replay, since the session runs in-process with compat's fixtures, staged snapshots, and normalization, and its `--filter` words stand for the `--compat-filter` selection.
 - `dur_ms` fields are non-deterministic and explicitly excluded from determinism checks (per §2 item 4, Determinism). Every other field is part of the determinism guarantee.
 
 **Fields the §5 gate reads.**
 
 - `errors` length (gate: `errors == []`)
-- `results.mismatch_count` (gate: `<= N_<crate>`, see §5)
+- `schema_version`, `mode`, and `crate_name` (gate: schema 1, `compat`, a Cargo package name)
+- `results.baseline.exit_code` and `results.lihaaf.exit_code` (gate: each agrees with its own side's `fixtures` entries — lihaaf's is the exit code its verdicts imply, the baseline's is a status of its own (never negative, the signal sentinel `-1` included) that is `0` exactly when trybuild failed no recognized fixture; the two need not be equal)
 - `results.baseline.pass + results.baseline.fail` and the matching `results.lihaaf.*` totals (gate: equal unless `excluded_fixtures` accounts for the delta)
-- `results.baseline.exit_code` and `results.lihaaf.exit_code` (gate: both `0`, or both equal and documented as expected-fail in the crate's matrix entry)
+- `fixtures` (gate: at least one fixture compared, none `incomplete`, none listed twice, every `kind`, `baseline`, and `lihaaf` value one the gate knows, every `outcome` — and every mismatch's `mismatch_type` — the one the entry's `baseline` and `lihaaf` give it by the rules above, every excluded fixture `not_run` and listed in `excluded_fixtures` with its `detail` as the reason, and every count, `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` exactly what the entries show). The pilot workflow's parse step checks the same rules, and both are tested against one corpus of envelopes (`tests/fixtures/compat-gate/corpus.json`).
+- `results.mismatch_count` (gate: `<= N_<crate>`, see §5)
 
 ### 3.4 Toolchain resolution in compat mode
 
 Compat mode interacts with two toolchain-drift mechanisms:
 
 1. **Pilot pinning** (§4 — "one pinned toolchain") — every pilot fork runs against a toolchain recorded in the fork's `rust-toolchain.toml`.
-2. **Lihaaf freshness check** (`docs/spec/lihaaf-v0.2.md` §4.5, §4.6) — every fixture dispatch re-validates `rustc --version --verbose` against the dylib's build-time rustc and hard-fails with exit code 67 on drift.
+2. **Lihaaf freshness check** (`docs/spec/lihaaf.md` §4.5, §4.6) — every fixture dispatch re-validates `rustc --version --verbose` against the dylib's build-time rustc and hard-fails with exit code 67 on drift.
 
 These two mechanisms are compatible if and only if the dylib build and every fixture dispatch resolve to the same `rust-toolchain.toml`. Compat mode enforces this:
 
-- The compat driver invokes `rustup show active-toolchain` before stage 3 of the lihaaf session and records the resolved toolchain string in the §3.3 envelope under `results.lihaaf.toolchain`.
+- The compat driver invokes `rustup show active-toolchain` in the compat root and records the resolved toolchain string in the §3.3 envelope under `results.lihaaf.toolchain`. Without rustup it records the release line of the compiler the inner session runs, identified in the same directory.
+- Every Cargo and compiler run of the inner session — toolchain capture, the probe of Cargo's flags, `cargo metadata`, the dylib build, and each fixture's rustc — starts in the compat root (the workspace root for `--package`), the directory the baseline `cargo test` runs in, whatever directory `cargo lihaaf --compat` was started in. Both sides therefore read the same `.cargo/config.toml` files and the same `rust-toolchain.toml`.
 - The dylib is built inside the same `rust-toolchain.toml` resolution as the fixture dispatch loop. The freshness check still runs per-dispatch and still hard-fails on drift; in compat mode, drift is impossible by construction unless the toolchain mutates mid-session.
+- A rustup proxy passes the toolchain it chose to the programs it runs in `RUSTUP_TOOLCHAIN`, which overrides any `rust-toolchain.toml`. `cargo lihaaf` is started by Cargo's proxy, so every run inherits the toolchain chosen for the directory `cargo lihaaf --compat` was started in. Start it from the checkout (as the pilot workflow does with `--compat-root .`) for the checkout's `rust-toolchain.toml` to apply.
 - The pilot fork's `rust-toolchain.toml` is the source of truth for the resolution. The compat driver does not override it.
 
 If the fork has no `rust-toolchain.toml`, the compat driver records the resolved toolchain in the §3.3 envelope and proceeds (no toolchain file is materialized; the resolution comes from `rustup`'s default, usually stable). For pilot reproducibility, the fork commits a `rust-toolchain.toml` once the pilot's baseline run is recorded; subsequent runs against the committed toolchain are byte-deterministic.
 
-**Compat-mode narrowed correctness claim.** The v0.1 spec's full §4.5 invariant set (file existence, mtime, SHA-256, rustc version) and §4.6 hard-fail behavior are preserved unchanged. The claim compat mode adds: pilot reproducibility depends on a committed `rust-toolchain.toml` in the fork, not on lihaaf's rustc-version drift detection.
+**Compat-mode narrowed correctness claim.** The spec's full §4.5 invariant set (file existence, mtime, SHA-256, rustc version) and §4.6 hard-fail behavior are preserved unchanged. The claim compat mode adds: pilot reproducibility depends on a committed `rust-toolchain.toml` in the fork, not on lihaaf's rustc-version drift detection.
 
 **Precondition: no concurrent cargo activity during a compat run.** The §4.5 invariants are checked per fixture dispatch. A concurrent `cargo build` in the same worktree (IDE save, another shell, file watcher) can replace the dylib mid-session and trip the SHA-256 or mtime invariant, hard-failing the run with exit 67. Compat-mode pilots run in CI by default (§4.4), where this is not a concern. For local pilot runs, close other cargo activity in the worktree before invoking `cargo lihaaf --compat`.
+
+**Concurrent compat runs take turns.** The staged overlay, the converted fixtures, and the baseline sidecar have fixed locations, so two compat runs on one checkout would replace each other's inputs mid-run. A compat run therefore holds an advisory lock, `target/.lihaaf-compat.lock`, in the workspace root's `target/` and, for a `--package` member, in the member's, from before the overlay is staged until the envelope is written; a second run prints a waiting line and starts when the first finishes. The roots are resolved to their canonical paths first, so another spelling of the same checkout (a symbolic link, `..`) waits on the same locks.
 
 ## 4) Pilot crate plan (fork-driven)
 
@@ -343,9 +398,9 @@ Initial fork shortlist (from `trybuild` reverse-dependency scan + fixture count 
 | attribute proc-macros | yes (`axum-macros`, `rocket_codegen`) | wraps user functions; different diagnostic shapes |
 | glob-style fixture lookup | yes (`derive_more`) | exercises the §3.2.1 glob path |
 | `#[test]`-wrapped Trybuild | yes (`axum-macros`) | exercises the §3.2.1 descend-into-test path |
-| custom wrapper macro | optional | exercises `--compat-trybuild-macro`; deferrable if no recognized v0.1 pilot uses one |
+| custom wrapper macro | optional | exercises `--compat-trybuild-macro`; can be skipped when no recognized pilot uses one |
 
-A pilot set that meets the `>=140` threshold but misses a row above is not the v0.1 gate set. Add a smaller crate to fill the row before declaring §7's "pilot set is stable" criterion satisfied.
+A pilot set that meets the `>=140` threshold but misses a row above is not a complete gate set. Add a smaller crate to fill the row before declaring §7's "pilot set is stable" criterion satisfied.
 
 Backlog / stretch candidates if the first pass is healthy:
 
@@ -362,7 +417,7 @@ Observed result from this search pass:
 - `cxx` qualifies as a high-fidelity local validation target because it is closely tied to a first-party trybuild workflow; treat it as fork-only while preserving its data in the fork+CI evidence path.
 - `cxx` is fork-only with no in-tree corpus carve-out. An earlier draft considered "moved inside lihaaf" as a fallback for the case where upstream PRs are blocked; that option is closed because an in-tree pinned corpus would drift from upstream and the compat signal would degrade into a self-consistency check — the opposite of §8's deterministic-against-the-ecosystem promise. If `cxx`'s maintainers reject the PR, the pilot result records that and `cxx` remains a fork-only data point.
 
-Selection gate for v0.1 pilots:
+Selection gate for pilots:
 
 1. Priority-1: keep candidates with fixture count >=140 and high downloads.
 2. Priority-2: keep candidates below 140 only if they expose a different ecosystem pattern (macro style, proc-macro constraints, platform constraints).
@@ -382,17 +437,17 @@ For each new crate run:
 
 ### 4.4 Distribution into fork CI
 
-The compat workflow assumes `cargo lihaaf` is callable inside the fork's CI environment. Two paths are admissible for v0.1:
+The compat workflow assumes `cargo lihaaf` is callable inside the fork's CI environment. Two paths are admissible:
 
 1. **`cargo install` from crates.io** (recommended for pilots):
    ```yaml
    - name: Install lihaaf
-     run: cargo install lihaaf --version 0.1.0-alpha.2 --locked
+     run: cargo install lihaaf --version 0.3.0 --locked
    ```
    Trade-off: 30–60s install cost per CI run, paid every run unless cached. Cache key includes the lihaaf version and the rustc version. No upstream-manifest modification.
-2. **Pinned binary from a release asset** (deferred to v0.1.0 GA): the lihaaf release workflow attaches a static-linked `cargo-lihaaf` binary to GitHub releases; fork CI downloads it directly. Trade-off: faster install, requires lihaaf to maintain the release-asset pipeline.
+2. **Pinned binary from a release asset** (not currently published): a lihaaf release workflow would attach a static-linked `cargo-lihaaf` binary to GitHub releases, and fork CI would download it directly. Trade-off: faster install, requires lihaaf to maintain the release-asset pipeline.
 
-The compat plan does **not** support adding lihaaf as a dev-dependency in the fork's upstream `Cargo.toml`. That would touch the upstream manifest, which §3.2.3 forbids. Forks that need a deeper integration than `cargo install` carry that integration in the fork's own `Cargo.toml` only when the fork itself authors the change deliberately (and accepts that the staged overlay will canonicalize that dependency through its own re-serialization); the v0.1 compat driver never injects dependencies into the staged overlay on behalf of the fork.
+The compat plan does **not** support adding lihaaf as a dev-dependency in the fork's upstream `Cargo.toml`. That would touch the upstream manifest, which §3.2.3 forbids. Forks that need a deeper integration than `cargo install` carry that integration in the fork's own `Cargo.toml` only when the fork itself authors the change deliberately (and accepts that the staged overlay will canonicalize that dependency through its own re-serialization); the compat driver never injects dependencies into the staged overlay on behalf of the fork.
 
 **Sample fork CI workflow.**
 
@@ -408,7 +463,7 @@ jobs:
       - name: Show active toolchain
         run: rustup show active-toolchain
       - name: Install lihaaf
-        run: cargo install lihaaf --version 0.1.0-alpha.2 --locked
+        run: cargo install lihaaf --version 0.3.0 --locked
       - name: Run compat
         run: cargo lihaaf --compat --compat-root . --compat-report /tmp/compat-report.json
       - uses: actions/upload-artifact@v4
@@ -431,13 +486,14 @@ Add a dedicated job (not merged into default quick checks):
 Initial gating thresholds (per pilot crate, all expressed as concrete fields in the §3.3 envelope):
 
 - `errors == []` — no infra or command failures
-- `results.baseline.exit_code == 0 AND results.lihaaf.exit_code == 0` — or both equal and documented as expected-fail in the crate's matrix entry
+- each exit code agrees with its own side's per-fixture results: `results.lihaaf.exit_code` is the most severe exit code of the run fixtures' lihaaf verdicts (`0` exactly when every one is `OK` or `BLESSED`; a session that ended for a reason its verdicts do not show, such as a cleanup residue, cannot score), and `results.baseline.exit_code` is a status of the baseline's own — never negative, which stands for a signal (`-1`) or an abnormal end — and `0` exactly when trybuild failed no recognized fixture (a baseline that failed with every fixture passing failed elsewhere — another test, its build — and cannot score). The two exit codes need not be equal: a fixture both sides fail is a match, and one only lihaaf fails is a mismatch that counts against `N_<crate>` below. `compat/baseline.toml` rows carry no exit-code expectation (`expected_exit_code` is refused).
 - `results.mismatch_count <= N_<crate>` — `N_<crate>` is a concrete integer per pilot crate, frozen at pilot-merge time at the value the first stable run produced
 - `results.baseline.pass + results.baseline.fail == results.lihaaf.pass + results.lihaaf.fail` — or the delta is accounted for by entries in `excluded_fixtures`
+- the per-fixture evidence (`fixtures`) shows a complete comparison: at least one fixture compared, none `incomplete`, none listed twice, each outcome and mismatch type the one the entry's two sides give it, each excluded fixture without a verdict and listed with its reason, and the counts, `mismatch_count`, `mismatch_examples`, and `excluded_fixtures` exactly what it shows — so an empty, listed-only, interrupted, or partly unrecognized run, an envelope written without evidence, or one whose evidence contradicts itself cannot score
 
 **`N_<crate>` shrinking process.** Each `N_<crate>` lives in a tracked file (`compat/baseline.toml`) keyed by crate name. The CI gate reads the value from that file. Decrementing `N_<crate>` is a PR that touches `compat/baseline.toml` — the gate continues to pass at the new lower N because the bug that caused the prior mismatch was fixed. CI does not enforce a trend; it enforces the value committed at the time the run executes. The shrinking trajectory is enforced by review (PRs only ever decrement `N_<crate>`, never increment).
 
-**One-time `N_<crate>` baseline migration for the v0.2 foreign-span normalization.** The v0.2 foreign-span body suppression (and the foreign pointer-tail strip) is an intentional lihaaf-only normalization that trybuild does not apply, so any pilot fixture quoting a foreign (`$RUST` / `$CARGO` / `$WORKSPACE`) primary or secondary span — or carrying a foreign pointer tail — produces a `snapshot_mismatch` against the trybuild reference and increments `results.mismatch_count`. These diffs are CORRECT behavior (§3.2.2 foreign-span note, the §9.2 agreement carve-out), not harness bugs. As a ONE-TIME exception to the decrement-only rule above, the v0.2 release MAY re-freeze the affected `N_<crate>` values in `compat/baseline.toml` UPWARD to the new stable `mismatch_count` each pilot's first post-v0.2 stable run produces, PROVIDED the increase is fully accounted for by intentional foreign-span suppression diffs (verified fixture-by-fixture: every newly-counted mismatch must be a foreign-span normalization diff, not a regression) and recorded in `compat/KNOWN_DIFFS.md` with the per-fixture rationale. After this one-time re-freeze, the decrement-only convention resumes: subsequent PRs may only lower the re-frozen `N_<crate>`. (Alternatively, where a pilot's affected fixtures are few and individually enumerable, they MAY instead be listed in `excluded_fixtures` — §5 gate item, lines 294/434 — so the count delta is accounted for without raising `N_<crate>`; the implementer picks per pilot whichever is cleaner, baseline re-freeze for a broad sweep or `excluded_fixtures` for a handful, and records the choice in `KNOWN_DIFFS.md`.)
+**One-time `N_<crate>` baseline migration for foreign-span normalization.** Foreign-span body suppression (and the foreign pointer-tail strip) is an intentional lihaaf-only normalization that trybuild does not apply, so any pilot fixture quoting a foreign (`$RUST` / `$CARGO` / `$WORKSPACE`) primary or secondary span — or carrying a foreign pointer tail — produces a `snapshot_mismatch` against the trybuild reference and increments `results.mismatch_count`. These diffs are CORRECT behavior (§3.2.2 foreign-span note, the §9.2 agreement carve-out), not harness bugs. As a ONE-TIME exception to the decrement-only rule above, the release that introduced foreign-span normalization (see the CHANGELOG) MAY re-freeze the affected `N_<crate>` values in `compat/baseline.toml` UPWARD to the new stable `mismatch_count` each pilot's first stable run under that normalization produces, PROVIDED the increase is fully accounted for by intentional foreign-span suppression diffs (verified fixture-by-fixture: every newly-counted mismatch must be a foreign-span normalization diff, not a regression) and recorded in `compat/KNOWN_DIFFS.md` with the per-fixture rationale. After this one-time re-freeze, the decrement-only convention resumes: subsequent PRs may only lower the re-frozen `N_<crate>`. (Alternatively, where a pilot's affected fixtures are few and individually enumerable, they MAY instead be listed in `excluded_fixtures` — §5 gate item, lines 294/434 — so the count delta is accounted for without raising `N_<crate>`; the pilot owner picks whichever is cleaner per pilot, baseline re-freeze for a broad sweep or `excluded_fixtures` for a handful, and records the choice in `KNOWN_DIFFS.md`.)
 
 Add a dashboard-style artifact upload (`compat-report.json`) so regressions are diagnosable quickly.
 
@@ -449,7 +505,7 @@ When lihaaf diverges from trybuild baseline:
 2. Classify mismatch:
    - baseline gap (adopter crate issue or flake)
    - normalization mismatch
-     When a normalization mismatch is an INTENTIONAL lihaaf-only normalization (e.g. the v0.2 foreign-span body suppression / pointer-tail strip, which trybuild does not apply), it is NOT a harness bug — do NOT "fix in lihaaf first". Instead record it in `compat/KNOWN_DIFFS.md` as an expected divergence and account for its `mismatch_count` contribution via the one-time `N_<crate>` baseline migration (or `excluded_fixtures`) described in §5. Verify fixture-by-fixture that each such diff is genuinely the intentional normalization (a foreign-span diff) and not a real regression masquerading as one before accepting it into the baseline.
+     When a normalization mismatch is an INTENTIONAL lihaaf-only normalization (e.g. the foreign-span body suppression / pointer-tail strip, which trybuild does not apply), it is NOT a harness bug — do NOT "fix in lihaaf first". Instead record it in `compat/KNOWN_DIFFS.md` as an expected divergence and account for its `mismatch_count` contribution via the one-time `N_<crate>` baseline migration (or `excluded_fixtures`) described in §5. Verify fixture-by-fixture that each such diff is genuinely the intentional normalization (a foreign-span diff) and not a real regression masquerading as one before accepting it into the baseline.
    - harness policy mismatch
    - environment dependency
 3. If harness bug, fix in lihaaf first.
@@ -457,9 +513,9 @@ When lihaaf diverges from trybuild baseline:
 5. Treat every incompatibility as a GitHub issue with exact fixture evidence; non-blocking items still count as value expansion opportunities.
 6. Keep a `compat/KNOWN_DIFFS.md` with rationale + status.
 
-## 7) v0.1.0 target definition
+## 7) Readiness criteria
 
-v0.1.0 is ready when:
+The compatibility effort is complete when:
 
 - compat mode is merged and documented (§3 implemented end-to-end, including §3.2.1–§3.2.3 and §3.4)
 - the pilot set is stable: no hardening regressions, and the §4 coverage matrix has at least one pilot per row

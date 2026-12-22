@@ -221,7 +221,8 @@
 //!
 //! **Workspace-member entry via `--package`.** When the
 //! adopter supplies `--package <pkg>` and `--compat-root` is a virtual
-//! workspace root (per the v0.1.0 scope; see compat plan §3.2.3), the
+//! workspace root (the supported shape; see `docs/compatibility-plan.md`
+//! §3.2.3), the
 //! resolver ([`resolve_workspace_member_manifest`]) maps `<pkg>` to
 //! the member's manifest path. The materializer takes a
 //! [`WorkspaceMemberContext`] parameter and:
@@ -266,13 +267,13 @@ use crate::util;
 /// == member_root` and `workspace_root_manifest == member_manifest`.
 ///
 /// The struct is the resolver's structured output. Every downstream
-/// consumer (per §3.1.bis routing table) reads the explicit role
+/// consumer (per the dual-root routing) reads the explicit role
 /// instead of a single `compat_root` / `upstream_manifest`. The
 /// `workspace_member_context` field carries the parsed workspace-root
 /// TOML value (consumed by [`apply_workspace_member_inheritance`] for
-/// the §5.3 carry-down) and the workspace-root manifest path (consumed
+/// the workspace-root carry-down) and the workspace-root manifest path (consumed
 /// by [`apply_self_patch_policy`] when computing the workspace-root
-/// `[patch.<registry>]` effective tables per §5.3.bis — all registries,
+/// `[patch.<registry>]` effective tables — all registries,
 /// not just crates-io).
 ///
 /// **Invariant.** When `workspace_member_context.is_none()`:
@@ -285,7 +286,7 @@ use crate::util;
 pub(crate) struct DualRoot {
     /// Workspace-root directory. The dir passed via `--compat-root`. For
     /// `--package` invocations this MUST be a virtual workspace root
-    /// (per the v0.1.0 §1 scope). For non-`--package` invocations this
+    /// (the supported shape). For non-`--package` invocations this
     /// equals `member_root`.
     pub(crate) workspace_root: PathBuf,
     /// Workspace-root manifest path. `<workspace_root>/Cargo.toml` (or
@@ -293,7 +294,7 @@ pub(crate) struct DualRoot {
     ///
     /// Currently unused by the compat driver impl (the driver routes
     /// through `workspace_member_context.as_ref()` when it needs the
-    /// workspace-root manifest path), but pinned by §3.1.bis as a
+    /// workspace-root manifest path), but kept as a
     /// first-class field for diagnostics and future consumers — the
     /// dual-root vocabulary is the contract, not a one-off shape. T-10
     /// + T-24 unit tests assert the field round-trips correctly.
@@ -316,13 +317,12 @@ pub(crate) struct DualRoot {
     pub(crate) workspace_member_context: Option<WorkspaceMemberContext>,
 }
 
-/// Carry-down context for the workspace-member entry shape (workspace-member support —
-/// see plan §5.4). When the materializer is invoked with a populated
+/// Carry-down context for the workspace-member entry shape. When the materializer is invoked with a populated
 /// `WorkspaceMemberContext`, it (a) skips the implicit-ancestor REJECT
 /// branches of the workspace-inheritance override and (b) carries the
 /// workspace root's `[workspace.*]`, ALL `[patch.<registry>]` subtables
 /// (crates-io and alt registries), `[replace]`, and `[profile.*]` tables
-/// down into the staged overlay per §5.3 / §5.3.bis. The Option H 4-rule
+/// down into the staged overlay. The Option H 4-rule
 /// self-patch policy applies only to `[patch.crates-io]`; non-crates-io
 /// registry tables are carried verbatim (path-absolutized).
 ///
@@ -353,7 +353,7 @@ pub struct WorkspaceMemberContext {
 ///
 /// `pub` (with the parent module pinned at `pub(crate)`) so the crate
 /// root can `#[doc(hidden)]` re-export this for the test crate. Not
-/// part of any v0.1 stability contract.
+/// part of any stability contract.
 #[derive(Debug)]
 pub struct OverlayPlan {
     /// Path to the upstream `Cargo.toml` the overlay was derived from.
@@ -403,7 +403,7 @@ pub struct OverlayPlan {
 /// Constructed by the compat driver after it has resolved the crate
 /// name + converted-fixtures directory; passed to
 /// [`materialize_overlay_with_metadata`]. The fields map 1:1 to the
-/// keys the v0.1 [`crate::config::Config`] loader expects.
+/// keys the [`crate::config::Config`] loader expects.
 #[derive(Debug, Clone)]
 pub struct SyntheticMetadata {
     /// `dylib_crate` — the workspace-member crate name. The compat
@@ -411,13 +411,15 @@ pub struct SyntheticMetadata {
     pub dylib_crate: String,
     /// `extern_crates` — list of `--extern` names handed to per-fixture
     /// rustc. The compat driver always sets this to `[dylib_crate]`;
-    /// the v0.1 config loader enforces `extern_crates[0] == dylib_crate`
+    /// the config loader enforces `extern_crates[0] == dylib_crate`
     /// anyway.
     pub extern_crates: Vec<String>,
     /// `fixture_dirs` — list of directories to walk for fixtures. The
-    /// compat driver populates this with the converted-fixtures path
-    /// under `<compat_root>/target/lihaaf-compat-converted/`. Paths
-    /// are written verbatim into the TOML.
+    /// compat driver populates this with the converted-fixtures paths
+    /// under the staged overlay's own `target/lihaaf-compat-converted/`
+    /// (see [`crate::compat::fixture_convert::converted_fixtures_root`]),
+    /// inside the overlay package so the inner session's discovery
+    /// accepts them. Paths are written verbatim into the TOML.
     pub fixture_dirs: Vec<String>,
     /// `allow_lints` — rustc lints forwarded as `-A <lint>` on every
     /// per-fixture invocation. Defaults to `["unexpected_cfgs"]` in
@@ -432,11 +434,11 @@ pub struct SyntheticMetadata {
     /// default suppresses that noise preemptively so the toolchain
     /// shift is uneventful.
     ///
-    /// This default does NOT address the v0.1-active default-on lints
+    /// This default does NOT address the active default-on lints
     /// (`unused_imports`, `dead_code`, etc.) that fire under bare
     /// rustc today. Adopters that hit those add the relevant entries
     /// to their own fork's
-    /// `[package.metadata.lihaaf].allow_lints` via the v0.1 TOML path.
+    /// `[package.metadata.lihaaf].allow_lints` via the normal TOML path.
     ///
     /// To override (e.g. add more lints, or empty for diagnostic
     /// debugging), the compat-driver caller passes a custom list when
@@ -451,16 +453,17 @@ pub struct SyntheticMetadata {
 /// `allow_lints` list. The compat driver (`src/compat/mod.rs`) calls
 /// this function instead of inlining the struct literal so that:
 ///
-/// 1. A future change to the `allow_lints` default is a one-line edit
-///    in one place.
-/// 2. Test #17 (`synthetic_metadata_default_in_compat_driver`) can call
+/// 1. A change to the `allow_lints` default is a one-line edit in one
+///    place.
+/// 2. The `synthetic_metadata_default_in_compat_driver` test can call
 ///    this same function and assert against an independently written
 ///    literal — any drift between the function and the expected default
 ///    is caught immediately.
 ///
-/// `fixture_dirs` carries the two absolute converted-fixture directories
-/// (`compile_pass` / `compile_fail`); callers compute these before
-/// constructing the metadata.
+/// `fixture_dirs` carries the absolute staged tree
+/// (`target/lihaaf-overlay/target/lihaaf-compat-converted/`): the inner
+/// session is given its fixtures by the compat driver, so the entry only
+/// records where their staged snapshots live.
 pub(crate) fn compat_default_synthetic_metadata(
     name: &str,
     fixture_dirs: Vec<String>,
@@ -471,7 +474,7 @@ pub(crate) fn compat_default_synthetic_metadata(
         fixture_dirs,
         // Forward-only insurance: suppresses `unexpected_cfgs` noise for
         // compat-mode pilots once `--check-cfg` becomes active (either via
-        // lihaaf or a future rustc default). Under v0.1.0 today this is a
+        // lihaaf or a future rustc default). Today this is a
         // no-op — the lint is `--check-cfg`-gated and lihaaf does not pass
         // that flag (verified worker.rs:916-919, 929-972). See
         // `SyntheticMetadata.allow_lints` rustdoc for the full rationale.
@@ -506,16 +509,16 @@ pub fn materialize_overlay(upstream_manifest_path: &Path) -> Result<OverlayPlan,
 /// When `synthetic_metadata` is `Some`, the table is spliced into the
 /// parsed `package.metadata.lihaaf` location BEFORE the canonical
 /// serializer runs, so the on-disk overlay carries the metadata block
-/// the v0.1 [`crate::config::load`] entry needs to drive a compat-mode
+/// the [`crate::config::load`] entry needs to drive a compat-mode
 /// inner session.
 ///
 /// **Conflict policy.** If the upstream `Cargo.toml` already has a
 /// `[package.metadata.lihaaf]` table, the synthetic metadata is
 /// OVERWRITTEN with the synthetic values: compat mode owns the
 /// inner-session config; an existing metadata block in a pilot fork
-/// would have been written under v0.1 semantics that may not match
-/// the compat-driver-synthesized `fixture_dirs` path under
-/// `<compat_root>/target/lihaaf-compat-converted/`.
+/// would have been written under the normal semantics, which may not match
+/// the compat-driver-synthesized `fixture_dirs` paths under the staged
+/// overlay's `target/lihaaf-compat-converted/`.
 ///
 /// **Errors.** Same shape as [`materialize_overlay`].
 pub fn materialize_overlay_with_metadata(
@@ -568,8 +571,8 @@ pub fn materialize_overlay_with_metadata_and_workspace_member_context(
 ///    explicitly named the member via `--package`).
 /// 2. Carries the workspace root's `[workspace.*]`, all
 ///    `[patch.<registry>]` tables, `[replace]`, and `[profile.*]` tables
-///    down into the staged overlay (per plan §5.3 / §5.3.bis composition
-///    order).
+///    down into the staged overlay (workspace root first, then the
+///    member).
 ///
 /// When `workspace_member_ctx` is `None`, behavior is identical to
 /// pre-#53 single-root materialization — the byte-determinism corpus
@@ -578,7 +581,7 @@ pub fn materialize_overlay_with_metadata_and_workspace_member_context(
 /// **Errors.** Same shape as [`materialize_overlay`], plus resolver-
 /// specific errors propagated from
 /// [`apply_workspace_member_inheritance`] (the member-local
-/// `[patch.<registry>]` REJECT for all registries per §5.3.bis Step 2).
+/// `[patch.<registry>]` REJECT for all registries).
 pub fn materialize_overlay_with_workspace_member_context<F>(
     upstream_manifest_path: &Path,
     builder: F,
@@ -686,15 +689,24 @@ where
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Every path the overlay manifest holds is relative to these
+    // directories or a TOML string itself (see `overlay_path_string`).
+    require_utf8(&upstream_dir)?;
+    if let Some(ctx) = workspace_member_ctx {
+        require_utf8(
+            ctx.workspace_root_manifest
+                .parent()
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
+    }
 
     // Staged overlay dir, shared by `apply_self_patch_policy` (which
     // needs the absolutized path string for its INJECT / REMAP
     // emission) and the staged-mirror writer (which needs the same
     // dir to create symlinks into). Sharing the construction with
     // `sibling_path` below keeps the single source-of-truth shape:
-    // `<upstream>/target/lihaaf-overlay/`. Shape A per
-    // `docs/plans/issue-40-47-overlay-vs-registry.md` §4.2.
-    let staged_overlay_dir: PathBuf = upstream_dir.join("target").join("lihaaf-overlay");
+    // `<upstream>/target/lihaaf-overlay/`.
+    let staged_overlay_dir: PathBuf = staged_overlay_dir(&upstream_dir);
 
     if let toml::Value::Table(top) = &mut value {
         // Insert/extend [lib] crate-type. The canonicalization is
@@ -756,14 +768,12 @@ where
         //
         // Apply workspace-member inheritance carry-down
         // BEFORE `apply_self_patch_policy`. The carry-down (a) rejects
-        // all member-local `[patch.<registry>]` tables per §5.3.bis
-        // Step 2 and (b) copies the workspace root's `[workspace.*]`,
+        // all member-local `[patch.<registry>]` tables and (b) copies the workspace root's `[workspace.*]`,
         // `[replace]`, `[profile.*]` tables into `top`.
         // `apply_self_patch_policy` then receives the workspace-root
         // `[patch.crates-io]` table via the `workspace_member_ctx`
         // parameter and runs the 4-rule dispatch on the merged effective
-        // table (per §5.3.bis Step 3 composition order: root-first,
-        // member-second).
+        // table (composition order: root-first, member-second).
         if let Some(ctx) = workspace_member_ctx {
             apply_workspace_member_inheritance(top, ctx, upstream_manifest_path)?;
         }
@@ -771,12 +781,12 @@ where
         // Targets the STAGED OVERLAY DIR (not the upstream dir) to
         // avoid the full clobber self-loop bug: pointing the patch at the upstream
         // dir IS the source-id cargo already aliases to crates.io. See
-        // `apply_self_patch_policy` rustdoc and §2.1 / §2.6 of the
-        // implementation plan for the cargo-anchoring reasoning. When
+        // `apply_self_patch_policy` rustdoc for the cargo-anchoring
+        // reasoning. When
         // `workspace_member_ctx` is `Some`, the function uses the
         // workspace-root's `[patch.crates-io]` as the effective input
         // and applies the simplified Rule 2 (unconditional REMAP on
-        // any `.path` self-entry) per §5.3.bis.
+        // any `.path` self-entry).
         apply_self_patch_policy(
             top,
             upstream_crate_name.as_deref(),
@@ -825,27 +835,37 @@ where
     // `write_file_atomic` calls `create_dir_all` on the parent, so the
     // subdirectory is created on first use without a separate call here.
     let sibling_path = staged_overlay_dir.join("Cargo.toml");
+    let overlay = open_staged_overlay(&upstream_dir)?;
+    let manifest_name = std::ffi::OsStr::new("Cargo.toml");
+    let io = |e, stage: &str| {
+        Error::io(
+            e,
+            format!("{stage} the staged overlay manifest"),
+            Some(sibling_path.clone()),
+        )
+    };
 
     // Idempotent rerun guard — skip the write when bytes match. This
     // preserves mtime so a clean-state second invocation does not
-    // appear as a worktree change to fork-CI greppers.
-    let need_write = match std::fs::read(&sibling_path) {
-        Ok(existing) => existing != serialized,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => {
-            return Err(Error::io(
-                e,
-                "checking existing staged overlay for idempotent rerun",
-                Some(sibling_path.clone()),
-            ));
-        }
+    // appear as a worktree change to fork-CI greppers. Anything but a
+    // regular file at the name (a symbolic link, say) is replaced as an
+    // entry by the write, never written through.
+    let need_write = match overlay.entry_kind(manifest_name) {
+        Ok(Some(crate::managed_fs::EntryKind::File)) => overlay
+            .read_file(manifest_name)
+            .map_err(|e| io(e, "checking"))?
+            .is_none_or(|existing| existing != serialized),
+        Ok(_) => true,
+        Err(e) => return Err(io(e, "checking")),
     };
 
     if need_write {
-        util::write_file_atomic(&sibling_path, &serialized)?;
+        overlay
+            .write_file_atomic(manifest_name, &serialized)
+            .map_err(|e| io(e, "writing"))?;
     }
 
-    // Staged package-root mirror (self-patch policy, §4.5). After the
+    // Staged package-root mirror (self-patch policy). After the
     // overlay manifest is written, populate the staged-overlay dir with
     // a structural mirror of the upstream package root so build scripts
     // can read package-root files via `CARGO_MANIFEST_DIR` / cwd:
@@ -862,10 +882,10 @@ where
     //
     // Exclusions: `target/` (disposable), `.git/` (must-be-absent),
     // `Cargo.toml` (overlay-generated, post-condition assertion),
-    // `Cargo.lock` (must-be-absent). Idempotency contract Option B
-    // (§4.5.6): skip-on-canonical-symlink, reconcile-by-replacement
+    // `Cargo.lock` (must-be-absent). Idempotency contract Option B:
+    // skip-on-canonical-symlink, reconcile-by-replacement
     // for all other states, exact-sync copy fallback.
-    mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)?;
+    mirror_upstream_into_overlay(&upstream_dir, &overlay)?;
 
     Ok(OverlayPlan {
         upstream_manifest: upstream_manifest_path.to_path_buf(),
@@ -1465,7 +1485,7 @@ fn manifest_has_inheritance_reference(
 }
 
 /// Resolve `<workspace_root>/Cargo.toml` + `<package_name>` to the
-/// member's manifest path (see plan §4).
+/// member's manifest path.
 ///
 /// Reads the workspace root's `[workspace.members]` array, expands
 /// globs against the workspace-root directory, subtracts
@@ -1474,7 +1494,7 @@ fn manifest_has_inheritance_reference(
 /// package_name`, together with the parsed workspace-root TOML value
 /// (so the materializer's carry-down does not re-parse the file).
 ///
-/// # Algorithm (plan §4.3)
+/// # Algorithm
 ///
 /// 1. Read + parse `workspace_root_manifest`. I/O / TOML errors map
 ///    to `Error::Io` / `Error::TomlParse`.
@@ -1482,9 +1502,8 @@ fn manifest_has_inheritance_reference(
 ///    AND does NOT declare `[package]`). Other shapes — single-crate
 ///    (`[package]` only), workspace-member (no local `[workspace]`),
 ///    package+workspace (both `[package]` AND `[workspace]`) — REJECT
-///    with a directed diagnostic per §4.3 step 2 / step 2.5. The
-///    package+workspace shape is out of scope for v0.1.0 (see plan
-///    §1 / §11.11).
+///    with a directed diagnostic. The
+///    package+workspace shape is not supported).
 /// 3. Read `[workspace.members]` (REJECT if absent / non-array).
 /// 4. Read `[workspace.exclude]` (optional); each entry is parsed by
 ///    the same string-or-glob rules as step 5 and subtracted from the
@@ -1585,7 +1604,7 @@ pub fn resolve_workspace_member_manifest(
         })?;
 
     // Step 2 + 2.5 — verify workspace-root shape (virtual workspace
-    // only per v0.1.0 §1 scope; package+workspace REJECT).
+    // only, the supported shape; package+workspace REJECT).
     if !is_workspace_root_manifest(&value) {
         return Err(Error::Cli {
             clap_exit_code: 2,
@@ -1722,7 +1741,7 @@ pub fn resolve_workspace_member_manifest(
             // normalizes; the call here is the canonical comparison
             // shape and is idempotent.
             let key = lexical_normalize_pathbuf(&path);
-            // Apply exclude subtraction here (step 4 / §4.3 step 3.5).
+            // Apply exclude subtraction here.
             if exclude_dirs.contains(&key) {
                 continue;
             }
@@ -1777,7 +1796,7 @@ pub fn resolve_workspace_member_manifest(
         if is_workspace_root_manifest(&parsed) {
             continue;
         }
-        // Read `[package].name`. Per §4.3 step 6, name is NOT inheritable;
+        // Read `[package].name`. The name is NOT inheritable;
         // trust the literal field.
         let candidate_name = parsed
             .get("package")
@@ -1820,7 +1839,7 @@ pub fn resolve_workspace_member_manifest(
 }
 
 /// Validate a single `[workspace.members]` / `[workspace.exclude]`
-/// entry shape (see plan §4.3 step 5). REJECT shapes:
+/// entry shape. REJECT shapes:
 ///
 /// - Deep glob `**` (any segment containing `**`). Cargo does not
 ///   support `**` in workspace-members.
@@ -1897,7 +1916,7 @@ fn validate_workspace_member_entry(entry: &str, package_name: &str) -> Result<()
 
 /// Expand a single `[workspace.members]` entry into the candidate
 /// directories it resolves to, relative to `workspace_root_dir` (issue
-/// #53 — see plan §4.3 step 5).
+/// #53).
 ///
 /// The entry has already been validated by [`validate_workspace_member_entry`];
 /// this function assumes shape correctness and only performs the
@@ -1906,8 +1925,7 @@ fn validate_workspace_member_entry(entry: &str, package_name: &str) -> Result<()
 ///
 /// Shapes:
 /// - Literal entry without metachars: returns the single joined path
-///   (no existence check — caller skips missing dirs silently per
-///   §4.3 step 4).
+///   (no existence check — the caller skips missing dirs).
 /// - Bare wildcard `axum-*`: enumerates `<workspace_root>/*/` matching
 ///   the pattern against child names via `compat::discovery::glob_segment_matches`.
 /// - Single-segment-with-slash `crates/*`: enumerates
@@ -2034,28 +2052,36 @@ fn expand_workspace_member_entry(
 /// `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`,
 /// `[workspace.resolver]`, `[replace]`, and `[profile.*]` tables down
 /// into the staged overlay's matching top-level / `[workspace.*]`
-/// tables (see plan §5.3 / §5.3.bis).
+/// tables.
+///
+/// The overlay is a root, the member was not, so the overlay keeps the
+/// settings only a root applies as the workspace root has them: the
+/// resolver is written out (`1` when the virtual root names none, its
+/// default, where the overlay's own default would be the member's
+/// edition's), and the member's `[profile.*]`, `[replace]`, and `[package]
+/// resolver` — which Cargo ignores outside the root — are dropped, the
+/// root's own `[profile.*]` and `[replace]` carried in their place.
 ///
 /// `[patch.<registry>]` carry-down is NOT handled by this function —
 /// it is the concern of the Option H 4-rule policy implemented in
 /// [`apply_self_patch_policy`], which receives the workspace-root
 /// context via the `workspace_member_ctx` parameter and reads all
 /// `[patch.<registry>]` subtables from `ctx.workspace_root_value`
-/// for the workspace-member case (per §5.3.bis composition order:
-/// root-first, member-second).
+/// for the workspace-member case (composition order: root-first,
+/// member-second).
 ///
 /// # Path policy
 ///
 /// Workspace-root path-bearing keys are absolutized against
-/// `workspace_root_dir` per §3.2.bis policy table (the workspace-root
+/// `workspace_root_dir` (the workspace-root
 /// path category). The current implementation handles:
 ///
 /// - `[workspace.dependencies.<name>].path` — absolutized.
 /// - `[workspace.package.readme]` — absolutized.
 /// - `[workspace.package.license-file]` — absolutized.
 /// - `[workspace.package.include]` / `[workspace.package.exclude]` —
-///   carried verbatim per §3.2.bis (path globs; build-time-orthogonal,
-///   see policy table note for the publish-time caveat).
+///   carried verbatim (path globs; they matter at publish time, not to
+///   the build).
 /// - `[replace.<source-id>].path` — absolutized.
 ///
 /// Non-path workspace-root keys (URL / version / identifier) are
@@ -2065,7 +2091,7 @@ fn expand_workspace_member_entry(
 ///
 /// # Member-local `[patch.<registry>]` rejection (all registries)
 ///
-/// Per §5.3.bis Step 2, a workspace MEMBER manifest declaring any
+/// A workspace MEMBER manifest declaring any
 /// `[patch.<registry>]` table is rejected with a directed diagnostic.
 /// Cargo itself errors on member-level `[patch]`; we match by surfacing
 /// the error here before any merge.
@@ -2074,7 +2100,7 @@ fn apply_workspace_member_inheritance(
     ctx: &WorkspaceMemberContext,
     member_manifest: &Path,
 ) -> Result<(), Error> {
-    // Step 2 (§5.3.bis) — reject member-local `[patch.<registry>]` for
+    // Reject member-local `[patch.<registry>]` for
     // ALL registries. The resolver did not read the member's `[patch]`
     // table (it does not see member manifests). The check lives here
     // because this is the point where we decide which `[patch]` tables
@@ -2145,9 +2171,9 @@ fn apply_workspace_member_inheritance(
     let absolutize_against_ws_root = |s: &str| -> String {
         let p = Path::new(s);
         if p.is_absolute() {
-            crate::util::to_forward_slash(&p.to_string_lossy())
+            overlay_path_string(p)
         } else {
-            crate::util::to_forward_slash(&workspace_root_dir.join(p).to_string_lossy())
+            overlay_path_string(&workspace_root_dir.join(p))
         }
     };
 
@@ -2257,6 +2283,15 @@ fn apply_workspace_member_inheritance(
         }
     }
 
+    // The resolver the workspace builds with. `--package` takes a virtual
+    // root, whose default is resolver 1 when it names none; the overlay is
+    // a package with a `[workspace]` of its own, whose default would be
+    // the member's edition's instead (2 for 2021), so the resolver is
+    // written out.
+    carried_workspace
+        .entry("resolver".to_string())
+        .or_insert_with(|| toml::Value::String("1".to_string()));
+
     // Merge carried_workspace into `top["workspace"]`. Member-level
     // workspace tables (rare nested-workspace case) take precedence
     // over workspace-root values; the override_workspace_inheritance
@@ -2279,6 +2314,16 @@ fn apply_workspace_member_inheritance(
  workspace-root inheritance"
                 .to_string(),
         });
+    }
+
+    // Settings only a workspace root's manifest applies: Cargo ignores a
+    // member's `[profile.*]`, `[replace]`, and `[package] resolver`, but
+    // the overlay is a root, where they would take effect. The root's own
+    // `[replace]` and `[profile.*]` are carried below in their place.
+    top.remove("replace");
+    top.remove("profile");
+    if let Some(toml::Value::Table(package)) = top.get_mut("package") {
+        package.remove("resolver");
     }
 
     // Carry `[replace]` from the workspace root (absolutize `.path`
@@ -2342,14 +2387,15 @@ fn apply_workspace_member_inheritance(
 ///
 /// Creates the `[package]` and `[package.metadata]` parent tables as
 /// needed; replaces any pre-existing `[package.metadata.lihaaf]` entry
-/// in full (the v0.1 config loader treats the table as a single typed
+/// in full (the config loader treats the table as a single typed
 /// bundle, so partial merging would produce undefined behavior when the
 /// adopter's pre-existing table has different `extern_crates` or
 /// `fixture_dirs`).
 ///
 /// The inserted values are typed: `dylib_crate` is a string,
 /// `extern_crates` is an array of strings, `fixture_dirs` is an array of
-/// strings. These match the v0.1 [`crate::config::RawMetadata`] schema.
+/// strings. These match the `[package.metadata.lihaaf]` schema
+/// ([`crate::config::Config`]).
 ///
 /// # Errors (workspace-member support non-table rejection)
 ///
@@ -2446,7 +2492,7 @@ fn inject_synthetic_metadata(
 /// **Why we disable auto-discovery for non-lib targets.** Cargo also
 /// auto-discovers `src/bin/`, `examples/`, `tests/`, `benches/` under
 /// the manifest's parent dir. The staged dir now contains symlinks to
-/// upstream top-level entries (§4.5 staged-mirror), so auto-discovery
+/// upstream top-level entries (the staged mirror), so auto-discovery
 /// WOULD surface upstream targets — which would produce duplicate or
 /// spurious build artifacts. Setting `autobins = false`,
 /// `autoexamples = false`, `autotests = false`, `autobenches = false`
@@ -2473,25 +2519,23 @@ fn absolutize_path_bearing_keys(
     // cargo accepts forward-slash on every platform).
     let to_abs_string = |relative: &str| -> String {
         let joined = upstream_dir.join(relative);
-        // `to_string_lossy` is fine here — the upstream path is whatever
-        // shape the OS produced for the manifest path the user passed
-        // in. We then convert backslashes to forward-slashes for cargo's
-        // forward-slash-preferring resolver.
-        crate::util::to_forward_slash(&joined.to_string_lossy())
+        // `upstream_dir` was checked to be UTF-8 on entry and `relative`
+        // is a TOML string, so the path converts exactly (see
+        // `manifest_path`).
+        overlay_path_string(&joined)
     };
 
     // Helper: rewrite `table[key]` in place if it is a relative string.
-    let absolutize_string_at = |table: &mut toml::map::Map<String, toml::Value>,
-                                key: &str,
-                                upstream_dir: &Path| {
-        if let Some(toml::Value::String(s)) = table.get(key) {
-            let p = Path::new(s);
-            if !p.is_absolute() {
-                let abs = crate::util::to_forward_slash(&upstream_dir.join(p).to_string_lossy());
-                table.insert(key.to_string(), toml::Value::String(abs));
+    let absolutize_string_at =
+        |table: &mut toml::map::Map<String, toml::Value>, key: &str, upstream_dir: &Path| {
+            if let Some(toml::Value::String(s)) = table.get(key) {
+                let p = Path::new(s);
+                if !p.is_absolute() {
+                    let abs = overlay_path_string(&upstream_dir.join(p));
+                    table.insert(key.to_string(), toml::Value::String(abs));
+                }
             }
-        }
-    };
+        };
 
     // Helper: iterate a `[[target]]` array (e.g. `[[bin]]`, `[[test]]`)
     // and absolutize each entry's `path` key. Cargo allows both
@@ -2592,7 +2636,7 @@ fn absolutize_path_bearing_keys(
 
     // 4. Disable auto-discovery for non-lib targets. The staged overlay's
     // parent dir now contains symlinks to upstream top-level entries
-    // (§4.5 staged-mirror), so auto-discovery would surface upstream
+    // (the staged mirror), so auto-discovery would surface upstream
     // targets and produce spurious build artifacts. Making the overlay's
     // "lib-only" intent explicit also guards against future cargo
     // versions that might change auto-discovery semantics.
@@ -2679,7 +2723,7 @@ fn absolutize_path_bearing_keys(
                         if !p.is_absolute() {
                             let joined = upstream_dir.join(p);
                             let canonical = lexical_normalize_pathbuf(&joined);
-                            let abs = crate::util::to_forward_slash(&canonical.to_string_lossy());
+                            let abs = overlay_path_string(&canonical);
                             *entry = toml::Value::String(abs);
                         }
                     }
@@ -2696,7 +2740,7 @@ fn absolutize_path_bearing_keys(
                     if !p.is_absolute() {
                         let joined = upstream_dir.join(p);
                         let canonical = lexical_normalize_pathbuf(&joined);
-                        let abs = crate::util::to_forward_slash(&canonical.to_string_lossy());
+                        let abs = overlay_path_string(&canonical);
                         *entry = toml::Value::String(abs);
                     }
                 }
@@ -2731,7 +2775,7 @@ fn absolutize_path_bearing_keys(
     // would resolve against the staged manifest dir and either form a
     // self-reference (`path = "."`) or point at a nonexistent dir.
     // Only the `path` sub-key is rewritten; `git`, `branch`, `tag`, and
-    // `rev` pass through verbatim per spec §3.2.3.
+    // `rev` pass through verbatim per `docs/compatibility-plan.md` §3.2.3.
     absolutize_patch_paths(top, upstream_dir, manifest_path)?;
 
     // 10. `[replace."<source-id>"].path` — the older replacement form
@@ -2786,7 +2830,7 @@ fn absolutize_patch_paths(
             for (_krate, krate_value) in registry_table.iter_mut() {
                 if let toml::Value::Table(krate_table) = krate_value {
                     // Only rewrite `path`; leave `git`, `branch`, `tag`, `rev`
-                    // untouched per spec §3.2.3.
+                    // untouched per `docs/compatibility-plan.md` §3.2.3.
                     let needs_rewrite = krate_table
                         .get("path")
                         .and_then(|v| v.as_str())
@@ -2796,8 +2840,7 @@ fn absolutize_patch_paths(
                             .get("path")
                             .and_then(|v| v.as_str())
                             .expect("needs_rewrite implies path exists");
-                        let abs =
-                            crate::util::to_forward_slash(&upstream_dir.join(s).to_string_lossy());
+                        let abs = overlay_path_string(&upstream_dir.join(s));
                         krate_table.insert("path".to_string(), toml::Value::String(abs));
                     }
                 }
@@ -2858,7 +2901,7 @@ fn absolutize_replace_paths(
                     .get("path")
                     .and_then(|v| v.as_str())
                     .expect("needs_rewrite implies path exists");
-                let abs = crate::util::to_forward_slash(&upstream_dir.join(s).to_string_lossy());
+                let abs = overlay_path_string(&upstream_dir.join(s));
                 entry_table.insert("path".to_string(), toml::Value::String(abs));
             }
         }
@@ -2879,8 +2922,8 @@ fn absolutize_replace_paths(
 /// **Scope:** lexical only. `..` (`Component::ParentDir`) is preserved,
 /// not collapsed — collapsing `..` would change semantics on a
 /// filesystem with symlinks, and lihaaf is explicit about NOT calling
-/// `canonicalize()` here (see [`crate::compat::overlay`] module docs
-/// and self-patch policy plan §6.11). Symlinked-equivalent paths compare
+/// `canonicalize()` here (see the [`crate::compat::overlay`] module
+/// docs). Symlinked-equivalent paths compare
 /// lexically unequal.
 ///
 /// Tests in this module pin the supported equivalences:
@@ -2899,7 +2942,7 @@ fn lexical_path_normalize_path(p: &Path) -> Vec<std::path::Component<'_>> {
 /// `PathBuf` from the filtered component vector, suitable for use as a
 /// `BTreeMap` / `BTreeSet` key or for `PathBuf == PathBuf` comparison.
 ///
-/// **Why this exists (workspace-member support post-review case 1).** The `--package`
+/// **Why this exists (workspace-member support).** The `--package`
 /// resolver and overlay path absolutization compare and deduplicate
 /// `[workspace.members]` / `[workspace.exclude]` / `[workspace.default-members]`
 /// path strings by raw `PathBuf` form. Without lexical normalization,
@@ -2912,14 +2955,13 @@ fn lexical_path_normalize_path(p: &Path) -> Vec<std::path::Component<'_>> {
 /// **Semantics:** strictly lexical, matching [`lexical_path_normalize_path`]:
 /// `Component::CurDir` is dropped, `Component::ParentDir` is preserved
 /// (never collapsed — collapsing `..` lexically is unsound on filesystems
-/// with symlinks, per plan §6.11). An all-`CurDir` input (e.g. `.`,
+/// with symlinks). An all-`CurDir` input (e.g. `.`,
 /// `./.`) normalizes to `.` so downstream callers see a non-empty path.
 ///
-/// **Forward-slash representation:** callers that need a forward-slash
-/// string representation (for cross-platform overlay TOML emission) must
-/// apply [`crate::util::to_forward_slash`] AFTER calling this function —
-/// the normalizer operates on `PathBuf` (native OS separators); the
-/// forward-slash conversion is a separate, downstream concern.
+/// **String representation:** callers that write the result into the
+/// overlay TOML convert it with [`overlay_path_string`] AFTER calling this
+/// function — the normalizer operates on `PathBuf` (native OS
+/// separators); the string conversion is a separate, downstream concern.
 fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in lexical_path_normalize_path(p) {
@@ -2955,9 +2997,10 @@ fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
 ///   #40; fires when any in-graph entity references `<self>` by
 ///   registry-name).
 ///
-/// The fix injects (or remaps) a `[patch.crates-io.<self>] = { path =
-/// "<absolutized staged-overlay-dir>" }` entry so cargo's resolver
-/// redirects every "registry <self>" reference to the staged-overlay
+/// The fix injects (or remaps) a
+/// `[patch.crates-io.<self>] = { path = "<absolutized staged-overlay-dir>" }`
+/// entry so cargo's resolver redirects every "registry `<self>`"
+/// reference to the staged-overlay
 /// path-source — the same source-id as the overlay's own `[package]`.
 /// The two references then collapse to one Package in the resolved
 /// graph; both failure shapes disappear.
@@ -2976,8 +3019,7 @@ fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
 /// target (path lexically-normalized after joining against the
 /// upstream manifest dir) IS the upstream root crate. Replace the
 /// entire entry with a clean `{ path = "<absolutized
-/// staged-overlay-dir>" }` (matching the §6.1 Rule 2 normative
-/// emission). The upstream's "self-patch to root" intent is preserved
+/// staged-overlay-dir>" }` (Rule 2's emission). The upstream's "self-patch to root" intent is preserved
 /// — translated to the overlay's manifest context, the equivalent
 /// root is the staged-overlay-dir. Pilots: cxx (`path = "."`).
 ///
@@ -3026,7 +3068,7 @@ fn lexical_normalize_pathbuf(p: &Path) -> PathBuf {
 /// # Workspace-member case
 ///
 /// When `workspace_member_ctx` is `Some`, ALL `[patch.<registry>]` subtables
-/// come from the WORKSPACE ROOT (per §5.3.bis composition order: root-first,
+/// come from the WORKSPACE ROOT (composition order: root-first,
 /// member-second). The function:
 ///
 /// 1. Absolutizes path entries in each workspace-root `[patch.<registry>]`
@@ -3076,8 +3118,8 @@ fn apply_self_patch_policy(
 
     // Step 2: compute the absolutized staged-overlay path string,
     // matching the absolutization shape used by every other
-    // path-bearing key (forward-slash form via `to_forward_slash`).
-    let staged_overlay_abs = crate::util::to_forward_slash(&staged_overlay_dir.to_string_lossy());
+    // path-bearing key (see `overlay_path_string`).
+    let staged_overlay_abs = overlay_path_string(staged_overlay_dir);
 
     // Step 3-4: ensure `top["patch"]` exists as a table. The
     // `crates-io` sub-table is established AFTER the workspace-root
@@ -3099,8 +3141,8 @@ fn apply_self_patch_policy(
 
     // Step 4.5 — workspace-member case: merge the
     // workspace-root's `[patch]` registries into the overlay's table
-    // BEFORE the 4-rule dispatch (per §5.3.bis Step 1 composition
-    // order). This runs FIRST so the `crates_io` long-lived borrow
+    // BEFORE the 4-rule dispatch (root-first composition order). This
+    // runs FIRST so the `crates_io` long-lived borrow
     // below covers only the dispatch, not the multi-registry walk.
     //
     // The merge is a SIMPLE INSERT: member-local `[patch]` was
@@ -3177,11 +3219,9 @@ fn apply_self_patch_policy(
                             if let Some(s) = carried.get("path").and_then(|v| v.as_str()) {
                                 let p = Path::new(s);
                                 let abs = if p.is_absolute() {
-                                    crate::util::to_forward_slash(&p.to_string_lossy())
+                                    overlay_path_string(p)
                                 } else {
-                                    crate::util::to_forward_slash(
-                                        &workspace_root_dir.join(p).to_string_lossy(),
-                                    )
+                                    overlay_path_string(&workspace_root_dir.join(p))
                                 };
                                 carried.insert("path".to_string(), toml::Value::String(abs));
                             }
@@ -3242,7 +3282,7 @@ fn apply_self_patch_policy(
     // Step 5: Option H 4-rule dispatch on
     // `top["patch"]["crates-io"][<self>]`. In the workspace-member case
     // (ctx is Some), the merged effective table is what we dispatch
-    // against per §5.3.bis Step 3.
+    // against.
     match crates_io.get(self_name).cloned() {
         // Rule 1: INJECT. No upstream entry; create a fresh one.
         None => {
@@ -3272,8 +3312,8 @@ fn apply_self_patch_policy(
             // to my own root".
             //
             // - Workspace-member (workspace_member_ctx is Some): Rule
-            // 2 fires unconditionally on any `.path` entry. Per
-            // §5.3.bis Step 3, the workspace-root's intent to self-
+            // 2 fires unconditionally on any `.path` entry: the
+            // workspace-root's intent to self-
             // patch the member is honored by re-anchoring to the
             // overlay-root form regardless of where the original
             // path pointed. The workspace-root's self-patch was
@@ -3293,8 +3333,8 @@ fn apply_self_patch_policy(
                 if fire_remap {
                     // Rule 2 REMAP: replace the entire entry with a
                     // clean `{ path = "<staged-overlay-dir>" }`.
-                    // Clearing (vs. upsert-path) is intentional per
-                    // §6.1 "Overwrite the entry": Rule 2's entry
+                    // Clearing (vs. upsert-path) is intentional — Rule 2
+                    // overwrites the entry: Rule 2's entry
                     // condition guarantees no git/branch/tag/rev
                     // keys today, but a future cargo manifest key
                     // would otherwise survive untouched. We want a
@@ -3340,10 +3380,96 @@ fn apply_self_patch_policy(
     }
 }
 
+/// Open the staged overlay directory of the package in `upstream_dir`
+/// (see [`staged_overlay_dir`]), creating it when it does not exist:
+/// `<upstream_dir>/target` is opened as the root — Cargo's `target/`, which
+/// may be the adopter's symbolic link to another disk — and
+/// `lihaaf-overlay` inside it is opened without following a link, as
+/// lihaaf's own directory (one holding its marker; see
+/// [`crate::managed_fs::OwnedDir`]). Anything else at `lihaaf-overlay` — a
+/// directory without the marker, a symbolic link, a file — is refused, so
+/// neither the overlay manifest, the mirror, nor its stale-entry cleanup
+/// can touch a directory that is not lihaaf's.
+///
+/// # Errors
+///
+/// [`crate::Outcome::ConfigInvalid`] for an entry that is not a directory
+/// holding the marker; [`Error::Io`] naming the directory that could not be
+/// created or opened.
+pub(crate) fn open_staged_overlay(
+    upstream_dir: &Path,
+) -> Result<crate::managed_fs::OwnedDir, Error> {
+    let target = upstream_dir.join("target");
+    std::fs::create_dir_all(&target).map_err(|e| {
+        Error::io(
+            e,
+            "creating the compat target directory",
+            Some(target.clone()),
+        )
+    })?;
+    let name = std::ffi::OsStr::new("lihaaf-overlay");
+    let io = |e| {
+        Error::io(
+            e,
+            "opening the staged overlay directory",
+            Some(target.join(name)),
+        )
+    };
+    crate::managed_fs::ManagedDir::open_root(&target)
+        .map_err(io)?
+        .ensure_owned_dir(name)
+        .map_err(|e| Error::owned_dir(e, "opening the staged overlay directory", target.join(name)))
+}
+
+/// A path written into the overlay manifest, exactly as the operating
+/// system spells it. Every such path is a TOML string from an upstream
+/// manifest, possibly joined to a directory [`require_utf8`] accepted, so
+/// the conversion below loses nothing. On Windows, separators become `/`,
+/// which Cargo reads the same way; elsewhere a backslash is an ordinary
+/// file-name character and stays as it is (rewriting it would name another
+/// path).
+pub(crate) fn overlay_path_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        crate::util::to_forward_slash(&text)
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Require `dir`, a directory whose path the overlay manifest will hold,
+/// to be valid UTF-8: Cargo reads manifest paths as UTF-8 strings, and a
+/// lossily converted one would name a different directory.
+///
+/// # Errors
+///
+/// [`Error::Io`] naming `dir` when it is not UTF-8.
+pub(crate) fn require_utf8(dir: &Path) -> Result<(), Error> {
+    if dir.to_str().is_some() {
+        return Ok(());
+    }
+    Err(Error::io(
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the path is not valid UTF-8; Cargo manifests hold paths as UTF-8 strings, so the \
+             staged overlay cannot name it. Move the checkout to a path that is valid UTF-8",
+        ),
+        "staging the compat overlay",
+        Some(dir.to_path_buf()),
+    ))
+}
+
+/// The staged overlay directory for the package whose manifest lives in
+/// `upstream_dir`: `<upstream_dir>/target/lihaaf-overlay/`. The overlay
+/// manifest is its `Cargo.toml`, so it is the inner session's crate root.
+pub(crate) fn staged_overlay_dir(upstream_dir: &Path) -> PathBuf {
+    upstream_dir.join("target").join("lihaaf-overlay")
+}
+
 /// Top-level upstream entries that the staged package-root mirror MUST
 /// NOT touch.
 ///
-/// Each entry falls into one of two categories. The mirror loop reads
+/// Each entry falls into one of three categories. The mirror loop reads
 /// this list to decide whether an upstream top-level entry should be
 /// mirrored; the stale-cleanup pass uses it to decide whether a name
 /// it sees in the staged overlay dir is a known excluded entry.
@@ -3359,14 +3485,25 @@ fn apply_self_patch_policy(
 ///   generated manifest (the post-condition assertion guards type);
 ///   `Cargo.lock` would interfere with cargo's fresh-resolve
 ///   semantics; `.git` is irrelevant to build-script execution.
+/// - **lihaaf's own** (the ownership marker,
+///   [`crate::managed_fs::OWNERSHIP_MARKER`]): what makes the staged
+///   overlay a directory lihaaf may reconcile at all; an upstream entry of
+///   that name is never mirrored over it, and the stale-cleanup pass keeps
+///   it.
 ///
 /// See [`crate::compat::overlay::mirror_upstream_into_overlay`] for
 /// the full rule table.
-const MIRROR_EXCLUDED_TOP_LEVEL: &[&str] = &["target", ".git", "Cargo.toml", "Cargo.lock"];
+const MIRROR_EXCLUDED_TOP_LEVEL: &[&str] = &[
+    "target",
+    ".git",
+    "Cargo.toml",
+    "Cargo.lock",
+    crate::managed_fs::OWNERSHIP_MARKER,
+];
 
 /// Top-level upstream entries that, if found in the staged overlay
-/// dir, the stale-cleanup pass MUST remove (CASE 14b in the §4.5.6
-/// rerun-state table).
+/// dir, the stale-cleanup pass MUST remove (CASE 14b in the rerun-state
+/// table).
 ///
 /// `target/` is NOT in this list — it is "disposable" (CASE 14a):
 /// neither mirrored nor removed. Only `Cargo.toml` is checked
@@ -3380,7 +3517,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// `<upstream>/`, create a symlink (or copy under fallback) at the
 /// matching path under `<staged-overlay>/`.
 ///
-/// # Why this exists (self-patch policy, §4.5)
+/// # Why this exists (self-patch policy)
 ///
 /// When cargo builds the overlay package via `cargo rustc
 /// --manifest-path <staged-overlay>/Cargo.toml`, it sets
@@ -3403,7 +3540,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// script reading `manifest_dir.join("src/cxx.cc")` then follows the
 /// symlink and finds the real upstream file.
 ///
-/// # Excluded entries (§4.5.4)
+/// # Excluded entries
 ///
 /// - `target/` — disposable (CASE 14a); left alone in either direction.
 /// - `.git/` — must be absent (CASE 14b); removed if present.
@@ -3411,7 +3548,7 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 ///   (post-condition assertion).
 /// - `Cargo.lock` — must be absent (CASE 14b); removed if present.
 ///
-/// # Idempotency contract (Option B, §4.5.6)
+/// # Idempotency contract (Option B)
 ///
 /// Skip an entry only when the current state is the canonical symlink
 /// to the correct `<upstream>/<entry>` (CASE 2). For all other states,
@@ -3447,14 +3584,13 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 ///   regular file, not a symlink. Type-only structural check;
 ///   manifest content correctness is `write_file_atomic`'s contract.
 ///
-/// # Copy fallback (§4.5.3)
+/// # Copy fallback
 ///
 /// On platforms / configurations where symlink creation fails
 /// (`PermissionDenied`, `Unsupported`, Windows without symlink
 /// privilege), each entry falls back to a recursive copy. Copies
 /// follow exact-sync semantics for directories (removed-upstream
-/// files MUST NOT persist in the staged overlay — see decision 5 of
-/// §4.5.6).
+/// files MUST NOT persist in the staged overlay).
 ///
 /// # Errors
 ///
@@ -3463,33 +3599,30 @@ const MIRROR_MUST_REMOVE_IF_PRESENT: &[&str] = &[".git", "Cargo.lock"];
 /// CASE 15 post-condition assertion.
 fn mirror_upstream_into_overlay(
     upstream_dir: &Path,
-    staged_overlay_dir: &Path,
+    overlay: &crate::managed_fs::OwnedDir,
 ) -> Result<(), Error> {
-    // Canonicalize both dirs upfront (Alert #10): prevents symlink-based
-    // path confusion so the stale-cleanup pass can validate containment.
+    use crate::managed_fs::EntryKind;
+
+    // Canonicalize the upstream dir upfront (Alert #10) so its entries
+    // are read from one place. The staged overlay is the opened
+    // directory: every write, link, and removal below goes through it and
+    // never leaves it.
     let canonical_upstream = std::fs::canonicalize(upstream_dir).map_err(|e| {
         Error::overlay_mirror_failed(
             upstream_dir.to_path_buf(),
-            staged_overlay_dir.to_path_buf(),
+            overlay.path().to_path_buf(),
             "canonicalize-upstream-dir",
             Some(e),
         )
     })?;
-    let canonical_staged = std::fs::canonicalize(staged_overlay_dir).map_err(|e| {
-        Error::overlay_mirror_failed(
-            upstream_dir.to_path_buf(),
-            staged_overlay_dir.to_path_buf(),
-            "canonicalize-staged-dir",
-            Some(e),
-        )
-    })?;
+    let staged = overlay.path().to_path_buf();
 
     // Per-entry forward pass: reconcile every non-excluded top-level
     // upstream entry into the staged overlay dir.
     let upstream_entries = std::fs::read_dir(&canonical_upstream).map_err(|e| {
         Error::overlay_mirror_failed(
             canonical_upstream.clone(),
-            canonical_staged.clone(),
+            staged.clone(),
             "read-upstream-dir",
             Some(e),
         )
@@ -3501,7 +3634,7 @@ fn mirror_upstream_into_overlay(
         let entry = entry_res.map_err(|e| {
             Error::overlay_mirror_failed(
                 canonical_upstream.clone(),
-                canonical_staged.clone(),
+                staged.clone(),
                 "iter-upstream-dir",
                 Some(e),
             )
@@ -3519,7 +3652,11 @@ fn mirror_upstream_into_overlay(
         // "present upstream" so their staged counterparts aren't removed.
         upstream_names.insert(name.to_string());
 
-        if MIRROR_EXCLUDED_TOP_LEVEL.contains(&name) {
+        // The marker in any letter case: on a filesystem that folds case,
+        // that name is the overlay's own marker.
+        if MIRROR_EXCLUDED_TOP_LEVEL.contains(&name)
+            || name.eq_ignore_ascii_case(crate::managed_fs::OWNERSHIP_MARKER)
+        {
             // CASE 14a (target/) and the Cargo.toml / Cargo.lock /
             // .git exclusions: do not mirror. The
             // CASE 14b stale-cleanup pass (below) handles the must-
@@ -3535,7 +3672,7 @@ fn mirror_upstream_into_overlay(
         let entry_meta = std::fs::symlink_metadata(&upstream_path).map_err(|e| {
             Error::overlay_mirror_failed(
                 upstream_path.clone(),
-                canonical_staged.join(name).to_path_buf(),
+                staged.join(name),
                 "stat-upstream-entry",
                 Some(e),
             )
@@ -3544,196 +3681,158 @@ fn mirror_upstream_into_overlay(
             continue; // defense-in-depth: skip symlinked upstream entries
         }
 
-        let staged_path = canonical_staged.join(name);
-        reconcile_one_entry(&upstream_path, &staged_path)?;
+        reconcile_one_entry(&upstream_path, overlay, name_os.as_os_str())?;
     }
 
     // Stale-cleanup pass (CASE 9 + CASE 14b): remove staged entries
     // that have no upstream counterpart, plus the must-be-absent
-    // entries even if they have an upstream counterpart.
-    if canonical_staged.is_dir() {
-        let staged_iter = std::fs::read_dir(&canonical_staged).map_err(|e| {
+    // entries even if they have an upstream counterpart. Each is removed
+    // as an entry of the overlay directory: a stale symbolic link goes as
+    // a link, and nothing it points at is touched.
+    let staged_names = overlay.child_names().map_err(|e| {
+        Error::overlay_mirror_failed(staged.clone(), staged.clone(), "read-staged-dir", Some(e))
+    })?;
+    for name_os in staged_names {
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+
+        // Keep the overlay's generated Cargo.toml (post-condition
+        // CASE 15 below asserts type), the disposable target/, and the
+        // marker that makes the overlay lihaaf's.
+        if name == "Cargo.toml"
+            || name == "target"
+            || name.eq_ignore_ascii_case(crate::managed_fs::OWNERSHIP_MARKER)
+        {
+            continue;
+        }
+
+        // CASE 14b: explicit must-be-absent removal even if the
+        // upstream carries one; CASE 9: no upstream counterpart.
+        let stage = if MIRROR_MUST_REMOVE_IF_PRESENT.contains(&name) {
+            "stale-cleanup-must-absent"
+        } else if !upstream_names.contains(name) {
+            "stale-cleanup-orphan"
+        } else {
+            continue;
+        };
+        overlay.remove_entry(&name_os).map_err(|e| {
             Error::overlay_mirror_failed(
-                canonical_staged.clone(),
-                canonical_staged.clone(),
-                "read-staged-dir",
+                canonical_upstream.join(name),
+                staged.join(name),
+                stage,
                 Some(e),
             )
         })?;
-        for entry_res in staged_iter {
-            let entry = entry_res.map_err(|e| {
-                Error::overlay_mirror_failed(
-                    canonical_staged.clone(),
-                    canonical_staged.clone(),
-                    "iter-staged-dir",
-                    Some(e),
-                )
-            })?;
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
-
-            // Keep the overlay's generated Cargo.toml (post-condition
-            // CASE 15 below asserts type) and the disposable target/.
-            if name == "Cargo.toml" || name == "target" {
-                continue;
-            }
-
-            // CASE 14b: explicit must-be-absent removal even if the
-            // upstream carries one.
-            if MIRROR_MUST_REMOVE_IF_PRESENT.contains(&name) {
-                let stale = canonical_staged.join(name);
-                remove_path_any(&stale).map_err(|e| {
-                    Error::overlay_mirror_failed(
-                        canonical_upstream.join(name),
-                        stale.clone(),
-                        "stale-cleanup-must-absent",
-                        Some(e),
-                    )
-                })?;
-                continue;
-            }
-
-            // CASE 9: staged entry without an upstream counterpart.
-            if !upstream_names.contains(name) {
-                let stale = canonical_staged.join(name);
-                // Validate stale path stays within staged dir (Alert #11).
-                if util::canonicalize_within_base(&canonical_staged, &stale).is_err() {
-                    continue; // skip entries that escaped via symlink
-                }
-                remove_path_any(&stale).map_err(|e| {
-                    Error::overlay_mirror_failed(
-                        canonical_upstream.join(name),
-                        stale.clone(),
-                        "stale-cleanup-orphan",
-                        Some(e),
-                    )
-                })?;
-            }
-        }
     }
 
     // CASE 15 post-condition: `<staged-overlay>/Cargo.toml` MUST be a
     // regular file, not a symlink. Type-only structural check; content
-    // correctness is `write_file_atomic`'s contract (overlay.rs:527-543
-    // bytes-match skip path).
-    let manifest = canonical_staged.join("Cargo.toml");
-    let meta = std::fs::symlink_metadata(&manifest).map_err(|e| {
-        Error::overlay_mirror_failed(
+    // correctness is the atomic write's contract.
+    let manifest = staged.join("Cargo.toml");
+    match overlay.entry_kind(std::ffi::OsStr::new("Cargo.toml")) {
+        Ok(Some(EntryKind::File)) => Ok(()),
+        Ok(Some(EntryKind::Symlink)) => Err(Error::overlay_mirror_failed(
             canonical_upstream.join("Cargo.toml"),
-            manifest.clone(),
-            "post-condition-stat",
-            Some(e),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(Error::overlay_mirror_failed(
-            canonical_upstream.join("Cargo.toml"),
-            manifest.clone(),
+            manifest,
             "post-condition-cargo-toml-is-symlink",
             None,
-        ));
-    }
-    if !meta.file_type().is_file() {
-        return Err(Error::overlay_mirror_failed(
+        )),
+        Ok(_) => Err(Error::overlay_mirror_failed(
             canonical_upstream.join("Cargo.toml"),
-            manifest.clone(),
+            manifest,
             "post-condition-cargo-toml-not-regular-file",
             None,
-        ));
+        )),
+        Err(e) => Err(Error::overlay_mirror_failed(
+            canonical_upstream.join("Cargo.toml"),
+            manifest,
+            "post-condition-stat",
+            Some(e),
+        )),
     }
-
-    Ok(())
 }
 
-/// Reconcile a single staged-overlay mirror entry against its upstream
-/// counterpart, applying the §4.5.6 Option B per-case decision tree.
+/// Reconcile a single staged-overlay mirror entry `name` against its
+/// upstream counterpart, applying the Option B per-case decision tree.
 ///
 /// Used by [`mirror_upstream_into_overlay`] for each non-excluded
 /// upstream top-level entry; the case classification is per the
 /// 15-case rerun-state table (CASEs 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 in
 /// this function; CASE 9 + CASE 14b in the parent function's stale-
-/// cleanup pass).
-fn reconcile_one_entry(upstream_path: &Path, staged_path: &Path) -> Result<(), Error> {
+/// cleanup pass). Every step acts on the entry of the opened overlay
+/// directory: a stale entry of any kind is removed as itself.
+fn reconcile_one_entry(
+    upstream_path: &Path,
+    overlay: &crate::managed_fs::OwnedDir,
+    name: &std::ffi::OsStr,
+) -> Result<(), Error> {
+    use crate::managed_fs::EntryKind;
+
+    let staged_path = overlay.path().join(name);
     // Helper: structured error wrapper for I/O calls below.
     let mirror_err = |stage: &str, e: std::io::Error| {
         Error::overlay_mirror_failed(
             upstream_path.to_path_buf(),
-            staged_path.to_path_buf(),
+            staged_path.clone(),
             stage.to_string(),
             Some(e),
         )
     };
 
-    let staged_meta = std::fs::symlink_metadata(staged_path);
-    match staged_meta {
-        // CASE 1 / CASE 10: staged path absent → create canonical
-        // mirror.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            create_canonical_mirror(upstream_path, staged_path)
-        }
-        Err(e) => Err(mirror_err("stat-staged", e)),
-        Ok(meta) => {
-            let ftype = meta.file_type();
-            if ftype.is_symlink() {
-                // Symlink already exists; decide whether it is
-                // canonical (CASE 2 skip) or needs reconciliation
-                // (CASE 3 wrong-target, CASE 4 broken).
-                let link_target = std::fs::read_link(staged_path)
-                    .map_err(|e| mirror_err("readlink-staged", e))?;
-                // Canonical state: the symlink target matches the
-                // upstream path exactly. We compare against the
-                // absolute upstream path because `create_canonical_
-                // mirror` always emits an absolute target.
-                if link_target == upstream_path {
-                    // CASE 2: idempotent skip.
-                    return Ok(());
-                }
-                // CASE 3 or CASE 4: stale symlink (wrong target or
-                // broken). Unlink and recreate.
-                std::fs::remove_file(staged_path)
-                    .map_err(|e| mirror_err("stale-symlink-unlink", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
-            } else if ftype.is_file() {
-                // CASE 5 or CASE 7: real file in staged path. If
-                // upstream is also a file, this is CASE 5; otherwise
-                // CASE 7 (type mismatch). Either way we remove and
-                // recreate canonically.
-                std::fs::remove_file(staged_path)
-                    .map_err(|e| mirror_err("stale-file-remove", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
-            } else if ftype.is_dir() {
-                // CASE 6 or CASE 7: real directory in staged path.
-                // Remove and recreate canonically.
-                std::fs::remove_dir_all(staged_path)
-                    .map_err(|e| mirror_err("stale-dir-remove", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
-            } else {
-                // CASE 8: unrecognised file type (block device, fifo,
-                // etc. — extremely unusual at a Cargo package root).
-                // Treat as stale and remove.
-                std::fs::remove_file(staged_path)
-                    .map_err(|e| mirror_err("stale-other-remove", e))?;
-                create_canonical_mirror(upstream_path, staged_path)
+    let kind = overlay
+        .entry_kind(name)
+        .map_err(|e| mirror_err("stat-staged", e))?;
+    let stale_stage = match kind {
+        // CASE 1 / CASE 10: staged path absent → create canonical mirror.
+        None => return create_canonical_mirror(upstream_path, overlay, name),
+        Some(EntryKind::Symlink) => {
+            // Symlink already exists; decide whether it is canonical
+            // (CASE 2 skip) or needs reconciliation (CASE 3 wrong-target,
+            // CASE 4 broken). `create_canonical_mirror` always emits an
+            // absolute target, so canonical means equal to the upstream
+            // path.
+            let link_target = overlay
+                .read_link(name)
+                .map_err(|e| mirror_err("readlink-staged", e))?;
+            if link_target == upstream_path {
+                // CASE 2: idempotent skip.
+                return Ok(());
             }
+            "stale-symlink-unlink"
         }
-    }
+        // CASE 5 / CASE 7: a real file in the staged path.
+        Some(EntryKind::File) => "stale-file-remove",
+        // CASE 6 / CASE 7: a real directory in the staged path.
+        Some(EntryKind::Directory) => "stale-dir-remove",
+        // CASE 8: unrecognised file type (block device, fifo, etc. —
+        // extremely unusual at a Cargo package root).
+        Some(EntryKind::Other) => "stale-other-remove",
+    };
+    overlay
+        .remove_entry(name)
+        .map_err(|e| mirror_err(stale_stage, e))?;
+    create_canonical_mirror(upstream_path, overlay, name)
 }
 
-/// Create the canonical mirror entry for one upstream path: a symlink
-/// from `staged_path` → `upstream_path`, with copy fallback on
-/// platforms / configurations where symlink creation fails.
+/// Create the canonical mirror entry `name` for one upstream path: a
+/// symlink in the overlay pointing at `upstream_path`, with copy fallback
+/// on platforms / configurations where symlink creation fails.
 ///
 /// The fallback is selected at I/O time per-entry, not by an upfront
 /// platform check, because symlink availability is a runtime property
 /// (Windows Developer Mode, `nosymlink` mounts, filesystem
 /// configuration, container restrictions).
-fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(), Error> {
+fn create_canonical_mirror(
+    upstream_path: &Path,
+    overlay: &crate::managed_fs::OwnedDir,
+    name: &std::ffi::OsStr,
+) -> Result<(), Error> {
+    let staged_path = overlay.path().join(name);
     let mirror_err = |stage: &str, e: std::io::Error| {
         Error::overlay_mirror_failed(
             upstream_path.to_path_buf(),
-            staged_path.to_path_buf(),
+            staged_path.clone(),
             stage.to_string(),
             Some(e),
         )
@@ -3754,7 +3853,7 @@ fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(
     }
 
     // Try symlink first; on failure fall back to a recursive copy.
-    match symlink_platform(upstream_path, staged_path) {
+    match overlay.symlink(name, upstream_path) {
         Ok(()) => Ok(()),
         Err(e)
             if matches!(
@@ -3765,128 +3864,82 @@ fn create_canonical_mirror(upstream_path: &Path, staged_path: &Path) -> Result<(
             ) =>
         {
             // PermissionDenied / Unsupported: copy fallback.
-            // AlreadyExists is treated as a race window — we
-            // unlink and retry once via copy fallback to keep the
-            // operation idempotent (`reconcile_one_entry` should
-            // have cleared the staged path, but a concurrent
-            // process might have rewritten it).
+            // AlreadyExists is treated as a race window — the entry that
+            // appeared is removed (as an entry, never followed) and the
+            // copy fallback runs.
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                let _ = std::fs::remove_file(staged_path);
+                overlay
+                    .remove_entry(name)
+                    .map_err(|e| mirror_err("copy-fallback", e))?;
             }
-            let staged_root = staged_path.parent().unwrap_or_else(|| Path::new("."));
-            copy_fallback_within(upstream_path, staged_path, staged_root)
+            let mut visited = Vec::new();
+            copy_fallback_into(upstream_path, overlay, name, &mut visited)
                 .map_err(|e| mirror_err("copy-fallback", e))
         }
         Err(e) => Err(mirror_err("symlink", e)),
     }
 }
 
-/// Recursive copy fallback used when symlink creation is unavailable
-/// (§4.5.3).
+/// Recursive copy fallback used when symlink creation is unavailable:
+/// copy the upstream entry `src` (a file or a directory tree) as `name`
+/// in `dst`, which must not hold `name` yet.
 ///
-/// Copies one upstream entry (file or directory tree) into the staged
-/// overlay. Directory copies are exact-sync: any pre-existing staged
-/// subdirectory is removed before the copy to honour decision 5 of
-/// the idempotency contract (no merge — destination-only files must
-/// not persist).
-fn copy_fallback_within(src: &Path, dst: &Path, dst_base: &Path) -> std::io::Result<()> {
-    fn copy_fallback_inner(
-        base_src: &Path,
-        base_dst: &Path,
-        src: &Path,
-        dst: &Path,
-    ) -> std::io::Result<()> {
-        let canonical_src = util::canonicalize_within_base(base_src, src)?;
-        let canonical_dst = util::canonicalize_within_base(base_dst, dst)?;
-
-        let meta = std::fs::symlink_metadata(&canonical_src)?;
-        let ftype = meta.file_type();
-        if ftype.is_file() {
-            // Ensure parent dir exists; on the staged-overlay top level
-            // the parent is the staged-overlay-dir itself, but the helper
-            // is also used recursively for nested entries below.
-            if let Some(parent) = canonical_dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&canonical_src, &canonical_dst)?;
-            Ok(())
-        } else if ftype.is_dir() {
-            // Exact-sync: if `dst` already exists (e.g. from a partial
-            // prior run), remove it before re-copying. Decision 5 of
-            // §4.5.6: NO MERGE — destination-only files must not
-            // persist.
-            if canonical_dst.exists() {
-                std::fs::remove_dir_all(&canonical_dst)?;
-            }
-            std::fs::create_dir_all(&canonical_dst)?;
-            for entry in std::fs::read_dir(&canonical_src)? {
-                let entry = entry?;
-                let child_src = entry.path();
-                let child_dst = canonical_dst.join(entry.file_name());
-                copy_fallback_inner(base_src, base_dst, &child_src, &child_dst)?;
-            }
-            Ok(())
-        } else if ftype.is_symlink() {
-            // Reject symlinks: the symlink target may resolve outside
-            // base_src. copy_fallback is a fallback for platforms where
-            // symlink creation fails; on such platforms, rejecting
-            // upstream symlinks is conservative correct.
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "copy-fallback: refusing to follow source symlink (potential containment escape)",
-            ))
-        } else {
-            // Other (block device, fifo, socket): unrecognised at the
-            // Cargo-package level. Surface as an I/O error.
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "copy-fallback: unsupported file type at upstream path",
-            ))
-        }
-    }
-
-    let canonical_base_src = src.canonicalize()?;
-    copy_fallback_inner(&canonical_base_src, dst_base, src, dst)
-}
-
-/// Platform-dispatched symlink creation.
-///
-/// Unix: always `std::os::unix::fs::symlink` (single-call API).
-///
-/// Windows: `symlink_dir` for directories, `symlink_file` for files —
-/// Windows distinguishes the two at the kernel level. Both may fail
-/// with `ERROR_PRIVILEGE_NOT_HELD` (`PermissionDenied` in Rust terms)
-/// on machines without Developer Mode; the caller falls back to copy.
-#[cfg(unix)]
-fn symlink_platform(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-/// Windows variant of [`symlink_platform`].
-#[cfg(windows)]
-fn symlink_platform(target: &Path, link: &Path) -> std::io::Result<()> {
-    let meta = std::fs::metadata(target)?;
-    if meta.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
-
-/// Remove a filesystem entry regardless of its type (file / dir /
-/// symlink). Used by the stale-cleanup pass which may encounter any
-/// of these types at a single name.
-fn remove_path_any(path: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
+/// Every file is opened once as a regular file and copied from that open
+/// file into a new file (see [`crate::managed_fs::ManagedDir::copy_new`]);
+/// every directory is created new. A symbolic link anywhere in the
+/// upstream tree is refused (it could lead outside the trusted source
+/// tree), and a directory met twice — a loop through a mount, or the
+/// overlay itself inside the tree — stops the copy instead of recursing
+/// forever. `visited` holds the identities of the upstream directories
+/// on the way down.
+fn copy_fallback_into(
+    src: &Path,
+    dst: &crate::managed_fs::ManagedDir,
+    name: &std::ffi::OsStr,
+    visited: &mut Vec<crate::managed_fs::FileIdentity>,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
     let ftype = meta.file_type();
-    if ftype.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        // Files and symlinks both go through `remove_file` — the file-
-        // type check above ensured we are not asked to remove a dir
-        // through this path.
-        std::fs::remove_file(path)
+    if ftype.is_symlink() {
+        // Reject symlinks: the symlink target may resolve outside the
+        // upstream tree. copy_fallback is a fallback for platforms where
+        // symlink creation fails; on such platforms, rejecting upstream
+        // symlinks is conservative correct.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "copy-fallback: refusing to follow source symlink (potential containment escape)",
+        ));
     }
+    if ftype.is_file() {
+        let source = crate::managed_fs::SourceFile::open(src)?;
+        return dst.copy_new(name, &source);
+    }
+    if !ftype.is_dir() {
+        // Other (block device, fifo, socket): unrecognised at the
+        // Cargo-package level. Surface as an I/O error.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "copy-fallback: unsupported file type at upstream path",
+        ));
+    }
+    if let Some(identity) = crate::managed_fs::ManagedDir::open_root(src)?.identity() {
+        if visited.contains(&identity) || dst.identity() == Some(identity) {
+            return Err(std::io::Error::other(format!(
+                "copy-fallback: `{}` contains itself (a directory loop), so it cannot be copied",
+                src.display()
+            )));
+        }
+        visited.push(identity);
+    }
+    // Exact-sync: the destination is created new, so files the upstream
+    // no longer has cannot persist.
+    let child = dst.create_dir_new(name)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        copy_fallback_into(&entry.path(), &child, &entry.file_name(), visited)?;
+    }
+    visited.pop();
+    Ok(())
 }
 
 /// Return `true` when `value` is a workspace-root manifest: declares a
@@ -3991,7 +4044,7 @@ pub(crate) fn canonicalize_crate_type(
 /// this slice) is sorted alphabetically when serialized.
 ///
 /// This list is intentionally hardcoded; a configuration option would
-/// expand the v0.1 surface for no adopter benefit.
+/// expand the configuration surface for no adopter benefit.
 pub(crate) fn canonical_key_order() -> &'static [&'static str] {
     &[
         "package",
@@ -4295,6 +4348,38 @@ fn type_name_of(v: &toml::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new directory `name` in `parent`, created as lihaaf's own, as the
+    /// staged overlay is.
+    fn owned_dir(parent: &Path, name: &str) -> crate::managed_fs::OwnedDir {
+        crate::managed_fs::ManagedDir::open_root(parent)
+            .unwrap()
+            .create_owned_dir(std::ffi::OsStr::new(name))
+            .unwrap()
+    }
+
+    /// A path written into the overlay manifest keeps every byte: on Unix
+    /// a backslash is a file-name character, and rewriting it to `/` named
+    /// another path.
+    #[cfg(unix)]
+    #[test]
+    fn overlay_paths_keep_backslashes_on_unix() {
+        let path = Path::new("/work/odd\\name/crate");
+        assert_eq!(overlay_path_string(path), "/work/odd\\name/crate");
+    }
+
+    /// A directory whose path is not UTF-8 cannot be written into the
+    /// overlay manifest; it is reported instead of converted lossily.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/work/bad\xff"));
+        let error = require_utf8(dir).unwrap_err().to_string();
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        require_utf8(Path::new("/work/fine")).unwrap();
+    }
 
     #[test]
     fn canonicalize_inserts_dylib_rlib_when_absent() {
@@ -5557,7 +5642,7 @@ version = "0.1.0"
     /// **ancestor-workspace rejection invariant: IMPLICIT workspace-member case via ancestor
     /// `Cargo.toml` is REJECTED.**
     ///
-    /// The a compat review flagged a correctness gap: a manifest with
+    /// The gap it closes: a manifest with
     /// NO local `[workspace]` AND NO `{ workspace = true }`
     /// inheritance references could still be contained within an
     /// ancestor workspace that carries `[patch.crates-io]`,
@@ -6269,8 +6354,7 @@ version = "0.1.0"
     }
 
     // ───────────────────────────────────────────────────────────────
-    // §5.1 Option H self-patch policy + staged-mirror tests
-    // (self-patch policy).
+    // Option H self-patch policy + staged-mirror tests.
     // ───────────────────────────────────────────────────────────────
 
     /// Helper: drop an input manifest in a tempdir, run the
@@ -6297,7 +6381,7 @@ version = "0.1.0"
         (tmp, plan.sibling_manifest, out)
     }
 
-    /// §5.1.1: Rule 1 (INJECT) happy path. Bare upstream with
+    /// Rule 1 (INJECT) happy path. Bare upstream with
     /// `[package].name = "demo"` and no `[patch]` table → overlay
     /// carries `[patch.crates-io.demo]` pointing at the staged-
     /// overlay-dir.
@@ -6332,8 +6416,8 @@ edition = "2021"
         drop(tmp);
     }
 
-    /// §5.1.2: defense-in-depth. Input where `[package]` exists but
-    /// `name` is missing (or empty) — the policy returns `Ok(_)` and
+    /// defense-in-depth. Input where `[package]` exists but
+    /// `name` is missing (or empty) — the self-patch policy returns `Ok(_)` and
     /// no `[patch.crates-io]` entry is injected.
     #[test]
     fn apply_self_patch_no_entry_when_package_name_absent() {
@@ -6350,7 +6434,7 @@ version = "0.1.0"
         // Either no `[patch.crates-io]` table at all OR the table
         // exists but does NOT contain a self-keyed entry. Both are
         // acceptable since the absent crate-name short-circuits Step 1
-        // of the policy before any `crates-io` table mutation.
+        // of the self-patch policy before any `crates-io` table mutation.
         if let Some(c) = patch {
             assert!(
                 c.as_table().is_none_or(|t| t.is_empty()),
@@ -6360,7 +6444,7 @@ version = "0.1.0"
         drop(tmp);
     }
 
-    /// §5.1.3: Rule 1 + case 1 self-loop avoidance pin. The emitted
+    /// Rule 1 + case 1 self-loop avoidance pin. The emitted
     /// `path` must be the absolutized staged-overlay-dir (ends with
     /// `/target/lihaaf-overlay`), NOT the upstream dir. A regression
     /// pointing at the upstream dir would reintroduce the self-loop
@@ -6385,7 +6469,7 @@ version = "0.1.0"
             "Rule 1 emission must target the STAGED-OVERLAY-DIR \
  (`<upstream>/target/lihaaf-overlay`), NOT the upstream dir. \
  Got `{path}`. A regression to the upstream-dir target would \
- reintroduce the full clobber self-loop bug (self-patch policy §2.1)."
+ reintroduce the full clobber self-loop bug."
         );
 
         // Double-pin: the staged manifest's parent dir is exactly the
@@ -6402,7 +6486,7 @@ version = "0.1.0"
         drop(tmp);
     }
 
-    /// §5.1.4 (idempotency extension extended): Option B idempotency contract — second
+    /// Option B idempotency contract — second
     /// `materialize_overlay` call returns Ok, the staged state is
     /// byte-identical, and the canonical mirror symlinks preserve
     /// their inodes (CASE 2 idempotent skip — no re-creation).
@@ -6500,8 +6584,8 @@ version = "0.1.0"
         drop(tmp);
     }
 
-    /// §5.1.5: Rule 2 (REMAP) cxx-shape pin. Upstream carries
-    /// `[patch.crates-io.demo] = { path = "." }`. The policy must
+    /// Rule 2 (REMAP) cxx-shape pin. Upstream carries
+    /// `[patch.crates-io.demo] = { path = "." }`. The self-patch policy must
     /// REMAP to the staged-overlay-dir.
     #[test]
     fn apply_self_patch_remap_when_upstream_self_patch_cxx_shape_rule2() {
@@ -6544,7 +6628,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    /// §5.1.6: Rule 2 variant pin. Upstream `path = "./"` (trailing
+    /// Rule 2 variant pin. Upstream `path = "./"` (trailing
     /// slash) — the lexical normalizer treats this as upstream-root
     /// equivalent, so Rule 2 fires.
     #[test]
@@ -6577,7 +6661,7 @@ demo = { path = "./" }
         drop(tmp);
     }
 
-    /// §5.1.7: Rule 4 (REJECT) — vendored fork (`path = "../forked"`)
+    /// Rule 4 (REJECT) — vendored fork (`path = "../forked"`)
     /// resolves to a sibling dir, NOT upstream root. The
     /// materializer must return `Error::CompatPatchOverrideConflict`
     /// with a clear unsupported-combination diagnostic.
@@ -6620,7 +6704,7 @@ demo = { path = "../forked-demo" }
         drop(tmp);
     }
 
-    /// §5.1.8: Rule 4 (REJECT) — git source (`git = "..."`). Rule 4
+    /// Rule 4 (REJECT) — git source (`git = "..."`). Rule 4
     /// fires regardless of whether `.path` is also present.
     #[test]
     fn apply_self_patch_rejects_when_upstream_git_form_rule4_git() {
@@ -6647,7 +6731,7 @@ demo = { git = "https://example.com/demo" }
         drop(tmp);
     }
 
-    /// §5.1.9: Rule 4 (REJECT) — mixed shape (`path = "."` AND
+    /// Rule 4 (REJECT) — mixed shape (`path = "."` AND
     /// `git = "..."`). Both keys present → Rule 4 fires because the
     /// git key disqualifies Rule 2 detection.
     #[test]
@@ -6675,7 +6759,7 @@ demo = { path = ".", git = "https://example.com/demo" }
         drop(tmp);
     }
 
-    /// §5.1.10: orthogonal-key preservation. Two upstream patch
+    /// orthogonal-key preservation. Two upstream patch
     /// entries: `serde` (an unrelated crate; git source — Rule 3
     /// CONTINUE-ABSOLUTIZE no-op) and `demo` (the self-key; Rule 2
     /// REMAP fires). Both must end up in the overlay; `serde` must
@@ -6728,12 +6812,12 @@ demo = { path = "." }
         );
         assert!(
             serde_entry.get("path").is_none(),
-            "serde patch entry has no path (git-form), must not gain one through the policy"
+            "serde patch entry has no path (git-form), must not gain one through the self-patch policy"
         );
         drop(tmp);
     }
 
-    /// §5.1.11: lexical normalizer — `.` and trailing-slash
+    /// lexical normalizer — `.` and trailing-slash
     /// equivalences. `/work/cxx`, `/work/cxx/.`, `/work/cxx/` all
     /// lexically-normalize to the same component vector; `..` is
     /// preserved; nested dirs do not equate.
@@ -6758,7 +6842,7 @@ demo = { path = "." }
         );
     }
 
-    /// §5.1.12: lexical normalizer — repeated separators (inheritance-reference rejection case 2
+    /// lexical normalizer — repeated separators (inheritance-reference rejection case 2
     /// finish). `Path::components()` collapses `//` and `///` on
     /// Unix; the normalizer naturally handles this case.
     #[cfg(unix)]
@@ -6774,9 +6858,9 @@ demo = { path = "." }
         assert_eq!(a, c, "multiple separators must also collapse");
     }
 
-    /// §5.1.13: lexical normalizer — does NOT resolve symlinks
+    /// lexical normalizer — does NOT resolve symlinks
     /// (inheritance-reference rejection case 2 finish; known limitation documented in
-    /// `apply_self_patch_policy` rustdoc and plan §6.11). Two paths
+    /// `apply_self_patch_policy` rustdoc). Two paths
     /// that point to the same canonical filesystem location via
     /// symlinks compare UNEQUAL at the lexical layer.
     #[cfg(unix)]
@@ -6802,12 +6886,12 @@ demo = { path = "." }
         assert_ne!(
             real_norm, alias_norm,
             "lexical normalize must NOT resolve symlinks; \
- this is a documented known limitation (plan §6.11): \
+ this is a documented known limitation: \
  symlinked-equivalent paths fall to Rule 4 REJECT"
         );
     }
 
-    /// §5.1.14: Option B reconcile-by-replacement for representative
+    /// Option B reconcile-by-replacement for representative
     /// CASEs 3 / 5 / 6 / 7 / 12 (mixed partial state). Pre-seeds the
     /// staged overlay dir with stale entries, runs
     /// `mirror_upstream_into_overlay`, and asserts the stale state is
@@ -6835,7 +6919,7 @@ demo = { path = "." }
 
         // Staged overlay dir: pre-populate with a stale tree.
         let staged_overlay_dir = tmp.path().join("staged-overlay");
-        std::fs::create_dir(&staged_overlay_dir).expect("creating staged-overlay/");
+        let overlay = owned_dir(tmp.path(), "staged-overlay");
         // Required for CASE 15 post-condition assertion.
         std::fs::write(
             staged_overlay_dir.join("Cargo.toml"),
@@ -6872,8 +6956,14 @@ demo = { path = "." }
         .expect("seed stale include as file");
 
         // Run mirror.
-        mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)
+        mirror_upstream_into_overlay(&upstream_dir, &overlay)
             .expect("mirror must reconcile stale state");
+        // The stale-entry pass keeps the marker that makes the overlay
+        // lihaaf's: it has no upstream counterpart, but it is no orphan.
+        assert_eq!(
+            std::fs::read(staged_overlay_dir.join(crate::managed_fs::OWNERSHIP_MARKER)).unwrap(),
+            crate::managed_fs::OWNERSHIP_MARKER_CONTENTS
+        );
 
         // CASE 3: `src` must now be a symlink → upstream/src.
         let src_meta = std::fs::symlink_metadata(staged_overlay_dir.join("src"))
@@ -6947,8 +7037,7 @@ demo = { path = "." }
         std::os::unix::fs::symlink(unrelated2.path(), staged_overlay_dir.join("src"))
             .expect("seed second wrong-target src");
 
-        mirror_upstream_into_overlay(&upstream_dir, &staged_overlay_dir)
-            .expect("second mirror must succeed");
+        mirror_upstream_into_overlay(&upstream_dir, &overlay).expect("second mirror must succeed");
 
         let inc_ino_after = std::fs::symlink_metadata(staged_overlay_dir.join("include"))
             .unwrap()
@@ -6974,7 +7063,43 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    /// §5.1.15: copy-fallback exact-sync — removed-upstream files
+    /// An upstream entry named like the overlay's ownership marker, in any
+    /// letter case, is never mirrored: on a filesystem that folds case it
+    /// would replace the marker, and the overlay would no longer be
+    /// lihaaf's. The marker itself survives every pass.
+    #[cfg(unix)]
+    #[test]
+    fn an_upstream_entry_named_like_the_marker_is_never_mirrored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upstream_dir = tmp.path().join("upstream");
+        std::fs::create_dir_all(upstream_dir.join("src")).unwrap();
+        for name in [".lihaaf-owned", ".LIHAAF-OWNED"] {
+            std::fs::write(upstream_dir.join(name), "upstream bytes\n").unwrap();
+        }
+        let overlay = owned_dir(tmp.path(), "staged-overlay");
+        let staged = tmp.path().join("staged-overlay");
+        std::fs::write(staged.join("Cargo.toml"), "[package]\nname = \"stub\"\n").unwrap();
+        for _ in 0..2 {
+            mirror_upstream_into_overlay(&upstream_dir, &overlay).expect("mirror");
+            assert!(staged.join("src").symlink_metadata().unwrap().is_symlink());
+            // Listed rather than looked up: where the filesystem folds
+            // case, a lookup of the other spelling finds the marker.
+            let listed: Vec<_> = std::fs::read_dir(&staged)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(
+                !listed.iter().any(|name| name == ".LIHAAF-OWNED"),
+                "not mirrored: {listed:?}"
+            );
+            assert_eq!(
+                std::fs::read(staged.join(crate::managed_fs::OWNERSHIP_MARKER)).unwrap(),
+                crate::managed_fs::OWNERSHIP_MARKER_CONTENTS
+            );
+        }
+    }
+
+    /// copy-fallback exact-sync — removed-upstream files
     /// MUST be purged from staged on rerun (decision 5 of the
     /// idempotency contract).
     #[test]
@@ -6989,9 +7114,12 @@ demo = { path = "." }
         std::fs::write(upstream_src.join("a.rs"), "// upstream a.rs\n").expect("write a.rs");
         std::fs::write(upstream_src.join("b.rs"), "// upstream b.rs\n").expect("write b.rs");
 
-        let staged_src = tmp.path().join("staged-src");
+        let staged_root = tmp.path().join("staged");
+        let staged = owned_dir(tmp.path(), "staged");
+        let staged_src = staged_root.join("staged-src");
+        let name = std::ffi::OsStr::new("staged-src");
         // First copy: both files land in staged.
-        copy_fallback_within(&upstream_src, &staged_src, tmp.path())
+        copy_fallback_into(&upstream_src, &staged, name, &mut Vec::new())
             .expect("first copy must succeed");
         assert!(staged_src.join("a.rs").exists());
         assert!(staged_src.join("b.rs").exists());
@@ -6999,8 +7127,10 @@ demo = { path = "." }
         // Simulate upstream removing b.rs between runs.
         std::fs::remove_file(upstream_src.join("b.rs")).expect("remove upstream b.rs");
 
-        // Second copy: exact-sync must purge b.rs from staged.
-        copy_fallback_within(&upstream_src, &staged_src, tmp.path())
+        // Second run: the reconcile step removes the stale real directory,
+        // then the copy recreates it from scratch — exact sync.
+        staged.remove_entry(name).unwrap();
+        copy_fallback_into(&upstream_src, &staged, name, &mut Vec::new())
             .expect("second copy must succeed");
         assert!(
             staged_src.join("a.rs").exists(),
@@ -7015,10 +7145,10 @@ demo = { path = "." }
 
     // ────────────────────────────────────────────────────────────────────
     // workspace-member entry via `--package` (tests T-1
-    // through T-17 + selective rewrite NEW tests T-24 through T-41 per plan §7.2).
+    // through T-17, plus T-24 through T-41).
     //
-    // Each test exercises one acceptance contract from the plan; group
-    // boundaries mirror the §7.2 sub-sections.
+    // Each test exercises one acceptance contract of the workspace-member
+    // entry; groups follow the contract's areas.
     // ────────────────────────────────────────────────────────────────────
 
     /// Test helper: synthesize a workspace root + members on disk.
@@ -7051,7 +7181,7 @@ demo = { path = "." }
         std::fs::write(dir.join("Cargo.toml"), toml_text).expect("write member Cargo.toml");
     }
 
-    // ── §7.2 #1: literal member match ────────────────────────────────
+    // ── literal member match ────────────────────────────────
 
     /// `members = ["axum"]` + pkg `axum` → resolves to `<root>/axum/Cargo.toml`.
     #[test]
@@ -7064,7 +7194,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #2: glob match (axum-* shape pin) ─────────────────────
+    // ── glob match (axum-* shape pin) ─────────────────────
 
     /// `members = ["axum-*"]` + pkg `axum-macros` → resolves to
     /// `<root>/axum-macros/Cargo.toml`. The axum-macros shape pin.
@@ -7083,7 +7213,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #3: matches by package name, not directory name ─────
+    // ── matches by package name, not directory name ─────
 
     /// Directory `foo/`, manifest declares `[package].name = "bar"`,
     /// `members = ["foo"]` + pkg `bar` → resolves to `<root>/foo/Cargo.toml`.
@@ -7102,7 +7232,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #4: glob does not match bare prefix ──────────────────
+    // ── glob does not match bare prefix ──────────────────
 
     /// `members = ["axum-*"]` + pkg `axum` → no-match. The glob
     /// requires the `-` separator literally; a directory named `axum`
@@ -7123,10 +7253,10 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #5: workspace-root not actually a workspace root ─────
+    // ── workspace-root not actually a workspace root ─────
 
     /// Workspace-root manifest is a single-crate `[package]` Cargo.toml
-    /// (no `[workspace]`) → §6.6a diagnostic.
+    /// (no `[workspace]`) → the "not a virtual workspace" diagnostic.
     #[test]
     fn resolve_workspace_member_manifest_rejects_when_root_not_workspace_root() {
         let tmp = tempfile::tempdir().expect("tempdir for non-workspace-root test");
@@ -7148,10 +7278,10 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #6: workspace root has no `[workspace.members]` ──────
+    // ── workspace root has no `[workspace.members]` ──────
 
     /// Workspace root has `[workspace]` but no `[workspace.members]` →
-    /// directed diagnostic per §4.3 step 3.
+    /// directed diagnostic.
     #[test]
     fn resolve_workspace_member_manifest_rejects_when_no_members_array() {
         let tmp = tempfile::tempdir().expect("tempdir for no-members test");
@@ -7170,7 +7300,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #7: no-match diagnostic lists scanned members ────────
+    // ── no-match diagnostic lists scanned members ────────
 
     /// `members = ["a","b"]` + pkg `c` → error mentions both `a` and
     /// `b` in the scanned list.
@@ -7195,7 +7325,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #8: skips unparseable member manifest ────────────────
+    // ── skips unparseable member manifest ────────────────
 
     /// A member with malformed TOML is logged + skipped (non-fatal).
     /// The resolver treats it as a non-match candidate.
@@ -7222,7 +7352,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #9: skips missing member directory ───────────────────
+    // ── skips missing member directory ───────────────────
 
     /// `members = ["a"]`, no `a/` directory, pkg `a` → silently
     /// skipped, no-match.
@@ -7242,7 +7372,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #10: workspace inheritance captured in returned value ─
+    // ── workspace inheritance captured in returned value ─
 
     /// The resolver returns the parsed workspace-root `toml::Value`;
     /// the driver wraps it into `WorkspaceMemberContext.workspace_root_value`
@@ -7278,7 +7408,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #11: symlinked member outside workspace root rejected ─
+    // ── symlinked member outside workspace root rejected ─
 
     /// Workspace declares a member that is a symlink to a directory
     /// outside the workspace root → containment guard rejects with
@@ -7372,7 +7502,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #12: override_workspace_inheritance skips Branch 2 with ctx ─
+    // ── override_workspace_inheritance skips Branch 2 with ctx ─
 
     /// With `workspace_member_context: Some(_)`, the implicit-ancestor
     /// REJECT (Branch 2) is suppressed and the function succeeds.
@@ -7420,7 +7550,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #12: override_workspace_inheritance skips Branch 3 with ctx ─
+    // ── override_workspace_inheritance skips Branch 3 with ctx ─
 
     /// Manifest with `{ workspace = true }` inheritance reference and
     /// `workspace_member_context: Some(_)`: Branch 3 is suppressed,
@@ -7453,7 +7583,7 @@ demo = { path = "." }
             .expect("Branch 3 must be suppressed with ctx Some");
     }
 
-    // ── §7.2 #13: Branch 1 STILL rejects even with ctx ────────────
+    // ── Branch 1 STILL rejects even with ctx ────────────
 
     /// Manifest with explicit `[package].workspace = "<path>"` AND
     /// `workspace_member_context: Some(_)`: Branch 1 REJECTs (the
@@ -7483,7 +7613,63 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 #14: apply_workspace_member_inheritance carries deps ─
+    // ── apply_workspace_member_inheritance carries the root's settings ─
+
+    /// The overlay builds with the root's resolver: a virtual root that
+    /// names none builds with resolver 1, which the overlay — a package
+    /// with a `[workspace]` of its own, whose default would be the member's
+    /// edition's — writes out. A member's `[profile.*]`, `[replace]`, and
+    /// `[package] resolver`, which Cargo ignores outside the root, do not
+    /// take effect in the overlay; the root's own profile and replacement
+    /// do.
+    #[test]
+    fn apply_workspace_member_inheritance_keeps_the_roots_resolver_and_root_only_settings() {
+        let member = || -> toml::map::Map<String, toml::Value> {
+            toml::from_str(
+                "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 resolver = \"2\"\n\n[profile.release]\nopt-level = 1\n\n\
+                 [replace]\n\"leaf:1.0.0\" = { path = \"vendored/leaf\" }\n",
+            )
+            .unwrap()
+        };
+        let carry = |root: &str| {
+            let mut top = member();
+            let ctx = WorkspaceMemberContext {
+                workspace_root_manifest: PathBuf::from("/ws/Cargo.toml"),
+                workspace_root_value: toml::from_str(root).unwrap(),
+            };
+            apply_workspace_member_inheritance(&mut top, &ctx, Path::new("/ws/m/Cargo.toml"))
+                .expect("carry-down must succeed");
+            top
+        };
+
+        let top = carry("[workspace]\nmembers = [\"m\"]\n");
+        assert_eq!(top["workspace"]["resolver"].as_str(), Some("1"));
+        assert!(!top.contains_key("profile"), "{top:#?}");
+        assert!(!top.contains_key("replace"), "{top:#?}");
+        assert!(!top["package"].as_table().unwrap().contains_key("resolver"));
+
+        let top = carry(
+            "[workspace]\nmembers = [\"m\"]\nresolver = \"2\"\n\n[profile.release]\nlto = true\n\n\
+             [replace]\n\"other:2.0.0\" = { path = \"vendored/other\" }\n",
+        );
+        assert_eq!(top["workspace"]["resolver"].as_str(), Some("2"));
+        let release = top["profile"]["release"].as_table().unwrap();
+        assert_eq!(
+            release.get("lto").and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            !release.contains_key("opt-level"),
+            "the member's profile is gone"
+        );
+        let replace = top["replace"].as_table().unwrap();
+        assert_eq!(replace.keys().collect::<Vec<_>>(), ["other:2.0.0"]);
+        assert_eq!(
+            replace["other:2.0.0"]["path"].as_str(),
+            Some("/ws/vendored/other")
+        );
+    }
 
     /// `[workspace.dependencies]` from workspace root flows into
     /// overlay's `[workspace.dependencies]`.
@@ -7510,7 +7696,7 @@ demo = { path = "." }
         assert!(deps.contains_key("serde"), "serde dep must be carried");
     }
 
-    // ── §7.2 #15: carries package/lints/metadata ──────────────────
+    // ── carries package/lints/metadata ──────────────────
 
     /// `[workspace.package]`, `[workspace.lints]`, `[workspace.metadata]`
     /// all flow into the overlay's `[workspace.*]`.
@@ -7536,7 +7722,7 @@ demo = { path = "." }
         assert!(workspace.contains_key("metadata"));
     }
 
-    // ── §7.2 #16: strips membership keys ──────────────────────────
+    // ── strips membership keys ──────────────────────────
 
     /// After the carry-down + override_workspace_inheritance Branch 4,
     /// the overlay's `[workspace]` MUST NOT carry `members`, `exclude`,
@@ -7576,12 +7762,12 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #17: carries workspace-root `[patch.crates-io]` via Option H ─
+    // ── carries workspace-root `[patch.crates-io]` via Option H ─
 
     /// Workspace-root `[patch.crates-io.other-dep] = { path = "vendored/other-dep" }`
     /// flows through `apply_self_patch_policy(..., ctx)` into the
     /// overlay's `[patch.crates-io]`. The non-self entry (`other-dep`)
-    /// is absolutized against `workspace_root` (per §5.3.bis Step 1)
+    /// is absolutized against `workspace_root`
     /// but NOT Rule-2-REMAPPED (Rule 2 only fires for the `<self>`
     /// crate).
     #[test]
@@ -7647,9 +7833,9 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #24: dual-root routing ───────────────────────────────
+    // ── dual-root routing ───────────────────────────────
 
-    /// `DualRoot` struct routes paths to consumers per §3.1.bis. In
+    /// `DualRoot` struct routes paths to consumers by role. In
     /// the non-`--package` collapse case, all paths equal; in the
     /// `--package` case, `workspace_root` and `member_root` differ.
     #[test]
@@ -7682,14 +7868,14 @@ demo = { path = "." }
         assert_ne!(dual.workspace_root, dual.member_root);
         assert_ne!(dual.workspace_root_manifest, dual.member_manifest);
         assert!(dual.workspace_member_context.is_some());
-        // Per §3.1.bis routing table, the BASELINE cargo cwd uses
+        // Per the dual-root routing, the BASELINE cargo cwd uses
         // `workspace_root` (not `member_root`) and the OVERLAY uses
         // `member_root` (not `workspace_root`).
         assert_eq!(dual.workspace_root, PathBuf::from("/ws"));
         assert_eq!(dual.member_root, PathBuf::from("/ws/axum-macros"));
     }
 
-    // ── §7.2 #25: workspace-root path absolutization (dependencies.path) ─
+    // ── workspace-root path absolutization (dependencies.path) ─
 
     /// `[workspace.dependencies.foo] = { path = "crates/foo" }`
     /// (workspace-root-relative) is absolutized to
@@ -7738,7 +7924,7 @@ demo = { path = "." }
         assert_eq!(bar_git, "https://example.com/bar.git");
     }
 
-    // ── §7.2 #26: workspace-root path absolutization (package readme/license-file) ─
+    // ── workspace-root path absolutization (package readme/license-file) ─
 
     /// `[workspace.package].readme` and `.license-file` are absolutized
     /// against `workspace_root` before carry-down.
@@ -7783,7 +7969,7 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #27: Option H root-first with workspace-root self-patch ─
+    // ── Option H root-first with workspace-root self-patch ─
 
     /// Workspace root declares `[patch.crates-io.pkg-name].path = "../local-fork"`
     /// (a self-patch on the member-under-test). The pipeline:
@@ -7840,10 +8026,10 @@ demo = { path = "." }
         );
     }
 
-    // ── §7.2 #28: rejects member-local `[patch.crates-io]` ──────
+    // ── rejects member-local `[patch.crates-io]` ──────
 
     /// A workspace member declaring `[patch.crates-io]` is rejected
-    /// per §5.3.bis Step 2 — cargo itself errors on member-level
+    /// — cargo itself errors on member-level
     /// `[patch]`; we match.
     #[test]
     fn option_h_rejects_member_local_patch_crates_io() {
@@ -7873,7 +8059,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 #29-#35: resolver glob / path / exclude / nested tests ───
+    // ── resolver glob / path / exclude / nested tests ───
 
     /// `members = ["crates/*"]` resolves to nested members.
     #[test]
@@ -7991,7 +8177,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 #36-#41: exclude/default/nested/dup/scope tests ─────
+    // ── exclude/default/nested/dup/scope tests ─────
 
     /// `[workspace.exclude]` is subtracted before package-name match.
     #[test]
@@ -8123,10 +8309,9 @@ demo = { path = "." }
         drop(tmp2);
     }
 
-    /// Per §1 v0.1.0 scope: package+workspace root manifests (declaring
+    /// Outside the supported shape: package+workspace root manifests (declaring
     /// both `[package]` AND `[workspace]`) are rejected with a directed
-    /// diagnostic. The v0.2 follow-up issue (per §11.11) will design
-    /// the policy for that shape.
+    /// diagnostic: no policy for that shape is designed.
     #[test]
     fn resolver_rejects_package_plus_workspace_root_per_v01_scope() {
         let tmp = tempfile::tempdir().expect("tempdir for package+workspace test");
@@ -8138,7 +8323,7 @@ demo = { path = "." }
         )
         .expect("write package+workspace manifest");
         let err = resolve_workspace_member_manifest(&manifest, "the-member")
-            .expect_err("package+workspace root must be rejected per v0.1.0 scope");
+            .expect_err("package+workspace root must be rejected");
         match err {
             Error::Cli { message, .. } => assert!(
                 message.contains("workspace root") && message.contains("without `[package]`"),
@@ -8149,7 +8334,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 case 1 : resolver path
+    // ── resolver path
     // normalization ───────────────────────────────────────────────
     //
     // The `--package` resolver compares `[workspace.members]` /
@@ -8191,11 +8376,11 @@ demo = { path = "." }
         }
 
         // `..` is NOT collapsed — matches the `lexical_path_normalize_path`
-        // contract (plan §6.11: no canonicalize).
+        // contract (no canonicalize).
         let with_parent = lexical_normalize_pathbuf(&root.join("pkg-a/.."));
         assert_ne!(
             with_parent, first,
-            "`pkg-a/..` must NOT collapse to `pkg-a` (ParentDir preserved per plan §6.11)"
+            "`pkg-a/..` must NOT collapse to `pkg-a` (ParentDir preserved)"
         );
     }
 
@@ -8323,7 +8508,7 @@ demo = { path = "." }
         drop(tmp);
     }
 
-    // ── §7.2 case 2 : workspace-root non-table
+    // ── workspace-root non-table
     // silent-absence → hard rejection ─────────────────────────────
     //
     // Workspace-root keys that MUST be tables (`[workspace.dependencies]`,
@@ -8483,7 +8668,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 non-table rejection : broader non-table
+    // ── broader non-table
     // tolerance → hard rejection ─────────────────────────────────
     //
     // Same silent-absence pattern as case 2, but in sites that
@@ -8685,7 +8870,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 member-local patch rejection : member-local patch
+    // ── member-local patch
     // bypass ─────────────────────────────────────────────────────
     //
     // The member-local `[patch.crates-io]` rejection at
@@ -8753,7 +8938,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 case 3 : member-local non-crates-io
+    // ── member-local non-crates-io
     // `[patch.<registry>]` rejection ─────────────────────────────────
     //
     // case 3 extends the member-local patch rejection to ALL registries.
@@ -8889,7 +9074,7 @@ demo = { path = "." }
         }
     }
 
-    // ── §7.2 multi-registry carry-down : multi-registry
+    // ── multi-registry
     // `[patch]` carry-down ────────────────────────────────────────
     //
     // The workspace-member `[patch]` carry-down (introduced in PR
@@ -9168,7 +9353,7 @@ demo = { path = "." }
 
         // Pre-seed staged dir with a regular file for the symlink entry
         // and a Cargo.toml (required by CASE 15 post-condition).
-        std::fs::create_dir(&staged_dir).unwrap();
+        let staged = owned_dir(tmp.path(), "staged");
         std::fs::write(staged_dir.join("linked.txt"), "pre-staged").unwrap();
         std::fs::write(
             staged_dir.join("Cargo.toml"),
@@ -9177,7 +9362,7 @@ demo = { path = "." }
         .unwrap();
 
         // Run the mirror.
-        let result = mirror_upstream_into_overlay(&upstream_dir, &staged_dir);
+        let result = mirror_upstream_into_overlay(&upstream_dir, &staged);
         assert!(result.is_ok(), "mirror should succeed: {result:?}");
 
         // The symlink entry should NOT have been removed as an orphan
@@ -9219,9 +9404,16 @@ demo = { path = "." }
         // Also add a regular file so the dir is non-empty.
         std::fs::write(upstream_src.join("real.txt"), "real content").unwrap();
 
-        let staged_dst = tmp.path().join("staged-dst");
+        let staged_root = tmp.path().join("staged");
+        std::fs::create_dir(&staged_root).unwrap();
+        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
 
-        match copy_fallback_within(&upstream_src, &staged_dst, tmp.path()) {
+        match copy_fallback_into(
+            &upstream_src,
+            &staged,
+            std::ffi::OsStr::new("staged-dst"),
+            &mut Vec::new(),
+        ) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
             other => {
                 panic!("expected PermissionDenied when source contains symlinks, got {other:?}")
@@ -9231,8 +9423,9 @@ demo = { path = "." }
 
     #[test]
     fn copy_fallback_rejects_destination_escape() {
-        // Verifies that copy_fallback rejects a destination path that escapes
-        // the intended staged root via `..`.
+        // The copy names its destination as one entry of the opened
+        // staged directory, so a name that would climb out of it is
+        // refused before anything is created.
         let tmp = tempfile::tempdir().unwrap();
         let upstream_src = tmp.path().join("upstream-src");
         std::fs::create_dir(&upstream_src).unwrap();
@@ -9240,13 +9433,16 @@ demo = { path = "." }
 
         let staged_root = tmp.path().join("staged-root");
         std::fs::create_dir(&staged_root).unwrap();
+        let staged = crate::managed_fs::ManagedDir::open_root(&staged_root).unwrap();
 
-        // This destination resolves outside staged_root.
-        let escaped_dst = staged_root.join("..").join("escape");
-
-        match copy_fallback_within(&upstream_src, &escaped_dst, &staged_root) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-            other => panic!("expected PermissionDenied for escaped destination, got {other:?}"),
+        match copy_fallback_into(
+            &upstream_src,
+            &staged,
+            std::ffi::OsStr::new("../escape"),
+            &mut Vec::new(),
+        ) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            other => panic!("expected InvalidInput for an escaping name, got {other:?}"),
         }
 
         assert!(
@@ -9268,9 +9464,15 @@ demo = { path = "." }
         let symlink_path = tmp.path().join("link.txt");
         std::os::unix::fs::symlink(&real_file, &symlink_path).unwrap();
 
-        let staged_dst = tmp.path().join("staged_link.txt");
+        let staged_root = tmp.path().join("staged");
+        let staged = owned_dir(tmp.path(), "staged");
+        let staged_dst = staged_root.join("staged_link.txt");
 
-        match create_canonical_mirror(&symlink_path, &staged_dst) {
+        match create_canonical_mirror(
+            &symlink_path,
+            &staged,
+            std::ffi::OsStr::new("staged_link.txt"),
+        ) {
             Err(Error::OverlayMirrorFailed {
                 source: Some(e), ..
             }) if e.kind() == std::io::ErrorKind::PermissionDenied => {}

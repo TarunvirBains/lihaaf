@@ -26,6 +26,7 @@ fn ctx_compat() -> NormalizationContext {
     NormalizationContext {
         workspace_root: PathBuf::from("/p"),
         sysroot: PathBuf::from("/sysroot"),
+        std_source_prefix: None,
         cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
         compat_short_cargo: true,
         extra_substitutions: Vec::new(),
@@ -35,12 +36,13 @@ fn ctx_compat() -> NormalizationContext {
     }
 }
 
-/// Build a v0.1-stable context with `compat_short_cargo = false`.
+/// Build a normal-mode context with `compat_short_cargo = false`.
 /// Identical shape to `ctx_compat` apart from the flag.
 fn ctx_non_compat() -> NormalizationContext {
     NormalizationContext {
         workspace_root: PathBuf::from("/p"),
         sysroot: PathBuf::from("/sysroot"),
+        std_source_prefix: None,
         cargo_registry: Some(PathBuf::from("/home/u/.cargo/registry")),
         compat_short_cargo: false,
         extra_substitutions: Vec::new(),
@@ -79,9 +81,9 @@ fn compat_mode_leaves_non_registry_paths_unchanged() {
 #[test]
 fn non_compat_mode_collapses_registry_hash_and_strips_foreign_tail() {
     // Non-compat mode: the literal-prefix substitution rewrites the
-    // registry path to $CARGO/registry, then the Class K-fix collapses
+    // registry path to $CARGO/registry, then the registry-hash collapse folds
     // the volatile `<host>-<16hex>` hash segment to $CARGO_HASH. The
-    // :LINE:COL tail is stripped by D-3a for foreign pointers.
+    // :LINE:COL tail is stripped for foreign pointers.
     let input = "  --> /home/u/.cargo/registry/src/index.crates.io-1234567890abcdef/foo-1.0.0/src/lib.rs:3:1\n";
     let out = normalize(input, &ctx_non_compat(), &PathBuf::from("/p/x"));
     assert_eq!(

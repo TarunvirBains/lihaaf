@@ -9,7 +9,7 @@
 //! All tests reach [`lihaaf::compat_baseline_run`] through the
 //! `#[doc(hidden)]` re-exports in `src/lib.rs`. Those re-exports exist
 //! exclusively for this test crate and the cargo-lihaaf binary; the
-//! v0.1 supported entry to compat mode is `cargo lihaaf --compat`,
+//! supported entry to compat mode is `cargo lihaaf --compat`,
 //! not the Rust API.
 //!
 //! ## Why every test is hermetic
@@ -182,7 +182,7 @@ fn argv_zero_is_program_not_a_shell_command_line() {
 /// `cargo --version` succeeds because the spawned child inherits the
 /// parent process's PATH (so `cargo` resolves) and other environment.
 /// This is the minimum-viable "the child can find its tools"
-/// assertion that Phase 4+ depends on (the real baseline `cargo test`
+/// assertion that the per-fixture baseline depends on (the real baseline `cargo test`
 /// will not work otherwise).
 #[test]
 fn child_inherits_parent_env_by_default() {
@@ -210,6 +210,151 @@ fn child_inherits_parent_env_by_default() {
         captured_stdout.starts_with("cargo"),
         "captured stdout must begin with `cargo <version>`; got: {captured_stdout:?}"
     );
+}
+
+/// Every file under `root` outside its `target/` directory, with its
+/// bytes: what a comparison must leave as it found it.
+fn checkout_bytes(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative == std::path::Path::new("target") {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.insert(relative, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A checkout at `root` with one trybuild fixture, `tests/ui/a.rs`
+/// (compile_fail), and its snapshot.
+fn one_fixture_checkout(root: &std::path::Path) {
+    let write = |name: &str, contents: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"compatkeep\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write("src/lib.rs", "pub struct Marker;\n");
+    write(
+        "tests/trybuild.rs",
+        "#[test]\nfn ui() {\n    let t = trybuild::TestCases::new();\n    \
+         t.compile_fail(\"tests/ui/a.rs\");\n}\n",
+    );
+    write(
+        "tests/ui/a.rs",
+        "fn main() { let _: u8 = compatkeep::Marker; }\n",
+    );
+    write("tests/ui/a.stderr", "the snapshot as committed\n");
+}
+
+/// Run `cargo lihaaf --compat` on the checkout at `root` with the
+/// baseline `script` (run by `sh -c`) and the variables `env`, selecting
+/// no fixture — so no inner session builds and only the baseline runs
+/// against the checkout — and return the envelope it wrote.
+#[cfg(unix)]
+fn compat_baseline_only(
+    root: &std::path::Path,
+    script: &str,
+    env: &[(&str, &str)],
+) -> serde_json::Value {
+    let baseline = serde_json::to_string(&["sh", "-c", script]).unwrap();
+    let report = root.join("target/compat-report.json");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-lihaaf"))
+        .current_dir(root)
+        .envs(env.iter().copied())
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("LIHAAF_OVERWRITE")
+        .args(["lihaaf", "--compat", "--compat-root"])
+        .arg(root)
+        .arg("--compat-report")
+        .arg(&report)
+        .args(["--compat-filter", "selects-no-fixture"])
+        .args(["--compat-cargo-test-argv", &baseline])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&std::fs::read(&report).expect("the envelope was written")).unwrap()
+}
+
+/// A compat run started with `TRYBUILD=overwrite` (or `wip`) in its
+/// environment leaves the checkout's snapshots alone: the baseline runs
+/// without `TRYBUILD`, so trybuild compares against the snapshots instead
+/// of rewriting them. The baseline here behaves as trybuild does with the
+/// variable set — it rewrites the fixture's `.stderr` and writes a `wip/`
+/// copy — and the checkout's bytes are compared before and after.
+#[cfg(unix)]
+#[test]
+fn a_compat_baseline_never_rewrites_the_checkouts_snapshots() {
+    for mode in ["overwrite", "wip"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        one_fixture_checkout(root);
+        let before = checkout_bytes(root);
+        // trybuild under `TRYBUILD=overwrite` / `wip`, in miniature.
+        compat_baseline_only(
+            root,
+            "if [ -n \"${TRYBUILD+set}\" ]; then \
+                 printf 'rewritten by the baseline\\n' > tests/ui/a.stderr; \
+                 mkdir -p wip && printf 'new\\n' > wip/a.stderr; \
+             fi; \
+             printf 'test tests/ui/a.rs ... ok\\n' >&2",
+            &[("TRYBUILD", mode)],
+        );
+        assert_eq!(
+            checkout_bytes(root),
+            before,
+            "TRYBUILD={mode}: the comparison changed the checkout"
+        );
+    }
+}
+
+/// A baseline terminated by a signal after it printed a failing fixture
+/// is an `errors[]` entry of type `baseline_terminated`, naming the
+/// signal: its `-1` exit code and partial output are no finished
+/// comparison, and the envelope used to record neither.
+#[cfg(unix)]
+#[test]
+fn a_baseline_terminated_by_a_signal_is_an_envelope_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    one_fixture_checkout(root);
+    let envelope = compat_baseline_only(
+        root,
+        "printf 'test tests/ui/a.rs ... mismatch\\n' >&2; kill -9 $$",
+        &[],
+    );
+    assert_eq!(envelope["results"]["baseline"]["exit_code"], -1);
+    let terminated: Vec<&serde_json::Value> = envelope["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["error_type"] == "baseline_terminated")
+        .collect();
+    assert_eq!(terminated.len(), 1, "{envelope}");
+    let detail = terminated[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("signal 9"), "{detail}");
 }
 
 /// The `cwd` argument is honored. Spawning `pwd` with `cwd = tmp` must
@@ -266,23 +411,23 @@ fn non_zero_exit_propagated_to_result() {
         result.exit_code
     );
 
-    // Phase 3 invariant: `pass` and `fail` stay `None`; `unknown_count`
-    // stays `0`. Phase 4 wires the conservative parser that flips
-    // these. If a refactor populates these fields prematurely the
+    // Coarse-baseline invariant: `pass` and `fail` stay `None`;
+    // `unknown_count` stays `0`. Only the per-fixture baseline runs the
+    // conservative parser that fills these. If a refactor populates these fields prematurely the
     // assertion bites.
     assert!(
         result.pass.is_none(),
-        "Phase 3 must not populate `pass`; got Some({:?})",
+        "the coarse baseline must not populate `pass`; got Some({:?})",
         result.pass
     );
     assert!(
         result.fail.is_none(),
-        "Phase 3 must not populate `fail`; got Some({:?})",
+        "the coarse baseline must not populate `fail`; got Some({:?})",
         result.fail
     );
     assert_eq!(
         result.unknown_count, 0,
-        "Phase 3 must keep `unknown_count` at 0 until Phase 4 wires fixture-level parsing"
+        "the coarse baseline must keep `unknown_count` at 0; only the per-fixture baseline parses"
     );
 
     // Sidecar must reflect the same exit code so adopters reading the
